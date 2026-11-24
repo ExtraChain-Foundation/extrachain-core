@@ -32,8 +32,10 @@ MessageId new_message_id();
 bool      is_zero(const MessageId &id);
 
 // What travels inside the encrypted body of one message. The kinds that matter to the person are
-// tracked: they carry an id, are acknowledged and are resent until acknowledged. Receipts and the
-// hello are fire-and-forget.
+// tracked: they carry an id, are acknowledged and are resent until acknowledged. Receipts are
+// fire-and-forget. A hello carries an id too: it is acknowledged, and until then the same hello is
+// sent again instead of a new one, so hellos lost while the other side is away do not use up the
+// ids it watches.
 struct Payload {
     enum class Type : std::uint8_t {
         Text     = 1,
@@ -48,7 +50,7 @@ struct Payload {
 
     Type type = Type::Hello;
 
-    // Text and Reaction: the id the receipt refers to
+    // Text, Reaction and Hello: the id the receipt refers to
     MessageId mid {};
 
     // Text
@@ -73,7 +75,7 @@ struct Payload {
     static Payload make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to = {});
     static Payload make_receipt(ReceiptKind kind, std::vector<MessageId> mids);
     static Payload make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove);
-    static Payload make_hello();
+    static Payload make_hello(const MessageId &mid);
 };
 
 // Largest text of one message in bytes and of one reaction

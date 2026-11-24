@@ -1,6 +1,8 @@
 # Secret chats (Signal-like)
 
-Status: specification, nothing implemented yet. Decisions of 2026-11-23.
+Status: the session library and the engine above it are implemented and tested
+(`secret_session`, `secret_payload`, `secret_engine`, run by `tests/secret_session.py`). They are
+not connected to the network or the app yet. Decisions of 2026-11-23, review fixes of 2026-11-24.
 
 ## Goal
 
@@ -41,8 +43,8 @@ All primitives are in libsodium; there is no libsignal in the tree.
   regular chat identity.
 - Session start: X3DH with identity key, signed prekey and (later) one-time prekeys. v1
   publishes identity key + signed prekey only, and the signed prekey is rotated.
-- Session: Double Ratchet. X25519 DH ratchet, BLAKE2b-based KDF chains, XChaCha20-Poly1305
-  messages. Bounded skipped-key window for out-of-order delivery.
+- Session: Double Ratchet. X25519 DH ratchet, HKDF-SHA512 root chain, HMAC-SHA256 message
+  chains, XChaCha20-Poly1305 messages with a random nonce, encrypted headers. Bounded skipped-key window for out-of-order delivery.
 - Prekey bundle is public key material, published in the public `ChatProfile` dictionary that
   already exists. It reveals nothing beyond the profile.
 - Verification: a safety number (fingerprint of both identity keys) as digits and QR.
@@ -83,23 +85,31 @@ one of a few array structs, a map or a boolean; a binary value is none of them, 
 throws an exception the reader already catches, and the reader logs the packet as not its own
 and returns. A wrapper in the shape of an array is not safe: MessagePack accepts an array with
 fewer elements than the struct, so short payloads were mistaken for a message of the other
-application in a test. `tests/secret_custom_compat.cpp` runs 100 000 random envelopes through
-parsers shaped like those of the VPN with the real MessagePack library and checks both
+application in a test. `tests/secret_custom_compat.cpp` runs 20 000 random envelopes through
+five parsers shaped like those of the VPN with the real MessagePack library and checks both
 directions of the tagged frame. An older node that does not relay what it cannot parse is a
 loss of one path, not a fault.
 
 ## Transport in v1: sealed envelope, relay only
 
-A new network message type carries a **sealed envelope** (`SecretEnvelope`):
+There is no separate message type: an envelope travels as a tagged `Custom` message (see above)
+whose `data` is `custom_payload(mailbox_id (16 bytes) || frame)`.
 
 - `mailbox_id` is derived **per message** from the ratchet state of the pair, so two messages of
   one person never share an id and a node cannot link them or learn the recipient. The recipient
-  computes the ids it expects.
+  keeps an index of the ids it expects (one lookup per envelope, whatever the number of chats).
+- The first message of a session has no ratchet ids yet. Its id is random except for the first
+  byte, which is derived from the recipient's signed prekey: a relay learns one of 256 buckets,
+  not the recipient, and the recipient tries to open every first message of its bucket.
 - Sealed sender: the sender identity is inside the ciphertext; the outer layer carries only an
   ephemeral key.
-- The payload is padded to fixed size steps, so the length does not leak.
-- A short `created_at`, signed with the ephemeral key, bounds replay on the wire. Replay is
-  also rejected by the ratchet (the message number is already consumed).
+- The plaintext is padded to fixed steps and the whole envelope is framed to fixed sizes
+  (`frame_envelope`), so a first message and an ordinary one of the same step have the same
+  length and the length of the text does not leak.
+- Replay: an ordinary message is rejected by the ratchet (its key is used up). A first message
+  carries the sender's time inside the encryption; one older than 3 days or dated more than a
+  day ahead is not opened, and first messages opened in that window are remembered
+  (`save_state`), so a recorded one cannot bring back a deleted chat.
 
 Delivery:
 
@@ -122,11 +132,19 @@ Presence and delivery state:
   delivery only needs the two online windows to overlap, whichever side connects second. Relays
   see an opaque envelope like any other. The contact learns that the sender is online, so this
   is a setting; with it off no hello is sent and the queue goes out on the timer alone.
+  A hello has an id and is acknowledged. Until then every connection sends the same hello
+  again, not a new one: new hellos lost while the contact is away would each use up one of the
+  ids it watches, and after enough of them the chat could not be read any more. Hellos go only
+  to chats that are accepted and answered, not to strangers.
 - Messages that cannot be delivered before the windows overlap wait in the sender's local
   queue. Removing that limit is what the later mailbox is for.
 
-Abuse control in v1 is by size and rate only: a hard cap on the envelope, and the existing
-relay rate limits. Nothing is stored on nodes, so storage cannot be filled.
+Abuse control in v1: nothing is stored on nodes, so storage cannot be filled. The network has no
+rate limit of its own for `Custom` messages (only the receive queue bound of 1024 messages /
+64 MB), and a size cap for tagged messages is still needed before secret chats are switched on.
+On the device the engine bounds what it keeps: at most 500 messages waiting per chat, at most 20
+chats started by strangers that are not accepted yet (more first messages are dropped), and when
+the contact shows up the queue goes out 32 at a time.
 
 ## Messages above the session: receipts and reactions
 
@@ -138,18 +156,34 @@ bytes):
 - **Reaction**: its own id, the id of the message reacted to, an emoji of at most 32 bytes or a
   removal flag. Setting and taking back are both messages.
 - **Receipt**: delivered or read, up to 32 message ids. Delivered is one tick, read is two.
-- **Hello**: "I am here".
+- **Hello**: "I am here", with an id so it can be acknowledged.
 
 Text and reactions are tracked: they have an id and stay in the sender's queue until a delivery
-receipt names them. Receipts and hello are sent once. The recipient acknowledges every tracked
-message, and acknowledges again when the same message is sent again, because the first
-acknowledgement may have been lost; the repeated message is not shown twice.
+receipt names them. Receipts are sent once. Every delivery receipt also names the latest 15
+messages received, so a lost receipt is made up for by the next one. The same envelope arriving
+again is acknowledged again, because the first acknowledgement may have been lost, but at most
+three times with growing pauses (at once, after 1 minute, after 15 minutes): a relay that replays
+envelopes could otherwise make the recipient answer whenever it likes and so find out who it is.
+The repeated message is not shown twice. A read receipt is accepted only for a message this side
+sent.
 
 `secret_engine.h` is that logic without a network, clock or storage: envelopes come in as calls,
 time as an argument, and everything else goes out through callbacks (transport, events, saving a
-chat). Resends send the same bytes, never a re-encrypted copy. A message that used up its
-attempts is reported once as failed and is still tried every 15 minutes, so delivery does not
-depend on the peer announcing itself.
+chat and the engine state). Resends send the same bytes, never a re-encrypted copy. A message that
+used up its attempts is reported once as failed and is still tried every 15 minutes, so delivery
+does not depend on the peer announcing itself; after 7 days it is taken out of the queue and
+reported as given up.
+
+Nothing made with a new ratchet state is sent before that state is saved (`save_chat` returns
+false: the message waits in memory and goes out with the first save that works). The body nonce
+is random, not derived from the message key, so even a state restored from an older copy, which
+uses a message key again, never repeats a keystream.
+
+Both sides may start the chat at the same moment. The start made by the side with the smaller
+identity key wins on both devices; the other side moves its waiting messages into that session,
+sealing them again with their original ids, and the first texts of both sides are shown once.
+A peer that starts again after the chat was answered (a reinstall) replaces the old session the
+same way, keeping the queue.
 
 A lost message whose successors arrived is still accepted when it is sent again: the mailbox
 ids of passed-over messages stay in the list the recipient watches. The tests with 30% loss and
@@ -181,7 +215,7 @@ Not part of v1. Decisions taken in discussion, to be revisited:
 
 0. This document.
 1. Library: X3DH, Double Ratchet, per-message ids, padding, local store, safety number.
-   Unit tests with fixed vectors, no network.
+   Unit tests, no network. Done except fixed test vectors and the local store.
 2. Transport: `SecretEnvelope` message type, relay without storage, acknowledgement and the
    sender queue. First between two nodes, then on the stand.
 3. App: secret chat list and screens, disappearing timer, verification screen, notifications.

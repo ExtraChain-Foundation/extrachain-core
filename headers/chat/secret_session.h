@@ -55,6 +55,8 @@ enum class Error {
     NotReady,
     UnknownChat,
     InvalidArgument,
+    // Too many messages wait for the other side already
+    QueueFull,
 };
 
 // Largest plaintext of one message. The padded plaintext is one of a few fixed sizes.
@@ -63,8 +65,9 @@ inline constexpr std::size_t MaxPlaintextSize = 4095;
 inline constexpr std::size_t MaxSkip = 100;
 // Skipped message keys kept for late messages; the oldest go first.
 inline constexpr std::size_t MaxStoredSkipped = 1000;
-// Ids of each kind a recipient watches ahead of the next expected message.
-inline constexpr std::size_t MailboxWindow = 64;
+// Ids of each kind a recipient watches ahead of the next expected message: as far as a chain may
+// be skipped, so every message the session could still read has an id that is watched.
+inline constexpr std::size_t MailboxWindow = MaxSkip;
 
 // Long-term Ed25519 identity. The X25519 key used for key agreement is derived from it.
 struct IdentityKeys {
@@ -104,7 +107,15 @@ Bytes                       custom_payload(std::span<const std::uint8_t> envelop
 std::expected<Bytes, Error> open_custom_payload(std::span<const std::uint8_t> data);
 
 // Id under which the first message of a new session is delivered to the owner of a signed prekey.
+// Only its first byte depends on the prekey, the rest is random: a relay learns one of 256 buckets,
+// not who is being written to, and the owner tries to open every first message of its bucket.
 MailboxId initial_mailbox_id(const Key32 &signed_prekey);
+bool      is_initial_mailbox_id(const MailboxId &id, const Key32 &signed_prekey);
+
+// An envelope as it goes to the network: the wire bytes with their length, filled up with random
+// bytes to one of a few fixed sizes. A first message and an ordinary one look the same.
+Bytes                       frame_envelope(std::span<const std::uint8_t> wire);
+std::expected<Bytes, Error> unframe_envelope(std::span<const std::uint8_t> frame);
 
 // 60 digits in groups of five, equal for both sides, to compare out of band.
 std::string safety_number(const Key32 &identity_a, const Key32 &identity_b);

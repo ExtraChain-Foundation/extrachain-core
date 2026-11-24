@@ -66,6 +66,7 @@ Bytes Payload::encode() const {
         out.insert(out.end(), emoji.begin(), emoji.end());
         break;
     case Type::Hello:
+        put_bytes(out, mid);
         break;
     }
     return out;
@@ -128,7 +129,7 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     }
     case static_cast<std::uint8_t>(Type::Hello):
         p.type = Type::Hello;
-        if (r.remaining() != 0)
+        if (!r.take(p.mid) || is_zero(p.mid) || r.remaining() != 0)
             return std::unexpected(Error::BadFormat);
         break;
     default:
@@ -165,9 +166,10 @@ Payload Payload::make_reaction(const MessageId &mid, const MessageId &target, st
     return p;
 }
 
-Payload Payload::make_hello() {
+Payload Payload::make_hello(const MessageId &mid) {
     Payload p;
     p.type = Type::Hello;
+    p.mid  = mid;
     return p;
 }
 

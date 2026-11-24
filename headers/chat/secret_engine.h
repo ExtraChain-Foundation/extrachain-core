@@ -40,23 +40,26 @@ public:
 
 struct Event {
     enum class Kind {
-        NewChat,    // a first message from a new person arrived; Message follows
+        NewChat,    // a first message from a new person (or from one who started over) arrived; Message follows
         Message,    // text arrived
         Delivered,  // the other side has the message: one tick
         Read,       // the other side has read it: two ticks
         Reaction,   // a reaction to a message was set or taken back
         PeerOnline, // the other side said it is here
         Failed,     // out of attempts, still queued and sent again when the other side shows up
+        GaveUp,     // still not delivered after EngineConfig::give_up_ms: taken out of the queue
     };
 
     Kind          kind = Kind::Message;
     ChatId        chat {};
-    MessageId     mid {};      // Message, Delivered, Read, Failed, Reaction (the id of the reaction)
+    MessageId     mid {};      // Message, Delivered, Read, Failed, GaveUp, Reaction (the id of the reaction)
     MessageId     target {};   // Reaction: the message reacted to
     MessageId     reply_to {}; // Message
     std::string   text;        // Message
     std::string   emoji;       // Reaction
     bool          removed = false;
+    // NewChat: someone not written to yet; stays a request until accept_chat or a reply
+    bool          request = false;
     std::uint64_t sent_at = 0;
 };
 
@@ -67,15 +70,30 @@ struct EngineConfig {
     std::vector<SignedPreKey> prekeys;
     Transport                *transport = nullptr;
     std::function<void(const Event &)>                on_event;
-    // Called after every change of a chat; the blob is all that is needed to restore it
-    std::function<void(const ChatId &, const Bytes &)> save_chat;
+    // Called after every change of a chat; the blob is all that is needed to restore it. Nothing
+    // made with the new state is sent before this returns true: a state that is sent from but not
+    // kept would, after a restart, encrypt the next message as one already sent.
+    std::function<bool(const ChatId &, const Bytes &)> save_chat;
+    // State of the engine itself (first messages already seen); restore it with restore_state
+    std::function<bool(const Bytes &)> save_state;
 
     // Pauses before each further attempt; the last one repeats
     std::vector<std::uint64_t> retry_ms { 10'000, 60'000, 300'000 };
     std::uint32_t              max_attempts      = 8;
     // After the attempts are used up the message is reported as failed, and it is still tried
-    // this often until it gets through or the chat is removed
+    // this often until it gets through, the chat is removed or give_up_ms passes
     std::uint64_t              failed_retry_ms   = 900'000;
+    std::uint64_t              give_up_ms        = 7ull * 24 * 3600 * 1000;
+    // Messages one chat may have waiting for the other side
+    std::size_t                max_queue         = 500;
+    // How many waiting messages go out at once when the other side shows up; the rest follow
+    std::size_t                flush_batch       = 32;
+    // Chats started by others that are not answered or accepted yet; first messages beyond are dropped
+    std::size_t                max_requests      = 20;
+    // A first message older than this, or dated this far ahead, is not opened: a recorded one
+    // replayed later must not bring back a chat
+    std::uint64_t              max_initial_age_ms  = 3ull * 24 * 3600 * 1000;
+    std::uint64_t              max_clock_ahead_ms  = 24ull * 3600 * 1000;
     // Tell each contact that this device is online whenever it connects
     bool announce_presence = true;
 };
@@ -98,15 +116,19 @@ public:
     std::expected<MessageId, Error> send_reaction(const ChatId &chat, const MessageId &target, std::string emoji,
                                                   bool remove, std::uint64_t now);
     std::expected<void, Error>      send_read(const ChatId &chat, std::vector<MessageId> mids, std::uint64_t now);
+    // A chat someone else started stops being a request (sending in it does the same)
+    std::expected<void, Error>      accept_chat(const ChatId &chat);
+    bool                            is_request(const ChatId &chat) const;
 
     // An envelope arrived from the network under the given mailbox id
-    void on_envelope(const MailboxId &id, std::span<const std::uint8_t> wire, std::uint64_t now);
+    void on_envelope(const MailboxId &id, std::span<const std::uint8_t> envelope, std::uint64_t now);
     // The device connected to the network
     void on_connected(std::uint64_t now);
     // Call about once a second: resends what is due
     void tick(std::uint64_t now);
 
     std::expected<void, Error> restore_chat(std::span<const std::uint8_t> blob);
+    std::expected<void, Error> restore_state(std::span<const std::uint8_t> blob);
     void                       remove_chat(const ChatId &chat);
 
     std::vector<ChatId>        chats() const;

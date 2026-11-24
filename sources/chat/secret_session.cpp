@@ -34,13 +34,19 @@ using namespace detail;
 
 namespace {
 
-constexpr std::uint8_t WireVersion = 1;
+constexpr std::uint8_t WireVersion = 2;
 
 constexpr std::size_t HeaderPlainSize = 32 + 4 + 4 + 8;
 constexpr std::size_t NonceSize       = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
 constexpr std::size_t TagSize         = crypto_aead_xchacha20poly1305_ietf_ABYTES;
 constexpr std::size_t HeaderWireSize  = NonceSize + HeaderPlainSize + TagSize;
-constexpr std::size_t MinWireSize     = 1 + HeaderWireSize + TagSize;
+constexpr std::size_t MinWireSize     = 1 + HeaderWireSize + NonceSize + TagSize;
+// What a ratchet message adds to its padded plaintext, and what the first message of a session adds
+// on top of that. Every envelope is framed to the padded size plus both, so a first message and an
+// ordinary one of the same padding step have the same length on the wire.
+constexpr std::size_t RatchetOverhead  = 1 + HeaderWireSize + NonceSize + TagSize;
+constexpr std::size_t InitialOverhead  = 1 + crypto_box_SEALBYTES + 32 + 32 + 4;
+constexpr std::size_t EnvelopeOverhead = 2 + RatchetOverhead + InitialOverhead;
 
 constexpr std::array<std::size_t, 5> PadBuckets { 256, 512, 1024, 2048, 4096 };
 
@@ -50,7 +56,6 @@ constexpr std::string_view KdfRkInfo  = "SecretChat/RK/v1";
 constexpr std::string_view X3dhInfo   = "SecretChat/X3DH/v1";
 constexpr std::string_view MailboxTag = "sc/mbox/v1";
 constexpr std::string_view InitialTag = "sc/init/v1";
-constexpr std::string_view NonceTag   = "sc/nonce/v1";
 constexpr std::string_view SafetyTag  = "sc/safety/v1";
 
 void ensure_sodium() {
@@ -201,18 +206,6 @@ std::optional<Bytes> aead_open(std::span<const std::uint8_t> ciphertext,
         return std::nullopt;
     out.resize(len);
     return out;
-}
-
-// A message key is used once, so a nonce derived from it never repeats under that key
-std::array<std::uint8_t, NonceSize> body_nonce(const Key32 &mk) {
-    std::array<std::uint8_t, crypto_auth_hmacsha256_BYTES> mac {};
-    crypto_auth_hmacsha256(mac.data(),
-                           reinterpret_cast<const std::uint8_t *>(NonceTag.data()),
-                           NonceTag.size(),
-                           mk.data());
-    std::array<std::uint8_t, NonceSize> nonce {};
-    std::memcpy(nonce.data(), mac.data(), NonceSize);
-    return nonce;
 }
 
 std::optional<Bytes> pad(std::span<const std::uint8_t> plaintext) {
@@ -409,8 +402,8 @@ std::expected<Bytes, Error> open_custom_payload(std::span<const std::uint8_t> da
     return Bytes(data.begin() + static_cast<std::ptrdiff_t>(header), data.end());
 }
 
-MailboxId initial_mailbox_id(const Key32 &signed_prekey) {
-    ensure_sodium();
+namespace {
+std::uint8_t initial_bucket(const Key32 &signed_prekey) {
     std::array<std::uint8_t, crypto_generichash_BYTES> digest {};
     crypto_generichash(digest.data(),
                        digest.size(),
@@ -418,9 +411,57 @@ MailboxId initial_mailbox_id(const Key32 &signed_prekey) {
                        signed_prekey.size(),
                        reinterpret_cast<const std::uint8_t *>(InitialTag.data()),
                        InitialTag.size());
+    return digest[0];
+}
+} // namespace
+
+MailboxId initial_mailbox_id(const Key32 &signed_prekey) {
+    ensure_sodium();
     MailboxId id {};
-    std::memcpy(id.data(), digest.data(), id.size());
+    randombytes_buf(id.data(), id.size());
+    id[0] = initial_bucket(signed_prekey);
     return id;
+}
+
+bool is_initial_mailbox_id(const MailboxId &id, const Key32 &signed_prekey) {
+    ensure_sodium();
+    return id[0] == initial_bucket(signed_prekey);
+}
+
+Bytes frame_envelope(std::span<const std::uint8_t> wire) {
+    ensure_sodium();
+    std::size_t size = 0;
+    for (const auto bucket : PadBuckets) {
+        const std::size_t frame = bucket + EnvelopeOverhead;
+        if (2 + wire.size() <= frame) {
+            size = frame;
+            break;
+        }
+    }
+    if (size == 0 || wire.size() > 0xFFFF)
+        return {};
+    Bytes out;
+    out.reserve(size);
+    out.push_back(static_cast<std::uint8_t>(wire.size()));
+    out.push_back(static_cast<std::uint8_t>(wire.size() >> 8));
+    put_bytes(out, wire);
+    const std::size_t used = out.size();
+    out.resize(size);
+    if (size > used)
+        randombytes_buf(out.data() + used, size - used);
+    return out;
+}
+
+std::expected<Bytes, Error> unframe_envelope(std::span<const std::uint8_t> frame) {
+    if (frame.size() < 2)
+        return std::unexpected(Error::BadFormat);
+    const std::size_t len = static_cast<std::size_t>(frame[0]) | (static_cast<std::size_t>(frame[1]) << 8);
+    bool known = false;
+    for (const auto bucket : PadBuckets)
+        known = known || frame.size() == bucket + EnvelopeOverhead;
+    if (!known || len > frame.size() - 2)
+        return std::unexpected(Error::BadFormat);
+    return Bytes(frame.begin() + 2, frame.begin() + 2 + static_cast<std::ptrdiff_t>(len));
 }
 
 std::string safety_number(const Key32 &identity_a, const Key32 &identity_b) {
@@ -598,16 +639,20 @@ std::expected<Bytes, Error> ratchet_encrypt(SessionState &s, std::span<const std
     ++s.ns;
     ++s.ts;
 
-    const auto nonce = body_nonce(mk);
+    // Random, not derived from the message key: a state restored from an older copy uses the same
+    // message key again, and a derived nonce would then repeat the keystream for two plaintexts
+    std::array<std::uint8_t, NonceSize> nonce {};
+    randombytes_buf(nonce.data(), nonce.size());
     const Bytes ad   = body_ad(s, enc_header);
     const Bytes body = aead_seal(*padded, ad, nonce.data(), mk);
     sodium_memzero(padded->data(), padded->size());
     wipe(mk);
 
     Bytes wire;
-    wire.reserve(1 + enc_header.size() + body.size());
+    wire.reserve(1 + enc_header.size() + nonce.size() + body.size());
     wire.push_back(WireVersion);
     put_bytes(wire, enc_header);
+    put_bytes(wire, nonce);
     put_bytes(wire, body);
     return wire;
 }
@@ -618,7 +663,8 @@ std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const
     if (wire.size() < MinWireSize || wire[0] != WireVersion)
         return std::unexpected(Error::BadFormat);
     const auto enc_header = wire.subspan(1, HeaderWireSize);
-    const auto body       = wire.subspan(1 + HeaderWireSize);
+    const auto nonce      = wire.subspan(1 + HeaderWireSize, NonceSize);
+    const auto body       = wire.subspan(1 + HeaderWireSize + NonceSize);
 
     SessionState s = state;
 
@@ -627,7 +673,6 @@ std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const
         if (!h.has_value() || h->n != s.skipped[i].n)
             continue;
         const Key32 mk    = s.skipped[i].mk;
-        const auto  nonce = body_nonce(mk);
         const Bytes ad    = body_ad(s, enc_header);
         auto        plain = aead_open(body, ad, nonce.data(), mk);
         if (!plain.has_value())
@@ -675,8 +720,7 @@ std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const
     ++s.nr;
     s.tr = std::max<std::uint64_t>(s.tr, header->t + 1);
 
-    const auto nonce = body_nonce(mk);
-    const Bytes ad   = body_ad(s, enc_header);
+    const Bytes ad    = body_ad(s, enc_header);
     auto        plain = aead_open(body, ad, nonce.data(), mk);
     wipe(mk);
     if (!plain.has_value())

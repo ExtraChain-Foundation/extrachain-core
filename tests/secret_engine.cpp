@@ -22,6 +22,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -53,6 +54,9 @@ struct Node : Transport {
     std::vector<Event>          events;
     std::map<ChatId, Bytes>     saved;
     bool                        online = true;
+    bool                        fail_saves = false;
+    Bytes                       state;
+    std::vector<std::pair<MailboxId, Bytes>> log;
     IdentityKeys                identity;
     SignedPreKey                prekey;
 
@@ -133,7 +137,16 @@ struct Net {
         c.prekeys           = { n.prekey };
         c.transport         = &n;
         c.on_event          = [&n](const Event &e) { n.events.push_back(e); };
-        c.save_chat         = [&n](const ChatId &id, const Bytes &blob) { n.saved[id] = blob; };
+        c.save_chat         = [&n](const ChatId &id, const Bytes &blob) {
+            if (n.fail_saves)
+                return false;
+            n.saved[id] = blob;
+            return true;
+        };
+        c.save_state        = [&n](const Bytes &blob) {
+            n.state = blob;
+            return true;
+        };
         n.engine            = std::make_unique<Engine>(std::move(c));
     }
 };
@@ -433,10 +446,19 @@ void test_arguments_are_checked() {
     forged.signature[0] ^= 1;
     CHECK(net.a.engine->start_chat(forged, "hi", net.now).error() == Error::BadSignature);
     CHECK(net.a.engine->send_read(nobody, { new_message_id() }, net.now).error() == Error::UnknownChat);
+    // Read receipts for messages Bob never sent are not shown to him
+    std::vector<MessageId> unknown;
+    for (int i = 0; i < 5; ++i)
+        unknown.push_back(new_message_id());
+    CHECK(net.a.engine->send_read(*chat, unknown, net.now).has_value());
+    net.pump();
+    CHECK(net.b.count(Event::Kind::Read) == 0);
     // A long list of read messages goes in several receipts
+    const ChatId bob_side = net.b.engine->chats().at(0);
     std::vector<MessageId> many;
     for (int i = 0; i < 70; ++i)
-        many.push_back(new_message_id());
+        many.push_back(net.b.engine->send_text(bob_side, "n" + std::to_string(i), net.now).value());
+    net.pump();
     CHECK(net.a.engine->send_read(*chat, many, net.now).has_value());
     net.pump();
     CHECK(net.b.count(Event::Kind::Read) == 70);
@@ -532,6 +554,404 @@ void test_lossy_conversation() {
     }
 }
 
+void run_for(Net &net, int seconds) {
+    for (int i = 0; i < seconds; ++i) {
+        net.now += 1'000;
+        net.a.engine->tick(net.now);
+        net.b.engine->tick(net.now);
+        net.pump();
+    }
+}
+
+bool got_message(const Node &n, const MessageId &mid) {
+    for (const auto &e : n.events)
+        if (e.kind == Event::Kind::Message && e.mid == mid)
+            return true;
+    return false;
+}
+
+// Review 1: hellos lost while the other side is away must not push it past the ids it watches
+void test_lost_hellos_do_not_break_the_chat() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "hey", net.now).has_value());
+    net.pump();
+    net.b.online = false;
+    const std::size_t before = net.a.log.size();
+    for (int i = 0; i < 70; ++i)
+        net.a.engine->on_connected(net.now);
+    std::set<Bytes> hellos;
+    for (std::size_t i = before; i < net.a.log.size(); ++i)
+        hellos.insert(net.a.log[i].second);
+    CHECK(hellos.size() == 1); // the same hello again, not 70 new ones
+    net.b.online = true;
+    auto mid = net.a.engine->send_text(chat, "are you there", net.now).value();
+    net.pump();
+    CHECK(got_message(net.b, mid));
+    net.a.clear();
+    CHECK(net.b.engine->send_text(bob_side, "reply", net.now).has_value());
+    net.pump();
+    CHECK(net.a.count(Event::Kind::Message) == 1);
+    // Once acknowledged, the next connection makes a new hello
+    net.a.engine->on_connected(net.now);
+    net.pump();
+    const std::size_t mark = net.a.log.size();
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.size() > mark);
+}
+
+// Review 2: both sides start the chat at the same moment
+void test_simultaneous_start() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    MessageId fa {};
+    MessageId fb {};
+    auto ca = net.a.engine->start_chat(net.b.prekey.bundle, "from alice", net.now, &fa).value();
+    auto cb = net.b.engine->start_chat(net.a.prekey.bundle, "from bob", net.now, &fb).value();
+    net.pump();
+    run_for(net, 30);
+    CHECK(net.b.count(Event::Kind::Message) == 1 && got_message(net.b, fa));
+    CHECK(net.a.count(Event::Kind::Message) == 1 && got_message(net.a, fb));
+    CHECK(net.a.engine->safety_number(ca) == net.b.engine->safety_number(cb));
+    auto m1 = net.a.engine->send_text(ca, "after A", net.now).value();
+    auto m2 = net.b.engine->send_text(cb, "after B", net.now).value();
+    net.pump();
+    run_for(net, 30);
+    CHECK(got_message(net.b, m1));
+    CHECK(got_message(net.a, m2));
+    CHECK(net.a.engine->pending(ca).empty());
+    CHECK(net.b.engine->pending(cb).empty());
+    CHECK(net.a.count(Event::Kind::Message) == 2 && net.b.count(Event::Kind::Message) == 2); // nothing twice
+}
+
+// Review 4: a recorded first message must not bring a deleted chat back
+void test_replayed_first_message() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    net.a.engine->start_chat(net.b.prekey.bundle, "old secret", net.now).value();
+    const auto first = net.a.log.front();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    net.b.engine->remove_chat(bob_side);
+    net.b.clear();
+    net.b.engine->on_envelope(first.first, first.second, net.now + 60'000);
+    CHECK(net.b.events.empty() && net.b.engine->chats().empty());
+
+    // After a restart, from the saved engine state
+    const Bytes state = net.b.state;
+    net.revive(net.b);
+    CHECK(net.b.engine->restore_state(state).has_value());
+    net.b.engine->on_envelope(first.first, first.second, net.now + 120'000);
+    CHECK(net.b.events.empty() && net.b.engine->chats().empty());
+
+    // A month later even without that state: too old to open
+    net.revive(net.b);
+    net.b.engine->on_envelope(first.first, first.second, net.now + 30ull * 24 * 3600 * 1000);
+    CHECK(net.b.events.empty() && net.b.engine->chats().empty());
+    // and one dated far ahead
+    Net later;
+    later.make(later.a, "alice", 1);
+    later.make(later.b, "bob", 2);
+    later.a.engine->start_chat(later.b.prekey.bundle, "from the future", later.now + 3ull * 24 * 3600 * 1000).value();
+    later.pump();
+    CHECK(later.b.engine->chats().empty());
+    CHECK(!later.b.engine->restore_state(Bytes { 'S', 'C', 'E', 1, 9 }).has_value());
+}
+
+// Review 5: a relay that replays envelopes gets only a few answers out of the recipient
+void test_replays_get_few_answers() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    CHECK(net.a.engine->send_text(chat, "msg", net.now).has_value());
+    const auto seen = net.a.log.back();
+    net.pump();
+    int answered = 0;
+    for (int i = 0; i < 40; ++i) {
+        net.now += 6'000;
+        const std::size_t before = net.b.log.size();
+        net.b.engine->on_envelope(seen.first, seen.second, net.now);
+        if (net.b.log.size() > before)
+            ++answered;
+        net.queue.clear();
+    }
+    CHECK(answered <= 3);
+    // A replayed first message as well
+    const auto first = net.a.log.front();
+    int        first_answers = 0;
+    for (int i = 0; i < 40; ++i) {
+        net.now += 6'000;
+        const std::size_t before = net.b.log.size();
+        net.b.engine->on_envelope(first.first, first.second, net.now);
+        if (net.b.log.size() > before)
+            ++first_answers;
+        net.queue.clear();
+    }
+    CHECK(first_answers <= 3);
+}
+
+// Review 5: first messages and ordinary ones have the same sizes on the wire
+void test_envelope_sizes() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "short", net.now).value();
+    net.pump();
+    CHECK(net.a.engine->send_text(chat, "short", net.now).has_value());
+    const auto &log = net.a.log;
+    CHECK(log.size() >= 2 && log.front().second.size() == log.back().second.size());
+    std::set<std::size_t> sizes;
+    for (std::size_t len : { 0, 100, 300, 700, 1500, 3000, 3900 }) {
+        CHECK(net.a.engine->send_text(chat, std::string(len, 'x'), net.now).has_value());
+        sizes.insert(net.a.log.back().second.size());
+    }
+    CHECK(sizes.size() == 5);
+    net.pump();
+}
+
+// Review 3: a state rolled back to an older copy must not encrypt two texts with one keystream
+void test_rollback_does_not_reuse_the_keystream() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "hey", net.now).has_value());
+    net.pump();
+    const Bytes snapshot = net.a.saved.at(chat);
+    CHECK(net.a.engine->send_text(chat, std::string(200, 'A'), net.now).has_value());
+    const Bytes w1 = net.a.log.back().second;
+    net.revive(net.a);
+    CHECK(net.a.engine->restore_chat(snapshot).has_value());
+    CHECK(net.a.engine->send_text(chat, std::string(200, 'B'), net.now).has_value());
+    const Bytes w2 = net.a.log.back().second;
+    // frame length (2), version (1), sealed header (24 + 48 + 16), nonce (24); the text starts at 26
+    const std::size_t off = 2 + 1 + 88 + 24 + 26;
+    int               equal_xor = 0;
+    for (std::size_t i = off; i < off + 200 && i < w1.size() && i < w2.size(); ++i)
+        if ((w1[i] ^ w2[i]) == ('A' ^ 'B'))
+            ++equal_xor;
+    CHECK(equal_xor < 10);
+}
+
+// Review 3: nothing goes out from a state that could not be saved
+void test_unsaved_state_is_not_sent_from() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    net.a.fail_saves = true;
+    const std::size_t before = net.a.log.size();
+    auto              mid    = net.a.engine->send_text(chat, "held back", net.now).value();
+    net.a.engine->tick(net.now + 20'000);
+    net.a.engine->on_connected(net.now + 20'000);
+    CHECK(net.a.log.size() == before);
+    net.a.fail_saves = false;
+    net.now += 21'000;
+    net.a.engine->tick(net.now);
+    net.pump();
+    CHECK(got_message(net.b, mid));
+    CHECK(net.a.engine->pending(chat).empty());
+}
+
+// Review 7: a receipt lost and then many more messages: the message is still settled
+void test_lost_receipt_then_many_messages() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    auto mid = net.a.engine->send_text(chat, "M", net.now).value();
+    net.b.engine->on_envelope(net.queue.front().id, net.queue.front().wire, net.now);
+    net.queue.clear(); // Bob has it, his receipt is lost
+    for (int i = 0; i < 300; ++i) {
+        CHECK(net.a.engine->send_text(chat, "x" + std::to_string(i), net.now).has_value());
+        net.pump();
+    }
+    run_for(net, 2 * 3600);
+    bool still_pending = false;
+    for (const auto &p : net.a.engine->pending(chat))
+        if (p.mid == mid)
+            still_pending = true;
+    CHECK(!still_pending);
+}
+
+// Review 7: a message that cannot be delivered for a week is taken out of the queue
+void test_undeliverable_message_is_given_up() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    net.b.online = false;
+    auto mid = net.a.engine->send_text(chat, "lost", net.now).value();
+    for (int step = 0; step < 8 * 24 * 4; ++step) {
+        net.now += 900'000;
+        net.a.engine->tick(net.now);
+        net.pump();
+    }
+    auto gave_up = net.a.of(Event::Kind::GaveUp);
+    CHECK(gave_up.size() == 1 && gave_up[0].mid == mid);
+    CHECK(net.a.engine->pending(chat).empty());
+}
+
+// Review 8: bounded queue, bounded bursts, bounded requests from strangers
+void test_limits() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    EngineConfig small;
+    small.max_queue = 100;
+    net.revive(net.a, std::move(small));
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    net.b.online = false;
+    for (int i = 0; i < 100; ++i)
+        CHECK(net.a.engine->send_text(chat, "q" + std::to_string(i), net.now).has_value());
+    CHECK(net.a.engine->send_text(chat, "one too many", net.now).error() == Error::QueueFull);
+    const std::size_t before = net.a.log.size();
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.size() - before <= 33); // a hello and one batch, the rest later
+    net.b.online = true;
+    run_for(net, 120);
+    CHECK(net.b.count(Event::Kind::Message) == 101);
+    CHECK(net.a.engine->pending(chat).empty());
+
+    // Strangers: no more than max_requests unanswered chats
+    Net crowd;
+    crowd.make(crowd.b, "bob", 2);
+    std::vector<std::unique_ptr<Engine>> strangers;
+    struct Wire : Transport {
+        Engine *to  = nullptr;
+        std::uint64_t now = 0;
+        void send(const MailboxId &id, const Bytes &wire) override {
+            if (to)
+                to->on_envelope(id, wire, now);
+        }
+    };
+    std::vector<std::unique_ptr<Wire>> wires;
+    for (int i = 0; i < 25; ++i) {
+        std::array<std::uint8_t, 32> seed {};
+        seed[0] = 50;
+        seed[1] = static_cast<std::uint8_t>(i);
+        auto wire = std::make_unique<Wire>();
+        wire->to  = crowd.b.engine.get();
+        wire->now = crowd.now;
+        EngineConfig c;
+        c.identity  = IdentityKeys::from_seed(seed).value();
+        c.transport = wire.get();
+        strangers.push_back(std::make_unique<Engine>(std::move(c)));
+        CHECK(strangers.back()->start_chat(crowd.b.prekey.bundle, "spam " + std::to_string(i), crowd.now).has_value());
+        wires.push_back(std::move(wire));
+    }
+    CHECK(crowd.b.engine->chats().size() == 20);
+    int requests = 0;
+    for (const auto &e : crowd.b.of(Event::Kind::NewChat))
+        requests += e.request ? 1 : 0;
+    CHECK(requests == 20);
+    CHECK(crowd.b.engine->is_request(crowd.b.engine->chats().at(0)));
+    CHECK(crowd.b.engine->accept_chat(crowd.b.engine->chats().at(0)).has_value());
+    CHECK(!crowd.b.engine->is_request(crowd.b.engine->chats().at(0)));
+}
+
+// Review 9: a saved chat must belong to the identity it claims
+void test_restore_checks_the_peer() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    Bytes blob = net.a.saved.at(chat);
+    CHECK(net.a.engine->restore_chat(blob).has_value());
+    blob[4] ^= 1; // the peer key right after the magic
+    CHECK(!net.a.engine->restore_chat(blob).has_value());
+}
+
+// Review 6: an envelope that is not ours costs a lookup, not the ids of every chat
+void test_foreign_envelopes_are_cheap() {
+    IdentityKeys me  = IdentityKeys::from_seed(std::array<std::uint8_t, 32> { 7 }).value();
+    SignedPreKey spk = SignedPreKey::generate(me, 1).value();
+    struct Null : Transport {
+        void send(const MailboxId &, const Bytes &) override {}
+    } null;
+    EngineConfig c;
+    c.identity     = me;
+    c.prekeys      = { spk };
+    c.transport    = &null;
+    c.max_requests = 1000;
+    Engine engine(std::move(c));
+    for (int i = 0; i < 100; ++i) {
+        std::array<std::uint8_t, 32> seed {};
+        seed[0]    = 100;
+        seed[1]    = static_cast<std::uint8_t>(i);
+        auto peer  = IdentityKeys::from_seed(seed).value();
+        auto start = Session::initiate(peer, spk.bundle, Payload::make_text(new_message_id(), "x", 1'000'000).encode())
+                         .value();
+        engine.on_envelope(start.mailbox_id, frame_envelope(start.wire), 1'000'000);
+    }
+    CHECK(engine.chats().size() == 100);
+    Bytes junk = frame_envelope(Bytes(300, 1));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < 2000; ++r) {
+        MailboxId id {};
+        randombytes_buf(id.data(), id.size());
+        engine.on_envelope(id, junk, 1'000'000);
+    }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("foreign envelopes with 100 chats: %.1f us each\n", us / 2000.0);
+    CHECK(us / 2000.0 < 500.0);
+}
+
+// A receipt is not sent from a state that was not saved either
+void test_unsaved_state_sends_no_receipt() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    net.clear();
+    net.b.fail_saves = true;
+    auto mid = net.a.engine->send_text(chat, "while Bob cannot save", net.now).value();
+    net.pump();
+    CHECK(got_message(net.b, mid));
+    CHECK(net.a.count(Event::Kind::Delivered) == 0);
+    net.b.fail_saves = false;
+    run_for(net, 30);
+    CHECK(net.a.count(Event::Kind::Delivered) == 1);
+    CHECK(net.b.count(Event::Kind::Message) == 1);
+}
+
+// Up to MaxSkip messages may be lost in a row: the next one is still read at once
+void test_long_gap_is_still_read() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    bool lose = true;
+    net.drop  = [&](const Net::Packet &p) { return lose && p.from == &net.a; };
+    for (int i = 0; i < 90; ++i)
+        CHECK(net.a.engine->send_text(chat, "lost " + std::to_string(i), net.now).has_value());
+    net.pump();
+    lose     = false;
+    auto mid = net.a.engine->send_text(chat, "after the gap", net.now).value();
+    net.pump();
+    CHECK(got_message(net.b, mid));
+}
+
 void test_payload_codec() {
     const MessageId m1 = new_message_id();
     const MessageId m2 = new_message_id();
@@ -542,12 +962,15 @@ void test_payload_codec() {
     CHECK(receipt.has_value() && receipt->kind == Payload::ReceiptKind::Read && receipt->mids.size() == 2);
     auto reaction = Payload::decode(Payload::make_reaction(m1, m2, "\xE2\x9D\xA4", false).encode());
     CHECK(reaction.has_value() && reaction->target == m2 && reaction->emoji == "\xE2\x9D\xA4" && !reaction->remove);
-    CHECK(Payload::decode(Payload::make_hello().encode()).has_value());
+    CHECK(Payload::decode(Payload::make_hello(m1).encode()).has_value());
+    CHECK(!Payload::decode(Payload::make_hello(MessageId {}).encode()).has_value());
 
     CHECK(!Payload::decode(Bytes {}).has_value());
     CHECK(!Payload::decode(Bytes { 2, 4 }).has_value());      // unknown version
     CHECK(!Payload::decode(Bytes { 1, 9 }).has_value());      // unknown type
-    CHECK(!Payload::decode(Bytes { 1, 4, 0 }).has_value());   // trailing bytes on a hello
+    Bytes long_hello = Payload::make_hello(m1).encode();
+    long_hello.push_back(0);
+    CHECK(!Payload::decode(long_hello).has_value()); // trailing bytes on a hello
     Bytes zero_mid = Payload::make_text(MessageId {}, "x", 1).encode();
     CHECK(!Payload::decode(zero_mid).has_value());
     Bytes bad_utf8 = Payload::make_text(m1, "x", 1).encode();
@@ -572,6 +995,7 @@ void test_payload_codec() {
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
+    log.emplace_back(id, wire);
     net->push(this, id, wire);
 }
 
@@ -591,6 +1015,20 @@ int main() {
     test_peer_that_reinstalls_replaces_the_chat();
     test_lossy_conversation();
     test_payload_codec();
+    test_lost_hellos_do_not_break_the_chat();
+    test_simultaneous_start();
+    test_replayed_first_message();
+    test_replays_get_few_answers();
+    test_envelope_sizes();
+    test_rollback_does_not_reuse_the_keystream();
+    test_unsaved_state_is_not_sent_from();
+    test_lost_receipt_then_many_messages();
+    test_undeliverable_message_is_given_up();
+    test_limits();
+    test_restore_checks_the_peer();
+    test_foreign_envelopes_are_cheap();
+    test_unsaved_state_sends_no_receipt();
+    test_long_gap_is_still_read();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

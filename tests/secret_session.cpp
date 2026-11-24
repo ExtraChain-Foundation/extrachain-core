@@ -78,17 +78,18 @@ Pair connect() {
     return Pair { alice, bob, spk, std::move(start->session), std::move(accepted->session) };
 }
 
-void roundtrip(Session &from, Session &to, const std::string &msg) {
+Bytes roundtrip(Session &from, Session &to, const std::string &msg) {
     auto wire = from.encrypt(text(msg));
     CHECK(wire.has_value());
     if (!wire.has_value())
-        return;
+        return {};
     auto plain = to.decrypt(*wire);
     if (!plain.has_value())
         std::printf("roundtrip failed for \"%s\": error %d\n", msg.c_str(), static_cast<int>(plain.error()));
     CHECK(plain.has_value());
     if (plain.has_value())
         CHECK(str(*plain) == msg);
+    return *wire;
 }
 
 void test_conversation() {
@@ -185,6 +186,26 @@ void test_skip_limit() {
     }
 }
 
+// Opens the body of a wire message with a guessed message key, the way a thief would try
+bool opens_with(const Bytes &wire, const Pair &p, const std::uint8_t *key) {
+    constexpr std::size_t header = 24 + 48 + 16;
+    constexpr std::size_t nonce  = 24;
+    if (wire.size() < 1 + header + nonce + 16)
+        return false;
+    Bytes ad(p.alice.public_key.begin(), p.alice.public_key.end());
+    ad.insert(ad.end(), p.bob.public_key.begin(), p.bob.public_key.end());
+    ad.push_back(wire[0]);
+    ad.insert(ad.end(), wire.begin() + 1, wire.begin() + 1 + header);
+    const std::uint8_t *n    = wire.data() + 1 + header;
+    const std::uint8_t *body = n + nonce;
+    const std::size_t   len  = wire.size() - (1 + header + nonce);
+    Bytes               out(len);
+    unsigned long long  out_len = 0;
+    return crypto_aead_xchacha20poly1305_ietf_decrypt(out.data(), &out_len, nullptr, body, len, ad.data(), ad.size(),
+                                                      n, key)
+           == 0;
+}
+
 void test_forward_secrecy() {
     auto p = connect();
     roundtrip(p.b, p.a, "ready");
@@ -192,9 +213,32 @@ void test_forward_secrecy() {
     CHECK(p.b.decrypt(early).has_value());
     roundtrip(p.b, p.a, "reply");
     roundtrip(p.a, p.b, "more");
-    // The state of Bob is stolen now; the message from before it cannot be opened with it
-    auto stolen = Session::deserialize(p.b.serialize()).value();
-    CHECK(!stolen.decrypt(early).has_value());
+    // The state of Bob is stolen now. A replay is refused anyway, so that proves nothing: the test is
+    // that no 32 bytes anywhere in the stolen state open the earlier message, and that one ratchet
+    // step does not lead from the stolen chain keys back to its key either.
+    const Bytes stolen = p.b.serialize();
+    int         opened = 0;
+    for (std::size_t i = 0; i + 32 <= stolen.size(); ++i) {
+        if (opens_with(early, p, stolen.data() + i))
+            ++opened;
+        std::array<std::uint8_t, 32> mk {};
+        const std::uint8_t           one = 0x01;
+        crypto_auth_hmacsha256(mk.data(), &one, 1, stolen.data() + i);
+        if (opens_with(early, p, mk.data()))
+            ++opened;
+    }
+    CHECK(opened == 0);
+    // The check itself works: the key of a message not read yet is one step from the stolen chain key
+    auto pending = p.a.encrypt(text("not read yet")).value();
+    int  opens_pending = 0;
+    for (std::size_t i = 0; i + 32 <= stolen.size(); ++i) {
+        std::array<std::uint8_t, 32> mk {};
+        const std::uint8_t           one = 0x01;
+        crypto_auth_hmacsha256(mk.data(), &one, 1, stolen.data() + i);
+        if (opens_with(pending, p, mk.data()))
+            ++opens_pending;
+    }
+    CHECK(opens_pending == 1);
 }
 
 void test_post_compromise() {
@@ -202,9 +246,12 @@ void test_post_compromise() {
     roundtrip(p.b, p.a, "ready");
     roundtrip(p.a, p.b, "one");
     auto stolen = Session::deserialize(p.b.serialize()).value();
-    // A full turn of the ratchet in both directions heals the session
+    // The thief sees every message Alice sends and feeds it to the stolen state. Before the ratchet
+    // turns it reads them, after a full turn in both directions it does not.
     roundtrip(p.b, p.a, "heal 1");
-    roundtrip(p.a, p.b, "heal 2");
+    const Bytes before = roundtrip(p.a, p.b, "heal 2");
+    auto        read   = stolen.decrypt(before);
+    CHECK(read.has_value() && str(*read) == "heal 2");
     roundtrip(p.b, p.a, "heal 3");
     auto later = p.a.encrypt(text("after the heal")).value();
     CHECK(!stolen.decrypt(later).has_value());
@@ -278,15 +325,25 @@ void test_mailbox_ids() {
         record(p.a, p.b, "a2" + std::to_string(i));
         record(p.b, p.a, "b" + std::to_string(i));
     }
-    // The first message of a session is delivered under an id that depends on the signed prekey only
+    // The first message of a session goes to a bucket of the signed prekey: one byte of the id depends
+    // on it, the rest is random, so two first messages to the same person do not share an id
     auto alice = make_identity(1);
     auto bob   = make_identity(2);
     auto spk   = SignedPreKey::generate(bob, 3).value();
     auto s1    = Session::initiate(alice, spk.bundle, text("a")).value();
     auto s2    = Session::initiate(make_identity(9), spk.bundle, text("b")).value();
-    CHECK(s1.mailbox_id == s2.mailbox_id);
-    CHECK(s1.mailbox_id == initial_mailbox_id(spk.public_key));
+    CHECK(s1.mailbox_id != s2.mailbox_id);
+    CHECK(is_initial_mailbox_id(s1.mailbox_id, spk.public_key));
+    CHECK(is_initial_mailbox_id(s2.mailbox_id, spk.public_key));
+    CHECK(s1.mailbox_id[0] == s2.mailbox_id[0]);
     CHECK(s1.wire != s2.wire);
+    int other_buckets = 0;
+    for (std::uint8_t t = 10; t < 60; ++t) {
+        auto other = SignedPreKey::generate(bob, t).value();
+        if (!is_initial_mailbox_id(s1.mailbox_id, other.public_key))
+            ++other_buckets;
+    }
+    CHECK(other_buckets > 40);
 }
 
 // A message that was lost, while later ones got through, must still be accepted when it is sent
@@ -436,7 +493,8 @@ void test_custom_payload() {
     for (std::size_t len : { std::size_t(0), std::size_t(1), std::size_t(255), std::size_t(256), std::size_t(4400),
                              std::size_t(65535), std::size_t(65536), std::size_t(70000) }) {
         Bytes envelope(len);
-        randombytes_buf(envelope.data(), envelope.size());
+        if (!envelope.empty())
+            randombytes_buf(envelope.data(), envelope.size());
         const Bytes wrapped = custom_payload(envelope);
         CHECK(wrapped[0] == 0xc4 || wrapped[0] == 0xc5 || wrapped[0] == 0xc6);
         auto opened = open_custom_payload(wrapped);
