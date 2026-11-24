@@ -42,6 +42,40 @@ namespace {
     bool same_chat_link(const Chat::Chat& lhs, const Chat::Chat& rhs) {
         return lhs.owner_id == rhs.owner_id && lhs.file_id == rhs.file_id;
     }
+
+    // A message id is the primary key of its row in the chat vector: a second message with the
+    // same id replaces the first. Six hex characters (24 bits) collide with ~50% odds by ~5000
+    // messages in one chat, so new messages take 128 random bits from libsodium. Older short ids
+    // stay valid; ids past max_message_id_length are dropped on read.
+    std::string new_message_id() {
+        std::array<unsigned char, 16> bytes {};
+        randombytes_buf(bytes.data(), bytes.size());
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string           id;
+        id.reserve(bytes.size() * 2);
+        for (auto b : bytes) {
+            id += hex[b >> 4];
+            id += hex[b & 0x0f];
+        }
+        return id;
+    }
+
+    // Our ids are 6 (old) or 32 (new) characters. Anything longer did not come from a client of ours,
+    // so such a row is skipped instead of reaching the UI; the same goes for a reply pointing at one.
+    constexpr std::size_t max_message_id_length = 300;
+
+    std::optional<Chat::Message> parse_message_row(DbRow row) {
+        row.erase("sign");
+        row.erase("status");
+        auto message = Utils::from_dbrow<Chat::Message>(row);
+        if (!message.has_value() || message->id.size() > max_message_id_length) {
+            return std::nullopt;
+        }
+        if (message->message.reply_id.has_value() && message->message.reply_id->size() > max_message_id_length) {
+            return std::nullopt;
+        }
+        return message.value();
+    }
 } // namespace
 
 ChatManager::ChatManager(ExtraChainNode* node)
@@ -152,9 +186,7 @@ ChatManager::ChatManager(ExtraChainNode* node)
                                      return;
                                  }
 
-                                 message_row->erase("sign");
-                                 message_row->erase("status");
-                                 auto message = Utils::from_dbrow<Chat::Message>(message_row.value());
+                                 auto message = parse_message_row(message_row.value());
                                  if (!message.has_value()) {
                                      return;
                                  }
@@ -258,9 +290,11 @@ std::expected<Chat::Chat, ChatError> ChatManager::create_chat(bool encryption) {
         return std::unexpected(ChatError::Unknown);
     }
 
+    // The network's own vectors (its id, the Chat template) arrive from the network after a sign-in or
+    // an import. Until then this is a state to wait out, not a failure: the same error as for MyChats
     auto network_id = node->actor_index()->network_id();
     if (network_id.is_zero()) {
-        return std::unexpected(ChatError::Unknown);
+        return std::unexpected(ChatError::StorageUnavailable);
     }
 
     auto search_result =
@@ -269,7 +303,7 @@ std::expected<Chat::Chat, ChatError> ChatManager::create_chat(bool encryption) {
                                                                           Dfs::Basic::TEMPLATE_COLLECTION_TEMPLATE,
                                                                           "Chat");
     if (!search_result.has_value()) {
-        return std::unexpected(ChatError::Unknown);
+        return std::unexpected(ChatError::StorageUnavailable);
     }
 
     // Per-chat actor — derived from seed with chat_key as label, recoverable from seed phrase.
@@ -309,7 +343,28 @@ std::expected<Chat::Chat, ChatError> ChatManager::create_chat(bool encryption) {
     return chat;
 }
 
+// The chat vector is created before the chat is entered into MyChats. When MyChats is known from the
+// dirs but not downloaded yet, the entry cannot be written, and what was created before is left in
+// the network with nothing pointing at it. So nothing is created until MyChats is on this device
+bool ChatManager::my_chats_ready_for_write() {
+    auto my_chats = this->read_my_chats_row();
+    if (!my_chats.has_value()) {
+        return true; // there is none yet: create_mychats makes it
+    }
+    if (node->dfs()->vector_on_device(my_chats->actor_id, my_chats->file_id)) {
+        return true;
+    }
+    eWarning("[Chat] MyChats {} / {} is not on this device yet, asking for it and not creating the chat",
+             my_chats->actor_id,
+             my_chats->file_id);
+    node->dfs()->request_file(my_chats->actor_id, my_chats->file_id);
+    return false;
+}
+
 std::expected<Chat::Chat, ChatError> ChatManager::create_myself() {
+    if (!my_chats_ready_for_write()) {
+        return std::unexpected(ChatError::StorageUnavailable);
+    }
     auto chat = create_chat();
 
     if (!chat.has_value()) {
@@ -331,6 +386,10 @@ std::expected<Chat::Chat, ChatError> ChatManager::create_myself() {
 std::expected<Chat::Chat, ChatError> ChatManager::create_dialogue(ActorId with) {
     if (with.is_zero()) {
         return std::unexpected(ChatError::InvalidPeer);
+    }
+
+    if (!my_chats_ready_for_write()) {
+        return std::unexpected(ChatError::StorageUnavailable);
     }
 
     auto chat = create_chat();
@@ -788,11 +847,7 @@ std::expected<std::vector<Chat::Message>, ChatError> ChatManager::read_chat_mess
     messages.reserve(db_rows->size());
 
     for (const auto& db_row : db_rows.value()) {
-        auto rown = db_row;
-        rown.erase("sign");
-        rown.erase("status");
-
-        auto message = Utils::from_dbrow<Chat::Message>(rown);
+        auto message = parse_message_row(db_row);
         if (!message.has_value()) {
             continue;
         }
@@ -840,10 +895,7 @@ std::expected<Chat::Message, ChatError> ChatManager::read_last_message(const Act
         }
 
         for (auto& db_row : db_rows.value()) {
-            db_row.erase("sign");
-            db_row.erase("status");
-
-            auto message = Utils::from_dbrow<Chat::Message>(db_row);
+            auto message = parse_message_row(db_row);
             if (!message.has_value()) {
                 continue;
             }
@@ -937,7 +989,7 @@ std::expected<Chat::SendResult, ChatError> ChatManager::send_text_message(const 
 
     auto message_data = Chat::MessageData { .data = text, .reply_id = message_text.reply_id };
     message_data.type = Chat::MessageType::Text;
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     auto stored       = add_new_message(owner_id, file_id, message);
     if (!stored.has_value()) {
         return std::unexpected(stored.error());
@@ -950,7 +1002,7 @@ std::expected<bool, ChatError> ChatManager::add_new_message_created(const ActorI
     // TODO: check size, only if size == 0
 
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Created };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 
@@ -958,7 +1010,7 @@ std::expected<bool, ChatError> ChatManager::add_new_message_invite(const ActorId
                                                                    const std::string& file_id,
                                                                    const ActorId&     actor) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Invite, .data = actor.to_string() };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 
@@ -966,7 +1018,7 @@ std::expected<bool, ChatError> ChatManager::add_new_message_joined(const ActorId
                                                                    const std::string& file_id,
                                                                    const ActorId&     actor) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Join, .data = actor.to_string() };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 
@@ -974,7 +1026,7 @@ std::expected<bool, ChatError> ChatManager::add_gif_message(const ActorId&      
                                                             const std::string&       file_id,
                                                             const Chat::MessageText& message_text) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Gif, .data = message_text.text };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     // TODO: with id exists check
     return add_new_message(owner_id, file_id, message);
 }
@@ -983,7 +1035,7 @@ std::expected<bool, ChatError> ChatManager::add_image_message(const ActorId&    
                                                               const std::string&       file_id,
                                                               const Chat::MessageText& message_text) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Image, .data = message_text.text };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 
@@ -991,7 +1043,7 @@ std::expected<bool, ChatError> ChatManager::add_video_message(const ActorId&    
                                                               const std::string&       file_id,
                                                               const Chat::MessageText& message_text) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Video, .data = message_text.text };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 
@@ -999,7 +1051,7 @@ std::expected<bool, ChatError> ChatManager::add_audio_message(const ActorId&    
                                                               const std::string&       file_id,
                                                               const Chat::MessageText& message_text) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::Audio, .data = message_text.text };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 
@@ -1007,7 +1059,7 @@ std::expected<bool, ChatError> ChatManager::add_file_message(const ActorId&     
                                                              const std::string&       file_id,
                                                              const Chat::MessageText& message_text) {
     auto message_data = Chat::MessageData { .type = Chat::MessageType::File, .data = message_text.text };
-    auto message      = Chat::Message { .id = Utils::generate_random_hex(6), .message = message_data };
+    auto message      = Chat::Message { .id = new_message_id(), .message = message_data };
     return add_new_message(owner_id, file_id, message);
 }
 

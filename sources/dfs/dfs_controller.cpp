@@ -941,7 +941,18 @@ bool DfsController::add_vector_row(const ActorId               &owner_id,
     }
 
     auto &[dir_row, dfs_vector] = res.value();
-    auto operation_res          = dfs_vector.store_add(row);
+    if (!dfs_vector.is_materialized()) {
+        // The dirs know this vector, its content has not been downloaded yet. Writing now would
+        // start a second copy beside the one the network holds, so the write is refused and the
+        // vector is asked for; the caller can try again once it has arrived
+        eWarning("[Dfs] add_vector_row: {} / {} is not on this device yet (state {}), requesting it and refusing the write",
+                 owner_id,
+                 file_id,
+                 magic_enum::enum_name(dir_row.state));
+        request_file(owner_id, file_id);
+        return false;
+    }
+    auto operation_res = dfs_vector.store_add(row);
     if (!operation_res) {
         eWarning("[Dfs] Can't store to vector {} / {}", owner_id, file_id);
         return false;
@@ -1489,6 +1500,21 @@ void DfsController::request_vector_content(const ActorId &owner_id, const std::s
                                   MessageStatus::NoStatus);
 }
 
+bool DfsController::vector_on_device(const ActorId &owner_id, const std::string &file_id) {
+    auto path = Dfs::Path::file_path(owner_id, file_id);
+    if (!path.has_value() || !path->exists()) {
+        return false;
+    }
+    DbConnector db(path.value());
+    db.open(/*create_if_missing*/ false);
+    if (!db.is_open()) {
+        return false;
+    }
+    const bool has_table = db.table_exists("Vector");
+    db.close();
+    return has_table;
+}
+
 void DfsController::request_file(const ActorId &owner_id, const std::string &file_id) {
     auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = file_id };
 
@@ -1921,6 +1947,12 @@ void DfsController::network_response_content_vector(
         file_link_fragment.fragment_numbers.emplace(1);
         load_manager_.remove_active_download(file_link_fragment);
 
+        // A package that was not stored must not finish the download: finishing marks the vector
+        // Ready and completed while its database is absent or empty, and nothing asks for the
+        // content again
+        if (!res_handle) {
+            return;
+        }
         load_manager_.finish_him(dfs_vector_content.owner_id, dir_row);
     });
 }
