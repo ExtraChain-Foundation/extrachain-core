@@ -36,6 +36,11 @@ class Transport {
 public:
     virtual ~Transport()                                            = default;
     virtual void send(const MailboxId &id, const Bytes &wire) = 0;
+    // The same with the chat the envelope belongs to, for a transport that routes by person
+    virtual void send_to(const ChatId &chat, const MailboxId &id, const Bytes &wire) {
+        (void)chat;
+        send(id, wire);
+    }
 };
 
 struct Event {

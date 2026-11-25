@@ -186,9 +186,9 @@ struct Engine::Impl {
         return std::pair<MailboxId, Bytes> { *id, std::move(framed) };
     }
 
-    void transmit(const MailboxId &id, const Bytes &wire) const {
+    void transmit(const ChatId &cid, const MailboxId &id, const Bytes &wire) const {
         if (config.transport)
-            config.transport->send(id, wire);
+            config.transport->send_to(cid, id, wire);
     }
 
     // Fire and forget: receipts
@@ -197,7 +197,7 @@ struct Engine::Impl {
         if (!sealed.has_value())
             return;
         if (persist(cid, chat))
-            transmit(sealed->first, sealed->second);
+            transmit(cid, sealed->first, sealed->second);
     }
 
     void remember_sent(Chat &chat, const MessageId &mid) {
@@ -228,7 +228,7 @@ struct Engine::Impl {
         chat.accepted = true;
         const bool saved = persist(cid, chat);
         if (saved) {
-            transmit(o.id, o.wire);
+            transmit(cid, o.id, o.wire);
             o.attempts   = 1;
             o.next_retry = now + pause_after(1);
         } else {
@@ -292,7 +292,7 @@ struct Engine::Impl {
         for (std::size_t i = 0; i < chat.out.size(); ++i) {
             auto &o = chat.out[i];
             if (i < batch) {
-                transmit(o.id, o.wire);
+                transmit(cid, o.id, o.wire);
                 if (!o.failed) {
                     ++o.attempts;
                     o.next_retry = now + pause_after(o.attempts);
@@ -626,7 +626,7 @@ std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::s
     impl_->remember_sent(chat, mid);
     const bool saved = impl_->persist(cid, chat);
     if (saved) {
-        impl_->transmit(o.id, o.wire);
+        impl_->transmit(cid, o.id, o.wire);
         o.attempts   = 1;
         o.next_retry = now + impl_->pause_after(1);
     } else {
@@ -739,14 +739,14 @@ void Engine::on_connected(std::uint64_t now) {
             if (chat.hello.has_value()) {
                 // Not acknowledged yet: the same hello again, so hellos lost while the other side
                 // is away do not move it past the ids it watches
-                impl_->transmit(chat.hello->id, chat.hello->wire);
+                impl_->transmit(cid, chat.hello->id, chat.hello->wire);
             } else {
                 const MessageId mid    = new_message_id();
                 auto            sealed = impl_->seal(chat, Payload::make_hello(mid).encode());
                 if (sealed.has_value()) {
                     chat.hello = Impl::Hello { mid, sealed->first, sealed->second };
                     if (impl_->persist(cid, chat))
-                        impl_->transmit(chat.hello->id, chat.hello->wire);
+                        impl_->transmit(cid, chat.hello->id, chat.hello->wire);
                 }
             }
         }
@@ -775,7 +775,7 @@ void Engine::tick(std::uint64_t now) {
             if (now < o.next_retry)
                 continue;
             if (o.failed) {
-                impl_->transmit(o.id, o.wire);
+                impl_->transmit(cid, o.id, o.wire);
                 o.next_retry = now + impl_->config.failed_retry_ms;
                 changed      = true;
                 continue;
@@ -791,7 +791,7 @@ void Engine::tick(std::uint64_t now) {
                 impl_->notify(e);
                 continue;
             }
-            impl_->transmit(o.id, o.wire);
+            impl_->transmit(cid, o.id, o.wire);
             ++o.attempts;
             o.next_retry = now + impl_->pause_after(o.attempts);
             changed      = true;

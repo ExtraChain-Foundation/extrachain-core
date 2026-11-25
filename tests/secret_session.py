@@ -43,6 +43,9 @@ class SecretSessionTests(unittest.TestCase):
     def test_engine(self):
         self.build_and_run('secret_engine', self.SOURCES)
 
+    def test_route(self):
+        self.build_and_run('secret_route', self.SOURCES + ('secret_route',))
+
 
 if __name__ == '__main__':
     unittest.main()

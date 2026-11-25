@@ -117,6 +117,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_session.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_payload.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_engine.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_route.h
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_util.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/chat_profile.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/message.h
@@ -177,6 +178,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_session.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_payload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_engine.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_route.cpp
     )
 
 # C FFI bindings (optional)
