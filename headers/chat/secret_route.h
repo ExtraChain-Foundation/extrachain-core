@@ -150,8 +150,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Engine settings for online delivery: nothing is kept on disk, an undelivered message is
-// reported as failed after about 20 seconds and given up within a minute
+// Engine settings for online delivery: nothing is kept on disk. A message is tried for about six
+// seconds; then the other side counts as away, everything waiting for it is reported as failed and
+// one probe goes out at growing pauses up to five minutes. When the other side answers the queue
+// follows a batch at a time. Messages are given up after a day.
 EngineConfig online_engine_config();
 
 // Device side: an engine that delivers online only, through the node it is subscribed at.

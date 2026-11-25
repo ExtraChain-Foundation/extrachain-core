@@ -278,11 +278,19 @@ void test_offline_recipient_is_not_delivered() {
     CHECK(net.router->stats().no_subscriber >= 1);
     net.advance(30'000, { &a });
     CHECK(a.count(Event::Kind::Failed) == 1 && a.of(Event::Kind::Failed)[0].mid == *lost);
+    CHECK(a.count(Event::Kind::PeerAway) == 1);
     CHECK(a.count(Event::Kind::Delivered) == 0);
-    net.advance(40'000, { &a });
-    CHECK(a.count(Event::Kind::GaveUp) == 1);
-    CHECK(a.client->engine().pending(*chat).empty());
+    // Away for a while: kept and probed, not given up
+    net.advance(600'000, { &a });
+    CHECK(a.count(Event::Kind::GaveUp) == 0);
+    CHECK(a.client->engine().pending(*chat).size() == 1);
     CHECK(b.count(Event::Kind::Message) == 1);
+    // Back: a probe finds Bob and the message is delivered
+    net.connect(b);
+    net.advance(320'000, { &a, &b });
+    CHECK(a.count(Event::Kind::Delivered) == 1 && a.of(Event::Kind::Delivered)[0].mid == *lost);
+    CHECK(b.count(Event::Kind::Message) == 2);
+    CHECK(a.client->engine().pending(*chat).empty());
 }
 
 void test_windows_that_overlap_deliver() {

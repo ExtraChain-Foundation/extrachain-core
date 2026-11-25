@@ -24,6 +24,7 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <set>
@@ -111,6 +112,10 @@ struct Engine::Impl {
         std::uint64_t                    last_flush = 0;
         std::map<MessageId, Reack>       reacked;
         std::vector<MailboxId>           indexed;
+        // Probing only, never saved: the other side stopped answering and is probed instead
+        bool                             away       = false;
+        std::uint32_t                    probes     = 0;
+        std::uint64_t                    next_probe = 0;
     };
 
     EngineConfig                  config;
@@ -226,6 +231,16 @@ struct Engine::Impl {
         o.first_sent = now;
         remember_sent(chat, p.mid);
         chat.accepted = true;
+        if (config.probe_when_away && chat.away) {
+            // The other side is away: the message waits for it and the next probe comes sooner
+            o.failed        = true;
+            o.next_retry    = UINT64_MAX;
+            chat.next_probe = std::min(chat.next_probe, now + probe_pause(0));
+            chat.out.push_back(std::move(o));
+            persist(cid, chat);
+            notify_failed(cid, p.mid);
+            return p.mid;
+        }
         const bool saved = persist(cid, chat);
         if (saved) {
             transmit(cid, o.id, o.wire);
@@ -304,6 +319,82 @@ struct Engine::Impl {
         persist(cid, chat);
     }
 
+    void notify_failed(const ChatId &cid, const MessageId &mid) const {
+        Event e;
+        e.kind = Event::Kind::Failed;
+        e.chat = cid;
+        e.mid  = mid;
+        notify(e);
+    }
+
+    std::uint64_t probe_pause(std::uint32_t probes) const {
+        const auto &steps = config.probe_ms;
+        if (steps.empty())
+            return 300'000;
+        return steps[std::min<std::size_t>(probes, steps.size() - 1)];
+    }
+
+    // Probing: the other side stopped answering. Everything waiting is reported once and stays
+    // quiet; a single probe stands for all of it.
+    void go_away(const ChatId &cid, Chat &chat, std::uint64_t now) {
+        if (chat.away)
+            return;
+        chat.away       = true;
+        chat.probes     = 0;
+        chat.next_probe = now + probe_pause(0);
+        for (auto &o : chat.out) {
+            if (!o.failed) {
+                o.failed = true;
+                notify_failed(cid, o.mid);
+            }
+            o.next_retry = UINT64_MAX;
+        }
+        Event e;
+        e.kind = Event::Kind::PeerAway;
+        e.chat = cid;
+        notify(e);
+    }
+
+    // One envelope to find out whether the other side is back. In an answered session it is a
+    // hello, sent byte for byte again until it is acknowledged, so probing does not move the
+    // session past the ids the other side watches; before an answer it is the oldest message.
+    void probe(const ChatId &cid, Chat &chat, std::uint64_t now) {
+        ++chat.probes;
+        chat.next_probe = now + probe_pause(chat.probes);
+        if (chat.answered) {
+            if (!chat.hello.has_value()) {
+                const MessageId mid    = new_message_id();
+                auto            sealed = seal(chat, Payload::make_hello(mid).encode());
+                if (!sealed.has_value())
+                    return;
+                chat.hello = Hello { mid, sealed->first, sealed->second };
+                if (!persist(cid, chat))
+                    return;
+            }
+            transmit(cid, chat.hello->id, chat.hello->wire);
+        } else if (!chat.out.empty()) {
+            transmit(cid, chat.out.front().id, chat.out.front().wire);
+        }
+    }
+
+    // Something from the other side was read: it is back, and what waited goes out a batch at a time
+    void came_back(const ChatId &cid, Chat &chat, std::uint64_t now) {
+        if (!chat.away)
+            return;
+        chat.away   = false;
+        chat.probes = 0;
+        for (auto &o : chat.out) {
+            o.failed     = false;
+            o.attempts   = 0;
+            o.next_retry = UINT64_MAX;
+        }
+        Event e;
+        e.kind = Event::Kind::PeerOnline;
+        e.chat = cid;
+        notify(e);
+        flush(cid, chat, now);
+    }
+
     void handle_payload(const ChatId &cid, Chat &chat, const Payload &p, const MailboxId &id, std::uint64_t now) {
         chat.answered = true;
         switch (p.type) {
@@ -379,7 +470,8 @@ struct Engine::Impl {
             e.chat = cid;
             notify(e);
             ack(cid, chat, p.mid);
-            flush(cid, chat, now);
+            if (chat.last_flush != now)
+                flush(cid, chat, now);
             break;
         }
         }
@@ -472,7 +564,8 @@ struct Engine::Impl {
             auto &chat = existing->second;
             if (!chat.seen.contains(payload->mid)) {
                 remember_seen(chat, payload->mid);
-                notify(message_event(cid, *payload));
+                if (!payload->text.empty())
+                    notify(message_event(cid, *payload));
             }
             persist(cid, chat);
             return true;
@@ -503,9 +596,11 @@ struct Engine::Impl {
             created.kind    = Event::Kind::NewChat;
             created.chat    = cid;
             created.request = !placed.accepted;
+            created.prekey  = prekey.public_key;
             notify(created);
         }
-        if (fresh || restarted)
+        // An empty first text only opens the chat, as when an invitation is taken
+        if ((fresh || restarted) && !payload->text.empty())
             notify(message_event(cid, *payload));
         ack(cid, placed, payload->mid);
         // What was waiting goes out under the new session
@@ -696,6 +791,33 @@ bool Engine::is_request(const ChatId &chat) const {
     return it != impl_->chats.end() && !it->second.accepted;
 }
 
+std::expected<void, Error> Engine::retry(const ChatId &chat, std::uint64_t now) {
+    auto it = impl_->chats.find(chat);
+    if (it == impl_->chats.end())
+        return std::unexpected(Error::UnknownChat);
+    auto &c = it->second;
+    if (c.away) {
+        c.probes = 0;
+        impl_->probe(chat, c, now);
+    } else {
+        impl_->flush(chat, c, now);
+    }
+    return {};
+}
+
+bool Engine::is_away(const ChatId &chat) const {
+    const auto it = impl_->chats.find(chat);
+    return it != impl_->chats.end() && it->second.away;
+}
+
+void Engine::add_prekey(const SignedPreKey &prekey) {
+    impl_->config.prekeys.push_back(prekey);
+}
+
+void Engine::remove_prekey(const Key32 &public_key) {
+    std::erase_if(impl_->config.prekeys, [&](const SignedPreKey &p) { return p.public_key == public_key; });
+}
+
 void Engine::on_envelope(const MailboxId &id, std::span<const std::uint8_t> envelope, std::uint64_t now) {
     auto wire = unframe_envelope(envelope);
     if (!wire.has_value())
@@ -718,6 +840,7 @@ void Engine::on_envelope(const MailboxId &id, std::span<const std::uint8_t> enve
         if (!plain.has_value())
             return;
         impl_->reindex(cid, chat);
+        impl_->came_back(cid, chat, now);
         auto payload = Payload::decode(*plain);
         if (payload.has_value())
             impl_->handle_payload(cid, chat, *payload, id, now);
@@ -735,6 +858,11 @@ void Engine::on_connected(std::uint64_t now) {
     for (auto &[cid, chat] : impl_->chats) {
         if (chat.unsaved && !impl_->persist(cid, chat))
             continue;
+        if (impl_->config.probe_when_away && chat.away) {
+            chat.probes = 0;
+            impl_->probe(cid, chat, now);
+            continue;
+        }
         if (impl_->config.announce_presence && chat.accepted && chat.answered) {
             if (chat.hello.has_value()) {
                 // Not acknowledged yet: the same hello again, so hellos lost while the other side
@@ -758,7 +886,8 @@ void Engine::tick(std::uint64_t now) {
     for (auto &[cid, chat] : impl_->chats) {
         if (chat.unsaved && !impl_->persist(cid, chat))
             continue;
-        bool changed = false;
+        bool       changed = false;
+        const bool probing = impl_->config.probe_when_away && chat.away;
         for (auto it = chat.out.begin(); it != chat.out.end();) {
             auto &o = *it;
             if (o.failed && now >= o.first_sent + impl_->config.give_up_ms) {
@@ -772,7 +901,7 @@ void Engine::tick(std::uint64_t now) {
                 continue;
             }
             ++it;
-            if (now < o.next_retry)
+            if (probing || now < o.next_retry)
                 continue;
             if (o.failed) {
                 impl_->transmit(cid, o.id, o.wire);
@@ -781,20 +910,26 @@ void Engine::tick(std::uint64_t now) {
                 continue;
             }
             if (o.attempts >= impl_->config.max_attempts) {
+                if (impl_->config.probe_when_away) {
+                    // Out of attempts: the other side is away, and the whole queue waits for it
+                    impl_->go_away(cid, chat, now);
+                    changed = true;
+                    break;
+                }
                 o.failed     = true;
                 o.next_retry = now + impl_->config.failed_retry_ms;
                 changed      = true;
-                Event e;
-                e.kind = Event::Kind::Failed;
-                e.chat = cid;
-                e.mid  = o.mid;
-                impl_->notify(e);
+                impl_->notify_failed(cid, o.mid);
                 continue;
             }
             impl_->transmit(cid, o.id, o.wire);
             ++o.attempts;
             o.next_retry = now + impl_->pause_after(o.attempts);
             changed      = true;
+        }
+        if (impl_->config.probe_when_away && chat.away && !chat.out.empty() && now >= chat.next_probe) {
+            impl_->probe(cid, chat, now);
+            changed = true;
         }
         if (changed)
             impl_->persist(cid, chat);

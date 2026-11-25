@@ -53,6 +53,7 @@ struct Event {
         PeerOnline, // the other side said it is here
         Failed,     // out of attempts, still queued and sent again when the other side shows up
         GaveUp,     // still not delivered after EngineConfig::give_up_ms: taken out of the queue
+        PeerAway,   // probing only: the other side stopped answering; what waits goes out once it is back
     };
 
     Kind          kind = Kind::Message;
@@ -65,6 +66,8 @@ struct Event {
     bool          removed = false;
     // NewChat: someone not written to yet; stays a request until accept_chat or a reply
     bool          request = false;
+    // NewChat: the signed prekey the first message was sent to
+    Key32         prekey {};
     std::uint64_t sent_at = 0;
 };
 
@@ -101,6 +104,11 @@ struct EngineConfig {
     std::uint64_t              max_clock_ahead_ms  = 24ull * 3600 * 1000;
     // Tell each contact that this device is online whenever it connects
     bool announce_presence = true;
+    // Online delivery: once a message runs out of attempts the other side counts as away. Then
+    // nothing waiting is sent again message by message; one probe goes out at these pauses (the
+    // last one repeats) and the queue follows, a batch at a time, when the other side answers.
+    bool                       probe_when_away = false;
+    std::vector<std::uint64_t> probe_ms { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
 };
 
 // The whole logic of secret chats above one session: start and answer chats, queue what could
@@ -124,6 +132,13 @@ public:
     // A chat someone else started stops being a request (sending in it does the same)
     std::expected<void, Error>      accept_chat(const ChatId &chat);
     bool                            is_request(const ChatId &chat) const;
+    // Probing only: try to reach the other side now instead of at the next probe
+    std::expected<void, Error>      retry(const ChatId &chat, std::uint64_t now);
+    bool                            is_away(const ChatId &chat) const;
+
+    // A signed prekey for one start, such as an invitation; the published ones come with the config
+    void add_prekey(const SignedPreKey &prekey);
+    void remove_prekey(const Key32 &public_key);
 
     // An envelope arrived from the network under the given mailbox id
     void on_envelope(const MailboxId &id, std::span<const std::uint8_t> envelope, std::uint64_t now);

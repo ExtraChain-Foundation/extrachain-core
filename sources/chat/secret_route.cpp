@@ -419,10 +419,13 @@ RouterStats Router::stats() const {
 
 EngineConfig online_engine_config() {
     EngineConfig c;
-    c.retry_ms        = { 2'000, 4'000, 8'000 };
-    c.max_attempts    = 4;
-    c.failed_retry_ms = 15'000;
-    c.give_up_ms      = 60'000;
+    // Tried at once and after 2 and 6 seconds; then the other side counts as away and is probed
+    c.retry_ms        = { 2'000, 4'000, 6'000 };
+    c.max_attempts    = 3;
+    c.probe_when_away = true;
+    c.probe_ms        = { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
+    c.flush_batch     = 4;
+    c.give_up_ms      = 24ull * 3600 * 1000;
     c.max_queue       = 100;
     c.save_chat       = [](const ChatId &, const Bytes &) { return true; };
     c.save_state      = [](const Bytes &) { return true; };
