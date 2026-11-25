@@ -560,7 +560,7 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         return;
     }
     incoming_.emplace(id, opened.value());
-    eLog("[SecretChat] Invitation {} received", id.substr(0, 8));
+    eLog("[SecretChat] Invitation {} received from {}", id.substr(0, 8), opened->from);
     notify({ .kind = SecretChatNotice::Kind::InviteReceived, .invite = id, .peer = opened->from });
 }
 
