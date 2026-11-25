@@ -1,10 +1,11 @@
 # Secret chats (Signal-like)
 
-Status: the session library, the engine above it and online delivery through a node are
-implemented and tested (`secret_session`, `secret_payload`, `secret_engine`, `secret_route`, run
-by `tests/secret_session.py`), and `SecretChatService` puts them on the network. Bundles are not
-published in the profile yet and there is no app screen. Decisions of 2026-11-23, review fixes of
-2026-11-24, online delivery of 2026-11-25.
+Status: the session library, the engine above it, invitations and online delivery (by broadcast
+now, through a node later) are implemented and tested (`secret_session`, `secret_payload`,
+`secret_engine`, `secret_invite`, `secret_flood`, `secret_route`, run by `tests/secret_session.py`),
+and `SecretChatService` puts them on the network. The first app screen is an online conversation
+started from a regular chat. Decisions of 2026-11-23, review fixes of 2026-11-24, online delivery,
+invitations and probing of 2026-11-25.
 
 ## Goal
 
@@ -112,9 +113,46 @@ The envelope is the same whatever carries it: `mailbox_id (16 bytes) || frame`.
   day ahead is not opened, and first messages opened in that window are remembered
   (`save_state`), so a recorded one cannot bring back a deleted chat.
 
-Flooding envelopes to everyone was dropped: every envelope would reach every phone, and a burst
-at start would hit all of them. Instead a device talks to the node it is connected to
-(`secret_route.h`). Every route message is one MessagePack binary value in a tagged `Custom`
+### Starting a chat: an invitation to chat_main
+
+Nothing is published for secret chats. A chat starts with an invitation (`secret_invite.h`) to
+the chat_main actor of the other person, whose key is already public:
+
+- The inviter makes a signed prekey for this one invitation and sends its bundle, together with
+  both chat_main ids and the time, signed by its own chat_main key and sealed to the invited
+  chat_main key (`crypto_box_seal`), padded to one size. Nothing outside the seal names either side.
+- A device tries to open every invitation it receives. It keeps one only when it opens, names
+  this chat_main, is within 10 minutes of its clock and carries a valid signature of an inviter
+  whose key the device already has (no lookups on behalf of strangers). The person is asked.
+- Taking it starts a session on the prekey of the invitation with an empty first text, which
+  opens the chat without a message. That prekey was never seen by anyone else, so the answer can
+  only come from the holder of the invited chat_main key; the inviter accepts the chat because of
+  the prekey it arrived on and forgets the prekey. The safety number is there to compare anyway.
+- An invitation is sent again, sealed with the current time, at 5, 15, 30, 60, 120 and then every
+  300 seconds, and expires after 15 minutes. A declined one is simply not answered, so the inviter
+  does not learn whether the other side is online. When both invite each other, the side with the
+  smaller chat_main id takes the other's invitation.
+- No per-chat actor is made: nothing is written to the DFS.
+
+### Transport now: broadcast
+
+The network's nodes do not route secret chats yet, so for now envelopes and invitations go to the
+whole network (`secret_flood.h`): a tagged `Custom` message (`secret-chat/flood-1`) sent
+`Broadcast`, one MessagePack binary value with a version, a kind (envelope: mailbox id and framed
+envelope; invitation: the sealed invitation) and nothing else. Older nodes do not know the tag and
+pass it on; newer ones register it as relayed. Each device keeps what it can open: an envelope
+under a mailbox id its engine watches, an invitation that opens with its chat_main key.
+
+The price, accepted for now: every device gets every envelope (all of one size), and every network
+message names the profile that sent it (`system_actor`), so the whole network sees that a profile
+takes part in a secret chat and when, and can pair two profiles by timing, though not read anything.
+The volume stays small because nothing is resent message by message (see probing below).
+
+### Transport later: through the node
+
+Flooding envelopes to everyone does not scale: every envelope would reach every phone, and a burst
+at start would hit all of them. Once nodes route, a device talks to the node it is connected to
+(`secret_route.h`; written and tested, no device uses it yet). Every route message is one MessagePack binary value in a tagged `Custom`
 message sent `Focused` to one connection; its body is a version byte, a kind and fixed fields:
 
 | Kind | Direction | Fields |
@@ -158,12 +196,25 @@ bursts of 8 and then one per 5 seconds; a route message of at most 4608 bytes (t
 envelope fits). Anything over a limit is dropped and the connection is logged once a minute.
 
 The device runs the engine in an online setting (`online_engine_config`): sessions, queues and
-the engine state stay in memory and are gone after a restart. A message is tried at once and
-after 2, 4 and 8 seconds, reported as not delivered after about 20 seconds, still tried every 15
-seconds and given up after a minute. The identity key is derived from the profile seed with its
-own label, so it, the person mailbox and the safety number survive a restart; the signed prekey is
-made at every start. After a restart the device starts the chat again and the other side takes
-the new session (see below).
+the engine state stay in memory and are gone after a restart. A message is tried at once and after
+2 and 6 seconds. If it is still not acknowledged the other side counts as **away**:
+
+- everything waiting for it is reported as not delivered yet ("waiting") and is not sent again
+  message by message;
+- one **probe** goes out instead, at 5, 15, 30, 60, 120 and then every 300 seconds: in an answered
+  session it is a hello, sent byte for byte again until it is acknowledged (so probing never moves
+  the session past the ids the other side watches); before an answer it is the first message;
+- anything read from the other side, the acknowledgement of a probe included, means it is back:
+  the queue goes out 4 at a time, the next batch two seconds later, each message with its own
+  short retries again;
+- a message written while the other side is away waits without being sent and brings the next
+  probe forward to 5 seconds; "try again" sends a probe at once and starts the pauses over;
+- waiting messages are dropped after a day, or when the app closes.
+
+An acknowledgement comes from the other device itself while both are online, so "delivered" means
+the person's device has the message. The identity key is derived from the profile seed with its
+own label, so it, the person mailbox and the safety number survive a restart. After a restart the
+chats are gone on that side; the other side keeps probing until it is invited again.
 
 Presence and delivery state:
 
@@ -181,14 +232,15 @@ Presence and delivery state:
   again, not a new one: new hellos lost while the contact is away would each use up one of the
   ids it watches, and after enough of them the chat could not be read any more. Hellos go only
   to chats that are accepted and answered, not to strangers.
-- Messages that cannot be delivered before the windows overlap wait in the sender's memory for
-  a minute online. Removing that limit is what the later mailbox is for.
+- Messages that cannot be delivered before the windows overlap wait in the sender's memory while
+  the app runs, at most a day. Removing that limit is what the later mailbox is for.
 
 Abuse control in v1: nothing is stored on nodes, so storage cannot be filled; tagged messages are
 capped at 16 KiB and the node limits each connection as listed above. On the device the engine
 bounds what it keeps: messages waiting per chat (100 online, 500 with the engine defaults), at
 most 20 chats started by strangers that are not accepted yet (more first messages are dropped),
-and when the contact shows up the queue goes out 32 at a time.
+at most 20 invitations waiting for an answer, and when the contact shows up the queue goes out 4
+at a time online (32 with the engine defaults).
 
 ## Messages above the session: receipts and reactions
 
@@ -260,10 +312,12 @@ Not part of v1. Decisions taken in discussion, to be revisited:
 0. This document.
 1. Library: X3DH, Double Ratchet, per-message ids, padding, local store, safety number.
    Unit tests, no network. Done except fixed test vectors and the local store.
-2. Transport: online delivery through the node a device is subscribed at, nothing stored,
-   `SecretChatService` on every node. Done and run on the stand (a hub and two devices: first
-   message and answer, a burst, safety numbers, an offline recipient, a device and the hub
-   restarting). Left: the bundle in the public profile, handing over between nodes.
-3. App: secret chat list and screens, disappearing timer, verification screen, notifications.
+2. Transport: invitations to chat_main and online delivery by broadcast, probing an away contact
+   (in use); delivery through the node a device is subscribed at (done and run on the stand: a hub
+   and two devices, first message and answer, a burst, safety numbers, an offline recipient, a
+   device and the hub restarting; not used by devices yet). Left: handing over between nodes, a
+   sender key that does not name the profile.
+3. App: an online conversation started from a regular chat, with delivery states, retry and the
+   safety number (first screen). Left: a list of secret chats, disappearing timer, notifications.
 4. Media.
 5. Mailbox for offline recipients, post-quantum hybrid.
