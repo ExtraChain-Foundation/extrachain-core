@@ -36,6 +36,7 @@
 #include "chat/secret_flood.h"
 #include "chat/secret_invite.h"
 #include "chat/secret_route.h"
+#include "chat/secret_store.h"
 
 class ExtraChainNode;
 struct NetworkPackageStorage;
@@ -82,9 +83,13 @@ public:
     explicit SecretChatService(ExtraChainNode *node);
     ~SecretChatService() override;
 
-    // The device of the signed-in profile; its identity comes from the profile seed
-    bool start_client();
+    // The device of the signed-in profile; its identity comes from the profile seed. With a key of
+    // this device the chats and their history are kept on disk under it (see SecretStore) and come
+    // back after a restart; without one everything lives in memory only.
+    bool start_client(std::optional<SecretChat::Key32> storage_key = std::nullopt);
     void stop_client();
+    // Removes everything kept on disk for the signed-in profile (logout, wipe)
+    void wipe_storage();
     bool client_running() const;
 
     void set_notice_handler(std::function<void(const SecretChatNotice &)> handler);
@@ -100,6 +105,9 @@ public:
     // Look for the other side now instead of at the next probe
     std::expected<void, SecretChat::Error> retry(const std::string &chat);
     void                                   end_chat(const std::string &chat);
+    // History of a chat as the application shapes it, kept with the chat when there is a store
+    bool                                   put_history(const std::string &chat, const SecretChat::Bytes &data);
+    std::optional<SecretChat::Bytes>       history(const std::string &chat) const;
 
     std::vector<std::string>   chats() const;
     std::string                peer_of(const std::string &chat) const;
@@ -128,6 +136,8 @@ private:
     void on_invite(std::span<const std::uint8_t> sealed);
     bool send_invite(OutgoingInvite &invite, std::uint64_t now);
     void drop_invites_with(const std::string &peer);
+    void save_peers() const;
+    std::filesystem::path store_dir() const;
     void send_route(const std::string &connection, const SecretChat::Bytes &data);
     void broadcast(const SecretChat::Bytes &data);
     void deliver_local(const SecretChat::Bytes &data);
@@ -140,6 +150,7 @@ private:
     QTimer                                            timer_;
     std::unique_ptr<SecretChat::Router>               router_;
     std::unique_ptr<SecretChat::FloodClient>          client_;
+    std::unique_ptr<SecretChat::SecretStore>          store_;
     SecretChat::IdentityKeys                          identity_ {};
     std::map<std::string, OutgoingInvite>             outgoing_;
     std::map<std::string, SecretChat::Invite>         incoming_;

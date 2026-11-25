@@ -19,12 +19,16 @@
 
 #include "chat/secret_flood.h"
 #include "chat/secret_invite.h"
+#include "chat/secret_store.h"
 
 #include <sodium.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 
@@ -387,6 +391,136 @@ void test_invitation_to_someone_away() {
     CHECK(a.client->engine().chats().empty());
 }
 
+
+void test_store() {
+    const auto dir = std::filesystem::temp_directory_path() / ("secret-store-test-" + std::to_string(randombytes_random()));
+    Key32      key {};
+    randombytes_buf(key.data(), key.size());
+    {
+        SecretStore store(dir, key);
+        const Bytes data { 1, 2, 3, 4, 5 };
+        CHECK(store.put("chat-ab", data));
+        CHECK(store.get("chat-ab") == data);
+        CHECK(!store.get("chat-cd").has_value());
+        CHECK(!store.put("../escape", data));
+        CHECK(!store.put("a b", data));
+        CHECK(store.put("state", Bytes {}));
+        CHECK(store.get("state").has_value() && store.get("state")->empty());
+        CHECK((store.names() == std::vector<std::string> { "chat-ab", "state" }));
+        // On disk it is not readable, and a record moved under another name does not open
+        std::ifstream f(dir / "chat-ab.rec", std::ios::binary);
+        const Bytes   raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        CHECK(std::search(raw.begin(), raw.end(), data.begin(), data.end()) == raw.end());
+        std::filesystem::copy_file(dir / "chat-ab.rec", dir / "chat-xy.rec");
+        CHECK(!store.get("chat-xy").has_value());
+        store.remove("chat-ab");
+        CHECK(!store.get("chat-ab").has_value());
+    }
+    {
+        // Another key opens nothing
+        Key32 other = key;
+        other[0] ^= 1;
+        SecretStore store(dir, other);
+        CHECK(!store.get("state").has_value());
+        store.wipe();
+        CHECK(!std::filesystem::exists(dir));
+    }
+}
+
+// A device restarts with its chats on disk: the session goes on and what waited is delivered
+void test_restart_keeps_the_chat() {
+    const auto dir = std::filesystem::temp_directory_path() / ("secret-restart-test-" + std::to_string(randombytes_random()));
+    Key32      key {};
+    randombytes_buf(key.data(), key.size());
+    auto store = std::make_unique<SecretStore>(dir, key);
+
+    Net         net;
+    Net::Device a, b;
+    net.make(a, "alice", 1);
+    // Bob keeps his chats on disk
+    auto make_bob = [&](Net::Device &d) {
+        d.name  = "bob";
+        if (d.actor.id.empty()) {
+            d.actor = Actor::make("main-bob");
+        }
+        d.keys  = identity(2);
+        net.index[d.actor.id] = d.actor.public_key;
+        FloodClientConfig c;
+        c.identity  = d.keys;
+        c.broadcast = [&net, &d](const Bytes &data) {
+            ++d.sent;
+            if (d.online) {
+                net.queue.emplace_back(&d, data);
+            }
+        };
+        c.on_event  = [&d](const Event &e) { d.events.push_back(e); };
+        c.on_invite = [&net, &d](std::span<const std::uint8_t> sealed) {
+            auto invite = open_invite(sealed, d.actor.id, d.actor.secret_key, d.actor.public_key,
+                                      [&net](const std::string &id) -> std::optional<ActorPublicKey> {
+                                          const auto it = net.index.find(id);
+                                          return it == net.index.end() ? std::nullopt : std::optional(it->second);
+                                      },
+                                      net.now);
+            if (invite.has_value()) {
+                d.invites.push_back(*invite);
+            }
+        };
+        c.engine.save_chat  = [&store](const ChatId &chat, const Bytes &blob) {
+            std::string hex(chat.size() * 2, '0');
+            static const char *digits = "0123456789abcdef";
+            for (std::size_t i = 0; i < chat.size(); ++i) {
+                hex[2 * i]     = digits[chat[i] >> 4];
+                hex[2 * i + 1] = digits[chat[i] & 15];
+            }
+            return store->put("chat-" + hex, blob);
+        };
+        c.engine.save_state = [&store](const Bytes &blob) { return store->put("state", blob); };
+        d.client = std::make_unique<FloodClient>(std::move(c));
+        if (std::find(net.devices.begin(), net.devices.end(), &d) == net.devices.end()) {
+            net.devices.push_back(&d);
+        }
+        if (const auto state = store->get("state")) {
+            d.client->engine().restore_state(*state);
+        }
+        for (const auto &name : store->names()) {
+            if (name.starts_with("chat-")) {
+                d.client->engine().restore_chat(*store->get(name));
+            }
+        }
+    };
+    make_bob(b);
+    net.connect(a);
+    net.connect(b);
+    net.invite(a, b);
+    const ChatId alice = b.client->engine().start_chat(b.invites.at(0).bundle, "", net.now).value();
+    net.pump();
+    const ChatId bob = a.of(Event::Kind::NewChat).at(0).chat;
+    a.client->engine().accept_chat(bob);
+    a.client->engine().send_text(bob, "before", net.now);
+    net.pump();
+    CHECK(b.count(Event::Kind::Message) == 1);
+
+    // Bob's app goes away; Alice writes meanwhile; Bob comes back from disk
+    net.disconnect(b);
+    a.client->engine().send_text(bob, "while you were gone", net.now);
+    net.advance(15'000);
+    CHECK(a.client->engine().is_away(bob));
+    b.client.reset();
+    store = std::make_unique<SecretStore>(dir, key);
+    b.events.clear();
+    make_bob(b);
+    CHECK(b.client->engine().chats().size() == 1 && b.client->engine().chats()[0] == alice);
+    net.connect(b);
+    net.advance(60'000);
+    CHECK(!a.client->engine().is_away(bob));
+    CHECK(b.count(Event::Kind::Message) == 1 && b.of(Event::Kind::Message)[0].text == "while you were gone");
+    CHECK(a.client->engine().pending(bob).empty());
+    // And Bob can still write in the same session
+    b.client->engine().send_text(alice, "back from disk", net.now);
+    net.pump();
+    CHECK(a.of(Event::Kind::Message).back().text == "back from disk");
+    store->wipe();
+}
 } // namespace
 
 int main() {
@@ -399,6 +533,8 @@ int main() {
     test_away_contact_is_probed();
     test_message_from_away_contact_brings_queue();
     test_invitation_to_someone_away();
+    test_store();
+    test_restart_keeps_the_chat();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

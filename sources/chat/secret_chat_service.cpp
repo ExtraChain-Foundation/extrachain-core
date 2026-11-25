@@ -103,7 +103,7 @@ SecretChatService::SecretChatService(ExtraChainNode *node) : QObject(node), node
 
 SecretChatService::~SecretChatService() = default;
 
-bool SecretChatService::start_client() {
+bool SecretChatService::start_client(std::optional<Key32> storage_key) {
     if (client_) {
         return true;
     }
@@ -129,7 +129,45 @@ bool SecretChatService::start_client() {
     config.broadcast = [this](const Bytes &data) { broadcast(data); };
     config.on_event  = [this](const Event &event) { on_event(event); };
     config.on_invite = [this](std::span<const std::uint8_t> sealed) { on_invite(sealed); };
-    client_          = std::make_unique<FloodClient>(std::move(config));
+    if (storage_key.has_value()) {
+        store_ = std::make_unique<SecretStore>(store_dir(), storage_key.value());
+        // A state that is sent from must be on disk first (see EngineConfig::save_chat)
+        config.engine.save_chat = [this](const ChatId &chat, const Bytes &blob) {
+            return store_ && store_->put("chat-" + to_hex(chat), blob);
+        };
+        config.engine.save_state = [this](const Bytes &blob) { return store_ && store_->put("state", blob); };
+    }
+    client_ = std::make_unique<FloodClient>(std::move(config));
+
+    if (store_) {
+        if (const auto state = store_->get("state")) {
+            (void)client_->engine().restore_state(state.value());
+        }
+        std::size_t restored = 0;
+        for (const auto &name : store_->names()) {
+            if (name.starts_with("chat-")) {
+                const auto blob = store_->get(name);
+                if (blob.has_value() && client_->engine().restore_chat(blob.value()).has_value()) {
+                    ++restored;
+                }
+            }
+        }
+        if (const auto peers = store_->get("peers")) {
+            // chat hex, space, chat_main id, one per line
+            const std::string text(peers->begin(), peers->end());
+            std::size_t       at = 0;
+            while (at < text.size()) {
+                const auto end  = text.find('\n', at);
+                const auto line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                const auto gap  = line.find(' ');
+                if (gap != std::string::npos) {
+                    peers_[line.substr(0, gap)] = line.substr(gap + 1);
+                }
+                at = end == std::string::npos ? text.size() : end + 1;
+            }
+        }
+        eLog("[SecretChat] {} chats restored", restored);
+    }
 
     if (!node_->network()->active_connection_identifiers().empty()) {
         client_->on_connected(now_ms());
@@ -143,6 +181,7 @@ void SecretChatService::stop_client() {
         return;
     }
     client_.reset();
+    store_.reset();
     outgoing_.clear();
     incoming_.clear();
     seen_invites_.clear();
@@ -218,6 +257,7 @@ std::expected<std::string, Error> SecretChatService::accept_invite(const std::st
     }
     const auto hex = to_hex(chat.value());
     peers_[hex]    = taken.from;
+    save_peers();
     drop_invites_with(taken.from);
     notify({ .kind = SecretChatNotice::Kind::ChatStarted, .invite = invite, .peer = taken.from, .chat = hex });
     return hex;
@@ -276,6 +316,50 @@ void SecretChatService::end_chat(const std::string &chat) {
         client_->engine().remove_chat(cid.value());
     }
     peers_.erase(chat);
+    if (store_ && cid.has_value()) {
+        store_->remove("chat-" + chat);
+        store_->remove("hist-" + chat);
+        save_peers();
+    }
+}
+
+bool SecretChatService::put_history(const std::string &chat, const Bytes &data) {
+    return store_ && chat_id(chat).has_value() && store_->put("hist-" + chat, data);
+}
+
+std::optional<Bytes> SecretChatService::history(const std::string &chat) const {
+    if (!store_ || !chat_id(chat).has_value()) {
+        return std::nullopt;
+    }
+    return store_->get("hist-" + chat);
+}
+
+void SecretChatService::wipe_storage() {
+    if (store_) {
+        store_->wipe();
+    } else {
+        std::error_code ec;
+        std::filesystem::remove_all(store_dir(), ec);
+    }
+}
+
+void SecretChatService::save_peers() const {
+    if (!store_) {
+        return;
+    }
+    std::string text;
+    for (const auto &[chat, peer] : peers_) {
+        text += chat + ' ' + peer + '\n';
+    }
+    (void)store_->put("peers", as_bytes(text));
+}
+
+std::filesystem::path SecretChatService::store_dir() const {
+    // In the node's data directory, one folder per profile
+    auto *account = node_->account_controller();
+    const std::string profile =
+        account != nullptr && !account->empty() ? account->system_actor().id().to_string() : std::string("none");
+    return std::filesystem::current_path() / "secret-chats" / profile;
 }
 
 std::vector<std::string> SecretChatService::chats() const {
@@ -490,6 +574,9 @@ void SecretChatService::on_event(const Event &event) {
         if (it == outgoing_.end()) {
             // Nothing else reaches the engine: it has no prekey but those of our invitations
             client_->engine().remove_chat(event.chat);
+            if (store_) {
+                store_->remove("chat-" + chat);
+            }
             return;
         }
         client_->engine().accept_chat(event.chat);
@@ -497,6 +584,7 @@ void SecretChatService::on_event(const Event &event) {
         const std::string peer = it->second.peer;
         outgoing_.erase(it);
         peers_[chat]  = peer;
+        save_peers();
         notice.kind   = SecretChatNotice::Kind::ChatStarted;
         notice.invite = invite;
         notice.peer   = peer;

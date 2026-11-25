@@ -49,7 +49,7 @@ class SecretSessionTests(unittest.TestCase):
         self.build_and_run('secret_route', self.SOURCES + ('secret_route',))
 
     def test_flood(self):
-        self.build_and_run('secret_flood', self.SOURCES + ('secret_route', 'secret_invite', 'secret_flood'))
+        self.build_and_run('secret_flood', self.SOURCES + ('secret_route', 'secret_invite', 'secret_flood', 'secret_store'))
 
 
 if __name__ == '__main__':
