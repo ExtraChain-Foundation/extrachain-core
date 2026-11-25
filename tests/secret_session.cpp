@@ -409,10 +409,11 @@ void test_wire_is_unlinkable() {
     // Within one chain nothing in the header region repeats from message to message and the
     // text does not appear: the ratchet key and the counters are encrypted
     std::set<std::string> windows;
-    std::size_t           total = 0;
+    std::size_t           total  = 0;
+    const auto            needle = text("same words");
     for (int i = 0; i < 20; ++i) {
         auto wire = p.a.encrypt(text("the very same words")).value();
-        CHECK(std::search(wire.begin(), wire.end(), text("same words").begin(), text("same words").end()) == wire.end());
+        CHECK(std::search(wire.begin(), wire.end(), needle.begin(), needle.end()) == wire.end());
         for (std::size_t off = 1; off + 8 <= 89; ++off) {
             windows.insert(std::string(wire.begin() + off, wire.begin() + off + 8));
             ++total;
