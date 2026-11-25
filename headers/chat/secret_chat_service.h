@@ -146,5 +146,6 @@ private:
     std::set<std::string>                             seen_invites_;
     std::map<std::string, std::string>                peers_;
     std::map<std::string, std::uint64_t>              abuse_logged_;
+    std::map<std::string, std::uint64_t>              key_requests_;
     std::function<void(const SecretChatNotice &)>     notice_handler_;
 };

@@ -46,6 +46,9 @@ constexpr std::uint64_t                InviteLifetimeMs = 15 * 60'000;
 // Invitations from others waiting for an answer, and ids of invitations already seen
 constexpr std::size_t MaxIncomingInvites = 20;
 constexpr std::size_t MaxSeenInvites     = 1024;
+// Keys of unknown inviters are asked for from the network at most this often, for this many
+constexpr std::uint64_t KeyRequestEveryMs = 60'000;
+constexpr std::size_t   MaxKeyRequests    = 256;
 
 std::span<const std::uint8_t> as_bytes(const std::string &data) {
     return { reinterpret_cast<const std::uint8_t *>(data.data()), data.size() };
@@ -431,12 +434,22 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
             if (!actor.has_value()) {
                 return std::nullopt;
             }
-            // Only someone whose key this device already has: no lookups on behalf of strangers
             auto found = node_->actor_index()->read_actor(actor.value(), ActorGetType::NoRequest);
-            if (!found.has_value()) {
-                return std::nullopt;
+            if (found.has_value()) {
+                return found->key().public_key();
             }
-            return found->key().public_key();
+            // Not known here yet: asked for once a minute per inviter, and the invitation, sent
+            // again in a few seconds, opens once the key is here
+            const auto now = now_ms();
+            auto      &asked = key_requests_[id];
+            if (asked == 0 || now >= asked + KeyRequestEveryMs) {
+                asked = now;
+                if (key_requests_.size() > MaxKeyRequests) {
+                    key_requests_.clear();
+                }
+                (void)node_->actor_index()->read_actor(actor.value(), ActorGetType::Request);
+            }
+            return std::nullopt;
         },
         now_ms());
     if (!opened.has_value()) {

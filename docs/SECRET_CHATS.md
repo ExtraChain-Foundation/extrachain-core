@@ -123,7 +123,8 @@ the chat_main actor of the other person, whose key is already public:
   chat_main key (`crypto_box_seal`), padded to one size. Nothing outside the seal names either side.
 - A device tries to open every invitation it receives. It keeps one only when it opens, names
   this chat_main, is within 10 minutes of its clock and carries a valid signature of an inviter
-  whose key the device already has (no lookups on behalf of strangers). The person is asked.
+  whose key the device has. An unknown inviter's key is asked for from the network at most once a
+  minute, and the next resend of the invitation opens once it is here. The person is asked.
 - Taking it starts a session on the prekey of the invitation with an empty first text, which
   opens the chat without a message. That prekey was never seen by anyone else, so the answer can
   only come from the holder of the invited chat_main key; the inviter accepts the chat because of
