@@ -1,8 +1,10 @@
 # Secret chats (Signal-like)
 
-Status: the session library and the engine above it are implemented and tested
-(`secret_session`, `secret_payload`, `secret_engine`, run by `tests/secret_session.py`). They are
-not connected to the network or the app yet. Decisions of 2026-11-23, review fixes of 2026-11-24.
+Status: the session library, the engine above it and online delivery through a node are
+implemented and tested (`secret_session`, `secret_payload`, `secret_engine`, `secret_route`, run
+by `tests/secret_session.py`), and `SecretChatService` puts them on the network. Bundles are not
+published in the profile yet and there is no app screen. Decisions of 2026-11-23, review fixes of
+2026-11-24, online delivery of 2026-11-25.
 
 ## Goal
 
@@ -59,48 +61,47 @@ loses the chats. Expired messages (disappearing timer) are deleted from disk, no
 
 ## Sharing the network with other applications
 
-`Custom` messages are the application channel of the network and the VPN application uses
-them too. Without a namespace a node of one application hands the other's payloads to its
-own parser and drops what it cannot read, which breaks relaying through it. `CustomMessage`
-therefore carries an `app` tag:
+`Custom` messages are the application channel of the network, and other applications use them
+too. Without a namespace a node of one application hands the other's payloads to its own parser
+and drops what it cannot read, which breaks relaying through it. `CustomMessage` therefore
+carries an `app` tag:
 
-- Empty tag: the legacy untagged form, handled exactly as before (the VPN keeps working with
-  no change).
+- Empty tag: the legacy untagged form, handled exactly as before.
 - Tagged message: `NetworkManager::register_custom_app(tag, relay)` claims a tag. A claimed
   tag is delivered to `customMessageReceived` (and relayed when `relay` is set); an unclaimed
   tag is relayed untouched and never reaches another application's handler.
-- Secret chat claims `CustomAppSecretChat` (`"secret-chat/1"`) with relay on.
+- A tagged message larger than `MaxTaggedCustomBytes` (16 KiB) is dropped: neither delivered nor
+  relayed. Tagged traffic is new and has no reason to be large.
+- Secret chat claims `CustomAppSecretChat` (`"secret-chat/1"`) with relay off: its messages go
+  to one connection at a time (see the transport below) and are never passed on.
 - Wire compatibility: the field is the last element of the MessagePack array. An old node reads
   only `owner` and `data` and ignores the rest; a new node reading an old message sees an empty
-  tag. Checked in both directions. An old VPN node still hands a tagged message to its own
-  handler and may not relay it, so secret envelopes should not rely on a path made only of such
-  nodes until the VPN side skips tags it does not know.
+  tag. Checked in both directions. An older node of another application still hands a tagged
+  message to its own handler, which refuses it (next section).
 
 ### Older applications must not be disturbed
 
 Applications released before secret chats stay on the network and must neither crash nor act on
 secret traffic. The rule for the `data` of a secret chat `CustomMessage` is: it is exactly one
-MessagePack binary value (`custom_payload`). The VPN application, for example, reads `data` as
-one of a few array structs, a map or a boolean; a binary value is none of them, so each parser
-throws an exception the reader already catches, and the reader logs the packet as not its own
-and returns. A wrapper in the shape of an array is not safe: MessagePack accepts an array with
-fewer elements than the struct, so short payloads were mistaken for a message of the other
-application in a test. `tests/secret_custom_compat.cpp` runs 20 000 random envelopes through
-five parsers shaped like those of the VPN with the real MessagePack library and checks both
-directions of the tagged frame. An older node that does not relay what it cannot parse is a
-loss of one path, not a fault.
+MessagePack binary value (`custom_payload`). Other applications read `data` as one of a few
+array structs, a map or a boolean; a binary value is none of them, so each parser throws an
+exception the reader already catches, and the reader logs the packet as not its own and returns.
+A wrapper in the shape of an array is not safe: MessagePack accepts an array with fewer elements
+than the struct, so short payloads were mistaken for a message of the other application in a
+test. `tests/secret_custom_compat.cpp` runs 20 000 random envelopes through five parsers shaped
+like those of such an application with the real MessagePack library and checks both directions
+of the tagged frame. Route messages (below) follow the same rule.
 
-## Transport in v1: sealed envelope, relay only
+## Transport in v1: through the node, nothing stored
 
-There is no separate message type: an envelope travels as a tagged `Custom` message (see above)
-whose `data` is `custom_payload(mailbox_id (16 bytes) || frame)`.
+The envelope is the same whatever carries it: `mailbox_id (16 bytes) || frame`.
 
 - `mailbox_id` is derived **per message** from the ratchet state of the pair, so two messages of
-  one person never share an id and a node cannot link them or learn the recipient. The recipient
-  keeps an index of the ids it expects (one lookup per envelope, whatever the number of chats).
+  one person never share an id and a node cannot link them by it. The recipient keeps an index of
+  the ids it expects (one lookup per envelope, whatever the number of chats).
 - The first message of a session has no ratchet ids yet. Its id is random except for the first
-  byte, which is derived from the recipient's signed prekey: a relay learns one of 256 buckets,
-  not the recipient, and the recipient tries to open every first message of its bucket.
+  byte, which is derived from the recipient's signed prekey, and the recipient tries to open
+  every first message of its bucket.
 - Sealed sender: the sender identity is inside the ciphertext; the outer layer carries only an
   ephemeral key.
 - The plaintext is padded to fixed steps and the whole envelope is framed to fixed sizes
@@ -111,22 +112,66 @@ whose `data` is `custom_payload(mailbox_id (16 bytes) || frame)`.
   day ahead is not opened, and first messages opened in that window are remembered
   (`save_state`), so a recorded one cannot bring back a deleted chat.
 
-Delivery:
+Flooding envelopes to everyone was dropped: every envelope would reach every phone, and a burst
+at start would hit all of them. Instead a device talks to the node it is connected to
+(`secret_route.h`). Every route message is one MessagePack binary value in a tagged `Custom`
+message sent `Focused` to one connection; its body is a version byte, a kind and fixed fields:
 
-1. The sender floods the envelope to the connected nodes. Nodes forward it like any broadcast
-   and **do not store it**.
-2. The recipient's app checks incoming envelopes against the ids it expects, decrypts, and
-   sends an acknowledgement envelope the same way.
-3. No acknowledgement: the sender keeps the message in a local encrypted queue and resends with
-   backoff, up to a limit shown to the user as "not delivered".
+| Kind | Direction | Fields |
+|---|---|---|
+| KeyRequest | device to node | none |
+| Key | node to device | the node's routing key (X25519) |
+| Subscribe | device to node | node key, identity key, time, Ed25519 signature by the identity |
+| Subscribed | node to device | identity key, status: ok, bad signature, stale, wrong node, limit |
+| Send | device to node | node key (zero: the receiving node), sealed address, envelope |
+| Deliver | node to device | envelope |
+
+- **One mailbox per person**: `person_mailbox(identity key)`. Whoever knows the identity key, which
+  is in the bundle and is the id of the chat, computes it, so an answer needs no extra address and
+  the first message carries none. One subscription per connection covers every chat, and the node
+  does not see which chat an envelope belongs to.
+- **Subscribe**: when a connection opens the device asks for the node's routing key and
+  subscribes with a signature over that key, its identity and the time. The node accepts it only
+  for its own key and within 5 minutes of its clock, so a subscription cannot be replayed on
+  another node, and only the owner of an identity can receive for it.
+- **Send**: the device seals the recipient's mailbox to the routing key of the node that delivers
+  (`crypto_box_seal`) and sends to one node only. That node opens the address, hands the envelope
+  to every connection subscribed to the mailbox (a person may be connected twice for a moment)
+  and keeps nothing. Nobody subscribed: the envelope is dropped, and the sender's engine reports
+  "not delivered".
+- **Two hops later**: with one node the sender's node and the recipient's node are the same. The
+  node key in a send names the node that should deliver; once there are several, the sender's
+  node hands the send over to it and, the address being sealed to the other node, never learns
+  the recipient. The format does not change for that; routing between nodes is not written yet,
+  and a send for another node is refused.
+- **What a node knows**: every network message is signed by the main actor of the profile and
+  carries its id, so the node a device is connected to knows who sends. With one node it also
+  opens the address: it learns who writes to whom and when, never the content. Splitting the two
+  takes at least two independent nodes (see above).
+- **The node of a device**: a device subscribes at every node it is connected to and sends through
+  one, preferring the one marked preferred. A full node also routes for its own device
+  (`LocalConnection`), receiving only.
+
+Limits on the node, per connection: 4 mailboxes, a mailbox at most on 4 connections, 200 000
+mailboxes in all; sends in bursts of 40 and then 2 a second; key requests and subscriptions in
+bursts of 8 and then one per 5 seconds; a route message of at most 4608 bytes (the largest
+envelope fits). Anything over a limit is dropped and the connection is logged once a minute.
+
+The device runs the engine in an online setting (`online_engine_config`): sessions, queues and
+the engine state stay in memory and are gone after a restart. A message is tried at once and
+after 2, 4 and 8 seconds, reported as not delivered after about 20 seconds, still tried every 15
+seconds and given up after a minute. The identity key is derived from the profile seed with its
+own label, so it, the person mailbox and the safety number survive a restart; the signed prekey is
+made at every start. After a restart the device starts the chat again and the other side takes
+the new session (see below).
 
 Presence and delivery state:
 
 - There is no presence registry and no "is X online" query: a query would tell nodes who looks
   for whom. Online is proven only by an acknowledgement that arrives.
 - Message states: sending, delivered (acknowledgement received), optionally read. Without an
-  acknowledgement the sender resends with growing pauses (for example 10 s, 1 min, 5 min) up to a
-  limit, then shows "not delivered".
+  acknowledgement the sender resends with growing pauses (seconds online, minutes with the engine
+  defaults) up to a limit, then shows "not delivered".
 - Hello: when a device connects to the network it sends each secret contact a short ratchet
   message "I am here". A contact that receives it flushes its queue to that person at once, so
   delivery only needs the two online windows to overlap, whichever side connects second. Relays
@@ -136,15 +181,14 @@ Presence and delivery state:
   again, not a new one: new hellos lost while the contact is away would each use up one of the
   ids it watches, and after enough of them the chat could not be read any more. Hellos go only
   to chats that are accepted and answered, not to strangers.
-- Messages that cannot be delivered before the windows overlap wait in the sender's local
-  queue. Removing that limit is what the later mailbox is for.
+- Messages that cannot be delivered before the windows overlap wait in the sender's memory for
+  a minute online. Removing that limit is what the later mailbox is for.
 
-Abuse control in v1: nothing is stored on nodes, so storage cannot be filled. The network has no
-rate limit of its own for `Custom` messages (only the receive queue bound of 1024 messages /
-64 MB), and a size cap for tagged messages is still needed before secret chats are switched on.
-On the device the engine bounds what it keeps: at most 500 messages waiting per chat, at most 20
-chats started by strangers that are not accepted yet (more first messages are dropped), and when
-the contact shows up the queue goes out 32 at a time.
+Abuse control in v1: nothing is stored on nodes, so storage cannot be filled; tagged messages are
+capped at 16 KiB and the node limits each connection as listed above. On the device the engine
+bounds what it keeps: messages waiting per chat (100 online, 500 with the engine defaults), at
+most 20 chats started by strangers that are not accepted yet (more first messages are dropped),
+and when the contact shows up the queue goes out 32 at a time.
 
 ## Messages above the session: receipts and reactions
 
@@ -216,8 +260,10 @@ Not part of v1. Decisions taken in discussion, to be revisited:
 0. This document.
 1. Library: X3DH, Double Ratchet, per-message ids, padding, local store, safety number.
    Unit tests, no network. Done except fixed test vectors and the local store.
-2. Transport: `SecretEnvelope` message type, relay without storage, acknowledgement and the
-   sender queue. First between two nodes, then on the stand.
+2. Transport: online delivery through the node a device is subscribed at, nothing stored,
+   `SecretChatService` on every node. Done and run on the stand (a hub and two devices: first
+   message and answer, a burst, safety numbers, an offline recipient, a device and the hub
+   restarting). Left: the bundle in the public profile, handing over between nodes.
 3. App: secret chat list and screens, disappearing timer, verification screen, notifications.
 4. Media.
 5. Mailbox for offline recipients, post-quantum hybrid.
