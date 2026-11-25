@@ -1,0 +1,156 @@
+/*
+ * ExtraChain Core
+ * Copyright (C) 2025 ExtraChain Foundation <official@extrachain.io>
+ *
+ * This library is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this library; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ */
+
+#include "chat/secret_flood.h"
+#include "chat/secret_invite.h"
+#include "secret_util.h"
+
+namespace SecretChat {
+
+using namespace detail;
+
+namespace {
+
+constexpr std::uint8_t FloodVersion = 1;
+// Smallest framed envelope: its length field and one byte
+constexpr std::size_t MinFrame = 2;
+
+} // namespace
+
+Bytes FloodMessage::encode() const {
+    Bytes out { FloodVersion, static_cast<std::uint8_t>(kind) };
+    if (kind == FloodKind::Envelope)
+        put_bytes(out, id);
+    put_bytes(out, body);
+    return custom_payload(out);
+}
+
+std::expected<FloodMessage, Error> FloodMessage::decode(std::span<const std::uint8_t> data) {
+    if (data.size() > MaxRouteMessage)
+        return std::unexpected(Error::TooLarge);
+    auto raw = open_custom_payload(data);
+    if (!raw.has_value())
+        return std::unexpected(raw.error());
+    Reader       r(raw.value());
+    std::uint8_t version = 0;
+    std::uint8_t kind    = 0;
+    if (!r.u8(version) || !r.u8(kind) || version != FloodVersion)
+        return std::unexpected(Error::BadFormat);
+    FloodMessage m;
+    switch (static_cast<FloodKind>(kind)) {
+    case FloodKind::Envelope:
+        m.kind = FloodKind::Envelope;
+        if (!r.take(m.id) || r.remaining() < MinFrame)
+            return std::unexpected(Error::BadFormat);
+        break;
+    case FloodKind::Invite:
+        m.kind = FloodKind::Invite;
+        if (r.remaining() != InviteSealedSize)
+            return std::unexpected(Error::BadFormat);
+        break;
+    default:
+        return std::unexpected(Error::BadFormat);
+    }
+    const auto rest = r.rest();
+    m.body.assign(rest.begin(), rest.end());
+    return m;
+}
+
+struct FloodClient::Impl : Transport {
+    FloodClientConfig       config;
+    std::unique_ptr<Engine> engine;
+    bool                    connected = false;
+
+    void send(const MailboxId &id, const Bytes &wire) override {
+        if (!connected || !config.broadcast)
+            return;
+        FloodMessage m;
+        m.kind = FloodKind::Envelope;
+        m.id   = id;
+        m.body = wire;
+        config.broadcast(m.encode());
+    }
+};
+
+FloodClient::FloodClient(FloodClientConfig config) : impl_(std::make_unique<Impl>()) {
+    impl_->config   = std::move(config);
+    EngineConfig ec = impl_->config.engine;
+    ec.identity     = impl_->config.identity;
+    ec.prekeys      = impl_->config.prekeys;
+    ec.transport    = impl_.get();
+    ec.on_event     = impl_->config.on_event;
+    if (!ec.save_chat)
+        ec.save_chat = [](const ChatId &, const Bytes &) { return true; };
+    if (!ec.save_state)
+        ec.save_state = [](const Bytes &) { return true; };
+    impl_->engine = std::make_unique<Engine>(std::move(ec));
+}
+
+FloodClient::~FloodClient() = default;
+
+void FloodClient::on_connected(std::uint64_t now) {
+    const bool was = impl_->connected;
+    impl_->connected = true;
+    if (!was)
+        impl_->engine->on_connected(now);
+}
+
+void FloodClient::on_disconnected() {
+    impl_->connected = false;
+}
+
+void FloodClient::on_message(std::span<const std::uint8_t> data, std::uint64_t now) {
+    auto m = FloodMessage::decode(data);
+    if (!m.has_value())
+        return;
+    if (m->kind == FloodKind::Envelope) {
+        impl_->engine->on_envelope(m->id, m->body, now);
+    } else if (impl_->config.on_invite) {
+        impl_->config.on_invite(m->body);
+    }
+}
+
+void FloodClient::tick(std::uint64_t now) {
+    if (impl_->connected)
+        impl_->engine->tick(now);
+}
+
+bool FloodClient::send_invite(std::span<const std::uint8_t> sealed) {
+    if (!impl_->connected || !impl_->config.broadcast || sealed.size() != InviteSealedSize)
+        return false;
+    FloodMessage m;
+    m.kind = FloodKind::Invite;
+    m.body.assign(sealed.begin(), sealed.end());
+    impl_->config.broadcast(m.encode());
+    return true;
+}
+
+Engine &FloodClient::engine() {
+    return *impl_->engine;
+}
+
+const Key32 &FloodClient::identity_key() const {
+    return impl_->config.identity.public_key;
+}
+
+bool FloodClient::connected() const {
+    return impl_->connected;
+}
+
+} // namespace SecretChat

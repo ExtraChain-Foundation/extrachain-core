@@ -1,0 +1,404 @@
+/*
+ * ExtraChain Core
+ * Copyright (C) 2025 ExtraChain Foundation <official@extrachain.io>
+ *
+ * This library is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with this library; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ */
+
+#include "chat/secret_flood.h"
+#include "chat/secret_invite.h"
+
+#include <sodium.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <deque>
+#include <map>
+#include <string>
+
+using namespace SecretChat;
+
+namespace {
+
+int failures = 0;
+int checks   = 0;
+
+#define CHECK(cond)                                                      \
+    do {                                                                 \
+        ++checks;                                                        \
+        if (!(cond)) {                                                   \
+            ++failures;                                                  \
+            std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);  \
+        }                                                                \
+    } while (0)
+
+IdentityKeys identity(std::uint8_t b) {
+    std::array<std::uint8_t, 32> seed {};
+    seed.fill(b);
+    return IdentityKeys::from_seed(seed).value();
+}
+
+// A chat_main actor: an id and Ed25519 keys
+struct Actor {
+    std::string    id;
+    ActorPublicKey public_key {};
+    ActorSecretKey secret_key {};
+
+    static Actor make(const std::string &id) {
+        Actor a;
+        a.id = id;
+        crypto_sign_keypair(a.public_key.data(), a.secret_key.data());
+        return a;
+    }
+};
+
+// Everyone hears every broadcast, as through a hub that passes everything on
+struct Net {
+    struct Device {
+        std::string                  name;
+        Actor                        actor;
+        IdentityKeys                 keys;
+        std::unique_ptr<FloodClient> client;
+        std::vector<Event>           events;
+        std::vector<Invite>          invites;
+        bool                         online = false;
+        int                          sent   = 0;
+
+        int count(Event::Kind k) const {
+            return static_cast<int>(std::count_if(events.begin(), events.end(), [&](const Event &e) { return e.kind == k; }));
+        }
+        std::vector<Event> of(Event::Kind k) const {
+            std::vector<Event> out;
+            for (const auto &e : events) {
+                if (e.kind == k) {
+                    out.push_back(e);
+                }
+            }
+            return out;
+        }
+    };
+
+    std::deque<std::pair<Device *, Bytes>> queue;
+    std::vector<Device *>                  devices;
+    std::map<std::string, ActorPublicKey>  index;
+    std::uint64_t                          now = 1'800'000'000'000;
+
+    void make(Device &d, const std::string &name, std::uint8_t seed) {
+        d.name  = name;
+        d.actor = Actor::make("main-" + name);
+        d.keys  = identity(seed);
+        index[d.actor.id] = d.actor.public_key;
+        FloodClientConfig c;
+        c.identity  = d.keys;
+        c.prekeys   = { SignedPreKey::generate(d.keys, 1).value() };
+        c.broadcast = [this, &d](const Bytes &data) {
+            ++d.sent;
+            if (d.online) {
+                queue.emplace_back(&d, data);
+            }
+        };
+        c.on_event  = [&d](const Event &e) { d.events.push_back(e); };
+        c.on_invite = [this, &d](std::span<const std::uint8_t> sealed) {
+            auto invite = open_invite(sealed, d.actor.id, d.actor.secret_key, d.actor.public_key,
+                                      [this](const std::string &id) -> std::optional<ActorPublicKey> {
+                                          const auto it = index.find(id);
+                                          if (it == index.end()) {
+                                              return std::nullopt;
+                                          }
+                                          return it->second;
+                                      },
+                                      now);
+            if (invite.has_value()) {
+                d.invites.push_back(*invite);
+            }
+        };
+        d.client = std::make_unique<FloodClient>(std::move(c));
+        devices.push_back(&d);
+    }
+
+    void connect(Device &d) {
+        d.online = true;
+        d.client->on_connected(now);
+        pump();
+    }
+
+    void disconnect(Device &d) {
+        d.online = false;
+        d.client->on_disconnected();
+    }
+
+    void pump() {
+        for (int guard = 0; !queue.empty() && guard < 100000; ++guard) {
+            auto [from, data] = std::move(queue.front());
+            queue.pop_front();
+            for (auto *d : devices) {
+                if (d != from && d->online) {
+                    d->client->on_message(data, now);
+                }
+            }
+        }
+    }
+
+    void advance(std::uint64_t ms) {
+        for (std::uint64_t t = 0; t < ms; t += 1000) {
+            now += 1000;
+            for (auto *d : devices) {
+                d->client->tick(now);
+            }
+            pump();
+        }
+    }
+
+    // Alice invites Bob with a prekey made for this one invitation
+    SignedPreKey invite(Device &from, Device &to) {
+        auto prekey = SignedPreKey::generate(from.keys, 77).value();
+        from.client->engine().add_prekey(prekey);
+        Invite invite { .from = from.actor.id, .to = to.actor.id, .time_ms = now, .bundle = prekey.bundle };
+        auto   sealed = seal_invite(invite, from.actor.secret_key, to.actor.public_key);
+        CHECK(sealed.has_value());
+        CHECK(from.client->send_invite(*sealed));
+        pump();
+        return prekey;
+    }
+};
+
+void test_invite_format() {
+    const auto alice = Actor::make("main-alice");
+    const auto bob   = Actor::make("main-bob");
+    const auto carol = Actor::make("main-carol");
+    const auto keys  = identity(1);
+    const auto pk    = SignedPreKey::generate(keys, 5).value();
+    const std::uint64_t now = 1'800'000'000'000;
+
+    std::map<std::string, ActorPublicKey> index { { alice.id, alice.public_key }, { bob.id, bob.public_key },
+                                                  { carol.id, carol.public_key } };
+    auto lookup = [&](const std::string &id) -> std::optional<ActorPublicKey> {
+        const auto it = index.find(id);
+        return it == index.end() ? std::nullopt : std::optional<ActorPublicKey>(it->second);
+    };
+
+    Invite invite { .from = alice.id, .to = bob.id, .time_ms = now, .bundle = pk.bundle };
+    auto   sealed = seal_invite(invite, alice.secret_key, bob.public_key);
+    CHECK(sealed.has_value() && sealed->size() == InviteSealedSize);
+
+    auto opened = open_invite(*sealed, bob.id, bob.secret_key, bob.public_key, lookup, now + 1000);
+    CHECK(opened.has_value() && opened->from == alice.id && opened->to == bob.id && opened->time_ms == now
+          && opened->bundle.serialize() == pk.bundle.serialize());
+
+    // Nobody else opens it
+    CHECK(open_invite(*sealed, carol.id, carol.secret_key, carol.public_key, lookup, now).error() == Error::AuthFailed);
+    // Sealed to Bob but naming Carol: Bob refuses it, so a signed invitation cannot be redirected
+    Invite to_carol = invite;
+    to_carol.to     = carol.id;
+    auto redirected = seal_invite(to_carol, alice.secret_key, bob.public_key);
+    CHECK(!open_invite(*redirected, bob.id, bob.secret_key, bob.public_key, lookup, now).has_value());
+    // Signed by someone other than the one it names
+    auto forged = seal_invite(invite, carol.secret_key, bob.public_key);
+    CHECK(open_invite(*forged, bob.id, bob.secret_key, bob.public_key, lookup, now).error() == Error::BadSignature);
+    // An inviter nobody knows
+    Invite stranger = invite;
+    stranger.from   = "main-nobody";
+    auto unknown    = seal_invite(stranger, alice.secret_key, bob.public_key);
+    CHECK(open_invite(*unknown, bob.id, bob.secret_key, bob.public_key, lookup, now).error() == Error::BadSignature);
+    // Too old and too far ahead
+    CHECK(!open_invite(*sealed, bob.id, bob.secret_key, bob.public_key, lookup, now + 11 * 60'000).has_value());
+    CHECK(!open_invite(*sealed, bob.id, bob.secret_key, bob.public_key, lookup, now - 11 * 60'000).has_value());
+    // A changed byte
+    auto broken = *sealed;
+    broken[100] ^= 1;
+    CHECK(!open_invite(broken, bob.id, bob.secret_key, bob.public_key, lookup, now).has_value());
+    // Bad arguments are refused before anything is sealed
+    Invite empty = invite;
+    empty.from.clear();
+    CHECK(!seal_invite(empty, alice.secret_key, bob.public_key).has_value());
+    Invite bad_bundle = invite;
+    bad_bundle.bundle.signature[0] ^= 1;
+    CHECK(!seal_invite(bad_bundle, alice.secret_key, bob.public_key).has_value());
+}
+
+void test_flood_format() {
+    FloodMessage m;
+    m.kind = FloodKind::Envelope;
+    m.id.fill(3);
+    m.body = frame_envelope(Bytes(50, 9));
+    const auto wire = m.encode();
+    CHECK(wire[0] == 0xc4 || wire[0] == 0xc5);
+    auto back = FloodMessage::decode(wire);
+    CHECK(back.has_value() && back->kind == FloodKind::Envelope && back->id == m.id && back->body == m.body);
+
+    FloodMessage inv;
+    inv.kind = FloodKind::Invite;
+    inv.body = Bytes(InviteSealedSize, 1);
+    CHECK(FloodMessage::decode(inv.encode()).has_value());
+    inv.body.push_back(0);
+    CHECK(!FloodMessage::decode(inv.encode()).has_value());
+    // Route messages are not flood messages
+    CHECK(!FloodMessage::decode(RouteMessage::key_request().encode()).has_value());
+    CHECK(!FloodMessage::decode(Bytes { 1, 2, 3 }).has_value());
+}
+
+void test_invitation_opens_a_chat() {
+    Net         net;
+    Net::Device a, b, c;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.make(c, "carol", 3);
+    net.connect(a);
+    net.connect(b);
+    net.connect(c);
+
+    const auto prekey = net.invite(a, b);
+    CHECK(b.invites.size() == 1 && b.invites[0].from == a.actor.id);
+    CHECK(c.invites.empty());
+
+    // Bob takes it: a session on the prekey of the invitation, with no text of its own
+    auto chat = b.client->engine().start_chat(b.invites[0].bundle, "", net.now);
+    CHECK(chat.has_value() && *chat == a.keys.public_key);
+    net.pump();
+    CHECK(a.count(Event::Kind::NewChat) == 1);
+    const auto created = a.of(Event::Kind::NewChat).at(0);
+    CHECK(created.prekey == prekey.public_key && created.chat == b.keys.public_key);
+    CHECK(a.count(Event::Kind::Message) == 0);
+    CHECK(c.count(Event::Kind::NewChat) == 0);
+    CHECK(b.count(Event::Kind::Delivered) == 1);
+
+    a.client->engine().accept_chat(created.chat);
+    a.client->engine().remove_prekey(prekey.public_key);
+    auto sent = a.client->engine().send_text(created.chat, "hi bob", net.now);
+    CHECK(sent.has_value());
+    net.pump();
+    CHECK(b.count(Event::Kind::Message) == 1 && b.of(Event::Kind::Message)[0].text == "hi bob");
+    CHECK(a.count(Event::Kind::Delivered) == 1 && a.of(Event::Kind::Delivered)[0].mid == *sent);
+    CHECK(c.count(Event::Kind::Message) == 0);
+    CHECK(a.client->engine().safety_number(created.chat) == b.client->engine().safety_number(*chat));
+}
+
+// Bob is away: Alice's messages are not sent one by one, a single probe looks for him at growing
+// pauses, and when he is back everything arrives in order
+void test_away_contact_is_probed() {
+    Net         net;
+    Net::Device a, b;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.connect(a);
+    net.connect(b);
+    net.invite(a, b);
+    const auto chat = b.client->engine().start_chat(b.invites.at(0).bundle, "", net.now).value();
+    net.pump();
+    const ChatId bob = a.of(Event::Kind::NewChat).at(0).chat;
+    a.client->engine().accept_chat(bob);
+
+    net.disconnect(b);
+    a.events.clear();
+    std::vector<MessageId> mids;
+    mids.push_back(a.client->engine().send_text(bob, "one", net.now).value());
+    net.advance(15'000);
+    CHECK(a.count(Event::Kind::Failed) == 1);
+    CHECK(a.count(Event::Kind::PeerAway) == 1);
+    CHECK(a.client->engine().is_away(bob));
+
+    // While he is away new messages wait without going out
+    const int before = a.sent;
+    for (const char *t : { "two", "three", "four", "five", "six" }) {
+        mids.push_back(a.client->engine().send_text(bob, t, net.now).value());
+    }
+    CHECK(a.sent == before);
+    CHECK(a.count(Event::Kind::Failed) == 6);
+
+    // Ten minutes away: probes 5, 15, 30, 60, 120 and 300 seconds apart, not the queue again and again
+    const int start = a.sent;
+    net.advance(600'000);
+    const int probes = a.sent - start;
+    CHECK(probes >= 5 && probes <= 7);
+
+    // A retry by hand sends one probe at once
+    const int manual = a.sent;
+    CHECK(a.client->engine().retry(bob, net.now).has_value());
+    CHECK(a.sent == manual + 1);
+
+    // Bob is back; the next probe finds him and the queue follows
+    net.connect(b);
+    net.advance(320'000);
+    CHECK(!a.client->engine().is_away(bob));
+    CHECK(a.count(Event::Kind::PeerOnline) >= 1);
+    CHECK(a.count(Event::Kind::Delivered) == 6);
+    const auto got = b.of(Event::Kind::Message);
+    CHECK(got.size() == 6);
+    for (std::size_t i = 0; i < got.size() && i < mids.size(); ++i) {
+        CHECK(got[i].mid == mids[i]);
+    }
+    CHECK(a.client->engine().pending(bob).empty());
+    (void)chat;
+}
+
+// Bob answering is enough for Alice to know he is back, without waiting for her probe
+void test_message_from_away_contact_brings_queue() {
+    Net         net;
+    Net::Device a, b;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.connect(a);
+    net.connect(b);
+    net.invite(a, b);
+    const auto alice = b.client->engine().start_chat(b.invites.at(0).bundle, "", net.now).value();
+    net.pump();
+    const ChatId bob = a.of(Event::Kind::NewChat).at(0).chat;
+    a.client->engine().accept_chat(bob);
+
+    net.disconnect(b);
+    a.client->engine().send_text(bob, "waiting", net.now);
+    net.advance(15'000);
+    CHECK(a.client->engine().is_away(bob));
+
+    // Bob comes back and writes first, between two probes
+    b.online = true;
+    b.client->on_disconnected();
+    b.client->on_connected(net.now);
+    b.client->engine().send_text(alice, "back", net.now);
+    net.pump();
+    CHECK(!a.client->engine().is_away(bob));
+    CHECK(b.count(Event::Kind::Message) == 1 && b.of(Event::Kind::Message)[0].text == "waiting");
+    CHECK(a.count(Event::Kind::Message) == 1 && a.of(Event::Kind::Message)[0].text == "back");
+}
+
+// An invitation to someone who is not there goes nowhere and nothing waits for them
+void test_invitation_to_someone_away() {
+    Net         net;
+    Net::Device a, b;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.connect(a);
+    net.invite(a, b);
+    net.connect(b);
+    net.advance(60'000);
+    CHECK(b.invites.empty());
+    CHECK(a.client->engine().chats().empty());
+}
+
+} // namespace
+
+int main() {
+    if (sodium_init() < 0) {
+        return 1;
+    }
+    test_invite_format();
+    test_flood_format();
+    test_invitation_opens_a_chat();
+    test_away_contact_is_probed();
+    test_message_from_away_contact_brings_queue();
+    test_invitation_to_someone_away();
+    std::printf("%d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

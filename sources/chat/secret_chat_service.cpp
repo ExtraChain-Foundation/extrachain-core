@@ -23,6 +23,10 @@
 
 #include <sodium.h>
 
+#include <algorithm>
+
+#include "chain/actor_index.h"
+#include "chat/chat_manager.h"
 #include "managers/account_controller.h"
 #include "managers/extrachain_node.h"
 #include "network/network_manager.h"
@@ -36,31 +40,23 @@ using namespace SecretChat;
 constexpr std::string_view IdentityLabel = "secret-chat/identity/v1";
 // One abuse line per connection in this long
 constexpr std::uint64_t AbuseLogEveryMs = 60'000;
-
-std::string_view kind_name(Event::Kind kind) {
-    switch (kind) {
-    case Event::Kind::NewChat:
-        return "new chat";
-    case Event::Kind::Message:
-        return "message";
-    case Event::Kind::Delivered:
-        return "delivered";
-    case Event::Kind::Read:
-        return "read";
-    case Event::Kind::Reaction:
-        return "reaction";
-    case Event::Kind::PeerOnline:
-        return "peer online";
-    case Event::Kind::Failed:
-        return "not delivered";
-    case Event::Kind::GaveUp:
-        return "given up";
-    }
-    return "?";
-}
+// An invitation is sent again at these pauses (the last one repeats) and expires after a while
+constexpr std::array<std::uint64_t, 6> InviteResendMs { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
+constexpr std::uint64_t                InviteLifetimeMs = 15 * 60'000;
+// Invitations from others waiting for an answer, and ids of invitations already seen
+constexpr std::size_t MaxIncomingInvites = 20;
+constexpr std::size_t MaxSeenInvites     = 1024;
 
 std::span<const std::uint8_t> as_bytes(const std::string &data) {
     return { reinterpret_cast<const std::uint8_t *>(data.data()), data.size() };
+}
+
+std::optional<ActorId> actor_id(const std::string &id) {
+    auto created = ActorId::create(id);
+    if (!created.has_value()) {
+        return std::nullopt;
+    }
+    return created.value();
 }
 
 } // namespace
@@ -68,14 +64,14 @@ std::span<const std::uint8_t> as_bytes(const std::string &data) {
 SecretChatService::SecretChatService(ExtraChainNode *node) : QObject(node), node_(node) {
     auto *network = node_->network();
     network->register_custom_app(std::string(CustomAppSecretChat), false);
+    // Broadcast secret chat messages travel through every node, the way older nodes pass them on
+    network->register_custom_app(std::string(CustomAppSecretFlood), true);
 
     if (!node_->is_client_application()) {
         RouterConfig config;
         config.keys     = RouteKeys::generate();
         config.send     = [this](const std::string &connection, const Bytes &data) {
-            if (connection == LocalConnection) {
-                deliver_local(false, data);
-            } else {
+            if (connection != LocalConnection) {
                 send_route(connection, data);
             }
         };
@@ -86,12 +82,12 @@ SecretChatService::SecretChatService(ExtraChainNode *node) : QObject(node), node
     // The network calls these on its own threads; the router and the device live on this one
     connect(network, &NetworkManager::customMessageReceived, this,
             [this](const NetworkPackageStorage package, const CustomMessage custom) {
-                if (custom.app != CustomAppSecretChat) {
+                if (custom.app != CustomAppSecretChat && custom.app != CustomAppSecretFlood) {
                     return;
                 }
-                QMetaObject::invokeMethod(this, [this, connection = package.prev_identifier, data = custom.data] {
-                    on_custom(connection, data);
-                }, Qt::QueuedConnection);
+                QMetaObject::invokeMethod(this, [this, connection = package.prev_identifier, app = custom.app,
+                                                 data = custom.data] { on_custom(connection, app, data); },
+                                          Qt::QueuedConnection);
             }, Qt::DirectConnection);
     connect(network, &NetworkManager::newSocketActivatedWithParams, this,
             [this](const std::string ip, const std::string identifier) {
@@ -122,40 +118,18 @@ bool SecretChatService::start_client() {
     if (!identity.has_value()) {
         return false;
     }
-    auto prekey = SignedPreKey::generate(identity.value(), static_cast<std::uint32_t>(now_ms() / 1000));
-    if (!prekey.has_value()) {
-        return false;
-    }
+    identity_ = identity.value();
 
-    ClientConfig config;
-    config.identity = identity.value();
-    config.prekeys  = { prekey.value() };
-    config.send     = [this](const std::string &connection, const Bytes &data) {
-        if (connection == LocalConnection) {
-            deliver_local(true, data);
-        } else {
-            send_route(connection, data);
-        }
-    };
-    config.on_event = [this](const Event &event) {
-        log_event(event);
-        if (event_handler_) {
-            event_handler_(event);
-        }
-    };
-    config.on_route = [](const std::string &route) {
-        eLog("[SecretChat] {}", route.empty() ? "No node to send through" : "Subscribed, sending through a node");
-    };
-    client_ = std::make_unique<Client>(std::move(config));
+    // No published prekey: a chat starts only on the prekey of an invitation
+    FloodClientConfig config;
+    config.identity  = identity_;
+    config.broadcast = [this](const Bytes &data) { broadcast(data); };
+    config.on_event  = [this](const Event &event) { on_event(event); };
+    config.on_invite = [this](std::span<const std::uint8_t> sealed) { on_invite(sealed); };
+    client_          = std::make_unique<FloodClient>(std::move(config));
 
-    const auto now     = now_ms();
-    auto      *network = node_->network();
-    if (router_) {
-        client_links_.insert(std::string(LocalConnection));
-        client_->on_connected(std::string(LocalConnection), Client::Peer::Receive, now);
-    }
-    for (const auto &identifier : network->active_connection_identifiers()) {
-        on_socket(network->connection_ip(identifier), identifier);
+    if (!node_->network()->active_connection_identifiers().empty()) {
+        client_->on_connected(now_ms());
     }
     eLog("[SecretChat] Device started");
     return true;
@@ -166,10 +140,11 @@ void SecretChatService::stop_client() {
         return;
     }
     client_.reset();
-    client_links_.clear();
-    if (router_) {
-        router_->drop_connection(std::string(LocalConnection));
-    }
+    outgoing_.clear();
+    incoming_.clear();
+    seen_invites_.clear();
+    peers_.clear();
+    sodium_memzero(identity_.secret_key.data(), identity_.secret_key.size());
     eLog("[SecretChat] Device stopped");
 }
 
@@ -177,49 +152,127 @@ bool SecretChatService::client_running() const {
     return client_ != nullptr;
 }
 
-void SecretChatService::set_event_handler(std::function<void(const Event &)> handler) {
-    event_handler_ = std::move(handler);
+void SecretChatService::set_notice_handler(std::function<void(const SecretChatNotice &)> handler) {
+    notice_handler_ = std::move(handler);
 }
 
-std::string SecretChatService::bundle_hex() const {
-    return client_ ? to_hex(client_->bundle().serialize()) : std::string();
-}
-
-std::expected<std::string, Error> SecretChatService::start_chat(const std::string &bundle_hex,
-                                                                const std::string &text) {
+std::expected<std::string, Error> SecretChatService::invite(const std::string &peer_chat_main) {
     if (!client_) {
         return std::unexpected(Error::NotReady);
     }
-    const auto raw = from_hex(bundle_hex);
-    if (!raw.has_value()) {
-        return std::unexpected(Error::InvalidBundle);
+    const auto peer = actor_id(peer_chat_main);
+    if (!peer.has_value() || peer_chat_main == node_->chat_manager()->my_chat_main_id().to_string()) {
+        return std::unexpected(Error::InvalidArgument);
     }
-    const auto bundle = PreKeyBundle::parse(raw.value());
-    if (!bundle.has_value()) {
-        return std::unexpected(bundle.error());
+    for (const auto &[id, pending] : outgoing_) {
+        if (pending.peer == peer_chat_main) {
+            return id;
+        }
     }
-    const auto chat = client_->engine().start_chat(bundle.value(), text, now_ms());
+    std::uint32_t prekey_id = 0;
+    randombytes_buf(&prekey_id, sizeof(prekey_id));
+    auto prekey = SignedPreKey::generate(identity_, prekey_id);
+    if (!prekey.has_value()) {
+        return std::unexpected(prekey.error());
+    }
+    const auto     now = now_ms();
+    OutgoingInvite pending { .peer = peer_chat_main, .prekey = prekey.value(), .created = now, .next_send = now };
+    if (!send_invite(pending, now)) {
+        return std::unexpected(Error::NotReady);
+    }
+    client_->engine().add_prekey(pending.prekey);
+    const auto id = to_hex(pending.prekey.public_key);
+    outgoing_.emplace(id, std::move(pending));
+    eLog("[SecretChat] Invitation {} sent", id.substr(0, 8));
+    return id;
+}
+
+void SecretChatService::cancel_invite(const std::string &invite) {
+    const auto it = outgoing_.find(invite);
+    if (it == outgoing_.end()) {
+        return;
+    }
+    if (client_) {
+        client_->engine().remove_prekey(it->second.prekey.public_key);
+    }
+    outgoing_.erase(it);
+}
+
+std::expected<std::string, Error> SecretChatService::accept_invite(const std::string &invite) {
+    if (!client_) {
+        return std::unexpected(Error::NotReady);
+    }
+    const auto it = incoming_.find(invite);
+    if (it == incoming_.end()) {
+        return std::unexpected(Error::UnknownChat);
+    }
+    const Invite taken = it->second;
+    incoming_.erase(it);
+    // An empty first text only opens the chat on the other side
+    const auto chat = client_->engine().start_chat(taken.bundle, std::string(), now_ms());
     if (!chat.has_value()) {
         return std::unexpected(chat.error());
     }
-    return to_hex(chat.value());
+    const auto hex = to_hex(chat.value());
+    peers_[hex]    = taken.from;
+    drop_invites_with(taken.from);
+    notify({ .kind = SecretChatNotice::Kind::ChatStarted, .invite = invite, .peer = taken.from, .chat = hex });
+    return hex;
 }
 
-std::expected<std::string, Error> SecretChatService::send_text(const std::string &chat_hex, const std::string &text) {
-    if (!client_) {
-        return std::unexpected(Error::NotReady);
+void SecretChatService::drop_invites_with(const std::string &peer) {
+    // A chat with this person is open: other invitations between us are void
+    for (auto it = outgoing_.begin(); it != outgoing_.end();) {
+        if (it->second.peer == peer) {
+            if (client_) {
+                client_->engine().remove_prekey(it->second.prekey.public_key);
+            }
+            notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = it->first, .peer = peer });
+            it = outgoing_.erase(it);
+        } else {
+            ++it;
+        }
     }
-    const auto raw = from_hex(chat_hex);
-    ChatId     chat {};
-    if (!raw.has_value() || raw->size() != chat.size()) {
-        return std::unexpected(Error::UnknownChat);
+    for (auto it = incoming_.begin(); it != incoming_.end();) {
+        if (it->second.from == peer) {
+            notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = it->first, .peer = peer });
+            it = incoming_.erase(it);
+        } else {
+            ++it;
+        }
     }
-    std::copy(raw->begin(), raw->end(), chat.begin());
-    const auto mid = client_->engine().send_text(chat, text, now_ms());
+}
+
+void SecretChatService::decline_invite(const std::string &invite) {
+    incoming_.erase(invite);
+}
+
+std::expected<std::string, Error> SecretChatService::send_text(const std::string &chat, const std::string &text) {
+    const auto cid = chat_id(chat);
+    if (!client_ || !cid.has_value()) {
+        return std::unexpected(client_ ? Error::UnknownChat : Error::NotReady);
+    }
+    const auto mid = client_->engine().send_text(cid.value(), text, now_ms());
     if (!mid.has_value()) {
         return std::unexpected(mid.error());
     }
     return to_hex(mid.value());
+}
+
+std::expected<void, Error> SecretChatService::retry(const std::string &chat) {
+    const auto cid = chat_id(chat);
+    if (!client_ || !cid.has_value()) {
+        return std::unexpected(client_ ? Error::UnknownChat : Error::NotReady);
+    }
+    return client_->engine().retry(cid.value(), now_ms());
+}
+
+void SecretChatService::end_chat(const std::string &chat) {
+    const auto cid = chat_id(chat);
+    if (client_ && cid.has_value()) {
+        client_->engine().remove_chat(cid.value());
+    }
+    peers_.erase(chat);
 }
 
 std::vector<std::string> SecretChatService::chats() const {
@@ -232,18 +285,22 @@ std::vector<std::string> SecretChatService::chats() const {
     return out;
 }
 
-std::optional<std::string> SecretChatService::safety_number(const std::string &chat_hex) const {
-    const auto raw = from_hex(chat_hex);
-    ChatId     chat {};
-    if (!client_ || !raw.has_value() || raw->size() != chat.size()) {
-        return std::nullopt;
-    }
-    std::copy(raw->begin(), raw->end(), chat.begin());
-    return client_->engine().safety_number(chat);
+std::string SecretChatService::peer_of(const std::string &chat) const {
+    const auto it = peers_.find(chat);
+    return it == peers_.end() ? std::string() : it->second;
 }
 
-std::string SecretChatService::route() const {
-    return client_ ? client_->route() : std::string();
+bool SecretChatService::is_away(const std::string &chat) const {
+    const auto cid = chat_id(chat);
+    return client_ && cid.has_value() && client_->engine().is_away(cid.value());
+}
+
+std::optional<std::string> SecretChatService::safety_number(const std::string &chat) const {
+    const auto cid = chat_id(chat);
+    if (!client_ || !cid.has_value()) {
+        return std::nullopt;
+    }
+    return client_->engine().safety_number(cid.value());
 }
 
 bool SecretChatService::router_running() const {
@@ -272,42 +329,200 @@ std::optional<Bytes> SecretChatService::from_hex(const std::string &hex) {
     return out;
 }
 
-void SecretChatService::on_custom(const std::string &connection, const std::string &data) {
-    const auto now = now_ms();
-    if (router_) {
-        router_->on_message(connection, as_bytes(data), now);
+std::optional<ChatId> SecretChatService::chat_id(const std::string &chat) const {
+    const auto raw = from_hex(chat);
+    ChatId     cid {};
+    if (!raw.has_value() || raw->size() != cid.size()) {
+        return std::nullopt;
     }
-    if (client_) {
-        client_->on_message(connection, as_bytes(data), now);
+    std::copy(raw->begin(), raw->end(), cid.begin());
+    return cid;
+}
+
+void SecretChatService::on_custom(const std::string &connection, const std::string &app, const std::string &data) {
+    const auto now = now_ms();
+    if (app == CustomAppSecretFlood) {
+        if (client_) {
+            client_->on_message(as_bytes(data), now);
+        }
+    } else if (router_) {
+        router_->on_message(connection, as_bytes(data), now);
     }
 }
 
-void SecretChatService::on_socket(const std::string &ip, const std::string &connection) {
-    if (!client_ || connection.empty()) {
-        return;
+void SecretChatService::on_socket(const std::string &, const std::string &connection) {
+    if (client_ && !connection.empty()) {
+        client_->on_connected(now_ms());
     }
-    const auto peer = !ip.empty() && ip == node_->network()->first_node() ? Client::Peer::Preferred : Client::Peer::Normal;
-    client_links_.insert(connection);
-    client_->on_connected(connection, peer, now_ms());
 }
 
 void SecretChatService::on_timer() {
-    const auto  now         = now_ms();
-    const auto  identifiers = node_->network()->active_connection_identifiers();
-    const std::set<std::string> alive(identifiers.begin(), identifiers.end());
+    const auto now         = now_ms();
+    const auto identifiers = node_->network()->active_connection_identifiers();
     if (router_) {
-        router_->prune([&alive](const std::string &c) { return c == LocalConnection || alive.contains(c); });
+        const std::set<std::string> alive(identifiers.begin(), identifiers.end());
+        router_->prune([&alive](const std::string &c) { return alive.contains(c); });
     }
-    if (client_) {
-        for (auto it = client_links_.begin(); it != client_links_.end();) {
-            if (*it != LocalConnection && !alive.contains(*it)) {
-                client_->on_disconnected(*it, now);
-                it = client_links_.erase(it);
-            } else {
-                ++it;
-            }
+    if (!client_) {
+        return;
+    }
+    if (identifiers.empty()) {
+        client_->on_disconnected();
+        return;
+    }
+    client_->on_connected(now);
+    client_->tick(now);
+
+    for (auto it = outgoing_.begin(); it != outgoing_.end();) {
+        auto &pending = it->second;
+        if (now >= pending.created + InviteLifetimeMs) {
+            client_->engine().remove_prekey(pending.prekey.public_key);
+            notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = it->first, .peer = pending.peer });
+            it = outgoing_.erase(it);
+            continue;
         }
-        client_->tick(now);
+        if (now >= pending.next_send) {
+            send_invite(pending, now);
+        }
+        ++it;
+    }
+}
+
+bool SecretChatService::send_invite(OutgoingInvite &pending, std::uint64_t now) {
+    auto chat_main = node_->account_controller()->chat_actor();
+    if (!chat_main.has_value()) {
+        return false;
+    }
+    const auto peer = actor_id(pending.peer);
+    if (!peer.has_value()) {
+        return false;
+    }
+    auto peer_actor = node_->actor_index()->read_actor(peer.value(), ActorGetType::Request);
+    if (!peer_actor.has_value()) {
+        eWarning("[SecretChat] Invitation: no key for {}", pending.peer);
+        pending.next_send = now + InviteResendMs.front();
+        return false;
+    }
+    const auto &mine = chat_main->get();
+    // Sealed again every time with the current time, so the other side never sees a stale one
+    Invite invite { .from    = mine.id().to_string(),
+                    .to      = pending.peer,
+                    .time_ms = now,
+                    .bundle  = pending.prekey.bundle };
+    auto sealed = seal_invite(invite, mine.key().secret_key(), peer_actor->key().public_key());
+    if (!sealed.has_value() || !client_->send_invite(sealed.value())) {
+        return false;
+    }
+    pending.next_send = now + InviteResendMs[std::min<std::size_t>(pending.sends, InviteResendMs.size() - 1)];
+    ++pending.sends;
+    return true;
+}
+
+void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
+    auto chat_main = node_->account_controller()->chat_actor();
+    if (!chat_main.has_value()) {
+        return;
+    }
+    const auto &mine   = chat_main->get();
+    auto        opened = open_invite(
+        sealed, mine.id().to_string(), mine.key().secret_key(), mine.key().public_key(),
+        [this](const std::string &id) -> std::optional<ActorPublicKey> {
+            const auto actor = actor_id(id);
+            if (!actor.has_value()) {
+                return std::nullopt;
+            }
+            // Only someone whose key this device already has: no lookups on behalf of strangers
+            auto found = node_->actor_index()->read_actor(actor.value(), ActorGetType::NoRequest);
+            if (!found.has_value()) {
+                return std::nullopt;
+            }
+            return found->key().public_key();
+        },
+        now_ms());
+    if (!opened.has_value()) {
+        return;
+    }
+    const auto id = to_hex(opened->bundle.signed_prekey);
+    if (!seen_invites_.insert(id).second) {
+        return;
+    }
+    if (seen_invites_.size() > MaxSeenInvites) {
+        seen_invites_.clear();
+        seen_invites_.insert(id);
+    }
+    if (incoming_.size() >= MaxIncomingInvites) {
+        return;
+    }
+    // Both invited each other: the side with the smaller chat_main id takes the other's invitation
+    const bool crossed = std::any_of(outgoing_.begin(), outgoing_.end(),
+                                     [&](const auto &entry) { return entry.second.peer == opened->from; });
+    if (crossed && mine.id().to_string() < opened->from) {
+        incoming_.emplace(id, opened.value());
+        (void)accept_invite(id);
+        return;
+    }
+    incoming_.emplace(id, opened.value());
+    eLog("[SecretChat] Invitation {} received", id.substr(0, 8));
+    notify({ .kind = SecretChatNotice::Kind::InviteReceived, .invite = id, .peer = opened->from });
+}
+
+void SecretChatService::on_event(const Event &event) {
+    const auto chat = to_hex(event.chat);
+    const auto mid  = to_hex(event.mid);
+    SecretChatNotice notice { .peer = peer_of(chat), .chat = chat, .mid = mid };
+    switch (event.kind) {
+    case Event::Kind::NewChat: {
+        const auto invite = to_hex(event.prekey);
+        const auto it     = outgoing_.find(invite);
+        if (it == outgoing_.end()) {
+            // Nothing else reaches the engine: it has no prekey but those of our invitations
+            client_->engine().remove_chat(event.chat);
+            return;
+        }
+        client_->engine().accept_chat(event.chat);
+        client_->engine().remove_prekey(it->second.prekey.public_key);
+        const std::string peer = it->second.peer;
+        outgoing_.erase(it);
+        peers_[chat]  = peer;
+        notice.kind   = SecretChatNotice::Kind::ChatStarted;
+        notice.invite = invite;
+        notice.peer   = peer;
+        drop_invites_with(peer);
+        eLog("[SecretChat] Invitation {} taken", invite.substr(0, 8));
+        break;
+    }
+    case Event::Kind::Message:
+        notice.kind    = SecretChatNotice::Kind::Message;
+        notice.text    = event.text;
+        notice.sent_at = event.sent_at;
+        break;
+    case Event::Kind::Delivered:
+        notice.kind = SecretChatNotice::Kind::Delivered;
+        break;
+    case Event::Kind::Read:
+        notice.kind = SecretChatNotice::Kind::Read;
+        break;
+    case Event::Kind::Failed:
+        notice.kind = SecretChatNotice::Kind::Failed;
+        break;
+    case Event::Kind::GaveUp:
+        notice.kind = SecretChatNotice::Kind::GaveUp;
+        break;
+    case Event::Kind::PeerOnline:
+        notice.kind = SecretChatNotice::Kind::PeerOnline;
+        break;
+    case Event::Kind::PeerAway:
+        notice.kind = SecretChatNotice::Kind::PeerAway;
+        break;
+    case Event::Kind::Reaction:
+        return;
+    }
+    notify(std::move(notice));
+}
+
+void SecretChatService::notify(SecretChatNotice notice) const {
+    if (notice_handler_) {
+        notice_handler_(notice);
     }
 }
 
@@ -325,16 +540,16 @@ void SecretChatService::send_route(const std::string &connection, const Bytes &d
     node_->network()->send_message(message, MessageType::Custom, SendMode::Focused, MessageStatus::NoStatus, responder);
 }
 
-void SecretChatService::deliver_local(bool to_router, const Bytes &data) {
-    // Queued: the router and the device must not call into each other while one is in the middle of a call
-    QMetaObject::invokeMethod(this, [this, to_router, data] {
-        const auto connection = std::string(LocalConnection);
-        if (to_router && router_) {
-            router_->on_message(connection, data, now_ms());
-        } else if (!to_router && client_) {
-            client_->on_message(connection, data, now_ms());
-        }
-    }, Qt::QueuedConnection);
+void SecretChatService::broadcast(const Bytes &data) {
+    auto *account = node_->account_controller();
+    if (account == nullptr || account->empty()) {
+        return;
+    }
+    CustomMessage message;
+    message.owner = account->system_actor().id();
+    message.data.assign(data.begin(), data.end());
+    message.app = std::string(CustomAppSecretFlood);
+    node_->network()->send_message(message, MessageType::Custom, SendMode::Broadcast);
 }
 
 void SecretChatService::log_abuse(const std::string &connection, std::string_view what) {
@@ -348,11 +563,6 @@ void SecretChatService::log_abuse(const std::string &connection, std::string_vie
         abuse_logged_.clear();
     }
     eWarning("[SecretChat] Connection {} refused: {}", connection, what);
-}
-
-void SecretChatService::log_event(const Event &event) const {
-    eLog("[SecretChat] {}: chat {} id {}", kind_name(event.kind), to_hex(std::span(event.chat).first(4)),
-         to_hex(event.mid));
 }
 
 std::uint64_t SecretChatService::now_ms() {

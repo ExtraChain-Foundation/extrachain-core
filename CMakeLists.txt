@@ -118,6 +118,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_payload.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_engine.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_route.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_invite.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_flood.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/secret_chat_service.h
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_util.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/chat_profile.h
@@ -180,6 +182,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_payload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_engine.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_route.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_invite.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_flood.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/secret_chat_service.cpp
     )
 

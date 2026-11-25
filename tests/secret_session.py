@@ -33,6 +33,8 @@ class SecretSessionTests(unittest.TestCase):
             self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run([str(binary)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            if os.environ.get('RACCOON_TEST_VERBOSE'):
+                print(test, run.stdout.strip().splitlines()[-1:] if run.stdout.strip() else '')
 
     def test_session(self):
         self.build_and_run('secret_session')
@@ -45,6 +47,9 @@ class SecretSessionTests(unittest.TestCase):
 
     def test_route(self):
         self.build_and_run('secret_route', self.SOURCES + ('secret_route',))
+
+    def test_flood(self):
+        self.build_and_run('secret_flood', self.SOURCES + ('secret_route', 'secret_invite', 'secret_flood'))
 
 
 if __name__ == '__main__':

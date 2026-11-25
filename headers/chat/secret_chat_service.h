@@ -33,15 +33,48 @@
 #include <string>
 #include <vector>
 
+#include "chat/secret_flood.h"
+#include "chat/secret_invite.h"
 #include "chat/secret_route.h"
 
 class ExtraChainNode;
 struct NetworkPackageStorage;
 struct CustomMessage;
 
-// Secret chats on the network: a full node routes envelopes for the devices connected to it, and
-// a signed-in profile can run its own secret chat device. Both talk through Custom messages tagged
-// `CustomAppSecretChat`, sent to one connection at a time. Everything lives in memory.
+// What the secret chat device reports to the application. Ids are hex: `invite` names an
+// invitation, `chat` a chat (the identity key of the other side), `peer` the chat_main id of the
+// other side, `mid` a message.
+struct SecretChatNotice {
+    enum class Kind {
+        InviteReceived, // someone invites us: accept_invite or decline_invite
+        InviteExpired,  // our invitation got no answer in time
+        ChatStarted,    // a chat is open: we took an invitation or ours was taken
+        Message,
+        Delivered,
+        Read,
+        Failed,     // not delivered yet: the other side is away, the message waits for it
+        GaveUp,     // still not delivered after a day: dropped
+        PeerOnline, // the other side answers again
+        PeerAway,   // the other side stopped answering
+    };
+
+    Kind          kind = Kind::Message;
+    std::string   invite;
+    std::string   peer;
+    std::string   chat;
+    std::string   mid;
+    std::string   text;
+    std::uint64_t sent_at = 0;
+};
+
+// Secret chats on the network.
+//
+// A signed-in profile runs one device whose chats live in memory only and reach the other side
+// only while both are online. A chat starts with an invitation to the other side's chat_main,
+// delivered by broadcast like every envelope (see secret_flood.h). A full node also runs a router
+// for devices that use one (secret_route.h); no device does yet.
+//
+// Not thread safe: call it on the thread of this object; notices come on the same thread.
 class EXTRACHAIN_EXPORT SecretChatService : public QObject {
     Q_OBJECT
 
@@ -54,37 +87,64 @@ public:
     void stop_client();
     bool client_running() const;
 
-    // Events of the device, on this object's thread
-    void set_event_handler(std::function<void(const SecretChat::Event &)> handler);
+    void set_notice_handler(std::function<void(const SecretChatNotice &)> handler);
 
-    // What others need to start a chat with this device, as hex
-    std::string bundle_hex() const;
-    std::expected<std::string, SecretChat::Error> start_chat(const std::string &bundle_hex, const std::string &text);
-    std::expected<std::string, SecretChat::Error> send_text(const std::string &chat_hex, const std::string &text);
-    std::vector<std::string>                      chats() const;
-    std::optional<std::string>                    safety_number(const std::string &chat_hex) const;
-    std::string                                   route() const;
-    bool                                          router_running() const;
-    SecretChat::RouterStats                       router_stats() const;
+    // Invites the owner of a chat_main actor; returns the invitation id. It is sent again at growing
+    // pauses until it is taken or expires.
+    std::expected<std::string, SecretChat::Error> invite(const std::string &peer_chat_main);
+    void                                          cancel_invite(const std::string &invite);
+    std::expected<std::string, SecretChat::Error> accept_invite(const std::string &invite);
+    void                                          decline_invite(const std::string &invite);
 
-    static std::string to_hex(std::span<const std::uint8_t> bytes);
+    std::expected<std::string, SecretChat::Error> send_text(const std::string &chat, const std::string &text);
+    // Look for the other side now instead of at the next probe
+    std::expected<void, SecretChat::Error> retry(const std::string &chat);
+    void                                   end_chat(const std::string &chat);
+
+    std::vector<std::string>   chats() const;
+    std::string                peer_of(const std::string &chat) const;
+    bool                       is_away(const std::string &chat) const;
+    std::optional<std::string> safety_number(const std::string &chat) const;
+
+    bool                    router_running() const;
+    SecretChat::RouterStats router_stats() const;
+
+    static std::string                      to_hex(std::span<const std::uint8_t> bytes);
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
 
 private:
-    void on_custom(const std::string &connection, const std::string &data);
+    struct OutgoingInvite {
+        std::string              peer;
+        SecretChat::SignedPreKey prekey;
+        std::uint64_t            created   = 0;
+        std::uint64_t            next_send = 0;
+        std::uint32_t            sends     = 0;
+    };
+
+    void on_custom(const std::string &connection, const std::string &app, const std::string &data);
     void on_socket(const std::string &ip, const std::string &connection);
     void on_timer();
+    void on_event(const SecretChat::Event &event);
+    void on_invite(std::span<const std::uint8_t> sealed);
+    bool send_invite(OutgoingInvite &invite, std::uint64_t now);
+    void drop_invites_with(const std::string &peer);
     void send_route(const std::string &connection, const SecretChat::Bytes &data);
-    void deliver_local(bool to_router, const SecretChat::Bytes &data);
+    void broadcast(const SecretChat::Bytes &data);
+    void deliver_local(const SecretChat::Bytes &data);
+    void notify(SecretChatNotice notice) const;
     void log_abuse(const std::string &connection, std::string_view what);
-    void log_event(const SecretChat::Event &event) const;
+    std::optional<SecretChat::ChatId> chat_id(const std::string &chat) const;
     static std::uint64_t now_ms();
 
-    ExtraChainNode                                 *node_;
-    QTimer                                          timer_;
-    std::unique_ptr<SecretChat::Router>             router_;
-    std::unique_ptr<SecretChat::Client>             client_;
-    std::set<std::string>                           client_links_;
-    std::map<std::string, std::uint64_t>            abuse_logged_;
-    std::function<void(const SecretChat::Event &)>  event_handler_;
+    ExtraChainNode                                   *node_;
+    QTimer                                            timer_;
+    std::unique_ptr<SecretChat::Router>               router_;
+    std::unique_ptr<SecretChat::FloodClient>          client_;
+    SecretChat::IdentityKeys                          identity_ {};
+    std::map<std::string, OutgoingInvite>             outgoing_;
+    std::map<std::string, SecretChat::Invite>         incoming_;
+    std::set<std::string>                             seen_invites_;
+    std::map<std::string, std::string>                peers_;
+    std::map<std::string, std::uint64_t>              abuse_logged_;
+    std::function<void(const SecretChatNotice &)>     notice_handler_;
 };
