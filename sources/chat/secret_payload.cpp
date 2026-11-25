@@ -29,7 +29,8 @@ namespace SecretChat {
 using namespace detail;
 
 namespace {
-constexpr std::uint8_t PayloadVersion = 1;
+// 2: a text carries its lifetime and topic
+constexpr std::uint8_t PayloadVersion = 2;
 }
 
 MessageId new_message_id() {
@@ -51,6 +52,9 @@ Bytes Payload::encode() const {
         put_bytes(out, mid);
         put_bytes(out, reply_to);
         put_u64(out, sent_at);
+        put_u32(out, ttl_s);
+        out.push_back(static_cast<std::uint8_t>(topic.size()));
+        out.insert(out.end(), topic.begin(), topic.end());
         out.insert(out.end(), text.begin(), text.end());
         break;
     case Type::Receipt:
@@ -82,7 +86,14 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     switch (type) {
     case static_cast<std::uint8_t>(Type::Text): {
         p.type = Type::Text;
-        if (!r.take(p.mid) || is_zero(p.mid) || !r.take(p.reply_to) || !r.u64(p.sent_at))
+        std::uint8_t topic_size = 0;
+        if (!r.take(p.mid) || is_zero(p.mid) || !r.take(p.reply_to) || !r.u64(p.sent_at) || !r.u32(p.ttl_s)
+            || !r.u8(topic_size) || topic_size > MaxTopicBytes || topic_size > r.remaining())
+            return std::unexpected(Error::BadFormat);
+        p.topic.resize(topic_size);
+        if (topic_size > 0 && !r.take(reinterpret_cast<std::uint8_t *>(p.topic.data()), topic_size))
+            return std::unexpected(Error::BadFormat);
+        if (!utf8_valid(p.topic))
             return std::unexpected(Error::BadFormat);
         const auto rest = r.rest();
         if (rest.size() > MaxTextBytes)
@@ -138,12 +149,15 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     return p;
 }
 
-Payload Payload::make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to) {
+Payload Payload::make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to,
+                           std::uint32_t ttl_s, std::string topic) {
     Payload p;
     p.type     = Type::Text;
     p.mid      = mid;
     p.reply_to = reply_to;
     p.sent_at  = sent_at;
+    p.ttl_s    = ttl_s;
+    p.topic    = std::move(topic);
     p.text     = std::move(text);
     return p;
 }

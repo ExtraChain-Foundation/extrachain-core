@@ -287,6 +287,18 @@ void test_invitation_opens_a_chat() {
     CHECK(a.count(Event::Kind::Delivered) == 1 && a.of(Event::Kind::Delivered)[0].mid == *sent);
     CHECK(c.count(Event::Kind::Message) == 0);
     CHECK(a.client->engine().safety_number(created.chat) == b.client->engine().safety_number(*chat));
+
+    // A text carries its lifetime and where it was written
+    auto timed = a.client->engine().send_text(created.chat, "gone in a day", net.now, {}, 86400, "owner:file");
+    CHECK(timed.has_value());
+    net.pump();
+    const auto got = b.of(Event::Kind::Message).back();
+    CHECK(got.text == "gone in a day" && got.ttl_s == 86400 && got.topic == "owner:file");
+    CHECK(!a.client->engine().send_text(created.chat, "x", net.now, {}, 0, std::string(MaxTopicBytes + 1, 'a')).has_value());
+    auto encoded = Payload::make_text(new_message_id(), "t", 1, {}, 5, "topic").encode();
+    CHECK(Payload::decode(encoded).has_value());
+    encoded[2 + 8 + 8 + 8 + 4] = 200; // a topic longer than the rest
+    CHECK(!Payload::decode(encoded).has_value());
 }
 
 // Bob is away: Alice's messages are not sent one by one, a single probe looks for him at growing

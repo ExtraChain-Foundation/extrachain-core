@@ -412,6 +412,8 @@ struct Engine::Impl {
             e.reply_to = p.reply_to;
             e.text     = p.text;
             e.sent_at  = p.sent_at;
+            e.topic    = p.topic;
+            e.ttl_s    = p.ttl_s;
             notify(e);
             ack(cid, chat, p.mid);
             break;
@@ -619,6 +621,8 @@ struct Engine::Impl {
         e.reply_to = p.reply_to;
         e.text     = p.text;
         e.sent_at  = p.sent_at;
+        e.topic    = p.topic;
+        e.ttl_s    = p.ttl_s;
         return e;
     }
 
@@ -736,13 +740,15 @@ std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::s
 }
 
 std::expected<MessageId, Error> Engine::send_text(const ChatId &chat, std::string text, std::uint64_t now,
-                                                  const MessageId &reply_to) {
+                                                  const MessageId &reply_to, std::uint32_t ttl_s, std::string topic) {
     auto it = impl_->chats.find(chat);
     if (it == impl_->chats.end())
         return std::unexpected(Error::UnknownChat);
-    if (text.size() > MaxTextBytes || !utf8_valid(text))
+    if (text.size() > MaxTextBytes || !utf8_valid(text) || topic.size() > MaxTopicBytes || !utf8_valid(topic))
         return std::unexpected(Error::InvalidArgument);
-    return impl_->send_tracked(chat, it->second, Payload::make_text(new_message_id(), std::move(text), now, reply_to), now);
+    return impl_->send_tracked(
+        chat, it->second,
+        Payload::make_text(new_message_id(), std::move(text), now, reply_to, ttl_s, std::move(topic)), now);
 }
 
 std::expected<MessageId, Error> Engine::send_reaction(const ChatId &chat, const MessageId &target, std::string emoji,

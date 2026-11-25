@@ -65,6 +65,8 @@ struct SecretChatNotice {
     std::string   chat;
     std::string   mid;
     std::string   text;
+    std::string   topic;     // Message: where the sender wrote it
+    std::uint32_t ttl_s = 0; // Message: seconds until it is deleted, 0: kept
     std::uint64_t sent_at = 0;
 };
 
@@ -101,7 +103,8 @@ public:
     std::expected<std::string, SecretChat::Error> accept_invite(const std::string &invite);
     void                                          decline_invite(const std::string &invite);
 
-    std::expected<std::string, SecretChat::Error> send_text(const std::string &chat, const std::string &text);
+    std::expected<std::string, SecretChat::Error> send_text(const std::string &chat, const std::string &text,
+                                                            std::uint32_t ttl_s = 0, const std::string &topic = {});
     // Look for the other side now instead of at the next probe
     std::expected<void, SecretChat::Error> retry(const std::string &chat);
     void                                   end_chat(const std::string &chat);

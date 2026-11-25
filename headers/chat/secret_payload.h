@@ -56,6 +56,10 @@ struct Payload {
     // Text
     MessageId     reply_to {}; // all zero: not a reply
     std::uint64_t sent_at = 0; // milliseconds, as the sender's clock said
+    // Seconds after which both sides delete the message once they have it; 0: kept
+    std::uint32_t ttl_s = 0;
+    // Where the application shows it, such as the regular chat it was written in; may be empty
+    std::string   topic;
     std::string   text;
 
     // Receipt
@@ -72,7 +76,8 @@ struct Payload {
     Bytes                                encode() const;
     static std::expected<Payload, Error> decode(std::span<const std::uint8_t> data);
 
-    static Payload make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to = {});
+    static Payload make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to = {},
+                             std::uint32_t ttl_s = 0, std::string topic = {});
     static Payload make_receipt(ReceiptKind kind, std::vector<MessageId> mids);
     static Payload make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove);
     static Payload make_hello(const MessageId &mid);
@@ -82,5 +87,6 @@ struct Payload {
 inline constexpr std::size_t MaxTextBytes     = 3900;
 inline constexpr std::size_t MaxEmojiBytes    = 32;
 inline constexpr std::size_t MaxReceiptMids   = 32;
+inline constexpr std::size_t MaxTopicBytes    = 160;
 
 } // namespace SecretChat

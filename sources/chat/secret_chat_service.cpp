@@ -290,12 +290,13 @@ void SecretChatService::decline_invite(const std::string &invite) {
     incoming_.erase(invite);
 }
 
-std::expected<std::string, Error> SecretChatService::send_text(const std::string &chat, const std::string &text) {
+std::expected<std::string, Error> SecretChatService::send_text(const std::string &chat, const std::string &text,
+                                                               std::uint32_t ttl_s, const std::string &topic) {
     const auto cid = chat_id(chat);
     if (!client_ || !cid.has_value()) {
         return std::unexpected(client_ ? Error::UnknownChat : Error::NotReady);
     }
-    const auto mid = client_->engine().send_text(cid.value(), text, now_ms());
+    const auto mid = client_->engine().send_text(cid.value(), text, now_ms(), {}, ttl_s, topic);
     if (!mid.has_value()) {
         return std::unexpected(mid.error());
     }
@@ -595,6 +596,8 @@ void SecretChatService::on_event(const Event &event) {
     case Event::Kind::Message:
         notice.kind    = SecretChatNotice::Kind::Message;
         notice.text    = event.text;
+        notice.topic   = event.topic;
+        notice.ttl_s   = event.ttl_s;
         notice.sent_at = event.sent_at;
         break;
     case Event::Kind::Delivered:

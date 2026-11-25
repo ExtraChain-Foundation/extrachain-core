@@ -62,6 +62,8 @@ struct Event {
     MessageId     target {};   // Reaction: the message reacted to
     MessageId     reply_to {}; // Message
     std::string   text;        // Message
+    std::string   topic;       // Message: where the sender wrote it
+    std::uint32_t ttl_s = 0;   // Message: seconds until both sides delete it, 0: kept
     std::string   emoji;       // Reaction
     bool          removed = false;
     // NewChat: someone not written to yet; stays a request until accept_chat or a reply
@@ -125,7 +127,8 @@ public:
     std::expected<ChatId, Error>    start_chat(const PreKeyBundle &peer, std::string first_text, std::uint64_t now,
                                                MessageId *first_mid = nullptr);
     std::expected<MessageId, Error> send_text(const ChatId &chat, std::string text, std::uint64_t now,
-                                              const MessageId &reply_to = {});
+                                              const MessageId &reply_to = {}, std::uint32_t ttl_s = 0,
+                                              std::string topic = {});
     std::expected<MessageId, Error> send_reaction(const ChatId &chat, const MessageId &target, std::string emoji,
                                                   bool remove, std::uint64_t now);
     std::expected<void, Error>      send_read(const ChatId &chat, std::vector<MessageId> mids, std::uint64_t now);
