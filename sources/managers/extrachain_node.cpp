@@ -49,6 +49,7 @@
 // #include "managers/restApiServerManager.h"
 #include "network/network_manager.h"
 #include "chat/chat_manager.h"
+#include "chat/secret_chat_service.h"
 #include "utils/thread_pool_boost.h"
 
 std::atomic<bool> node_enabled { true };
@@ -126,6 +127,7 @@ void ExtraChainNode::process() {
     chat_manager_       = new ChatManager(this);
     thoth_manager_      = new ThothManager(this);
     janus_manager_      = new JanusManager(this);
+    secret_chats_       = new SecretChatService(this);
 
     // auto key             = actorIndex()->network_id().toQByteArray();
     // auto address         = "12.12.12.12";
@@ -867,6 +869,10 @@ ChatManager* ExtraChainNode::chat_manager() {
 
 ThothManager* ExtraChainNode::thoth_manager() {
     return thoth_manager_;
+}
+
+SecretChatService* ExtraChainNode::secret_chats() {
+    return secret_chats_;
 }
 
 JanusManager* ExtraChainNode::janus_manager() {

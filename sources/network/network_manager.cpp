@@ -1273,6 +1273,16 @@ std::vector<std::string> NetworkManager::active_connection_identifiers() const {
     return identifiers;
 }
 
+std::string NetworkManager::connection_ip(const std::string &identifier) const {
+    auto connections_locked = *connections();
+    for (const auto &service : *connections_locked) {
+        if (service && service->is_active() && service->identifier().toStdString() == identifier) {
+            return service->ip().toStdString();
+        }
+    }
+    return {};
+}
+
 bool NetworkManager::check_message_count(const std::string &msg) {
     bool        flag_result = true;
     std::string hashMsg     = Utils::calculate_hash(msg);

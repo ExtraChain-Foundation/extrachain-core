@@ -437,6 +437,8 @@ public:
     bool is_active_connection_exists();
     int  active_connections_count();
     std::vector<std::string> active_connection_identifiers() const;
+    // Address of an active connection; empty when there is none
+    std::string connection_ip(const std::string& identifier) const;
     // Sockets not closed yet, handshaken or still opening
     int  open_connections_count();
 

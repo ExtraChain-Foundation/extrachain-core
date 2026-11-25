@@ -63,6 +63,7 @@ enum class MessageType;
 enum class MessageStatus;
 class WebSocketService;
 class ChatManager;
+class SecretChatService;
 class ThothManager;
 class JanusManager;
 
@@ -127,6 +128,7 @@ private:
     TokenManager*      token_manager_      = nullptr;
     ChatManager*       chat_manager_       = nullptr;
     ThothManager*      thoth_manager_      = nullptr;
+    SecretChatService* secret_chats_       = nullptr;
     JanusManager*      janus_manager_      = nullptr;
     QTimer*            timer_reward_       = nullptr;
     QTimer*            timer_info_         = nullptr;
@@ -257,6 +259,7 @@ public:
 
     ChatManager*  chat_manager();
     ThothManager* thoth_manager();
+    SecretChatService* secret_chats();
     JanusManager* janus_manager();
 
     std::expected<Transaction, TransactionError> add_subscription(const ActorId&     owner_id,
