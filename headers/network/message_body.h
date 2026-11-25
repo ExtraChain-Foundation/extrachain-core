@@ -196,6 +196,8 @@ struct CustomMessage {
 
 // Tag of the Custom messages that carry secret chat envelopes
 inline constexpr std::string_view CustomAppSecretChat = "secret-chat/1";
+// Largest payload of a tagged Custom message; a bigger one is dropped, not delivered or relayed
+inline constexpr std::size_t MaxTaggedCustomBytes = 16 * 1024;
 
 inline std::string generate_message_id(const std::string& body = std::string()) {
     // Seconds + bounded(100000) gave only 100k distinct ids per second NETWORK-WIDE;

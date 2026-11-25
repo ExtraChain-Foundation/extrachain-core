@@ -1567,6 +1567,11 @@ void NetworkManager::dispatch_received(const PendingReceive &pending) {
         }
 
         const auto &custom = custom_deserialize_result.value();
+        if (!custom.app.empty() && custom.data.size() > MaxTaggedCustomBytes) {
+            // Tagged traffic is new and has no business being large: neither delivered nor passed on
+            eWarning("[NetworkManager] Tagged custom message of {} bytes dropped", custom.data.size());
+            return;
+        }
         if (custom.app.empty()) {
             if (node->is_custom_app_) {
                 emit customMessageReceived(package_data, custom);

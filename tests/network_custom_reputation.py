@@ -61,7 +61,8 @@ enum class MessageType { Custom, ShareConnections, NewActor, Actor, Actors, Acto
 enum class SendMode { Broadcast, Focused };
 enum class MessageStatus { NoStatus, Request, Response };
 struct NodeId { int actor_id; std::string node_identifier; };
-struct CustomMessage { std::string body; std::string app; };
+struct CustomMessage { std::string body; std::string app; std::string data; };
+inline constexpr std::size_t MaxTaggedCustomBytes = 16 * 1024;
 struct MessageBody {
     MessageType message_type;
     SendMode send_type;
@@ -77,12 +78,13 @@ struct NetworkPackageStorage {
 class NetworkManager;
 std::string generate_message_id() { return "unused-synthetic-id"; }
 std::string g_custom_app;
+std::size_t g_custom_data_size = 0;
 namespace MessagePack {
 template<class T> std::string serialize(const T&) { return {}; }
 template<class T> std::optional<T> deserialize(const std::string& body) {
     if (body == "invalid") { return std::nullopt; }
     T value{body};
-    if constexpr (requires { value.app; }) { value.app = g_custom_app; }
+    if constexpr (requires { value.app; }) { value.app = g_custom_app; value.data.assign(g_custom_data_size, 'x'); }
     return value;
 }
 }
@@ -201,6 +203,23 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        } else if (mode == "custom-tagged-oversize") {
+            for (auto send : {SendMode::Broadcast, SendMode::Focused}) {
+                for (bool claimed : {false, true}) {
+                    Node node;
+                    node.reputation.unavailable = true;
+                    NetworkManager manager(&node);
+                    g_custom_app       = "secret-chat/1";
+                    g_custom_data_size = MaxTaggedCustomBytes + 1;
+                    if (claimed) { manager.claims["secret-chat/1"] = true; }
+                    warnings = 0;
+                    manager.dispatch(MessageType::Custom, send, false, true);
+                    manager.queue.drain();
+                    g_custom_app.clear();
+                    g_custom_data_size = 0;
+                    require(manager.emitted == 0 && manager.forwarded == 0 && warnings == 1);
+                }
+            }
         } else if (mode == "custom-tagged-relay" || mode == "custom-tagged-quiet"
                    || mode == "custom-tagged-unclaimed") {
             for (bool root : {false, true}) {
@@ -213,7 +232,7 @@ int main(int argc, char** argv) {
                         g_custom_app = "secret-chat/1";
                         if (mode == "custom-tagged-relay") { manager.claims["secret-chat/1"] = true; }
                         if (mode == "custom-tagged-quiet") { manager.claims["secret-chat/1"] = false; }
-                        if (mode == "custom-tagged-unclaimed") { manager.claims["vpn/1"] = true; }
+                        if (mode == "custom-tagged-unclaimed") { manager.claims["other/1"] = true; }
                         manager.dispatch(MessageType::Custom, send, root, true);
                         manager.queue.drain();
                         g_custom_app.clear();
@@ -358,7 +377,7 @@ int main(int argc, char** argv) {
 
     def test_custom_and_non_custom_dispatch(self):
         for mode in ('custom-local', 'custom-forward', 'custom-invalid', 'custom-tagged-relay',
-                     'custom-tagged-quiet', 'custom-tagged-unclaimed', 'non-custom-focused',
+                     'custom-tagged-quiet', 'custom-tagged-unclaimed', 'custom-tagged-oversize', 'non-custom-focused',
                      'non-custom-broadcast', 'interleaved', 'deferred', 'shutdown-after-read',
                      'shutdown-after-write', 'read-failure', 'cached-focused', 'cached-broadcast',
                      'cached-shutdown', 'unused-focused', 'unused-broadcast',
