@@ -70,6 +70,9 @@ struct Event {
     bool          request = false;
     // NewChat: the signed prekey the first message was sent to
     Key32         prekey {};
+    // NewChat: the first message answered an invitation and carried this proof (see
+    // sign_invite_answer); whoever invited checks it before taking the chat
+    std::optional<Signature> proof;
     std::uint64_t sent_at = 0;
 };
 
@@ -131,9 +134,12 @@ public:
     Engine &operator=(const Engine &) = delete;
 
     // Starts a session with the owner of a bundle. A chat with the same person already here is
-    // replaced, and what still waited in it goes on in the new session with the same ids.
+    // replaced, and what still waited in it goes on in the new session with the same ids. With a
+    // proof (taking an invitation) the first message carries it instead of a text, and
+    // `first_text` must be empty.
     std::expected<ChatId, Error>    start_chat(const PreKeyBundle &peer, std::string first_text, std::uint64_t now,
-                                               MessageId *first_mid = nullptr);
+                                               MessageId *first_mid = nullptr,
+                                               const std::optional<Signature> &proof = std::nullopt);
     // `mid`: the id the message is known by from the moment the caller made it; a new one when it
     // is zero. An id this chat sent or queued already is refused (DuplicateId).
     std::expected<MessageId, Error> send_text(const ChatId &chat, std::string text, std::uint64_t now,

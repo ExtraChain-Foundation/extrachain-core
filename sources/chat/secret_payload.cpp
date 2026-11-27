@@ -68,6 +68,7 @@ bool valid(const Payload &p) {
         return !is_zero(p.mid) && !is_zero(p.target) && p.emoji.size() <= MaxEmojiBytes && utf8_valid(p.emoji)
             && (p.remove || !p.emoji.empty()) && printable_emoji(p.emoji);
     case Payload::Type::Hello:
+    case Payload::Type::Answer:
         return !is_zero(p.mid);
     }
     return false;
@@ -106,6 +107,11 @@ std::expected<Bytes, Error> Payload::encode() const {
     case Type::Hello:
         put_bytes(out, mid);
         put_u64(out, sent_at);
+        break;
+    case Type::Answer:
+        put_bytes(out, mid);
+        put_u64(out, sent_at);
+        put_bytes(out, proof);
         break;
     }
     return out;
@@ -168,6 +174,11 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
         if (!r.take(p.mid) || !r.u64(p.sent_at) || r.remaining() != 0)
             return std::unexpected(Error::BadFormat);
         break;
+    case static_cast<std::uint8_t>(Type::Answer):
+        p.type = Type::Answer;
+        if (!r.take(p.mid) || !r.u64(p.sent_at) || !r.take(p.proof) || r.remaining() != 0)
+            return std::unexpected(Error::BadFormat);
+        break;
     default:
         return std::unexpected(Error::BadFormat);
     }
@@ -206,6 +217,15 @@ Payload Payload::make_reaction(const MessageId &mid, const MessageId &target, st
     p.target  = target;
     p.emoji   = std::move(emoji);
     p.remove  = remove;
+    p.sent_at = sent_at;
+    return p;
+}
+
+Payload Payload::make_answer(const MessageId &mid, const Signature &proof, std::uint64_t sent_at) {
+    Payload p;
+    p.type    = Type::Answer;
+    p.mid     = mid;
+    p.proof   = proof;
     p.sent_at = sent_at;
     return p;
 }

@@ -54,6 +54,16 @@ using ActorPublicKey = std::array<std::uint8_t, 32>;
 std::expected<Bytes, Error> seal_invite(const Invite &invite, const ActorSecretKey &from_secret,
                                         const ActorPublicKey &to_public);
 
+// The prekey of an invitation is meant for the invited chat_main only, but nothing in the session
+// itself shows who answered on it. So the invited side signs, with its chat_main key, its secret
+// chat identity key, the prekey of the invitation and both chat_main ids, and the first message of
+// the session carries that signature (Payload::Type::Answer). The inviter checks it with the key
+// of the chat_main it invited before it takes the chat, and drops the chat otherwise.
+std::expected<Signature, Error> sign_invite_answer(const Key32 &identity, const Key32 &prekey, const std::string &inviter,
+                                                   const std::string &invitee, const ActorSecretKey &invitee_secret);
+bool verify_invite_answer(const Signature &proof, const Key32 &identity, const Key32 &prekey, const std::string &inviter,
+                          const std::string &invitee, const ActorPublicKey &invitee_public);
+
 // Opens an invitation sealed to this chat_main key. `sender_key` looks up the public key of the
 // claimed inviter; an unknown inviter, a wrong signature, an invitation for someone else or one
 // whose time is further than `max_skew_ms` from `now` is refused.

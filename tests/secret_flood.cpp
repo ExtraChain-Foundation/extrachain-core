@@ -604,6 +604,91 @@ void test_invitation_limits() {
         client.on_message(wire, now, "main-spammer");
     CHECK(opened == static_cast<int>(MaxInvitesPerSenderPerMinute));
 }
+
+// Review 27.11: the answer to an invitation proves that it comes from the invited chat_main. The
+// prekey alone does not: it is public key material, and whoever got hold of it could answer.
+void test_invitation_answer_is_bound() {
+    const auto  alice    = Actor::make("main-alice");
+    const auto  bob      = Actor::make("main-bob");
+    const auto  carol    = Actor::make("main-carol");
+    const Key32 bob_id   = identity(2).public_key;
+    const Key32 carol_id = identity(3).public_key;
+    const Key32 prekey   = SignedPreKey::generate(identity(1), 5).value().public_key;
+    const auto  proof    = sign_invite_answer(bob_id, prekey, alice.id, bob.id, bob.secret_key);
+    CHECK(proof.has_value());
+    CHECK(verify_invite_answer(*proof, bob_id, prekey, alice.id, bob.id, bob.public_key));
+    // Each part is bound: another identity (someone replaying Bob's proof with their own session),
+    // another invitation, other chat_main ids, another key
+    CHECK(!verify_invite_answer(*proof, carol_id, prekey, alice.id, bob.id, bob.public_key));
+    Key32 other_prekey = prekey;
+    other_prekey[0] ^= 1;
+    CHECK(!verify_invite_answer(*proof, bob_id, other_prekey, alice.id, bob.id, bob.public_key));
+    CHECK(!verify_invite_answer(*proof, bob_id, prekey, carol.id, bob.id, bob.public_key));
+    CHECK(!verify_invite_answer(*proof, bob_id, prekey, alice.id, carol.id, bob.public_key));
+    CHECK(!verify_invite_answer(*proof, bob_id, prekey, alice.id, bob.id, carol.public_key));
+    // The ids are framed with their lengths: moving a byte from one to the other changes the message
+    CHECK(!verify_invite_answer(*proof, bob_id, prekey, alice.id + "m", std::string("ain-bob"), bob.public_key));
+    CHECK(!sign_invite_answer(bob_id, prekey, "", bob.id, bob.secret_key).has_value());
+    CHECK(!sign_invite_answer(bob_id, prekey, alice.id, std::string(MaxInviteActorId + 1, 'x'), bob.secret_key).has_value());
+
+    // Through a session: Bob takes Alice's invitation with his proof, which reaches Alice with the chat
+    Net         net;
+    Net::Device a, b, c, d;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.make(c, "carol", 3);
+    net.make(d, "dave", 4);
+    net.connect(a);
+    net.connect(b);
+    net.connect(c);
+    net.connect(d);
+    const auto invitation = net.invite(a, b);
+    CHECK(b.invites.size() == 1);
+    const auto bobs = sign_invite_answer(b.keys.public_key, b.invites[0].bundle.signed_prekey, a.actor.id, b.actor.id,
+                                         b.actor.secret_key)
+                          .value();
+    CHECK(b.client->engine().start_chat(b.invites[0].bundle, "with text", net.now, nullptr, bobs).error()
+          == Error::InvalidArgument);
+    CHECK(b.client->engine().start_chat(b.invites[0].bundle, "", net.now, nullptr, bobs).has_value());
+    net.pump();
+    CHECK(a.count(Event::Kind::NewChat) == 1);
+    const auto taken = a.of(Event::Kind::NewChat).back();
+    CHECK(taken.chat == b.keys.public_key && taken.prekey == invitation.public_key);
+    CHECK(taken.proof.has_value()
+          && verify_invite_answer(*taken.proof, taken.chat, taken.prekey, a.actor.id, b.actor.id, b.actor.public_key));
+    CHECK(a.count(Event::Kind::Message) == 0);
+    CHECK(b.count(Event::Kind::Delivered) == 1);
+
+    // Carol has the prekey and answers in Bob's name, with her own signature or with Bob's proof:
+    // neither holds for the chat her session opens
+    for (const auto &claimed : { sign_invite_answer(c.keys.public_key, invitation.public_key, a.actor.id, b.actor.id,
+                                                    c.actor.secret_key)
+                                     .value(),
+                                 bobs }) {
+        CHECK(c.client->engine().start_chat(invitation.bundle, "", net.now, nullptr, claimed).has_value());
+        net.pump();
+        const auto forged = a.of(Event::Kind::NewChat).back();
+        CHECK(forged.chat == c.keys.public_key && forged.proof.has_value());
+        CHECK(!verify_invite_answer(*forged.proof, forged.chat, forged.prekey, a.actor.id, b.actor.id, b.actor.public_key));
+        a.client->engine().remove_chat(forged.chat);
+        c.client->engine().remove_chat(a.keys.public_key);
+        net.now += 1'000;
+    }
+    // Dave answers with no proof at all
+    CHECK(d.client->engine().start_chat(invitation.bundle, "", net.now, nullptr).has_value());
+    net.pump();
+    CHECK(a.of(Event::Kind::NewChat).back().chat == d.keys.public_key && !a.of(Event::Kind::NewChat).back().proof.has_value());
+
+    // The answer as a payload
+    const MessageId mid = new_message_id();
+    auto            answer = Payload::decode(Payload::make_answer(mid, bobs, 42).encode().value());
+    CHECK(answer.has_value() && answer->type == Payload::Type::Answer && answer->mid == mid && answer->proof == bobs
+          && answer->sent_at == 42);
+    Bytes longer = Payload::make_answer(mid, bobs, 42).encode().value();
+    longer.push_back(0);
+    CHECK(!Payload::decode(longer).has_value());
+    CHECK(!Payload::make_answer(MessageId {}, bobs, 42).encode().has_value());
+}
 } // namespace
 
 int main() {
@@ -619,6 +704,7 @@ int main() {
     test_store();
     test_restart_keeps_the_chat();
     test_invitation_limits();
+    test_invitation_answer_is_bound();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

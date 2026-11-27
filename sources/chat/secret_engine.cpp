@@ -80,10 +80,12 @@ void wipe_prekey(SignedPreKey &prekey) {
     sodium_memzero(prekey.pq_secret_key.data(), prekey.pq_secret_key.size());
 }
 
-// A payload that only opened a session (an empty first text): nothing to deliver in another one
+// A payload that only opened a session (an empty first text, an answer to an invitation): nothing
+// to deliver in another one
 bool only_opens(std::span<const std::uint8_t> plain) {
     const auto p = Payload::decode(plain);
-    return p.has_value() && p->type == Payload::Type::Text && p->text.empty();
+    return p.has_value()
+        && ((p->type == Payload::Type::Text && p->text.empty()) || p->type == Payload::Type::Answer);
 }
 
 } // namespace
@@ -553,6 +555,17 @@ struct Engine::Impl {
             }
             break;
         }
+        case Payload::Type::Answer:
+            // The first message of the session sealed again after the session moved on (its
+            // receipt was lost): there is nothing to show, only the receipt to send again
+            remember_consumed(cid, chat, id, p.mid, false);
+            if (chat.seen.contains(p.mid)) {
+                reack(cid, chat, p.mid, now);
+                break;
+            }
+            remember_seen(chat, p.mid);
+            ack(cid, chat, p.mid, now);
+            break;
         case Payload::Type::Hello: {
             remember_consumed(cid, chat, id, p.mid, true);
             if (chat.seen.contains(p.mid)) {
@@ -670,7 +683,7 @@ struct Engine::Impl {
             return false;
         auto payload = Payload::decode(accepted->plaintext);
         wipe_bytes(accepted->plaintext);
-        if (!payload.has_value() || payload->type != Payload::Type::Text)
+        if (!payload.has_value() || (payload->type != Payload::Type::Text && payload->type != Payload::Type::Answer))
             return true;
         if (payload->sent_at + config.max_initial_age_ms < now || payload->sent_at > now + config.max_clock_ahead_ms)
             return true;
@@ -733,6 +746,8 @@ struct Engine::Impl {
             created.chat    = cid;
             created.request = !placed.accepted;
             created.prekey  = prekey.public_key;
+            if (payload->type == Payload::Type::Answer)
+                created.proof = payload->proof;
             notify(created);
         }
         // An empty first text only opens the chat, as when an invitation is taken
@@ -873,9 +888,12 @@ Engine::Engine(EngineConfig config) : impl_(std::make_unique<Impl>(std::move(con
 Engine::~Engine() = default;
 
 std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::string first_text, std::uint64_t now,
-                                                MessageId *first_mid) {
+                                                MessageId *first_mid, const std::optional<Signature> &proof) {
+    if (proof.has_value() && !first_text.empty())
+        return std::unexpected(Error::InvalidArgument);
     const MessageId mid     = new_message_id();
-    auto            encoded = Payload::make_text(mid, std::move(first_text), now).encode();
+    auto            encoded = proof.has_value() ? Payload::make_answer(mid, *proof, now).encode()
+                                                : Payload::make_text(mid, std::move(first_text), now).encode();
     if (!encoded.has_value())
         return std::unexpected(encoded.error());
     const Bytes plain   = std::move(*encoded);

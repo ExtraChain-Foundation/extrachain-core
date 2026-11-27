@@ -46,6 +46,21 @@ bool take_string(Reader &r, std::string &s) {
     return r.take(reinterpret_cast<std::uint8_t *>(s.data()), len);
 }
 
+constexpr std::string_view AnswerLabel = "sc/invite-answer/v1";
+
+Bytes answer_message(const Key32 &identity, const Key32 &prekey, const std::string &inviter, const std::string &invitee) {
+    Bytes msg(AnswerLabel.begin(), AnswerLabel.end());
+    put_bytes(msg, identity);
+    put_bytes(msg, prekey);
+    put_string(msg, inviter);
+    put_string(msg, invitee);
+    return msg;
+}
+
+bool valid_actor_id(const std::string &id) {
+    return !id.empty() && id.size() <= MaxInviteActorId;
+}
+
 struct CurveKeys {
     std::array<std::uint8_t, crypto_box_PUBLICKEYBYTES> public_key {};
     std::array<std::uint8_t, crypto_box_SECRETKEYBYTES> secret_key {};
@@ -87,6 +102,27 @@ std::expected<Bytes, Error> seal_invite(const Invite &invite, const ActorSecretK
     if (crypto_box_seal(sealed.data(), plain.data(), plain.size(), to_curve.data()) != 0)
         return std::unexpected(Error::CryptoFailure);
     return sealed;
+}
+
+std::expected<Signature, Error> sign_invite_answer(const Key32 &identity, const Key32 &prekey, const std::string &inviter,
+                                                   const std::string &invitee, const ActorSecretKey &invitee_secret) {
+    if (sodium_init() < 0)
+        return std::unexpected(Error::CryptoFailure);
+    if (!valid_actor_id(inviter) || !valid_actor_id(invitee))
+        return std::unexpected(Error::InvalidArgument);
+    const Bytes msg = answer_message(identity, prekey, inviter, invitee);
+    Signature   proof {};
+    if (crypto_sign_detached(proof.data(), nullptr, msg.data(), msg.size(), invitee_secret.data()) != 0)
+        return std::unexpected(Error::CryptoFailure);
+    return proof;
+}
+
+bool verify_invite_answer(const Signature &proof, const Key32 &identity, const Key32 &prekey, const std::string &inviter,
+                          const std::string &invitee, const ActorPublicKey &invitee_public) {
+    if (sodium_init() < 0 || !valid_actor_id(inviter) || !valid_actor_id(invitee))
+        return false;
+    const Bytes msg = answer_message(identity, prekey, inviter, invitee);
+    return crypto_sign_verify_detached(proof.data(), msg.data(), msg.size(), invitee_public.data()) == 0;
 }
 
 std::expected<Invite, Error> open_invite(std::span<const std::uint8_t> sealed, const std::string &my_id,

@@ -42,6 +42,8 @@ struct Payload {
         Receipt  = 2,
         Reaction = 3,
         Hello    = 4,
+        // The first message of a session that takes an invitation: no text, a proof instead
+        Answer   = 5,
     };
     enum class ReceiptKind : std::uint8_t {
         Delivered = 0,
@@ -50,7 +52,7 @@ struct Payload {
 
     Type type = Type::Hello;
 
-    // Text, Reaction and Hello: the id the receipt refers to
+    // Text, Reaction, Hello and Answer: the id the receipt refers to
     MessageId mid {};
 
     // Every kind: milliseconds, as the sender's clock said
@@ -73,6 +75,9 @@ struct Payload {
     bool        remove = false;
     std::string emoji;
 
+    // Answer: the signature by which the invited side proves who it is (see sign_invite_answer)
+    Signature proof {};
+
     bool is_tracked() const { return type == Type::Text || type == Type::Reaction; }
 
     // Refuses (InvalidArgument) what decode would refuse: sizes over the limits below, invalid
@@ -86,6 +91,7 @@ struct Payload {
     static Payload make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove,
                                  std::uint64_t sent_at = 0);
     static Payload make_hello(const MessageId &mid, std::uint64_t sent_at = 0);
+    static Payload make_answer(const MessageId &mid, const Signature &proof, std::uint64_t sent_at);
 };
 
 // Largest text of one message in bytes and of one reaction
