@@ -453,6 +453,7 @@ public:
                                      SendMode         send_mode,
                                      MessageStatus    status,
                                      const Responder& responder);
+    std::string send_anonymous_serialized(const std::string& data_serialized, MessageType type);
     std::string send_message_send(const std::string& data_serialized,
                                   MessageType        type,
                                   SendMode           send_mode,
@@ -473,6 +474,18 @@ public:
         auto data_serialized = MessagePack::serialize(data);
         auto message_id      = send_message_send(data_serialized, type, send_mode, status, responder);
         return message_id;
+    }
+
+    // Broadcasts without naming this device or its profile: every message gets a new sender id, node
+    // identifier and signing key. Relays pass a message on without checking its sender (see
+    // message_received), so it travels like any other. Only for traffic that authenticates itself
+    // inside, such as secret chats; the first node still sees the connection it came on.
+    template <class T>
+    std::string send_anonymous_broadcast(const T& data, MessageType type) {
+        if (!send_message_checker(type, SendMode::Broadcast, MessageStatus::NoStatus, Responder(nullptr))) {
+            return "";
+        }
+        return send_anonymous_serialized(MessagePack::serialize(data), type);
     }
 
     template <class T>

@@ -17,6 +17,7 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  */
 
+#include <sodium.h>
 #include "chain/actor_index.h"
 #include "chain/dag.h"
 #include "dfs/dfs_controller.h"
@@ -870,6 +871,59 @@ bool NetworkManager::is_avoided_peer(const std::string &ip) const {
     }
     std::lock_guard lock(avoided_peers_mutex_);
     return avoided_peers_.contains(ip);
+}
+
+std::string NetworkManager::send_anonymous_serialized(const std::string &data_serialized, MessageType type) {
+    // A throwaway identity for this one message: actor id and node identifier are random and the
+    // signature is made with a key that is forgotten at once
+    std::array<std::uint8_t, crypto_sign_PUBLICKEYBYTES> public_key {};
+    std::array<std::uint8_t, crypto_sign_SECRETKEYBYTES> secret_key {};
+    crypto_sign_keypair(public_key.data(), secret_key.data());
+    std::array<std::uint8_t, ChainConst::ACTOR_SIZE / 2> raw {};
+    randombytes_buf(raw.data(), raw.size());
+    std::string sender_hex(ChainConst::ACTOR_SIZE + 1, '\0');
+    sodium_bin2hex(sender_hex.data(), sender_hex.size(), raw.data(), raw.size());
+    sender_hex.resize(ChainConst::ACTOR_SIZE);
+    std::array<std::uint8_t, 32> ident_raw {};
+    randombytes_buf(ident_raw.data(), ident_raw.size());
+    std::string identifier(64 + 1, '\0');
+    sodium_bin2hex(identifier.data(), identifier.size(), ident_raw.data(), ident_raw.size());
+    identifier.resize(64);
+
+    MessageBody message = make_init_message(data_serialized, SendMode::Broadcast, type, MessageStatus::NoStatus,
+                                            ActorId(sender_hex), std::string(), identifier);
+    // Like add_all_services_identifiers_to_message, but under the throwaway identifier: the nodes
+    // this device is connected to already have it, nobody needs to learn which device sent it
+    message.nodes_identifiers_to_ignore_later.emplace(identifier);
+    {
+        auto connectionsLocked = *connections_;
+        for (const auto &service : *connectionsLocked) {
+            const std::string ident = service->identifier().toStdString();
+            if (!ident.empty()) {
+                message.nodes_identifiers_to_ignore_later.emplace(ident);
+            }
+        }
+    }
+
+    const auto                                 hash = message.calculate_hash();
+    std::array<std::uint8_t, crypto_sign_BYTES> signature {};
+    crypto_sign_detached(signature.data(), nullptr, reinterpret_cast<const unsigned char *>(hash.data()), hash.size(),
+                         secret_key.data());
+    sodium_memzero(secret_key.data(), secret_key.size());
+
+    // Its echo from the network is not taken for a new message
+    {
+        auto messages_locked = *messages_;
+        messages_locked->emplace(message.message_id, std::make_pair(std::string(), QDateTime::currentDateTime()));
+    }
+    send_message_connections(message.serialize()
+                                 + std::string(reinterpret_cast<const char *>(signature.data()), signature.size()),
+                             message,
+                             SendMode::Broadcast,
+                             std::string(),
+                             type,
+                             MessageStatus::NoStatus);
+    return message.message_id;
 }
 
 std::string NetworkManager::send_message_send(const std::string &data_serialized,
