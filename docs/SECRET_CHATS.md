@@ -437,6 +437,8 @@ application in hex ids, every notice about a person carrying its chat_main id (`
   `text`, so the application can ask the person to compare the safety number again.
 - **History by person**: `put_peer_history`, `peer_histories`, `remove_peer_history` keep the
   application's conversation as `hist:<peer>`, untouched by a chat that ends or changes key.
+- **Logs** do not tell who talks to whom: no chat_main id, peer or identity key is written, at most
+  the first 8 hex digits of an invitation or a chat id.
 
 ## Later: mailbox for offline recipients
 

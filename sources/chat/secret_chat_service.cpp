@@ -426,7 +426,8 @@ void SecretChatService::chat_started(const std::string &peer, const std::string 
         if (client_ && old_id.has_value() && cid.has_value()) {
             const auto moved = client_->engine().move_queue(old_id.value(), cid.value(), now);
             client_->engine().remove_chat(old_id.value());
-            eLog("[SecretChat] Key of {} changed, {} waiting messages moved to the new chat", peer, moved);
+            // Never a chat_main or a full key in the log: it would tell who talks to whom
+            eLog("[SecretChat] Key changed, {} waiting messages moved to chat {}", moved, chat.substr(0, 8));
         }
         if (store_) {
             store_->remove(record(ChatPrefix, old));
@@ -471,7 +472,7 @@ bool SecretChatService::admit_chat(const Event &event) {
     if (!key.has_value()
         || !verify_invite_answer(event.proof.value(), event.chat, event.prekey, chat_main->get().id().to_string(),
                                  it->second.peer, key.value())) {
-        eWarning("[SecretChat] Answer to invitation {} is not from {}, not taken", invite.substr(0, 8), it->second.peer);
+        eWarning("[SecretChat] Answer to invitation {} is not from the person invited, not taken", invite.substr(0, 8));
         return false;
     }
     return true;
@@ -517,8 +518,9 @@ void SecretChatService::reach(const std::string &peer) {
     if (const auto theirs = invites_.incoming_from(peer); !theirs.empty() && accept_invite(theirs).has_value()) {
         return;
     }
-    if (const auto sent = invite(peer); !sent.has_value()) {
-        eWarning("[SecretChat] No invitation to {}: error {}", peer, static_cast<int>(sent.error()));
+    // Not ready (no chat_main key yet) is tried again by the timer, without filling the log
+    if (const auto sent = invite(peer); !sent.has_value() && sent.error() != Error::NotReady) {
+        eWarning("[SecretChat] An invitation could not be made: error {}", static_cast<int>(sent.error()));
     }
 }
 
@@ -1091,7 +1093,8 @@ bool SecretChatService::send_invite(OutgoingInvite &pending, std::uint64_t now) 
     }
     auto peer_actor = node_->actor_index()->read_actor(peer.value(), ActorGetType::Request);
     if (!peer_actor.has_value()) {
-        eWarning("[SecretChat] Invitation: no key for {}", pending.peer);
+        eWarning("[SecretChat] Invitation {}: no key of the person invited yet",
+                 invite_id(pending.prekey.public_key).substr(0, 8));
         pending.next_send = now + InviteResendMs.front();
         return false;
     }
