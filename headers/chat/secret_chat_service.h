@@ -122,6 +122,8 @@ public:
     std::vector<std::string>                      waiting_for_peer(const std::string &peer_chat_main) const;
     // Look for the person now: probe the open chat, or invite again when there is none
     std::expected<void, SecretChat::Error>        retry_peer(const std::string &peer_chat_main);
+    // Read receipts for messages of this person that were opened here (hex ids as in Message notices)
+    std::expected<void, SecretChat::Error>        mark_read(const std::string &peer_chat_main, const std::vector<std::string> &mids);
     // The open chat with a person, empty when there is none
     std::string                                   chat_of(const std::string &peer_chat_main) const;
 

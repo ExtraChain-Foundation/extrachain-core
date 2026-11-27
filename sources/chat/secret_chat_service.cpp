@@ -643,6 +643,30 @@ std::vector<std::string> SecretChatService::waiting_for_peer(const std::string &
     return out;
 }
 
+std::expected<void, Error> SecretChatService::mark_read(const std::string &peer_chat_main, const std::vector<std::string> &mids) {
+    if (!client_) {
+        return std::unexpected(Error::NotReady);
+    }
+    const auto chat = chat_id(chat_of(peer_chat_main));
+    if (!chat.has_value()) {
+        return std::unexpected(Error::UnknownChat);
+    }
+    std::vector<MessageId> ids;
+    for (const auto &mid : mids) {
+        const auto raw = from_hex(mid);
+        MessageId  id {};
+        if (!raw.has_value() || raw->size() != id.size()) {
+            return std::unexpected(Error::InvalidArgument);
+        }
+        std::copy(raw->begin(), raw->end(), id.begin());
+        ids.push_back(id);
+    }
+    if (ids.empty()) {
+        return {};
+    }
+    return client_->engine().send_read(chat.value(), std::move(ids), now_ms());
+}
+
 std::expected<void, Error> SecretChatService::retry_peer(const std::string &peer_chat_main) {
     if (!client_) {
         return std::unexpected(Error::NotReady);
