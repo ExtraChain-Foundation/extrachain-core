@@ -674,28 +674,38 @@ void test_replays_get_few_answers() {
     CHECK(net.a.engine->send_text(chat, "msg", net.now).has_value());
     const auto seen = net.a.log.back();
     net.pump();
-    int answered = 0;
+    // Replays every 6 s for 4 minutes: answered at most once a minute, always with the same
+    // receipt, so no answer is a new message of the ratchet
+    std::set<Bytes> answers;
+    int             answered = 0;
     for (int i = 0; i < 40; ++i) {
         net.now += 6'000;
         const std::size_t before = net.b.log.size();
         net.b.engine->on_envelope(seen.first, seen.second, net.now);
-        if (net.b.log.size() > before)
+        if (net.b.log.size() > before) {
             ++answered;
+            answers.insert(net.b.log.back().second);
+        }
         net.queue.clear();
     }
-    CHECK(answered <= 3);
+    CHECK(answered >= 1 && answered <= 5);
+    CHECK(answers.size() == 1);
     // A replayed first message as well
-    const auto first = net.a.log.front();
-    int        first_answers = 0;
+    const auto      first = net.a.log.front();
+    std::set<Bytes> first_answers;
+    int             first_answered = 0;
     for (int i = 0; i < 40; ++i) {
         net.now += 6'000;
         const std::size_t before = net.b.log.size();
         net.b.engine->on_envelope(first.first, first.second, net.now);
-        if (net.b.log.size() > before)
-            ++first_answers;
+        if (net.b.log.size() > before) {
+            ++first_answered;
+            first_answers.insert(net.b.log.back().second);
+        }
         net.queue.clear();
     }
-    CHECK(first_answers <= 3);
+    CHECK(first_answered <= 5);
+    CHECK(first_answers.size() <= 1);
 }
 
 // Review 5: ordinary messages of one step have the same size on the wire
@@ -1038,6 +1048,40 @@ void test_cancelled_message_never_arrives() {
     CHECK(!net.a.engine->cancel(*chat, kept));
 }
 
+// Review 27.11: replayed envelopes must not use up the ratchet. Every answer to a replay used to be
+// a new message, and past MailboxWindow of them the other side never found Bob's messages again.
+void test_replays_do_not_burn_the_window() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "hi back", net.now).has_value());
+    net.pump();
+    for (int i = 0; i < 60; ++i)
+        CHECK(net.a.engine->send_text(chat, "m" + std::to_string(i), net.now).has_value());
+    net.pump();
+    std::vector<std::pair<MailboxId, Bytes>> recorded(net.a.log.end() - 60, net.a.log.end());
+
+    // Alice is away; anyone replays her old envelopes to Bob, again and again
+    net.a.online = false;
+    for (int round = 0; round < 4; ++round) {
+        net.now += 61'000;
+        for (const auto &[id, wire] : recorded)
+            net.b.engine->on_envelope(id, wire, net.now);
+        net.pump();
+    }
+
+    // Alice is back and still reads what Bob writes
+    net.a.online = true;
+    net.a.clear();
+    CHECK(net.b.engine->send_text(bob_side, "after the replays", net.now).has_value());
+    net.pump();
+    auto got = net.a.of(Event::Kind::Message);
+    CHECK(got.size() == 1 && got[0].text == "after the replays");
+}
+
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
@@ -1076,6 +1120,7 @@ int main() {
     test_unsaved_state_sends_no_receipt();
     test_long_gap_is_still_read();
     test_cancelled_message_never_arrives();
+    test_replays_do_not_burn_the_window();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

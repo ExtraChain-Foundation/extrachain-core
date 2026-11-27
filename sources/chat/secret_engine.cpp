@@ -42,7 +42,12 @@ constexpr std::size_t MaxSeen     = 512;
 constexpr std::size_t MaxSent = 1024;
 // The same envelope again is answered at most this many times, the pauses growing: a relay that
 // replays envelopes must not be able to make the recipient talk on the wire whenever it likes
-constexpr std::array<std::uint64_t, 3> ReackPauses { 0, 60'000, 900'000 };
+// An envelope read before is answered again with the very receipt sent for it then, at most this
+// often: the same bytes, not a new message, so a replay costs the ratchet nothing.
+constexpr std::uint64_t ReackGapMs = 60'000;
+// Without that copy (it is not saved, so after a restart) a receipt has to be a new message, which
+// takes one of the ids the other side watches: so rarely that replays cannot use them up.
+constexpr std::uint64_t FreshReackGapMs = 600'000;
 // A repeated hello sends the queue again at most this often
 constexpr std::uint64_t ReflushGapMs = 60'000;
 // Every delivery receipt also names this many of the latest messages received: a lost receipt is
@@ -87,8 +92,10 @@ struct Engine::Impl {
     };
 
     struct Reack {
-        std::uint32_t count = 0;
-        std::uint64_t last  = 0;
+        std::uint64_t last = 0;
+        // The receipt sent for this message, kept to be sent again byte for byte
+        MailboxId     id {};
+        Bytes         wire;
     };
 
     struct Chat {
@@ -111,6 +118,7 @@ struct Engine::Impl {
         bool                             unsaved = false;
         std::uint64_t                    last_flush = 0;
         std::map<MessageId, Reack>       reacked;
+        std::uint64_t                    last_fresh_reack = 0;
         std::vector<MailboxId>           indexed;
         // Probing only, never saved: the other side stopped answering and is probed instead
         bool                             away       = false;
@@ -196,13 +204,13 @@ struct Engine::Impl {
             config.transport->send_to(cid, id, wire);
     }
 
-    // Fire and forget: receipts
-    void send_untracked(const ChatId &cid, Chat &chat, const Payload &p) {
+    // Fire and forget: receipts. Gives back what went out.
+    std::optional<std::pair<MailboxId, Bytes>> send_untracked(const ChatId &cid, Chat &chat, const Payload &p) {
         auto sealed = seal(chat, p.encode());
-        if (!sealed.has_value())
-            return;
-        if (persist(cid, chat))
-            transmit(cid, sealed->first, sealed->second);
+        if (!sealed.has_value() || !persist(cid, chat))
+            return std::nullopt;
+        transmit(cid, sealed->first, sealed->second);
+        return std::move(*sealed);
     }
 
     void remember_sent(Chat &chat, const MessageId &mid) {
@@ -262,17 +270,30 @@ struct Engine::Impl {
             if (*it != mid)
                 mids.push_back(*it);
         }
-        send_untracked(cid, chat, Payload::make_receipt(Payload::ReceiptKind::Delivered, std::move(mids)));
+        auto sent = send_untracked(cid, chat, Payload::make_receipt(Payload::ReceiptKind::Delivered, std::move(mids)));
+        if (sent.has_value() && !is_zero(mid)) {
+            auto &r = chat.reacked[mid];
+            r.id    = sent->first;
+            r.wire  = std::move(sent->second);
+        }
     }
 
+    // The other side sent again something already read: its receipt was lost, or someone replays.
     void reack(const ChatId &cid, Chat &chat, const MessageId &mid, std::uint64_t now) {
         if (is_zero(mid))
             return;
         auto &r = chat.reacked[mid];
-        if (r.count >= ReackPauses.size() || (r.count > 0 && now < r.last + ReackPauses[r.count]))
+        if (r.last != 0 && now < r.last + ReackGapMs)
             return;
-        ++r.count;
-        r.last = now;
+        if (!r.wire.empty()) {
+            r.last = now;
+            transmit(cid, r.id, r.wire);
+            return;
+        }
+        if (chat.last_fresh_reack != 0 && now < chat.last_fresh_reack + FreshReackGapMs)
+            return;
+        chat.last_fresh_reack = now;
+        r.last                = now;
         ack(cid, chat, mid);
     }
 
