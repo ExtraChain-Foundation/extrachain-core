@@ -127,6 +127,7 @@ struct Net {
             if (invite.has_value()) {
                 d.invites.push_back(*invite);
             }
+            return invite.has_value() || invite.error() != Error::AuthFailed;
         };
         d.client = std::make_unique<FloodClient>(std::move(c));
         devices.push_back(&d);
@@ -508,6 +509,7 @@ void test_restart_keeps_the_chat() {
             if (invite.has_value()) {
                 d.invites.push_back(*invite);
             }
+            return invite.has_value() || invite.error() != Error::AuthFailed;
         };
         c.engine.save_chat  = [&store](const ChatId &chat, const Bytes &blob) {
             std::string hex(chat.size() * 2, '0');
@@ -565,7 +567,9 @@ void test_restart_keeps_the_chat() {
 }
 
 // Review 27.11: a profile that floods invitations makes every device open at most a few of them a
-// minute, and the network as a whole at most a bounded number
+// minute, and the network as a whole at most a bounded number. Release review 27.11: only those that
+// open here are charged, so invitations for others (or junk) cannot use up the budget for one's own;
+// attempts to open are capped apart, generously.
 void test_invitation_limits() {
     RateLimiter limiter(3, 5);
     const std::uint64_t t0 = 1'000'000;
@@ -575,31 +579,64 @@ void test_invitation_limits() {
     CHECK(!limiter.allow("d", t0 + 4)); // five in all
     CHECK(limiter.allow("a", t0 + 60'000));
     CHECK(limiter.allow("a", t0)); // the clock went back: a new window
+    // Looking does not count, charging does
+    RateLimiter two(2, 10);
+    CHECK(two.has_room("x", t0) && two.has_room("x", t0) && two.has_room("x", t0));
+    two.charge("x", t0);
+    two.charge("x", t0);
+    CHECK(!two.has_room("x", t0) && two.has_room("y", t0));
 
-    int        opened = 0;
-    const auto me     = identity(9);
+    int        attempted = 0;
+    int        opened    = 0;
+    bool       for_me    = false;
+    const auto me        = identity(9);
     FloodClientConfig c;
     c.identity  = me;
     c.broadcast = [](const Bytes &) {};
-    c.on_invite = [&](std::span<const std::uint8_t>) { ++opened; };
+    c.on_invite = [&](std::span<const std::uint8_t>) {
+        ++attempted;
+        opened += for_me ? 1 : 0;
+        return for_me;
+    };
     FloodClient client(std::move(c));
     FloodMessage invite;
     invite.kind = FloodKind::Invite;
     invite.body = Bytes(InviteSealedSize, 7);
     const Bytes wire = invite.encode();
     std::uint64_t now = 1'800'000'000'000;
+
+    // Invitations for others from many senders, more than the budget for one's own: all are tried,
+    // none is charged, and one's own still opens after them
+    for (int i = 0; i < 500; ++i)
+        client.on_message(wire, now, "main-other-" + std::to_string(i % 50));
+    CHECK(attempted == 500);
+    for_me = true;
+    client.on_message(wire, now, "main-friend");
+    CHECK(attempted == 501 && opened == 1);
+    // Attempts are capped per minute in all, whatever comes of them
+    for_me = false;
+    for (int i = 0; i < 200; ++i)
+        client.on_message(wire, now, "main-other");
+    CHECK(attempted == static_cast<int>(MaxInviteOpensPerMinute));
+    for_me = true;
+    client.on_message(wire, now, "main-friend");
+    CHECK(opened == 1);
+
+    // A minute later: invitations that open here are charged by sender and in all
+    now += 60'000;
+    attempted = 0;
+    opened    = 0;
     for (int i = 0; i < 25; ++i)
         client.on_message(wire, now, "main-spammer");
     CHECK(opened == static_cast<int>(MaxInvitesPerSenderPerMinute));
-    // Others still get through, up to the total for the minute
-    opened = 0;
+    CHECK(attempted == static_cast<int>(MaxInvitesPerSenderPerMinute)); // the rest dropped unopened
     for (int sender = 0; sender < 40; ++sender)
         for (int i = 0; i < 5; ++i)
             client.on_message(wire, now, "main-" + std::to_string(sender));
-    CHECK(opened == static_cast<int>(MaxInvitesPerMinute - MaxInvitesPerSenderPerMinute));
+    CHECK(opened == static_cast<int>(MaxInvitesPerMinute));
     // A minute later the spammer is heard again, within its share
-    opened = 0;
     now += 60'000;
+    opened = 0;
     for (int i = 0; i < 25; ++i)
         client.on_message(wire, now, "main-spammer");
     CHECK(opened == static_cast<int>(MaxInvitesPerSenderPerMinute));

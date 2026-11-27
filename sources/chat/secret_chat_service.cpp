@@ -158,7 +158,7 @@ bool SecretChatService::start_client(std::optional<Key32> storage_key) {
     config.identity         = identity_;
     config.broadcast        = [this](const Bytes &data) { broadcast(data); };
     config.on_event         = [this](const Event &event) { on_event(event); };
-    config.on_invite        = [this](std::span<const std::uint8_t> sealed) { on_invite(sealed); };
+    config.on_invite        = [this](std::span<const std::uint8_t> sealed) { return on_invite(sealed); };
     config.engine.admit_chat = [this](const Event &event) { return admit_chat(event); };
     if (storage_key.has_value()) {
         store_ = std::make_unique<SecretStore>(store_dir(), storage_key.value());
@@ -1049,10 +1049,10 @@ bool SecretChatService::send_invite(OutgoingInvite &pending, std::uint64_t now) 
     return true;
 }
 
-void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
+bool SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
     auto chat_main = node_->account_controller()->chat_actor();
     if (!chat_main.has_value()) {
-        return;
+        return false;
     }
     const auto &mine   = chat_main->get();
     const auto  now    = now_ms();
@@ -1081,7 +1081,8 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         },
         now);
     if (!opened.has_value()) {
-        return;
+        // Not sealed to us: it does not count towards the limits on invitations (FloodClientConfig)
+        return opened.error() != Error::AuthFailed && opened.error() != Error::CryptoFailure;
     }
     const auto id = to_hex(opened->bundle.signed_prekey);
     for (auto it = seen_invites_.begin(); it != seen_invites_.end();) {
@@ -1096,13 +1097,13 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
     if (const auto chat = chat_id(chat_of(opened->from)); chat.has_value() && chat.value() == opened->bundle.identity_key
         && client_->engine().is_answered(chat.value())) {
         if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
-            return;
+            return true;
         }
         seen_invites_[id] = now + SeenInviteMs;
         incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
         eLog("[SecretChat] Invitation {} from {}: the other side starts again", id.substr(0, 8), opened->from);
         (void)accept_invite(id);
-        return;
+        return true;
     }
 
     // Both invited each other: only the side with the smaller chat_main id takes the other's
@@ -1112,20 +1113,20 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
                                      [&](const auto &entry) { return entry.second.peer == opened->from; });
     if (crossed) {
         if (!(mine.id().to_string() < opened->from)) {
-            return;
+            return true;
         }
         if (!incoming_.contains(id)) {
             if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
-                return; // declined or taken before, or no room
+                return true; // declined or taken before, or no room
             }
             incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
         }
         seen_invites_[id] = now + SeenInviteMs;
         (void)accept_invite(id);
-        return;
+        return true;
     }
     if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
-        return;
+        return true;
     }
     seen_invites_[id] = now + SeenInviteMs;
     while (seen_invites_.size() > MaxSeenInvites) {
@@ -1135,6 +1136,7 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
     incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
     eLog("[SecretChat] Invitation {} received from {}", id.substr(0, 8), opened->from);
     notify({ .kind = SecretChatNotice::Kind::InviteReceived, .invite = id, .peer = opened->from });
+    return true;
 }
 
 void SecretChatService::on_event(const Event &event) {

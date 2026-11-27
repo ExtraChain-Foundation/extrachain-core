@@ -186,7 +186,8 @@ private:
     void on_socket(const std::string &ip, const std::string &connection);
     void on_timer();
     void on_event(const SecretChat::Event &event);
-    void on_invite(std::span<const std::uint8_t> sealed);
+    // Whether the invitation opened here (see FloodClientConfig::on_invite)
+    bool on_invite(std::span<const std::uint8_t> sealed);
     bool admit_chat(const SecretChat::Event &event);
     void invitation_taken(const std::string &invite, const SecretChat::ChatId &chat);
     void chat_started(const std::string &peer, const std::string &chat, const std::string &invite);

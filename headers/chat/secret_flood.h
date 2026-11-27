@@ -51,9 +51,17 @@ EngineConfig online_engine_config();
 // Older nodes do not know the tag and pass the message on, as newer ones do for this tag
 inline constexpr std::string_view CustomAppSecretFlood = "secret-chat/flood-1";
 
-// Every device tries to open every invitation it hears, one X25519 operation each. It tries at
-// most this many per minute from one sending profile and this many in all; the rest are dropped
-// unopened. An invitation is sent again for 15 minutes, so one dropped in a burst gets through.
+// Every device tries to open every invitation it hears, one X25519 operation each, as it cannot
+// tell which are for it before. Two limits, per minute:
+// - attempts to open, whatever comes of them: a cheap cap on the work, generous enough not to be
+//   what holds an invitation back (every invitation on the network is heard, about 8 per invitation
+//   in its first 15 minutes);
+// - invitations that open here (sealed to this device's chat_main), counted by sending profile
+//   (`CustomMessage::owner`, random when the sender goes out anonymously) and in all. Only these
+//   are charged, so invitations for others, or junk, cannot use up what is left for one's own.
+// Beyond either an invitation is dropped unopened. It is sent again for 15 minutes, so one dropped
+// in a burst gets through.
+inline constexpr std::size_t MaxInviteOpensPerMinute      = 600;
 inline constexpr std::size_t MaxInvitesPerSenderPerMinute = 10;
 inline constexpr std::size_t MaxInvitesPerMinute          = 120;
 
@@ -61,7 +69,11 @@ inline constexpr std::size_t MaxInvitesPerMinute          = 120;
 class RateLimiter {
 public:
     RateLimiter(std::size_t per_key, std::size_t total, std::uint64_t window_ms = 60'000);
+    // Whether one more is within both limits; counts it when it is
     bool allow(std::string_view key, std::uint64_t now);
+    // The same in two steps, for an event that counts only once it turns out to matter
+    bool has_room(std::string_view key, std::uint64_t now);
+    void charge(std::string_view key, std::uint64_t now);
 
 private:
     std::size_t                                per_key_;
@@ -93,9 +105,12 @@ struct FloodClientConfig {
     // Hands one message to the whole network
     std::function<void(const Bytes &data)> broadcast;
     std::function<void(const Event &)>     on_event;
-    // A sealed invitation arrived; whether it is for this device is for the receiver to find out
-    std::function<void(std::span<const std::uint8_t> sealed)> on_invite;
+    // A sealed invitation arrived; whether it is for this device is for the receiver to find out.
+    // Returns whether it opened here (it was sealed to this device), whatever came of it after
+    // that: only those count towards the limits on invitations.
+    std::function<bool(std::span<const std::uint8_t> sealed)> on_invite;
     EngineConfig engine = online_engine_config();
+    std::size_t  invite_opens       = MaxInviteOpensPerMinute;
     std::size_t  invites_per_sender = MaxInvitesPerSenderPerMinute;
     std::size_t  invites_total      = MaxInvitesPerMinute;
 };

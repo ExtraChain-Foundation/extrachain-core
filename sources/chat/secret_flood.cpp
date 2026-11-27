@@ -90,23 +90,39 @@ std::expected<FloodMessage, Error> FloodMessage::decode(std::span<const std::uin
 RateLimiter::RateLimiter(std::size_t per_key, std::size_t total, std::uint64_t window_ms)
     : per_key_(per_key), total_(total), window_ms_(window_ms) {}
 
-bool RateLimiter::allow(std::string_view key, std::uint64_t now) {
+bool RateLimiter::has_room(std::string_view key, std::uint64_t now) {
     // A new window, also when the clock went back
     if (now >= window_start_ + window_ms_ || now < window_start_) {
         window_start_ = now;
         count_        = 0;
         counts_.clear();
     }
-    // The total is checked first, so the map never holds more keys than the total allows
     if (count_ >= total_)
         return false;
+    const auto it = counts_.find(key);
+    return it == counts_.end() || it->second < per_key_;
+}
+
+void RateLimiter::charge(std::string_view key, std::uint64_t now) {
+    if (now >= window_start_ + window_ms_ || now < window_start_) {
+        window_start_ = now;
+        count_        = 0;
+        counts_.clear();
+    }
+    // Only up to the total, so the map never holds more keys than the total allows
+    if (count_ >= total_)
+        return;
     auto it = counts_.find(key);
     if (it == counts_.end())
         it = counts_.emplace(std::string(key), 0).first;
-    if (it->second >= per_key_)
-        return false;
     ++it->second;
     ++count_;
+}
+
+bool RateLimiter::allow(std::string_view key, std::uint64_t now) {
+    if (!has_room(key, now))
+        return false;
+    charge(key, now);
     return true;
 }
 
@@ -114,6 +130,8 @@ struct FloodClient::Impl : Transport {
     FloodClientConfig       config;
     std::unique_ptr<Engine> engine;
     bool                    connected = false;
+    // Attempts to open an invitation, whatever comes of them, and invitations that open here
+    RateLimiter             opens { MaxInviteOpensPerMinute, MaxInviteOpensPerMinute };
     RateLimiter             invites { MaxInvitesPerSenderPerMinute, MaxInvitesPerMinute };
 
     void send(const MailboxId &id, const Bytes &wire) override {
@@ -129,6 +147,7 @@ struct FloodClient::Impl : Transport {
 
 FloodClient::FloodClient(FloodClientConfig config) : impl_(std::make_unique<Impl>()) {
     impl_->config   = std::move(config);
+    impl_->opens    = RateLimiter(impl_->config.invite_opens, impl_->config.invite_opens);
     impl_->invites  = RateLimiter(impl_->config.invites_per_sender, impl_->config.invites_total);
     EngineConfig ec = impl_->config.engine;
     ec.identity     = impl_->config.identity;
@@ -161,9 +180,13 @@ void FloodClient::on_message(std::span<const std::uint8_t> data, std::uint64_t n
         return;
     if (m->kind == FloodKind::Envelope) {
         impl_->engine->on_envelope(m->id, m->body, now);
-    } else if (impl_->config.on_invite && impl_->invites.allow(sender, now)) {
-        impl_->config.on_invite(m->body);
+        return;
     }
+    // Charged only when it opens here: invitations for others do not use up what is left for ours
+    if (!impl_->config.on_invite || !impl_->invites.has_room(sender, now) || !impl_->opens.allow({}, now))
+        return;
+    if (impl_->config.on_invite(m->body))
+        impl_->invites.charge(sender, now);
 }
 
 void FloodClient::tick(std::uint64_t now) {

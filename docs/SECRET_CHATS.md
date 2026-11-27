@@ -185,9 +185,18 @@ the chat_main actor of the other person, whose key is already public:
   sent as soon as the key is. A declined one is simply not answered, so the inviter does not learn
   whether the other side is online. When both invite each other, the side with the smaller chat_main
   id takes the other's invitation.
-- Every device tries to open every invitation it hears (one X25519 operation each), at most 10 a
-  minute from one sending profile (`CustomMessage::owner`) and 120 a minute in all; the rest are
-  dropped unopened and get through when they are resent.
+- Every device tries to open every invitation it hears (one X25519 operation each), as it cannot
+  tell which are for it before. Two limits per minute (`secret_flood.h`), beyond which an invitation
+  is dropped unopened and gets through when it is resent:
+  - attempts to open, whatever comes of them: at most 600. It only caps the work and is generous on
+    purpose: every invitation on the network is heard, 4 times in its first minute and 8 times in
+    its 15 minutes, so the cap holds invitations back only when some 150 start within a minute or
+    some 1100 run at once;
+  - invitations that open here (sealed to this chat_main): at most 10 from one sending profile
+    (`CustomMessage::owner`, random when the sender goes out anonymously as now, so in practice the
+    total applies) and 120 in all. Only these are charged: invitations for others, or junk, cannot
+    use up what is left for one's own. Someone who seals junk to this chat_main can use it up, for
+    this device only.
 - No per-chat actor is made: nothing is written to the DFS.
 
 ### Transport now: broadcast
@@ -317,8 +326,9 @@ Abuse control in v1: nothing is stored on nodes, so storage cannot be filled; ta
 capped at 16 KiB and the node limits each connection as listed above. On the device the engine
 bounds what it keeps: messages waiting per chat (100 online, 500 with the engine defaults), at
 most 20 chats started by strangers that are not accepted yet (more first messages are dropped),
-at most 20 invitations waiting for an answer, invitations opened per minute (10 per sending
-profile, 120 in all), 100 messages waiting per person with no chat, 1000 messages in the inbox,
+at most 20 invitations waiting for an answer, invitations tried per minute (600) and opened here per
+minute (10 per sending profile, 120 in all), 100 messages waiting per person with no chat, 1000
+messages in the inbox,
 and when the contact shows up the queue goes out 4 at a time online (32 with the engine defaults).
 
 ## Messages above the session: receipts and reactions
