@@ -34,7 +34,8 @@
 namespace SecretChat {
 
 // Size of every sealed invitation on the wire
-inline constexpr std::size_t InvitePlainSize = 512;
+// Holds two actor ids, the time, the bundle (about 1.4 KB with its ML-KEM prekey) and a signature
+inline constexpr std::size_t InvitePlainSize = 2048;
 inline constexpr std::size_t InviteSealedSize = InvitePlainSize + 48; // crypto_box_SEALBYTES
 // Longest actor id an invitation carries
 inline constexpr std::size_t MaxInviteActorId = 96;

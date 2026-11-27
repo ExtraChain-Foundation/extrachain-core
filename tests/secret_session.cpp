@@ -473,6 +473,61 @@ void test_handshake_failures() {
     CHECK(!PreKeyBundle::parse(Bytes(10, 0)).has_value());
 }
 
+// PQXDH: the ML-KEM prekey is signed apart from the X25519 one, and its shared secret is part of
+// the session key, so a first message made for another ML-KEM key does not open
+void test_post_quantum_prekey() {
+    auto alice = make_identity(1);
+    auto bob   = make_identity(2);
+    auto spk   = SignedPreKey::generate(bob, 5).value();
+    CHECK(spk.bundle.verify());
+
+    auto swapped = spk.bundle;
+    swapped.pq_prekey[100] ^= 1;
+    CHECK(!swapped.verify());
+    CHECK(!Session::initiate(alice, swapped, text("x")).has_value());
+
+    auto forged = spk.bundle;
+    forged.pq_signature[0] ^= 1;
+    CHECK(!forged.verify());
+
+    // The signature of the X25519 prekey does not stand for the ML-KEM one
+    auto reused         = spk.bundle;
+    reused.pq_signature = reused.signature;
+    CHECK(!reused.verify());
+
+    auto renumbered = spk.bundle;
+    renumbered.pq_prekey_id += 1;
+    CHECK(!renumbered.verify());
+
+    // Bob's own ML-KEM key of another prekey, validly signed: the bundle passes, but the first
+    // message opens only with that key's secret half
+    auto other              = SignedPreKey::generate(bob, 5).value();
+    auto mixed              = spk.bundle;
+    mixed.pq_prekey         = other.bundle.pq_prekey;
+    mixed.pq_prekey_id      = other.bundle.pq_prekey_id;
+    mixed.pq_signature      = other.bundle.pq_signature;
+    CHECK(mixed.verify());
+    auto start = Session::initiate(alice, mixed, text("pq")).value();
+    CHECK(!Session::accept(bob, spk, start.wire).has_value());
+    auto holder          = spk;
+    holder.bundle        = mixed;
+    holder.pq_secret_key = other.pq_secret_key;
+    auto opened          = Session::accept(bob, holder, start.wire);
+    CHECK(opened.has_value() && str(opened->plaintext) == "pq");
+
+    // Two starts to one bundle use fresh encapsulations
+    auto s1 = Session::initiate(alice, spk.bundle, text("same")).value();
+    auto s2 = Session::initiate(alice, spk.bundle, text("same")).value();
+    CHECK(s1.wire != s2.wire);
+
+    auto parsed = PreKeyBundle::parse(spk.bundle.serialize());
+    CHECK(parsed.has_value() && parsed->pq_prekey == spk.bundle.pq_prekey
+          && parsed->pq_signature == spk.bundle.pq_signature && parsed->pq_prekey_id == spk.bundle.pq_prekey_id);
+    Bytes cut = spk.bundle.serialize();
+    cut.pop_back();
+    CHECK(!PreKeyBundle::parse(cut).has_value());
+}
+
 void test_safety_number() {
     auto a = make_identity(1);
     auto b = make_identity(2);
@@ -537,6 +592,7 @@ int main() {
     test_handshake_failures();
     test_safety_number();
     test_custom_payload();
+    test_post_quantum_prekey();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -698,7 +698,7 @@ void test_replays_get_few_answers() {
     CHECK(first_answers <= 3);
 }
 
-// Review 5: first messages and ordinary ones have the same sizes on the wire
+// Review 5: ordinary messages of one step have the same size on the wire
 void test_envelope_sizes() {
     Net net;
     net.make(net.a, "alice", 1);
@@ -706,8 +706,12 @@ void test_envelope_sizes() {
     auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "short", net.now).value();
     net.pump();
     CHECK(net.a.engine->send_text(chat, "short", net.now).has_value());
+    CHECK(net.a.engine->send_text(chat, "other", net.now).has_value());
     const auto &log = net.a.log;
-    CHECK(log.size() >= 2 && log.front().second.size() == log.back().second.size());
+    // Ordinary messages of one step look the same; the first one carries the ML-KEM ciphertext
+    // and has a size of its own (PQXDH)
+    CHECK(log.size() >= 3 && log[log.size() - 1].second.size() == log[log.size() - 2].second.size());
+    CHECK(log.size() >= 3 && log.front().second.size() > log.back().second.size() + 1000);
     std::set<std::size_t> sizes;
     for (std::size_t len : { 0, 100, 300, 700, 1500, 3000, 3900 }) {
         CHECK(net.a.engine->send_text(chat, std::string(len, 'x'), net.now).has_value());

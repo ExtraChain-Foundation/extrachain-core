@@ -46,7 +46,8 @@ PersonMailbox person_mailbox(const Key32 &identity_key);
 inline constexpr std::string_view LocalConnection = "local";
 
 // Largest route message on the wire: a send of the biggest envelope
-inline constexpr std::size_t MaxRouteMessage = 4608;
+// The largest first message (4096-byte step with its ML-KEM ciphertext) is about 5.4 KB framed
+inline constexpr std::size_t MaxRouteMessage = 6144;
 
 struct RouteKeys {
     Key32 public_key {};

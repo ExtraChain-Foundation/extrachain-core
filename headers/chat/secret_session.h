@@ -29,8 +29,9 @@
 #include <string>
 #include <vector>
 
-// End-to-end session of a secret chat: X3DH start and a Double Ratchet with encrypted headers.
-// Depends on libsodium only. Specification: docs/SECRET_CHATS.md.
+// End-to-end session of a secret chat: PQXDH start (Signal's specification, revision 3, with
+// X25519, SHA-512 and ML-KEM-768) and a Double Ratchet with encrypted headers. Depends on
+// libsodium only (1.0.22 or later, for ML-KEM-768). Specification: docs/SECRET_CHATS.md.
 //
 // Wire messages reveal nothing a relaying node could link: the ratchet header (public key,
 // counters) is encrypted, the plaintext is padded to fixed steps, and the mailbox id of every
@@ -42,6 +43,10 @@ using Key32     = std::array<std::uint8_t, 32>;
 using SignKey   = std::array<std::uint8_t, 64>;
 using Signature = std::array<std::uint8_t, 64>;
 using MailboxId = std::array<std::uint8_t, 16>;
+// ML-KEM-768 (FIPS 203) keys and ciphertext, as libsodium's crypto_kem_mlkem768 has them
+using KemPublicKey  = std::array<std::uint8_t, 1184>;
+using KemSecretKey  = std::array<std::uint8_t, 2400>;
+using KemCiphertext = std::array<std::uint8_t, 1088>;
 
 enum class Error {
     InvalidBundle,
@@ -77,12 +82,16 @@ struct IdentityKeys {
     static std::expected<IdentityKeys, Error> from_seed(const std::array<std::uint8_t, 32> &seed);
 };
 
-// What a person publishes so others can start a session: identity key and a signed prekey.
+// What a person publishes so others can start a session: identity key, a signed X25519 prekey
+// and a signed ML-KEM-768 prekey (PQXDH's last-resort PQSPK; there are no one-time prekeys).
 struct PreKeyBundle {
     Key32         identity_key {};
     Key32         signed_prekey {};
     std::uint32_t signed_prekey_id = 0;
     Signature     signature {};
+    KemPublicKey  pq_prekey {};
+    std::uint32_t pq_prekey_id = 0;
+    Signature     pq_signature {};
 
     bool                                      verify() const;
     Bytes                                     serialize() const;
@@ -94,6 +103,7 @@ struct SignedPreKey {
     std::uint32_t id = 0;
     Key32         public_key {};
     Key32         secret_key {};
+    KemSecretKey  pq_secret_key {};
     PreKeyBundle  bundle;
 
     static std::expected<SignedPreKey, Error> generate(const IdentityKeys &identity, std::uint32_t id);
@@ -113,7 +123,10 @@ MailboxId initial_mailbox_id(const Key32 &signed_prekey);
 bool      is_initial_mailbox_id(const MailboxId &id, const Key32 &signed_prekey);
 
 // An envelope as it goes to the network: the wire bytes with their length, filled up with random
-// bytes to one of a few fixed sizes. A first message and an ordinary one look the same.
+// bytes to one of a few fixed sizes. Ordinary messages of one padding step all look the same.
+// A first message carries an ML-KEM ciphertext and has sizes of its own: hiding it among
+// ordinary ones would add about 1.2 KB to every message, and the invitation that comes before it
+// already shows that a session starts.
 Bytes                       frame_envelope(std::span<const std::uint8_t> wire);
 std::expected<Bytes, Error> unframe_envelope(std::span<const std::uint8_t> frame);
 

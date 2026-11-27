@@ -30,7 +30,8 @@ using namespace detail;
 
 namespace {
 
-constexpr std::array<std::uint8_t, 4> InviteMagic { 'S', 'C', 'I', 1 };
+// 2: the bundle carries an ML-KEM-768 prekey (PQXDH) and its length is four bytes
+constexpr std::array<std::uint8_t, 4> InviteMagic { 'S', 'C', 'I', 2 };
 
 void put_string(Bytes &out, const std::string &s) {
     out.push_back(static_cast<std::uint8_t>(s.size()));
@@ -68,7 +69,7 @@ std::expected<Bytes, Error> seal_invite(const Invite &invite, const ActorSecretK
     put_string(plain, invite.to);
     put_u64(plain, invite.time_ms);
     const Bytes bundle = invite.bundle.serialize();
-    plain.push_back(static_cast<std::uint8_t>(bundle.size()));
+    put_u32(plain, static_cast<std::uint32_t>(bundle.size()));
     put_bytes(plain, bundle);
 
     Signature signature {};
@@ -109,9 +110,9 @@ std::expected<Invite, Error> open_invite(std::span<const std::uint8_t> sealed, c
     Reader                      r(plain);
     std::array<std::uint8_t, 4> magic {};
     Invite                      invite;
-    std::uint8_t                bundle_size = 0;
+    std::uint32_t               bundle_size = 0;
     if (!r.take(magic) || magic != InviteMagic || !take_string(r, invite.from) || !take_string(r, invite.to)
-        || !r.u64(invite.time_ms) || !r.u8(bundle_size) || bundle_size > r.remaining())
+        || !r.u64(invite.time_ms) || !r.u32(bundle_size) || bundle_size > r.remaining())
         return std::unexpected(Error::BadFormat);
     Bytes bundle(bundle_size);
     if (!r.take(bundle.data(), bundle.size()))

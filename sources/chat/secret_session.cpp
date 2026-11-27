@@ -34,7 +34,8 @@ using namespace detail;
 
 namespace {
 
-constexpr std::uint8_t WireVersion = 2;
+// 3: PQXDH (ML-KEM-768 prekey in the bundle, its ciphertext in the first message)
+constexpr std::uint8_t WireVersion = 3;
 
 constexpr std::size_t HeaderPlainSize = 32 + 4 + 4 + 8;
 constexpr std::size_t NonceSize       = crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
@@ -42,18 +43,31 @@ constexpr std::size_t TagSize         = crypto_aead_xchacha20poly1305_ietf_ABYTE
 constexpr std::size_t HeaderWireSize  = NonceSize + HeaderPlainSize + TagSize;
 constexpr std::size_t MinWireSize     = 1 + HeaderWireSize + NonceSize + TagSize;
 // What a ratchet message adds to its padded plaintext, and what the first message of a session adds
-// on top of that. Every envelope is framed to the padded size plus both, so a first message and an
-// ordinary one of the same padding step have the same length on the wire.
+// on top of that. Ordinary envelopes are framed to the padded size plus the first, first messages
+// to the padded size plus both.
 constexpr std::size_t RatchetOverhead  = 1 + HeaderWireSize + NonceSize + TagSize;
-constexpr std::size_t InitialOverhead  = 1 + crypto_box_SEALBYTES + 32 + 32 + 4;
-constexpr std::size_t EnvelopeOverhead = 2 + RatchetOverhead + InitialOverhead;
+// Sealed: identity key, ephemeral key, both prekey ids and the ML-KEM ciphertext
+constexpr std::size_t InitialOverhead  = 1 + crypto_box_SEALBYTES + 32 + 32 + 4 + 4 + crypto_kem_mlkem768_CIPHERTEXTBYTES;
+// Frames of ordinary messages, and of first messages, which also carry InitialOverhead
+constexpr std::size_t FrameOverhead        = 2 + RatchetOverhead;
+constexpr std::size_t InitialFrameOverhead = FrameOverhead + InitialOverhead;
+
+static_assert(std::tuple_size_v<KemPublicKey> == crypto_kem_mlkem768_PUBLICKEYBYTES);
+static_assert(std::tuple_size_v<KemSecretKey> == crypto_kem_mlkem768_SECRETKEYBYTES);
+static_assert(std::tuple_size_v<KemCiphertext> == crypto_kem_mlkem768_CIPHERTEXTBYTES);
+static_assert(crypto_kem_mlkem768_SHAREDSECRETBYTES == 32);
 
 constexpr std::array<std::size_t, 5> PadBuckets { 256, 512, 1024, 2048, 4096 };
 
 constexpr std::string_view HeaderAd   = "sc/hdr/v1";
 constexpr std::string_view SpkLabel   = "sc/spk/v1";
+constexpr std::string_view PqSpkLabel = "sc/pqspk/v1";
+// PQXDH's EncodeKEM: a byte naming the KEM, then its public key. EC prekeys are signed under
+// SpkLabel and KEM prekeys under PqSpkLabel, so the signed ranges never overlap.
+constexpr std::uint8_t KemMlKem768 = 0x01;
 constexpr std::string_view KdfRkInfo  = "SecretChat/RK/v1";
-constexpr std::string_view X3dhInfo   = "SecretChat/X3DH/v1";
+// PQXDH's info: application, curve, hash and KEM joined with '_'
+constexpr std::string_view PqxdhInfo  = "SecretChat_CURVE25519_SHA-512_ML-KEM-768";
 constexpr std::string_view MailboxTag = "sc/mbox/v1";
 constexpr std::string_view InitialTag = "sc/init/v1";
 constexpr std::string_view SafetyTag  = "sc/safety/v1";
@@ -140,11 +154,16 @@ struct Agreement {
     Key32 nhkb {};
 };
 
-std::expected<Agreement, Error> kdf_x3dh(const Key32 &dh1, const Key32 &dh2, const Key32 &dh3) {
-    Bytes ikm(32, 0xFF);
+// PQXDH: SK = KDF(DH1 || DH2 || DH3 || SS), HKDF-SHA512 over F (32 bytes of 0xFF) || KM with a
+// zero salt. Beyond the specification's 32 bytes the same expansion gives both header keys.
+std::expected<Agreement, Error> kdf_pqxdh(const Key32 &dh1, const Key32 &dh2, const Key32 &dh3, const Key32 &ss) {
+    Bytes ikm;
+    ikm.reserve(32 * 5);
+    ikm.assign(32, 0xFF);
     put_bytes(ikm, dh1);
     put_bytes(ikm, dh2);
     put_bytes(ikm, dh3);
+    put_bytes(ikm, ss);
     const std::array<std::uint8_t, 32> salt {};
     std::array<std::uint8_t, crypto_kdf_hkdf_sha512_KEYBYTES> prk {};
     if (crypto_kdf_hkdf_sha512_extract(prk.data(), salt.data(), salt.size(), ikm.data(), ikm.size()) != 0) {
@@ -153,7 +172,7 @@ std::expected<Agreement, Error> kdf_x3dh(const Key32 &dh1, const Key32 &dh2, con
     }
     sodium_memzero(ikm.data(), ikm.size());
     std::array<std::uint8_t, 96> okm {};
-    if (crypto_kdf_hkdf_sha512_expand(okm.data(), okm.size(), X3dhInfo.data(), X3dhInfo.size(), prk.data()) != 0) {
+    if (crypto_kdf_hkdf_sha512_expand(okm.data(), okm.size(), PqxdhInfo.data(), PqxdhInfo.size(), prk.data()) != 0) {
         wipe(prk);
         return std::unexpected(Error::CryptoFailure);
     }
@@ -306,12 +325,22 @@ Bytes prekey_signed_message(const Key32 &signed_prekey, std::uint32_t id) {
     put_u32(msg, id);
     return msg;
 }
+
+Bytes pq_prekey_signed_message(const KemPublicKey &pq_prekey, std::uint32_t id) {
+    Bytes msg(PqSpkLabel.begin(), PqSpkLabel.end());
+    msg.push_back(KemMlKem768);
+    put_bytes(msg, pq_prekey);
+    put_u32(msg, id);
+    return msg;
+}
 } // namespace
 
 bool PreKeyBundle::verify() const {
     ensure_sodium();
     const Bytes msg = prekey_signed_message(signed_prekey, signed_prekey_id);
-    return crypto_sign_verify_detached(signature.data(), msg.data(), msg.size(), identity_key.data()) == 0;
+    const Bytes pq  = pq_prekey_signed_message(pq_prekey, pq_prekey_id);
+    return crypto_sign_verify_detached(signature.data(), msg.data(), msg.size(), identity_key.data()) == 0
+        && crypto_sign_verify_detached(pq_signature.data(), pq.data(), pq.size(), identity_key.data()) == 0;
 }
 
 Bytes PreKeyBundle::serialize() const {
@@ -321,6 +350,9 @@ Bytes PreKeyBundle::serialize() const {
     put_bytes(out, signed_prekey);
     put_u32(out, signed_prekey_id);
     put_bytes(out, signature);
+    put_bytes(out, pq_prekey);
+    put_u32(out, pq_prekey_id);
+    put_bytes(out, pq_signature);
     return out;
 }
 
@@ -330,7 +362,8 @@ std::expected<PreKeyBundle, Error> PreKeyBundle::parse(std::span<const std::uint
     PreKeyBundle  bundle;
     if (!reader.u8(version) || version != WireVersion || !reader.take(bundle.identity_key)
         || !reader.take(bundle.signed_prekey) || !reader.u32(bundle.signed_prekey_id)
-        || !reader.take(bundle.signature) || reader.remaining() != 0)
+        || !reader.take(bundle.signature) || !reader.take(bundle.pq_prekey) || !reader.u32(bundle.pq_prekey_id)
+        || !reader.take(bundle.pq_signature) || reader.remaining() != 0)
         return std::unexpected(Error::InvalidBundle);
     return bundle;
 }
@@ -345,6 +378,13 @@ std::expected<SignedPreKey, Error> SignedPreKey::generate(const IdentityKeys &id
     prekey.bundle.signed_prekey_id = id;
     const Bytes msg                = prekey_signed_message(prekey.public_key, id);
     if (crypto_sign_detached(prekey.bundle.signature.data(), nullptr, msg.data(), msg.size(), identity.secret_key.data())
+        != 0)
+        return std::unexpected(Error::CryptoFailure);
+    if (crypto_kem_mlkem768_keypair(prekey.bundle.pq_prekey.data(), prekey.pq_secret_key.data()) != 0)
+        return std::unexpected(Error::CryptoFailure);
+    prekey.bundle.pq_prekey_id = id;
+    const Bytes pq             = pq_prekey_signed_message(prekey.bundle.pq_prekey, id);
+    if (crypto_sign_detached(prekey.bundle.pq_signature.data(), nullptr, pq.data(), pq.size(), identity.secret_key.data())
         != 0)
         return std::unexpected(Error::CryptoFailure);
     return prekey;
@@ -430,12 +470,14 @@ bool is_initial_mailbox_id(const MailboxId &id, const Key32 &signed_prekey) {
 
 Bytes frame_envelope(std::span<const std::uint8_t> wire) {
     ensure_sodium();
+    // The smallest frame of either kind that holds the wire: a real message fills its frame
+    // exactly, ordinary ones in the ordinary sizes and first messages in theirs
     std::size_t size = 0;
-    for (const auto bucket : PadBuckets) {
-        const std::size_t frame = bucket + EnvelopeOverhead;
-        if (2 + wire.size() <= frame) {
-            size = frame;
-            break;
+    for (const auto overhead : { FrameOverhead, InitialFrameOverhead }) {
+        for (const auto bucket : PadBuckets) {
+            const std::size_t frame = bucket + overhead;
+            if (2 + wire.size() <= frame && (size == 0 || frame < size))
+                size = frame;
         }
     }
     if (size == 0 || wire.size() > 0xFFFF)
@@ -458,7 +500,7 @@ std::expected<Bytes, Error> unframe_envelope(std::span<const std::uint8_t> frame
     const std::size_t len = static_cast<std::size_t>(frame[0]) | (static_cast<std::size_t>(frame[1]) << 8);
     bool known = false;
     for (const auto bucket : PadBuckets)
-        known = known || frame.size() == bucket + EnvelopeOverhead;
+        known = known || frame.size() == bucket + FrameOverhead || frame.size() == bucket + InitialFrameOverhead;
     if (!known || len > frame.size() - 2)
         return std::unexpected(Error::BadFormat);
     return Bytes(frame.begin() + 2, frame.begin() + 2 + static_cast<std::ptrdiff_t>(len));
@@ -879,17 +921,29 @@ std::expected<Session::Started, Error> Session::initiate(const IdentityKeys     
     Key32 ek_sk {};
     new_keypair(ek_pk, ek_sk);
 
+    // (CT, SS) = PQKEM-ENC(PQPKB). ML-KEM binds the public key into SS, so it need not go into AD.
+    KemCiphertext ct {};
+    Key32         ss {};
+    if (crypto_kem_mlkem768_enc(ct.data(), ss.data(), peer.pq_prekey.data()) != 0) {
+        wipe(*self_x_sk);
+        wipe(ek_sk);
+        return std::unexpected(Error::CryptoFailure);
+    }
+
     auto dh1 = dh(*self_x_sk, peer.signed_prekey);
     auto dh2 = dh(ek_sk, *peer_x);
     auto dh3 = dh(ek_sk, peer.signed_prekey);
     wipe(*self_x_sk);
     wipe(ek_sk);
-    if (!dh1.has_value() || !dh2.has_value() || !dh3.has_value())
+    if (!dh1.has_value() || !dh2.has_value() || !dh3.has_value()) {
+        wipe(ss);
         return std::unexpected(Error::CryptoFailure);
-    auto agreement = kdf_x3dh(*dh1, *dh2, *dh3);
+    }
+    auto agreement = kdf_pqxdh(*dh1, *dh2, *dh3, ss);
     wipe(*dh1);
     wipe(*dh2);
     wipe(*dh3);
+    wipe(ss);
     if (!agreement.has_value())
         return std::unexpected(agreement.error());
 
@@ -926,6 +980,8 @@ std::expected<Session::Started, Error> Session::initiate(const IdentityKeys     
     put_bytes(payload, self.public_key);
     put_bytes(payload, ek_pk);
     put_u32(payload, peer.signed_prekey_id);
+    put_u32(payload, peer.pq_prekey_id);
+    put_bytes(payload, ct);
     put_bytes(payload, *ratchet_wire);
 
     Bytes sealed(payload.size() + crypto_box_SEALBYTES);
@@ -944,7 +1000,7 @@ std::expected<Session::Accepted, Error> Session::accept(const IdentityKeys      
                                                         const SignedPreKey           &prekey,
                                                         std::span<const std::uint8_t> wire) {
     ensure_sodium();
-    if (wire.size() < 1 + crypto_box_SEALBYTES + 68 || wire[0] != WireVersion)
+    if (wire.size() < InitialOverhead || wire[0] != WireVersion)
         return std::unexpected(Error::BadFormat);
     const auto sealed = wire.subspan(1);
 
@@ -956,26 +1012,42 @@ std::expected<Session::Accepted, Error> Session::accept(const IdentityKeys      
     Reader        reader(payload);
     Key32         peer_identity {};
     Key32         ek_pk {};
-    std::uint32_t prekey_id = 0;
-    if (!reader.take(peer_identity) || !reader.take(ek_pk) || !reader.u32(prekey_id) || prekey_id != prekey.id)
+    std::uint32_t prekey_id    = 0;
+    std::uint32_t pq_prekey_id = 0;
+    KemCiphertext ct {};
+    if (!reader.take(peer_identity) || !reader.take(ek_pk) || !reader.u32(prekey_id) || prekey_id != prekey.id
+        || !reader.u32(pq_prekey_id) || pq_prekey_id != prekey.bundle.pq_prekey_id || !reader.take(ct))
         return std::unexpected(Error::BadFormat);
     const auto ratchet_wire = reader.rest();
 
+    // SS = PQKEM-DEC(PQPKB, CT). A forged ciphertext gives an unrelated SS (implicit rejection),
+    // and the first message then fails to open below.
+    Key32 ss {};
+    if (crypto_kem_mlkem768_dec(ss.data(), ct.data(), prekey.pq_secret_key.data()) != 0)
+        return std::unexpected(Error::AuthFailed);
+
     auto peer_x    = x25519_public(peer_identity);
     auto self_x_sk = x25519_secret(self.secret_key);
-    if (!peer_x.has_value() || !self_x_sk.has_value())
+    if (!peer_x.has_value() || !self_x_sk.has_value()) {
+        wipe(ss);
+        if (self_x_sk.has_value())
+            wipe(*self_x_sk);
         return std::unexpected(peer_x.has_value() ? self_x_sk.error() : peer_x.error());
+    }
 
     auto dh1 = dh(prekey.secret_key, *peer_x);
     auto dh2 = dh(*self_x_sk, ek_pk);
     auto dh3 = dh(prekey.secret_key, ek_pk);
     wipe(*self_x_sk);
-    if (!dh1.has_value() || !dh2.has_value() || !dh3.has_value())
+    if (!dh1.has_value() || !dh2.has_value() || !dh3.has_value()) {
+        wipe(ss);
         return std::unexpected(Error::CryptoFailure);
-    auto agreement = kdf_x3dh(*dh1, *dh2, *dh3);
+    }
+    auto agreement = kdf_pqxdh(*dh1, *dh2, *dh3, ss);
     wipe(*dh1);
     wipe(*dh2);
     wipe(*dh3);
+    wipe(ss);
     if (!agreement.has_value())
         return std::unexpected(agreement.error());
 

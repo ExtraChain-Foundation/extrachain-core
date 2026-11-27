@@ -34,25 +34,35 @@ talks to whom even if the payload is encrypted.
   between two messages, the length. Those are format requirements below.
 - Known weak spots, accepted for v1 and listed so they are not forgotten:
   - first message without one-time prekeys has weaker forward secrecy until the first reply;
-  - X25519 is not post-quantum, so blobs recorded today can be opened by a future quantum
-    computer. Signal added a post-quantum key agreement (PQXDH) for this reason.
+  - recorded blobs are safe from a future quantum computer (PQXDH puts an ML-KEM-768 secret
+    into the root of every session), but the ratchet itself heals after a compromise only
+    against a classical attacker: each DH step is X25519. Signal closes this with SPQR, a
+    post-quantum ratchet beside the Double Ratchet; not done here;
+  - authentication is not post-quantum: a quantum attacker who is active at the start of a
+    session can pose as the other side. That is so in PQXDH itself.
 
 ## Cryptography
 
-All primitives are in libsodium; there is no libsignal in the tree.
+All primitives are in libsodium (1.0.22 or later, which has ML-KEM-768); there is no libsignal
+in the tree. The protocols are implemented from Signal's specifications, not from their code.
 
 - Identity: the per-secret-chat identity key is derived from the profile seed with its own
   label, separate from `chat_main` and every per-chat actor, so it cannot be linked to the
   regular chat identity.
-- Session start: X3DH with identity key, signed prekey and (later) one-time prekeys. v1
-  publishes identity key + signed prekey only, and the signed prekey is rotated.
+- Session start: PQXDH (Signal's specification, revision 3) with curve X25519, hash SHA-512,
+  pqkem ML-KEM-768 and info `SecretChat_CURVE25519_SHA-512_ML-KEM-768`. The bundle has the
+  identity key, a signed X25519 prekey and a signed ML-KEM-768 prekey (the specification's
+  last-resort PQSPK); there are no one-time prekeys. SK = HKDF(0xFF*32 || DH1 || DH2 || DH3 ||
+  SS); the same expansion also gives the two header keys. The ML-KEM prekey is signed under its
+  own label with a byte naming the KEM, so its signature cannot stand for the X25519 one.
+  ML-KEM binds its public key into SS, so the key is not added to AD.
 - Session: Double Ratchet. X25519 DH ratchet, HKDF-SHA512 root chain, HMAC-SHA256 message
   chains, XChaCha20-Poly1305 messages with a random nonce, encrypted headers. Bounded skipped-key window for out-of-order delivery.
 - Prekey bundle is public key material, published in the public `ChatProfile` dictionary that
   already exists. It reveals nothing beyond the profile.
 - Verification: a safety number (fingerprint of both identity keys) as digits and QR.
-- The wire format reserves a slot for a second, post-quantum key encapsulation so it can be
-  added without a format break. libsodium has no such primitive; a separate library is needed.
+- Wire version 3. A first message carries the ML-KEM ciphertext (1088 bytes) beside the
+  ephemeral key, inside the seal to the signed prekey.
 
 ## Local storage
 
@@ -106,8 +116,10 @@ The envelope is the same whatever carries it: `mailbox_id (16 bytes) || frame`.
 - Sealed sender: the sender identity is inside the ciphertext; the outer layer carries only an
   ephemeral key.
 - The plaintext is padded to fixed steps and the whole envelope is framed to fixed sizes
-  (`frame_envelope`), so a first message and an ordinary one of the same step have the same
-  length and the length of the text does not leak.
+  (`frame_envelope`), so the length of the text does not leak and ordinary messages of one step
+  look the same. A first message has sizes of its own: it carries the ML-KEM ciphertext, and
+  hiding it among ordinary ones would add about 1.2 KB to every message, while the invitation
+  that comes before it already shows that a session starts.
 - Replay: an ordinary message is rejected by the ratchet (its key is used up). A first message
   carries the sender's time inside the encryption; one older than 3 days or dated more than a
   day ahead is not opened, and first messages opened in that window are remembered
@@ -144,7 +156,7 @@ envelope; invitation: the sealed invitation) and nothing else. Older nodes do no
 pass it on; newer ones register it as relayed. Each device keeps what it can open: an envelope
 under a mailbox id its engine watches, an invitation that opens with its chat_main key.
 
-The price, accepted for now: every device gets every envelope (all of one size), and every network
+The price, accepted for now: every device gets every envelope (framed to a few fixed sizes), and every network
 message names the profile that sent it (`system_actor`), so the whole network sees that a profile
 takes part in a secret chat and when, and can pair two profiles by timing, though not read anything.
 The volume stays small because nothing is resent message by message (see probing below).
@@ -297,7 +309,7 @@ Not part of v1. Decisions taken in discussion, to be revisited:
   node that was offline expires old entries when it returns. An acknowledgement gossiped to the
   network lets nodes delete earlier; this is an optimisation only.
 - Because a dishonest node can keep blobs, the per-message ids, padding and the post-quantum
-  slot above are required before this is enabled, not optional.
+  start above are required before this is enabled, not optional.
 - Cost: storage and traffic multiply by the number of full nodes, so a mailbox is a shared
   space in the sense of `POW_ANTISPAM.md`. Candidates: envelope size cap, quota per mailbox id
   and per sender window, a light memory-hard proof of work per envelope (under about 0.5 s on a
@@ -311,7 +323,7 @@ Not part of v1. Decisions taken in discussion, to be revisited:
 ## Phases
 
 0. This document.
-1. Library: X3DH, Double Ratchet, per-message ids, padding, local store, safety number.
+1. Library: PQXDH, Double Ratchet, per-message ids, padding, local store, safety number.
    Unit tests, no network. Done except fixed test vectors and the local store.
 2. Transport: invitations to chat_main and online delivery by broadcast, probing an away contact
    (in use); delivery through the node a device is subscribed at (done and run on the stand: a hub
