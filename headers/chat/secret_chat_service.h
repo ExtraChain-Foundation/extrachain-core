@@ -159,11 +159,6 @@ public:
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
 
 private:
-    struct IncomingInvite {
-        SecretChat::Invite invite;
-        std::uint64_t      received = 0;
-    };
-
     // A message for a person with no chat open yet
     struct Queued {
         SecretChat::MessageId mid {};
@@ -209,11 +204,8 @@ private:
     std::unique_ptr<SecretChat::FloodClient>          client_;
     std::unique_ptr<SecretChat::SecretStore>          store_;
     SecretChat::IdentityKeys                          identity_ {};
-    // Our invitations (kept in the store with their prekeys)
+    // Ours (kept in the store with their prekeys), others' waiting for an answer, those looked at
     SecretChat::InviteBook                            invites_;
-    std::map<std::string, IncomingInvite>             incoming_;
-    // Invitations already looked at, until when they are remembered
-    std::map<std::string, std::uint64_t>              seen_invites_;
     // chat hex to chat_main id of the other side
     std::map<std::string, std::string>                peers_;
     std::map<std::string, std::vector<Queued>>        queues_;

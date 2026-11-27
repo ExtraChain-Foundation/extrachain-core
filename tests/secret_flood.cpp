@@ -731,6 +731,51 @@ void test_invitation_survives_a_restart() {
     sodium_memzero(saved.data(), saved.size());
 }
 
+// Release review 27.11: one person cannot take the room for invitations waiting for an answer: at
+// most one of theirs waits, a newer one replacing the older
+void test_one_invitation_waits_per_inviter() {
+    const auto          keys = identity(5);
+    const std::uint64_t now  = 1'800'000'000'000;
+    auto make = [&](const std::string &from, std::uint64_t time) {
+        Invite invite { .from = from, .to = "main-me", .time_ms = time, .bundle = SignedPreKey::generate(keys, 1).value().bundle };
+        return std::pair { invite_id(invite.bundle.signed_prekey), invite };
+    };
+    InviteBook  book;
+    std::string last;
+    for (int i = 0; i < 30; ++i) {
+        const auto [id, invite] = make("main-stranger", now + i);
+        std::string replaced;
+        const auto  kept = book.keep_incoming(id, invite, now + i, &replaced);
+        CHECK(kept == (i == 0 ? InviteBook::Kept::Yes : InviteBook::Kept::Replaced));
+        CHECK(replaced == last);
+        CHECK(book.seen.contains(id));
+        last = id;
+    }
+    CHECK(book.incoming.size() == 1 && book.incoming_from("main-stranger") == last);
+    // Everyone else still finds room, up to the limit
+    for (std::size_t i = 1; i < MaxIncomingInvites; ++i) {
+        const auto [id, invite] = make("main-" + std::to_string(i), now);
+        CHECK(book.keep_incoming(id, invite, now) == InviteBook::Kept::Yes);
+    }
+    CHECK(book.incoming.size() == MaxIncomingInvites);
+    const auto [late, late_invite] = make("main-late", now);
+    CHECK(book.keep_incoming(late, late_invite, now) == InviteBook::Kept::Full);
+    CHECK(!book.seen.contains(late)); // looked at again when it is resent
+    // An older one from the same inviter does not replace the newer, nor is it remembered
+    const auto [old_id, old_invite] = make("main-stranger", now - 1'000);
+    CHECK(book.keep_incoming(old_id, old_invite, now) == InviteBook::Kept::Older);
+    CHECK(book.incoming_from("main-stranger") == last && !book.seen.contains(old_id));
+    // The same one again: looked at already, also once it is declined
+    CHECK(book.keep_incoming(last, book.incoming.at(last).invite, now) == InviteBook::Kept::Seen);
+    book.incoming.erase(last);
+    CHECK(book.keep_incoming(last, make("main-stranger", now + 100).second, now) == InviteBook::Kept::Seen);
+    // Remembered for SeenInviteMs
+    book.expire_seen(now + SeenInviteMs - 1);
+    CHECK(book.seen.contains(last));
+    book.expire_seen(now + 30 + SeenInviteMs);
+    CHECK(!book.seen.contains(last));
+}
+
 // Review 27.11: the answer to an invitation proves that it comes from the invited chat_main. The
 // prekey alone does not: it is public key material, and whoever got hold of it could answer.
 void test_invitation_answer_is_bound() {
@@ -832,6 +877,7 @@ int main() {
     test_invitation_limits();
     test_invitation_answer_is_bound();
     test_invitation_survives_a_restart();
+    test_one_invitation_waits_per_inviter();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

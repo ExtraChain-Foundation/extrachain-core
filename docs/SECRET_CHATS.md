@@ -180,7 +180,10 @@ the chat_main actor of the other person, whose key is already public:
   minutes and each is taken once. Under another identity key the person is asked.
 - Invitations looked at are remembered for 30 minutes (an invitation is resent for 15 minutes and a
   copy opens within 10 minutes of the time it carries); invitations from others that are not
-  answered are dropped after 15 minutes.
+  answered are dropped after 15 minutes. At most 20 wait for an answer, and at most one per inviter:
+  a newer one (by the time it carries) replaces the older, which is reported expired, and an older
+  one is dropped without being remembered. So one person, however many invitations they make,
+  takes one place and cannot keep others out (`InviteBook::keep_incoming`).
 - An invitation is sent again, sealed with the current time, at 5, 15, 30, 60, 120 and then every
   300 seconds, and expires after 15 minutes. One whose other side's key is not here yet is kept and
   sent as soon as the key is. A declined one is simply not answered, so the inviter does not learn
@@ -327,7 +330,7 @@ Abuse control in v1: nothing is stored on nodes, so storage cannot be filled; ta
 capped at 16 KiB and the node limits each connection as listed above. On the device the engine
 bounds what it keeps: messages waiting per chat (100 online, 500 with the engine defaults), at
 most 20 chats started by strangers that are not accepted yet (more first messages are dropped),
-at most 20 invitations waiting for an answer, invitations tried per minute (600) and opened here per
+at most 20 invitations waiting for an answer (one per inviter), invitations tried per minute (600) and opened here per
 minute (10 per sending profile, 120 in all), 100 messages waiting per person with no chat, 1000
 messages in the inbox,
 and when the contact shows up the queue goes out 4 at a time online (32 with the engine defaults).

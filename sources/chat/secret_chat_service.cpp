@@ -43,12 +43,6 @@ constexpr std::string_view IdentityLabel = "secret-chat/identity/v1";
 // An invitation is sent again at these pauses (the last one repeats) and expires after a while
 constexpr std::array<std::uint64_t, 6> InviteResendMs { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
 constexpr std::uint64_t                InviteLifetimeMs = 15 * 60'000;
-// Invitations from others waiting for an answer
-constexpr std::size_t MaxIncomingInvites = 20;
-// An invitation looked at is remembered this long: it is resent for InviteLifetimeMs, and a copy is
-// opened up to 10 minutes from the time it carries
-constexpr std::uint64_t SeenInviteMs   = 30 * 60'000;
-constexpr std::size_t   MaxSeenInvites = 4096;
 // Keys of unknown inviters are asked for from the network at most this often, for this many
 constexpr std::uint64_t KeyRequestEveryMs = 60'000;
 constexpr std::size_t   MaxKeyRequests    = 256;
@@ -270,8 +264,6 @@ void SecretChatService::stop_client() {
     store_.reset();
     invites_.clear();
     next_reach_ = 0;
-    incoming_.clear();
-    seen_invites_.clear();
     peers_.clear();
     queues_.clear();
     inbox_.clear();
@@ -352,8 +344,8 @@ std::expected<std::string, Error> SecretChatService::accept_invite(const std::st
     if (!client_) {
         return std::unexpected(Error::NotReady);
     }
-    const auto it = incoming_.find(invite);
-    if (it == incoming_.end()) {
+    const auto it = invites_.incoming.find(invite);
+    if (it == invites_.incoming.end()) {
         return std::unexpected(Error::UnknownChat);
     }
     const Invite taken = it->second.invite;
@@ -375,7 +367,7 @@ std::expected<std::string, Error> SecretChatService::accept_invite(const std::st
     if (!proof.has_value()) {
         return std::unexpected(proof.error());
     }
-    incoming_.erase(it);
+    invites_.incoming.erase(it);
     const auto chat = client_->engine().start_chat(taken.bundle, std::string(), now_ms(), nullptr, proof.value());
     if (!chat.has_value()) {
         return std::unexpected(chat.error());
@@ -391,18 +383,14 @@ void SecretChatService::drop_invites_with(const std::string &peer) {
         notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = id, .peer = peer });
         forget_invite(id);
     }
-    for (auto it = incoming_.begin(); it != incoming_.end();) {
-        if (it->second.invite.from == peer) {
-            notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = it->first, .peer = peer });
-            it = incoming_.erase(it);
-        } else {
-            ++it;
-        }
+    for (auto id = invites_.incoming_from(peer); !id.empty(); id = invites_.incoming_from(peer)) {
+        notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = id, .peer = peer });
+        invites_.incoming.erase(id);
     }
 }
 
 void SecretChatService::decline_invite(const std::string &invite) {
-    incoming_.erase(invite);
+    invites_.incoming.erase(invite);
 }
 
 // A chat with a person is open (we took an invitation, or ours was taken). Older chats with the
@@ -511,14 +499,8 @@ void SecretChatService::reach(const std::string &peer) {
         return;
     }
     // They invited us and wait: writing to them takes their invitation
-    for (const auto &[id, incoming] : incoming_) {
-        if (incoming.invite.from == peer) {
-            const auto invite = id;
-            if (accept_invite(invite).has_value()) {
-                return;
-            }
-            break;
-        }
+    if (const auto theirs = invites_.incoming_from(peer); !theirs.empty() && accept_invite(theirs).has_value()) {
+        return;
     }
     if (const auto sent = invite(peer); !sent.has_value()) {
         eWarning("[SecretChat] No invitation to {}: error {}", peer, static_cast<int>(sent.error()));
@@ -983,10 +965,10 @@ void SecretChatService::on_timer() {
     }
     const auto now = now_ms();
     expire_queues(now);
-    for (auto it = incoming_.begin(); it != incoming_.end();) {
+    for (auto it = invites_.incoming.begin(); it != invites_.incoming.end();) {
         if (now >= it->second.received + InviteLifetimeMs) {
             notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = it->first, .peer = it->second.invite.from });
-            it = incoming_.erase(it);
+            it = invites_.incoming.erase(it);
         } else {
             ++it;
         }
@@ -1135,24 +1117,30 @@ bool SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         // Not sealed to us: it does not count towards the limits on invitations (FloodClientConfig)
         return opened.error() != Error::AuthFailed && opened.error() != Error::CryptoFailure;
     }
-    const auto id = to_hex(opened->bundle.signed_prekey);
-    for (auto it = seen_invites_.begin(); it != seen_invites_.end();) {
-        it = now >= it->second ? seen_invites_.erase(it) : std::next(it);
-    }
+    const auto id = invite_id(opened->bundle.signed_prekey);
+    invites_.expire_seen(now);
+    // Kept for the person to answer, at most one per inviter (see InviteBook::keep_incoming). A
+    // newer one from the same inviter replaces the older, which the application drops.
+    const auto keep = [&]() {
+        std::string replaced;
+        const auto  kept = invites_.keep_incoming(id, opened.value(), now, &replaced);
+        if (!replaced.empty()) {
+            notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = replaced, .peer = opened->from });
+        }
+        return kept == InviteBook::Kept::Yes || kept == InviteBook::Kept::Replaced;
+    };
 
     // A live chat with this person under the same identity: the other side lost its session (a new
     // phone with the same profile, a reinstall) and starts again. A replay cannot pose as that: the
     // invitation is signed by its chat_main, dated within minutes, and each one is taken once
-    // (seen_invites_). It is taken at once, and what still waits for that person moves into the new
-    // session. Under another identity it is a new key, and the person is asked.
+    // (InviteBook::seen). It is taken at once, and what still waits for that person moves into the
+    // new session. Under another identity it is a new key, and the person is asked.
     if (const auto chat = chat_id(chat_of(opened->from)); chat.has_value() && chat.value() == opened->bundle.identity_key
         && client_->engine().is_answered(chat.value())) {
-        if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
+        if (!keep()) {
             return true;
         }
-        seen_invites_[id] = now + SeenInviteMs;
-        incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
-        eLog("[SecretChat] Invitation {} from {}: the other side starts again", id.substr(0, 8), opened->from);
+        eLog("[SecretChat] Invitation {}: the other side starts again", id.substr(0, 8));
         (void)accept_invite(id);
         return true;
     }
@@ -1165,26 +1153,16 @@ bool SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         if (!(mine.id().to_string() < opened->from)) {
             return true;
         }
-        if (!incoming_.contains(id)) {
-            if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
-                return true; // declined or taken before, or no room
-            }
-            incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
+        if (!invites_.incoming.contains(id) && !keep()) {
+            return true; // declined or taken before, or no room
         }
-        seen_invites_[id] = now + SeenInviteMs;
         (void)accept_invite(id);
         return true;
     }
-    if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
+    if (!keep()) {
         return true;
     }
-    seen_invites_[id] = now + SeenInviteMs;
-    while (seen_invites_.size() > MaxSeenInvites) {
-        seen_invites_.erase(std::min_element(seen_invites_.begin(), seen_invites_.end(),
-                                             [](const auto &a, const auto &b) { return a.second < b.second; }));
-    }
-    incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
-    eLog("[SecretChat] Invitation {} received from {}", id.substr(0, 8), opened->from);
+    eLog("[SecretChat] Invitation {} received", id.substr(0, 8));
     notify({ .kind = SecretChatNotice::Kind::InviteReceived, .invite = id, .peer = opened->from });
     return true;
 }

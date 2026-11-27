@@ -199,6 +199,8 @@ void InviteBook::clear() {
     for (auto &[id, invite] : outgoing)
         wipe_prekey(invite.prekey);
     outgoing.clear();
+    incoming.clear();
+    seen.clear();
 }
 
 std::string InviteBook::outgoing_to(const std::string &peer) const {
@@ -207,6 +209,48 @@ std::string InviteBook::outgoing_to(const std::string &peer) const {
             return id;
     }
     return {};
+}
+
+std::string InviteBook::incoming_from(const std::string &peer) const {
+    for (const auto &[id, waiting] : incoming) {
+        if (waiting.invite.from == peer)
+            return id;
+    }
+    return {};
+}
+
+InviteBook::Kept InviteBook::keep_incoming(const std::string &id, const Invite &invite, std::uint64_t now,
+                                           std::string *replaced) {
+    if (seen.contains(id) || incoming.contains(id))
+        return Kept::Seen;
+    // Not remembered as seen: copies of it are sealed again with a later time, and one of them may
+    // be newer than what waits
+    const auto older = incoming_from(invite.from);
+    if (!older.empty() && incoming.at(older).invite.time_ms >= invite.time_ms)
+        return Kept::Older;
+    if (older.empty() && incoming.size() >= MaxIncomingInvites)
+        return Kept::Full;
+    if (!older.empty()) {
+        incoming.erase(older);
+        if (replaced != nullptr)
+            *replaced = older;
+    }
+    incoming[id] = IncomingInvite { .invite = invite, .received = now };
+    mark_seen(id, now);
+    return older.empty() ? Kept::Yes : Kept::Replaced;
+}
+
+void InviteBook::mark_seen(const std::string &id, std::uint64_t now) {
+    seen[id] = now + SeenInviteMs;
+    while (seen.size() > MaxSeenInvites) {
+        seen.erase(std::min_element(seen.begin(), seen.end(),
+                                    [](const auto &a, const auto &b) { return a.second < b.second; }));
+    }
+}
+
+void InviteBook::expire_seen(std::uint64_t now) {
+    for (auto it = seen.begin(); it != seen.end();)
+        it = now >= it->second ? seen.erase(it) : std::next(it);
 }
 
 void InviteBook::forget_outgoing(const std::string &id) {
