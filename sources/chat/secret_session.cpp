@@ -82,6 +82,32 @@ void wipe(T &value) {
     sodium_memzero(value.data(), value.size());
 }
 
+// Clears memory before giving it back, so a vector of keys that grows or shrinks leaves no copies
+// of them behind in freed blocks
+template <typename T>
+struct WipingAllocator {
+    using value_type = T;
+    WipingAllocator() noexcept = default;
+    template <typename U>
+    WipingAllocator(const WipingAllocator<U> &) noexcept {}
+    T *allocate(std::size_t n) { return std::allocator<T> {}.allocate(n); }
+    void deallocate(T *p, std::size_t n) noexcept {
+        sodium_memzero(p, n * sizeof(T));
+        std::allocator<T> {}.deallocate(p, n);
+    }
+    template <typename U>
+    bool operator==(const WipingAllocator<U> &) const noexcept {
+        return true;
+    }
+};
+
+void wipe_all(std::initializer_list<std::expected<Key32, Error> *> values) {
+    for (auto *v : values) {
+        if (v->has_value())
+            wipe(**v);
+    }
+}
+
 std::expected<Key32, Error> dh(const Key32 &secret, const Key32 &public_key) {
     Key32 out {};
     if (crypto_scalarmult(out.data(), secret.data(), public_key.data()) != 0)
@@ -123,12 +149,23 @@ struct RootStep {
     Key32 rk {};
     Key32 ck {};
     Key32 nhk {};
+
+    RootStep()                            = default;
+    RootStep(const RootStep &)            = default;
+    RootStep &operator=(const RootStep &) = default;
+    ~RootStep() {
+        wipe(rk);
+        wipe(ck);
+        wipe(nhk);
+    }
 };
 
 std::expected<RootStep, Error> kdf_rk(const Key32 &rk, const Key32 &dh_out) {
     std::array<std::uint8_t, crypto_kdf_hkdf_sha512_KEYBYTES> prk {};
-    if (crypto_kdf_hkdf_sha512_extract(prk.data(), rk.data(), rk.size(), dh_out.data(), dh_out.size()) != 0)
+    if (crypto_kdf_hkdf_sha512_extract(prk.data(), rk.data(), rk.size(), dh_out.data(), dh_out.size()) != 0) {
+        wipe(prk);
         return std::unexpected(Error::CryptoFailure);
+    }
     std::array<std::uint8_t, 96> okm {};
     if (crypto_kdf_hkdf_sha512_expand(okm.data(),
                                       okm.size(),
@@ -137,6 +174,7 @@ std::expected<RootStep, Error> kdf_rk(const Key32 &rk, const Key32 &dh_out) {
                                       prk.data())
         != 0) {
         wipe(prk);
+        wipe(okm);
         return std::unexpected(Error::CryptoFailure);
     }
     RootStep step;
@@ -152,11 +190,21 @@ struct Agreement {
     Key32 root {};
     Key32 hka {};
     Key32 nhkb {};
+
+    Agreement()                             = default;
+    Agreement(const Agreement &)            = default;
+    Agreement &operator=(const Agreement &) = default;
+    ~Agreement() {
+        wipe(root);
+        wipe(hka);
+        wipe(nhkb);
+    }
 };
 
 // PQXDH: SK = KDF(DH1 || DH2 || DH3 || SS), HKDF-SHA512 over F (32 bytes of 0xFF) || KM with a
 // zero salt. Beyond the specification's 32 bytes the same expansion gives both header keys.
 std::expected<Agreement, Error> kdf_pqxdh(const Key32 &dh1, const Key32 &dh2, const Key32 &dh3, const Key32 &ss) {
+    // Reserved in full first: growing would leave copies of the DH outputs in freed memory
     Bytes ikm;
     ikm.reserve(32 * 5);
     ikm.assign(32, 0xFF);
@@ -168,12 +216,14 @@ std::expected<Agreement, Error> kdf_pqxdh(const Key32 &dh1, const Key32 &dh2, co
     std::array<std::uint8_t, crypto_kdf_hkdf_sha512_KEYBYTES> prk {};
     if (crypto_kdf_hkdf_sha512_extract(prk.data(), salt.data(), salt.size(), ikm.data(), ikm.size()) != 0) {
         sodium_memzero(ikm.data(), ikm.size());
+        wipe(prk);
         return std::unexpected(Error::CryptoFailure);
     }
     sodium_memzero(ikm.data(), ikm.size());
     std::array<std::uint8_t, 96> okm {};
     if (crypto_kdf_hkdf_sha512_expand(okm.data(), okm.size(), PqxdhInfo.data(), PqxdhInfo.size(), prk.data()) != 0) {
         wipe(prk);
+        wipe(okm);
         return std::unexpected(Error::CryptoFailure);
     }
     Agreement out;
@@ -554,6 +604,8 @@ struct SessionState {
     std::uint32_t pn = 0;
     std::uint64_t ts = 0;
     std::uint64_t tr = 0;
+    // DH ratchet steps taken so far: skipped keys of a chain expire MaxSkippedSteps steps later
+    std::uint32_t steps = 0;
 
     bool  has_hks = false;
     Key32 hks {};
@@ -568,8 +620,12 @@ struct SessionState {
         Key32         mk {};
         // Position among all messages the sender made: the mailbox id of the message is derived from it
         std::uint64_t t = 0;
+        // The step the chain of this key belonged to
+        std::uint32_t step = 0;
+        // Mailbox id of the message, derived from hk and t; kept so an envelope finds its key in one lookup
+        MailboxId     id {};
     };
-    std::vector<Skipped> skipped;
+    std::vector<Skipped, WipingAllocator<Skipped>> skipped;
 
     SessionState()                                = default;
     SessionState(const SessionState &)            = default;
@@ -592,6 +648,18 @@ struct SessionState {
 
 namespace {
 
+// Takes one skipped key out. The slot left behind past the end still holds a copy of the last
+// entry, so it is overwritten as well.
+void erase_skipped(SessionState &s, std::size_t index) {
+    wipe(s.skipped[index].hk);
+    wipe(s.skipped[index].mk);
+    s.skipped.erase(s.skipped.begin() + static_cast<std::ptrdiff_t>(index));
+    if (s.skipped.capacity() > s.skipped.size()) {
+        s.skipped.emplace_back();
+        s.skipped.pop_back();
+    }
+}
+
 std::expected<void, Error> dh_ratchet(SessionState &s, const Header &h) {
     s.pn      = s.ns;
     s.ns      = 0;
@@ -602,6 +670,13 @@ std::expected<void, Error> dh_ratchet(SessionState &s, const Header &h) {
     s.has_hkr = true;
     s.dhr     = h.dh;
     s.has_dhr = true;
+    ++s.steps;
+    // Keys of messages passed over long ago: the sender has moved on several chains since, and a
+    // message it still wants delivered it seals again in its current chain
+    for (std::size_t i = s.skipped.size(); i > 0; --i) {
+        if (s.steps - s.skipped[i - 1].step > MaxSkippedSteps)
+            erase_skipped(s, i - 1);
+    }
 
     auto first = dh(s.dhs_sk, s.dhr);
     if (!first.has_value())
@@ -643,14 +718,12 @@ std::expected<void, Error> skip_message_keys(SessionState &s, std::uint32_t unti
         Key32 mk {};
         kdf_ck(s.ckr, mk);
         const std::uint64_t behind = until - s.nr;
-        s.skipped.push_back({ s.hkr, s.nr, mk, t_until >= behind ? t_until - behind : 0 });
+        const std::uint64_t t      = t_until >= behind ? t_until - behind : 0;
+        s.skipped.push_back({ s.hkr, s.nr, mk, t, s.steps, mailbox_id(s.hkr, t) });
         wipe(mk);
         ++s.nr;
-        if (s.skipped.size() > MaxStoredSkipped) {
-            wipe(s.skipped.front().hk);
-            wipe(s.skipped.front().mk);
-            s.skipped.erase(s.skipped.begin());
-        }
+        if (s.skipped.size() > MaxStoredSkipped)
+            erase_skipped(s, 0);
     }
     return {};
 }
@@ -699,9 +772,31 @@ std::expected<Bytes, Error> ratchet_encrypt(SessionState &s, std::span<const std
     return wire;
 }
 
+// Opens a message with the key of a message passed over earlier
+std::expected<Bytes, Error> open_skipped(SessionState &state, SessionState &s, std::size_t index,
+                                         std::span<const std::uint8_t> enc_header, std::span<const std::uint8_t> nonce,
+                                         std::span<const std::uint8_t> body) {
+    const auto h = open_header(s.skipped[index].hk, enc_header);
+    if (!h.has_value() || h->n != s.skipped[index].n)
+        return std::unexpected(Error::AuthFailed);
+    const Bytes ad    = body_ad(s, enc_header);
+    auto        plain = aead_open(body, ad, nonce.data(), s.skipped[index].mk);
+    if (!plain.has_value())
+        return std::unexpected(Error::AuthFailed);
+    auto text = unpad(std::move(*plain));
+    if (!text.has_value())
+        return std::unexpected(Error::AuthFailed);
+    erase_skipped(s, index);
+    state = s;
+    return std::move(*text);
+}
+
 // Works on a copy and commits only when the message authenticates, so a forged or damaged
-// message cannot move the ratchet
-std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const std::uint8_t> wire) {
+// message cannot move the ratchet. With the mailbox id the message came under, a skipped key is
+// found by that id: one trial whatever the number of keys kept. Without it, each chain that has
+// skipped keys is tried once by its header key.
+std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const std::uint8_t> wire,
+                                            const MailboxId *id = nullptr) {
     if (wire.size() < MinWireSize || wire[0] != WireVersion)
         return std::unexpected(Error::BadFormat);
     const auto enc_header = wire.subspan(1, HeaderWireSize);
@@ -710,23 +805,25 @@ std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const
 
     SessionState s = state;
 
-    for (std::size_t i = 0; i < s.skipped.size(); ++i) {
-        const auto h = open_header(s.skipped[i].hk, enc_header);
-        if (!h.has_value() || h->n != s.skipped[i].n)
-            continue;
-        const Key32 mk    = s.skipped[i].mk;
-        const Bytes ad    = body_ad(s, enc_header);
-        auto        plain = aead_open(body, ad, nonce.data(), mk);
-        if (!plain.has_value())
-            return std::unexpected(Error::AuthFailed);
-        auto text = unpad(std::move(*plain));
-        if (!text.has_value())
-            return std::unexpected(Error::AuthFailed);
-        wipe(s.skipped[i].hk);
-        wipe(s.skipped[i].mk);
-        s.skipped.erase(s.skipped.begin() + static_cast<std::ptrdiff_t>(i));
-        state = s;
-        return std::move(*text);
+    if (id != nullptr) {
+        for (std::size_t i = 0; i < s.skipped.size(); ++i) {
+            if (s.skipped[i].id == *id)
+                return open_skipped(state, s, i, enc_header, nonce, body);
+        }
+    } else {
+        for (std::size_t i = 0; i < s.skipped.size(); ++i) {
+            const bool tried = std::any_of(s.skipped.begin(), s.skipped.begin() + static_cast<std::ptrdiff_t>(i),
+                                           [&](const SessionState::Skipped &e) { return e.hk == s.skipped[i].hk; });
+            if (tried)
+                continue;
+            const auto h = open_header(s.skipped[i].hk, enc_header);
+            if (!h.has_value())
+                continue;
+            for (std::size_t k = i; k < s.skipped.size(); ++k) {
+                if (s.skipped[k].hk == s.skipped[i].hk && s.skipped[k].n == h->n)
+                    return open_skipped(state, s, k, enc_header, nonce, body);
+            }
+        }
     }
 
     std::optional<Header> header;
@@ -775,8 +872,15 @@ std::expected<Bytes, Error> ratchet_decrypt(SessionState &state, std::span<const
     return std::move(*text);
 }
 
+// Fixed part of a serialized state and the size of one skipped key in it
+constexpr std::size_t StateFixedSize   = 4 + 64 + 6 * 32 + 3 + 3 * 32 + 3 * 4 + 2 * 8 + 4 + 2 + 4 * 32 + 4;
+constexpr std::size_t StateSkippedSize = 32 + 4 + 32 + 8 + 4;
+
 Bytes serialize_state(const SessionState &s) {
-    Bytes out { 'S', 'C', 'S', 2 };
+    // Reserved in full first: growing would leave copies of the keys in freed memory
+    Bytes out;
+    out.reserve(StateFixedSize + s.skipped.size() * StateSkippedSize);
+    out.insert(out.end(), { 'S', 'C', 'S', 3 });
     put_bytes(out, s.ad);
     put_bytes(out, s.self_identity);
     put_bytes(out, s.peer_identity);
@@ -794,6 +898,7 @@ Bytes serialize_state(const SessionState &s) {
     put_u32(out, s.pn);
     put_u64(out, s.ts);
     put_u64(out, s.tr);
+    put_u32(out, s.steps);
     out.push_back(s.has_hks ? 1 : 0);
     put_bytes(out, s.hks);
     out.push_back(s.has_hkr ? 1 : 0);
@@ -806,6 +911,7 @@ Bytes serialize_state(const SessionState &s) {
         put_u32(out, entry.n);
         put_bytes(out, entry.mk);
         put_u64(out, entry.t);
+        put_u32(out, entry.step);
     }
     return out;
 }
@@ -821,23 +927,31 @@ bool flag(Reader &r, bool &out) {
 std::optional<SessionState> parse_state(std::span<const std::uint8_t> data) {
     Reader                     r(data);
     std::array<std::uint8_t, 4> magic {};
-    if (!r.take(magic) || magic != std::array<std::uint8_t, 4> { 'S', 'C', 'S', 2 })
+    if (!r.take(magic) || magic != std::array<std::uint8_t, 4> { 'S', 'C', 'S', 3 })
         return std::nullopt;
     SessionState s;
     std::uint32_t count = 0;
     const bool    ok = r.take(s.ad) && r.take(s.self_identity) && r.take(s.peer_identity) && r.take(s.dhs_pk)
                     && r.take(s.dhs_sk) && flag(r, s.has_dhr) && r.take(s.dhr) && r.take(s.rk)
                     && flag(r, s.has_cks) && r.take(s.cks) && flag(r, s.has_ckr) && r.take(s.ckr) && r.u32(s.ns)
-                    && r.u32(s.nr) && r.u32(s.pn) && r.u64(s.ts) && r.u64(s.tr) && flag(r, s.has_hks)
+                    && r.u32(s.nr) && r.u32(s.pn) && r.u64(s.ts) && r.u64(s.tr) && r.u32(s.steps) && flag(r, s.has_hks)
                     && r.take(s.hks) && flag(r, s.has_hkr) && r.take(s.hkr) && r.take(s.nhks) && r.take(s.nhkr)
                     && r.u32(count);
     if (!ok || count > MaxStoredSkipped)
         return std::nullopt;
+    s.skipped.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         SessionState::Skipped entry;
-        if (!r.take(entry.hk) || !r.u32(entry.n) || !r.take(entry.mk) || !r.u64(entry.t))
+        if (!r.take(entry.hk) || !r.u32(entry.n) || !r.take(entry.mk) || !r.u64(entry.t) || !r.u32(entry.step)
+            || entry.step > s.steps) {
+            wipe(entry.hk);
+            wipe(entry.mk);
             return std::nullopt;
+        }
+        entry.id = mailbox_id(entry.hk, entry.t);
         s.skipped.push_back(entry);
+        wipe(entry.hk);
+        wipe(entry.mk);
     }
     if (r.remaining() != 0)
         return std::nullopt;
@@ -876,7 +990,7 @@ std::vector<MailboxId> Session::expected_receive_mailbox_ids() const {
     ids.reserve(MailboxWindow * 2 + state_->skipped.size());
     // Messages that were passed over may still arrive late or be sent again
     for (const auto &entry : state_->skipped)
-        ids.push_back(mailbox_id(entry.hk, entry.t));
+        ids.push_back(entry.id);
     for (std::size_t i = 0; i < MailboxWindow; ++i) {
         if (state_->has_hkr)
             ids.push_back(mailbox_id(state_->hkr, state_->tr + i));
@@ -891,6 +1005,14 @@ std::expected<Bytes, Error> Session::encrypt(std::span<const std::uint8_t> plain
 
 std::expected<Bytes, Error> Session::decrypt(std::span<const std::uint8_t> wire) {
     return ratchet_decrypt(*state_, wire);
+}
+
+std::expected<Bytes, Error> Session::decrypt(std::span<const std::uint8_t> wire, const MailboxId &id) {
+    return ratchet_decrypt(*state_, wire, &id);
+}
+
+std::uint32_t Session::ratchet_steps() const {
+    return state_->steps;
 }
 
 Bytes Session::serialize() const {
@@ -914,8 +1036,13 @@ std::expected<Session::Started, Error> Session::initiate(const IdentityKeys     
 
     auto self_x_sk = x25519_secret(self.secret_key);
     auto peer_x    = x25519_public(peer.identity_key);
-    if (!self_x_sk.has_value() || !peer_x.has_value())
-        return std::unexpected(self_x_sk.has_value() ? peer_x.error() : self_x_sk.error());
+    if (!self_x_sk.has_value() || !peer_x.has_value()) {
+        if (self_x_sk.has_value()) {
+            wipe(*self_x_sk);
+            return std::unexpected(peer_x.error());
+        }
+        return std::unexpected(self_x_sk.error());
+    }
 
     Key32 ek_pk {};
     Key32 ek_sk {};
@@ -936,13 +1063,12 @@ std::expected<Session::Started, Error> Session::initiate(const IdentityKeys     
     wipe(*self_x_sk);
     wipe(ek_sk);
     if (!dh1.has_value() || !dh2.has_value() || !dh3.has_value()) {
+        wipe_all({ &dh1, &dh2, &dh3 });
         wipe(ss);
         return std::unexpected(Error::CryptoFailure);
     }
     auto agreement = kdf_pqxdh(*dh1, *dh2, *dh3, ss);
-    wipe(*dh1);
-    wipe(*dh2);
-    wipe(*dh3);
+    wipe_all({ &dh1, &dh2, &dh3 });
     wipe(ss);
     if (!agreement.has_value())
         return std::unexpected(agreement.error());
@@ -1040,13 +1166,12 @@ std::expected<Session::Accepted, Error> Session::accept(const IdentityKeys      
     auto dh3 = dh(prekey.secret_key, ek_pk);
     wipe(*self_x_sk);
     if (!dh1.has_value() || !dh2.has_value() || !dh3.has_value()) {
+        wipe_all({ &dh1, &dh2, &dh3 });
         wipe(ss);
         return std::unexpected(Error::CryptoFailure);
     }
     auto agreement = kdf_pqxdh(*dh1, *dh2, *dh3, ss);
-    wipe(*dh1);
-    wipe(*dh2);
-    wipe(*dh3);
+    wipe_all({ &dh1, &dh2, &dh3 });
     wipe(ss);
     if (!agreement.has_value())
         return std::unexpected(agreement.error());

@@ -70,6 +70,10 @@ inline constexpr std::size_t MaxPlaintextSize = 4095;
 inline constexpr std::size_t MaxSkip = 100;
 // Skipped message keys kept for late messages; the oldest go first.
 inline constexpr std::size_t MaxStoredSkipped = 1000;
+// Skipped keys of a chain are dropped once the session has turned the DH ratchet this many times
+// more (as Signal keeps five old receiving chains). A sender that still waits for a receipt seals
+// the message again in its current chain before the other side can have dropped the key.
+inline constexpr std::uint32_t MaxSkippedSteps = 5;
 // Ids of each kind a recipient watches ahead of the next expected message: as far as a chain may
 // be skipped, so every message the session could still read has an id that is watched.
 inline constexpr std::size_t MailboxWindow = MaxSkip;
@@ -151,6 +155,13 @@ public:
 
     std::expected<Bytes, Error> encrypt(std::span<const std::uint8_t> plaintext);
     std::expected<Bytes, Error> decrypt(std::span<const std::uint8_t> wire);
+    // The same for a message that came under a mailbox id: a key kept for a message passed over is
+    // looked up by that id, so a forged envelope under a watched id costs one trial, not one per key
+    std::expected<Bytes, Error> decrypt(std::span<const std::uint8_t> wire, const MailboxId &id);
+
+    // DH ratchet steps this session has taken; it grows by one each time the other side's new
+    // chain arrives
+    std::uint32_t ratchet_steps() const;
 
     // Id the next message we send must be delivered under; empty until the session can send.
     std::optional<MailboxId> next_send_mailbox_id() const;

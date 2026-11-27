@@ -571,6 +571,80 @@ void test_custom_payload() {
     CHECK(!open_custom_payload(Bytes { 0xc6, 0, 0 }).has_value());
 }
 
+
+// A skipped key is kept while the session turns the ratchet MaxSkippedSteps times more, then
+// dropped; the step counter and the steps of the keys survive serialization
+void test_skipped_keys_expire() {
+    auto p = connect();
+    roundtrip(p.b, p.a, "ready");
+    const MailboxId lost_id = p.a.next_send_mailbox_id().value();
+    const Bytes     lost    = p.a.encrypt(text("lost")).value();
+    roundtrip(p.a, p.b, "after the lost one"); // leaves the key of "lost"
+    auto watched = [&](const Session &s) {
+        const auto ids = s.expected_receive_mailbox_ids();
+        return std::find(ids.begin(), ids.end(), lost_id) != ids.end();
+    };
+    CHECK(watched(p.b));
+    const std::uint32_t start = p.b.ratchet_steps();
+    for (std::uint32_t i = 0; i < MaxSkippedSteps; ++i) {
+        roundtrip(p.b, p.a, "b" + std::to_string(i));
+        roundtrip(p.a, p.b, "a" + std::to_string(i));
+    }
+    CHECK(p.b.ratchet_steps() == start + MaxSkippedSteps);
+    auto copy = Session::deserialize(p.b.serialize()).value();
+    CHECK(copy.ratchet_steps() == p.b.ratchet_steps());
+    CHECK(watched(copy));
+    auto still = copy.decrypt(lost, lost_id);
+    CHECK(still.has_value() && str(*still) == "lost");
+    // One more step: the key is gone, and stays gone in a copy restored from then on
+    roundtrip(p.b, p.a, "one more");
+    roundtrip(p.a, p.b, "and the step");
+    CHECK(!watched(p.b));
+    CHECK(!p.b.decrypt(lost, lost_id).has_value());
+    CHECK(!p.b.decrypt(lost).has_value());
+    auto again = Session::deserialize(p.b.serialize()).value();
+    CHECK(!again.decrypt(lost).has_value());
+    // The conversation itself goes on
+    roundtrip(p.b, p.a, "still talking");
+}
+
+// With the mailbox id an envelope came under, the key of a passed-over message is found by that
+// id only: a message under another watched id is refused without trying every kept key
+void test_skipped_key_is_found_by_id() {
+    auto p = connect();
+    roundtrip(p.b, p.a, "ready");
+    std::vector<MailboxId> ids;
+    std::vector<Bytes>     wires;
+    for (int i = 0; i < 4; ++i) {
+        ids.push_back(p.a.next_send_mailbox_id().value());
+        wires.push_back(p.a.encrypt(text("m" + std::to_string(i))).value());
+    }
+    CHECK(str(p.b.decrypt(wires[3], ids[3]).value()) == "m3"); // keys of m0..m2 kept
+    // m0 under the id of m1 is not opened, and nothing was used up by the attempt
+    CHECK(!p.b.decrypt(wires[0], ids[1]).has_value());
+    MailboxId random {};
+    randombytes_buf(random.data(), random.size());
+    CHECK(!p.b.decrypt(wires[0], random).has_value());
+    auto m1 = p.b.decrypt(wires[1], ids[1]);
+    CHECK(m1.has_value() && str(*m1) == "m1");
+    auto m0 = p.b.decrypt(wires[0], ids[0]);
+    CHECK(m0.has_value() && str(*m0) == "m0");
+    // Without an id the header key of the chain finds it
+    auto m2 = p.b.decrypt(wires[2]);
+    CHECK(m2.has_value() && str(*m2) == "m2");
+    CHECK(!p.b.decrypt(wires[2], ids[2]).has_value());
+    // A forged envelope under a watched id is refused and changes nothing
+    const MailboxId next_id = p.a.next_send_mailbox_id().value();
+    (void)p.a.encrypt(text("skipped")).value();
+    const Bytes later = p.a.encrypt(text("later")).value();
+    CHECK(p.b.decrypt(later).has_value());
+    Bytes forged = later;
+    forged[forged.size() - 5] ^= 1;
+    CHECK(!p.b.decrypt(forged, next_id).has_value());
+    const auto ids_now = p.b.expected_receive_mailbox_ids();
+    CHECK(std::find(ids_now.begin(), ids_now.end(), next_id) != ids_now.end());
+}
+
 } // namespace
 
 int main() {
@@ -593,6 +667,8 @@ int main() {
     test_safety_number();
     test_custom_payload();
     test_post_quantum_prekey();
+    test_skipped_keys_expire();
+    test_skipped_key_is_found_by_id();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -1103,6 +1103,35 @@ void test_replays_do_not_burn_the_window() {
     CHECK(got.size() == 1 && got[0].text == "after the replays");
 }
 
+
+// A message lost while the conversation went on for many turns of the ratchet: the other side has
+// dropped the key of the old bytes by then, so the resend is sealed again in the current chain
+void test_old_message_is_sealed_again() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    bool lose = true;
+    net.drop  = [&](const Net::Packet &p) { return lose && p.from == &net.a; };
+    auto lost = net.a.engine->send_text(chat, "lost once", net.now).value();
+    net.pump();
+    lose = false;
+    for (int i = 0; i < 3 * static_cast<int>(MaxSkippedSteps); ++i) {
+        CHECK(net.a.engine->send_text(chat, "a" + std::to_string(i), net.now).has_value());
+        net.pump();
+        CHECK(net.b.engine->send_text(bob_side, "b" + std::to_string(i), net.now).has_value());
+        net.pump();
+    }
+    CHECK(!got_message(net.b, lost));
+    run_for(net, 15);
+    CHECK(got_message(net.b, lost));
+    CHECK(net.a.engine->pending(chat).empty());
+}
+
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
@@ -1142,6 +1171,7 @@ int main() {
     test_long_gap_is_still_read();
     test_cancelled_message_never_arrives();
     test_replays_do_not_burn_the_window();
+    test_old_message_is_sealed_again();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

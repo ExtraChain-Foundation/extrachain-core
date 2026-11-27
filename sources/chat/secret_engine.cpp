@@ -54,6 +54,10 @@ constexpr std::uint64_t ReflushGapMs = 60'000;
 // made up for by the next one, without answering anything twice
 constexpr std::size_t AckTail = 15;
 constexpr std::size_t MaxKnownInitials = 4096;
+// A message still waiting for its receipt after the session took this many DH steps is sealed
+// again in the current chain: the other side drops keys of passed-over messages after
+// MaxSkippedSteps steps, so the old bytes could no longer be read there
+constexpr std::uint32_t ResealSteps = MaxSkippedSteps - 2;
 
 Key32 hash_of(std::span<const std::uint8_t> data) {
     Key32 out {};
@@ -77,6 +81,8 @@ struct Engine::Impl {
         std::uint64_t next_retry = 0;
         std::uint64_t first_sent = 0;
         bool          failed     = false;
+        // Ratchet step of the session when `wire` was sealed
+        std::uint32_t step       = 0;
     };
 
     struct Consumed {
@@ -204,6 +210,23 @@ struct Engine::Impl {
             config.transport->send_to(cid, id, wire);
     }
 
+    // Sends a waiting message again: the same bytes, unless the session moved on so far that the
+    // other side may have dropped the key of those bytes; then it is sealed again with its id.
+    // Nothing made with the new state goes out before that state is saved.
+    void resend(const ChatId &cid, Chat &chat, Outgoing &o) {
+        if (chat.answered && chat.session.ratchet_steps() >= o.step + ResealSteps) {
+            auto sealed = seal(chat, o.plain);
+            if (sealed.has_value()) {
+                o.id   = sealed->first;
+                o.wire = std::move(sealed->second);
+                o.step = chat.session.ratchet_steps();
+                if (!persist(cid, chat))
+                    return;
+            }
+        }
+        transmit(cid, o.id, o.wire);
+    }
+
     // Fire and forget: receipts. Gives back what went out.
     std::optional<std::pair<MailboxId, Bytes>> send_untracked(const ChatId &cid, Chat &chat, const Payload &p) {
         const auto plain = p.encode();
@@ -243,6 +266,7 @@ struct Engine::Impl {
         o.wire       = std::move(sealed->second);
         o.plain      = plain;
         o.first_sent = now;
+        o.step       = chat.session.ratchet_steps();
         remember_sent(chat, p.mid);
         chat.accepted = true;
         if (config.probe_when_away && chat.away) {
@@ -334,7 +358,7 @@ struct Engine::Impl {
         for (std::size_t i = 0; i < chat.out.size(); ++i) {
             auto &o = chat.out[i];
             if (i < batch) {
-                transmit(cid, o.id, o.wire);
+                resend(cid, chat, o);
                 if (!o.failed) {
                     ++o.attempts;
                     o.next_retry = now + pause_after(o.attempts);
@@ -557,6 +581,7 @@ struct Engine::Impl {
             moved.plain      = std::move(o.plain);
             moved.first_sent = o.first_sent;
             moved.next_retry = now;
+            moved.step       = to.session.ratchet_steps();
             to.out.push_back(std::move(moved));
         }
     }
@@ -667,7 +692,7 @@ struct Engine::Impl {
     }
 
     static Bytes serialize(const Chat &chat) {
-        Bytes out { 'S', 'C', 'C', 2 };
+        Bytes out { 'S', 'C', 'C', 3 };
         put_bytes(out, chat.session.peer_identity());
         put_blob(out, chat.session.serialize());
         put_bytes(out, chat.initial_hash);
@@ -687,6 +712,7 @@ struct Engine::Impl {
             put_u64(out, o.next_retry);
             put_u64(out, o.first_sent);
             out.push_back(o.failed ? 1 : 0);
+            put_u32(out, o.step);
             put_blob(out, o.wire);
             put_blob(out, o.plain);
         }
@@ -883,7 +909,7 @@ void Engine::on_envelope(const MailboxId &id, std::span<const std::uint8_t> enve
         if (it == impl_->chats.end())
             return;
         auto &chat  = it->second;
-        auto  plain = chat.session.decrypt(*wire);
+        auto  plain = chat.session.decrypt(*wire, id);
         if (!plain.has_value())
             return;
         impl_->reindex(cid, chat);
@@ -951,7 +977,7 @@ void Engine::tick(std::uint64_t now) {
             if (probing || now < o.next_retry)
                 continue;
             if (o.failed) {
-                impl_->transmit(cid, o.id, o.wire);
+                impl_->resend(cid, chat, o);
                 o.next_retry = now + impl_->config.failed_retry_ms;
                 changed      = true;
                 continue;
@@ -969,7 +995,7 @@ void Engine::tick(std::uint64_t now) {
                 impl_->notify_failed(cid, o.mid);
                 continue;
             }
-            impl_->transmit(cid, o.id, o.wire);
+            impl_->resend(cid, chat, o);
             ++o.attempts;
             o.next_retry = now + impl_->pause_after(o.attempts);
             changed      = true;
@@ -986,7 +1012,7 @@ void Engine::tick(std::uint64_t now) {
 std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> blob) {
     Reader                      r(blob);
     std::array<std::uint8_t, 4> magic {};
-    if (!r.take(magic) || magic != std::array<std::uint8_t, 4> { 'S', 'C', 'C', 2 })
+    if (!r.take(magic) || magic != std::array<std::uint8_t, 4> { 'S', 'C', 'C', 3 })
         return std::unexpected(Error::BadFormat);
     ChatId peer {};
     Bytes  session_bytes;
@@ -1019,7 +1045,8 @@ std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> bl
         Impl::Outgoing o;
         std::uint8_t   failed = 0;
         if (!r.take(o.mid) || !r.take(o.id) || !r.u32(o.attempts) || !r.u64(o.next_retry) || !r.u64(o.first_sent)
-            || !r.u8(failed) || failed > 1 || !Impl::take_blob(r, o.wire) || !Impl::take_blob(r, o.plain))
+            || !r.u8(failed) || failed > 1 || !r.u32(o.step) || !Impl::take_blob(r, o.wire)
+            || !Impl::take_blob(r, o.plain))
             return std::unexpected(Error::BadFormat);
         o.failed = failed == 1;
         chat.out.push_back(std::move(o));
