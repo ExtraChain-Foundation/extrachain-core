@@ -22,6 +22,7 @@
 #include "chat/secret_session.h"
 
 #include <functional>
+#include <map>
 #include <string>
 
 // An invitation to an online secret chat, addressed to the chat_main actor of a person.
@@ -71,5 +72,45 @@ std::expected<Invite, Error> open_invite(std::span<const std::uint8_t> sealed, c
                                          const ActorSecretKey &my_secret, const ActorPublicKey &my_public,
                                          const std::function<std::optional<ActorPublicKey>(const std::string &)> &sender_key,
                                          std::uint64_t now, std::uint64_t max_skew_ms = 10 * 60'000);
+
+// The id of an invitation: the public key of its prekey in hex
+std::string invite_id(const Key32 &signed_prekey);
+
+// One of our invitations, waiting for an answer
+struct OutgoingInvite {
+    std::string   peer;   // chat_main id of the invited person
+    SignedPreKey  prekey; // made for this invitation: the answer is sealed to it
+    std::uint64_t created   = 0;
+    std::uint64_t next_send = 0;
+    std::uint32_t sends     = 0;
+};
+
+// Invitations of one device, by id. No network, clock or storage of its own: the device keeps what
+// save_outgoing gives in its store and restores it after a restart.
+//
+// Ours are kept across a restart: an answer opens only with the prekey of the invitation (its X25519
+// and ML-KEM secrets included), and what waits for the invited person goes into the chat only once
+// the invitation is taken. Prekeys are wiped when an invitation is forgotten and with the book.
+struct InviteBook {
+    std::map<std::string, OutgoingInvite> outgoing;
+
+    InviteBook() = default;
+    ~InviteBook();
+    InviteBook(const InviteBook &)            = delete;
+    InviteBook &operator=(const InviteBook &) = delete;
+
+    // Ours to a person: its id, empty when there is none
+    std::string outgoing_to(const std::string &peer) const;
+    // Forgets one of ours; its prekey is wiped
+    void        forget_outgoing(const std::string &id);
+    // Forgets everything
+    void        clear();
+
+    // Ours, secrets included (to be kept only in the encrypted store, and wiped after use)
+    Bytes save_outgoing() const;
+    // Adds ours as save_outgoing gave them; one made under another identity is left out. Restored
+    // invitations are sent again at once. False, and nothing added, when the record is damaged.
+    bool  restore_outgoing(std::span<const std::uint8_t> blob, const Key32 &identity);
+};
 
 } // namespace SecretChat

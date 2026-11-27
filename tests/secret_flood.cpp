@@ -104,6 +104,21 @@ struct Net {
         d.actor = Actor::make("main-" + name);
         d.keys  = identity(seed);
         index[d.actor.id] = d.actor.public_key;
+        build(d);
+        devices.push_back(&d);
+    }
+
+    // The application of a device starts again: a new client, nothing kept from the old one
+    void restart(Device &d) {
+        d.client.reset();
+        d.events.clear();
+        build(d);
+        if (d.online) {
+            d.client->on_connected(now);
+        }
+    }
+
+    void build(Device &d) {
         FloodClientConfig c;
         c.identity  = d.keys;
         c.prekeys   = { SignedPreKey::generate(d.keys, 1).value() };
@@ -130,7 +145,6 @@ struct Net {
             return invite.has_value() || invite.error() != Error::AuthFailed;
         };
         d.client = std::make_unique<FloodClient>(std::move(c));
-        devices.push_back(&d);
     }
 
     void connect(Device &d) {
@@ -642,6 +656,81 @@ void test_invitation_limits() {
     CHECK(opened == static_cast<int>(MaxInvitesPerSenderPerMinute));
 }
 
+// Release review 27.11: our invitation outlives a restart of the application. Its prekey (the X25519
+// and ML-KEM secrets included) is kept with it, so an answer that arrives after the restart opens.
+void test_invitation_survives_a_restart() {
+    Net         net;
+    Net::Device a, b;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.connect(a);
+    net.connect(b);
+
+    InviteBook                book;
+    const auto                prekey  = SignedPreKey::generate(a.keys, 77).value();
+    const auto                id      = invite_id(prekey.public_key);
+    const std::uint64_t       created = net.now;
+    CHECK(id.size() == 64);
+    book.outgoing[id] = OutgoingInvite { .peer = b.actor.id, .prekey = prekey, .created = created, .next_send = created + 5'000, .sends = 1 };
+    CHECK(book.outgoing_to(b.actor.id) == id && book.outgoing_to(a.actor.id).empty());
+    a.client->engine().add_prekey(prekey);
+    Invite invite { .from = a.actor.id, .to = b.actor.id, .time_ms = net.now, .bundle = prekey.bundle };
+    CHECK(a.client->send_invite(seal_invite(invite, a.actor.secret_key, b.actor.public_key).value()));
+    net.pump();
+    CHECK(b.invites.size() == 1);
+
+    // Alice's application goes away before Bob answers; it comes back knowing nothing in memory
+    Bytes saved = book.save_outgoing();
+    book.clear();
+    CHECK(book.outgoing.empty());
+    net.restart(a);
+    const auto proof = sign_invite_answer(b.keys.public_key, b.invites[0].bundle.signed_prekey, a.actor.id, b.actor.id,
+                                          b.actor.secret_key)
+                           .value();
+    CHECK(b.client->engine().start_chat(b.invites[0].bundle, "", net.now, nullptr, proof).has_value());
+    net.pump();
+    CHECK(a.count(Event::Kind::NewChat) == 0); // nothing here opens it yet
+
+    // The saved invitation comes back with its prekey, and Bob's answer, sent again, opens
+    InviteBook back;
+    CHECK(back.restore_outgoing(saved, a.keys.public_key));
+    CHECK(back.outgoing.size() == 1 && back.outgoing.contains(id));
+    const auto &restored = back.outgoing.at(id);
+    CHECK(restored.peer == b.actor.id && restored.created == created);
+    CHECK(restored.next_send == 0 && restored.sends == 0); // sent again at once
+    CHECK(restored.prekey.bundle.serialize() == prekey.bundle.serialize());
+    for (const auto &[_, pending] : back.outgoing) {
+        a.client->engine().add_prekey(pending.prekey);
+    }
+    net.advance(10'000);
+    CHECK(a.count(Event::Kind::NewChat) == 1);
+    if (a.count(Event::Kind::NewChat) == 1) {
+        const auto taken = a.of(Event::Kind::NewChat)[0];
+        CHECK(taken.prekey == prekey.public_key && taken.chat == b.keys.public_key && taken.proof.has_value()
+              && verify_invite_answer(*taken.proof, taken.chat, taken.prekey, a.actor.id, b.actor.id, b.actor.public_key));
+    }
+    CHECK(b.count(Event::Kind::Delivered) == 1);
+
+    // Restored once more, it replaces the one with the same id instead of doubling it
+    CHECK(back.restore_outgoing(saved, a.keys.public_key) && back.outgoing.size() == 1);
+    // Made under another identity: left out. Damaged: nothing comes back.
+    InviteBook other;
+    CHECK(other.restore_outgoing(saved, b.keys.public_key) && other.outgoing.empty());
+    Bytes broken = saved;
+    broken[broken.size() - 10] ^= 1;
+    CHECK(!other.restore_outgoing(broken, a.keys.public_key) && other.outgoing.empty());
+    Bytes longer = saved;
+    longer.push_back(0);
+    CHECK(!other.restore_outgoing(longer, a.keys.public_key) && other.outgoing.empty());
+    Bytes wrong_secret = saved;
+    wrong_secret[4 + 4 + 1 + b.actor.id.size() + 8 + 4 + 32 + 5] ^= 1; // a byte of the X25519 secret
+    CHECK(!other.restore_outgoing(wrong_secret, a.keys.public_key) && other.outgoing.empty());
+    CHECK(!other.restore_outgoing(Bytes { 'S', 'C', 'O' }, a.keys.public_key));
+    back.forget_outgoing(id);
+    CHECK(back.outgoing.empty());
+    sodium_memzero(saved.data(), saved.size());
+}
+
 // Review 27.11: the answer to an invitation proves that it comes from the invited chat_main. The
 // prekey alone does not: it is public key material, and whoever got hold of it could answer.
 void test_invitation_answer_is_bound() {
@@ -742,6 +831,7 @@ int main() {
     test_restart_keeps_the_chat();
     test_invitation_limits();
     test_invitation_answer_is_bound();
+    test_invitation_survives_a_restart();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

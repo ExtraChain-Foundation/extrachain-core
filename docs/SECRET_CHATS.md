@@ -90,7 +90,8 @@ seed, so restoring the seed elsewhere brings no secret chat back. Losing the dev
   record in one rename, and the folder is flushed after the rename.
 - Records of the service: `state` (first messages already opened), `peers` (chat to chat_main),
   `chat:<chat>` (one per chat: session, queue, receipts), `queue:<chat_main>` (messages for a person
-  with no chat open), `inbox` (messages received and not yet taken by the application),
+  with no chat open), `invites` (our invitations waiting for an answer, with the secrets of their
+  prekeys), `inbox` (messages received and not yet taken by the application),
   `hist:<chat_main>` (the conversation as the application shapes it, by person, so it outlives a chat
   that ends or is replaced after a key change).
 
@@ -401,9 +402,17 @@ application in hex ids, every notice about a person carrying its chat_main id (`
   With a chat open the text goes into it under that id. Otherwise it waits in that person's queue
   (at most 100, saved as `queue:<peer>`), an invitation goes out unless one is pending (an
   invitation from that person waiting for an answer is taken instead), and once the chat opens the
-  queue follows in order with the same ids. An invitation that expires reports the queued messages
-  as Failed; they stay queued, and `send_to_peer` or `retry_peer` invites again. Queued messages
-  are given up after a day. `cancel_message`, `waiting_for_peer`, `retry_peer` and `chat_of` work on
+  queue follows in order with the same ids. An invitation that expires (connected or not) reports
+  the queued messages as Failed; they stay queued, and `send_to_peer` or `retry_peer` invites
+  again. Queued messages are given up after a day.
+- **Our invitations survive a restart**: each is saved (`invites`) before it goes out, with the
+  X25519 and ML-KEM secrets of its prekey, and comes back in `start_client` with its prekey given
+  to the engine again, so an answer that arrives after a restart still opens and the queue moves.
+  It is sent again at once and expires on its original schedule. A person with queued messages not
+  reported as failed yet, no chat open and no invitation of ours pending (it could not be made, say
+  before the chat_main key was here) is invited again, looked for every 5 seconds; messages already
+  reported failed wait for `send_to_peer` or `retry_peer`, so an expired invitation is not made
+  again and again. `cancel_message`, `waiting_for_peer`, `retry_peer` and `chat_of` work on
   both queues by person.
 - **Inbox**: a message that arrives is written to the inbox (saved) before the engine acknowledges
   it, so "delivered" on the other side never comes before the message is stored here. It is also

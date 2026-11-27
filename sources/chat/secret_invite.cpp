@@ -32,6 +32,8 @@ namespace {
 
 // 2: the bundle carries an ML-KEM-768 prekey (PQXDH) and its length is four bytes
 constexpr std::array<std::uint8_t, 4> InviteMagic { 'S', 'C', 'I', 2 };
+// Our invitations as the device keeps them
+constexpr std::array<std::uint8_t, 4> OutgoingMagic { 'S', 'C', 'O', 1 };
 
 void put_string(Bytes &out, const std::string &s) {
     out.push_back(static_cast<std::uint8_t>(s.size()));
@@ -59,6 +61,11 @@ Bytes answer_message(const Key32 &identity, const Key32 &prekey, const std::stri
 
 bool valid_actor_id(const std::string &id) {
     return !id.empty() && id.size() <= MaxInviteActorId;
+}
+
+void wipe_prekey(SignedPreKey &prekey) {
+    sodium_memzero(prekey.secret_key.data(), prekey.secret_key.size());
+    sodium_memzero(prekey.pq_secret_key.data(), prekey.pq_secret_key.size());
 }
 
 struct CurveKeys {
@@ -175,6 +182,117 @@ std::expected<Invite, Error> open_invite(std::span<const std::uint8_t> sealed, c
         || crypto_sign_verify_detached(signature.data(), plain.data(), signed_size, key->data()) != 0)
         return std::unexpected(Error::BadSignature);
     return invite;
+}
+
+std::string invite_id(const Key32 &signed_prekey) {
+    std::string out(signed_prekey.size() * 2 + 1, '\0');
+    sodium_bin2hex(out.data(), out.size(), signed_prekey.data(), signed_prekey.size());
+    out.pop_back();
+    return out;
+}
+
+InviteBook::~InviteBook() {
+    clear();
+}
+
+void InviteBook::clear() {
+    for (auto &[id, invite] : outgoing)
+        wipe_prekey(invite.prekey);
+    outgoing.clear();
+}
+
+std::string InviteBook::outgoing_to(const std::string &peer) const {
+    for (const auto &[id, invite] : outgoing) {
+        if (invite.peer == peer)
+            return id;
+    }
+    return {};
+}
+
+void InviteBook::forget_outgoing(const std::string &id) {
+    const auto it = outgoing.find(id);
+    if (it == outgoing.end())
+        return;
+    wipe_prekey(it->second.prekey);
+    outgoing.erase(it);
+}
+
+Bytes InviteBook::save_outgoing() const {
+    std::vector<Bytes> bundles;
+    std::size_t        size = OutgoingMagic.size() + 4;
+    for (const auto &[id, invite] : outgoing) {
+        bundles.push_back(invite.prekey.bundle.serialize());
+        size += 1 + invite.peer.size() + 8 + 4 + 32 + 32 + invite.prekey.pq_secret_key.size() + 4 + bundles.back().size();
+    }
+    // Reserved in full first: growing would leave copies of the secrets in freed memory
+    Bytes out;
+    out.reserve(size);
+    put_bytes(out, OutgoingMagic);
+    put_u32(out, static_cast<std::uint32_t>(outgoing.size()));
+    std::size_t i = 0;
+    for (const auto &[id, invite] : outgoing) {
+        put_string(out, invite.peer);
+        put_u64(out, invite.created);
+        put_u32(out, invite.prekey.id);
+        put_bytes(out, invite.prekey.public_key);
+        put_bytes(out, invite.prekey.secret_key);
+        put_bytes(out, invite.prekey.pq_secret_key);
+        put_u32(out, static_cast<std::uint32_t>(bundles[i].size()));
+        put_bytes(out, bundles[i]);
+        ++i;
+    }
+    return out;
+}
+
+bool InviteBook::restore_outgoing(std::span<const std::uint8_t> blob, const Key32 &identity) {
+    Reader                      r(blob);
+    std::array<std::uint8_t, 4> magic {};
+    std::uint32_t               count = 0;
+    if (!r.take(magic) || magic != OutgoingMagic || !r.u32(count))
+        return false;
+    std::map<std::string, OutgoingInvite> restored;
+    const auto                            drop = [&] {
+        for (auto &[id, invite] : restored)
+            wipe_prekey(invite.prekey);
+    };
+    for (std::uint32_t i = 0; i < count; ++i) {
+        OutgoingInvite invite;
+        std::uint32_t  bundle_size = 0;
+        bool ok = take_string(r, invite.peer) && r.u64(invite.created) && r.u32(invite.prekey.id)
+               && r.take(invite.prekey.public_key) && r.take(invite.prekey.secret_key)
+               && r.take(invite.prekey.pq_secret_key) && r.u32(bundle_size) && bundle_size <= r.remaining();
+        if (ok) {
+            Bytes                              raw(bundle_size);
+            std::expected<PreKeyBundle, Error> bundle = std::unexpected(Error::BadFormat);
+            if (r.take(raw.data(), raw.size()))
+                bundle = PreKeyBundle::parse(raw);
+            Key32 derived {};
+            crypto_scalarmult_base(derived.data(), invite.prekey.secret_key.data());
+            ok = bundle.has_value() && bundle->verify() && bundle->signed_prekey == invite.prekey.public_key
+              && bundle->signed_prekey_id == invite.prekey.id && derived == invite.prekey.public_key;
+            if (ok)
+                invite.prekey.bundle = *bundle;
+        }
+        if (!ok) {
+            wipe_prekey(invite.prekey);
+            drop();
+            return false;
+        }
+        // Made under another identity (another profile's seed): no answer could open for us
+        if (invite.prekey.bundle.identity_key == identity)
+            restored[invite_id(invite.prekey.public_key)] = invite;
+        wipe_prekey(invite.prekey);
+    }
+    if (r.remaining() != 0) {
+        drop();
+        return false;
+    }
+    for (auto &[id, invite] : restored) {
+        forget_outgoing(id);
+        outgoing[id] = invite;
+    }
+    drop();
+    return true;
 }
 
 } // namespace SecretChat

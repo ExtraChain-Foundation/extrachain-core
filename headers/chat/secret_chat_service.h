@@ -159,14 +159,6 @@ public:
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
 
 private:
-    struct OutgoingInvite {
-        std::string              peer;
-        SecretChat::SignedPreKey prekey;
-        std::uint64_t            created   = 0;
-        std::uint64_t            next_send = 0;
-        std::uint32_t            sends     = 0;
-    };
-
     struct IncomingInvite {
         SecretChat::Invite invite;
         std::uint64_t      received = 0;
@@ -192,13 +184,16 @@ private:
     void invitation_taken(const std::string &invite, const SecretChat::ChatId &chat);
     void chat_started(const std::string &peer, const std::string &chat, const std::string &invite);
     void reach(const std::string &peer);
+    void reach_waiting(std::uint64_t now);
     void drain_queue(const std::string &peer);
     void expire_queues(std::uint64_t now);
-    bool send_invite(OutgoingInvite &invite, std::uint64_t now);
-    void forget_invite(std::map<std::string, OutgoingInvite>::iterator it);
+    void expire_outgoing(std::uint64_t now);
+    bool send_invite(SecretChat::OutgoingInvite &invite, std::uint64_t now);
+    void forget_invite(const std::string &invite);
     void drop_invites_with(const std::string &peer);
     bool valid_peer(const std::string &peer) const;
     void save_peers() const;
+    void save_outgoing() const;
     void save_queue(const std::string &peer) const;
     void save_inbox() const;
     void run_deferred();
@@ -214,7 +209,8 @@ private:
     std::unique_ptr<SecretChat::FloodClient>          client_;
     std::unique_ptr<SecretChat::SecretStore>          store_;
     SecretChat::IdentityKeys                          identity_ {};
-    std::map<std::string, OutgoingInvite>             outgoing_;
+    // Our invitations (kept in the store with their prekeys)
+    SecretChat::InviteBook                            invites_;
     std::map<std::string, IncomingInvite>             incoming_;
     // Invitations already looked at, until when they are remembered
     std::map<std::string, std::uint64_t>              seen_invites_;
@@ -225,6 +221,8 @@ private:
     // Histories when there is no store
     std::map<std::string, SecretChat::Bytes>          histories_;
     std::map<std::string, std::uint64_t>              key_requests_;
+    // When people with messages waiting and no invitation are looked for again
+    std::uint64_t                                     next_reach_ = 0;
     // Work that calls into the engine, put off until the engine call that asked for it returned
     std::vector<std::function<void()>>                deferred_;
     std::function<void(const SecretChatNotice &)>     notice_handler_;
