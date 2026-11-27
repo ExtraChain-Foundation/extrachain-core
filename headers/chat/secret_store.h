@@ -24,13 +24,20 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Secret chat state kept on this device: one file per record in a directory, each sealed with a
-// key of the device (XChaCha20-Poly1305, the record name as associated data, so a file renamed to
-// another record does not open). The key comes from the platform key store, never from the seed:
-// restoring the seed elsewhere brings no secret chat back. Writes go to a temporary file first and
-// replace the record in one rename.
+// key of the device (XChaCha20-Poly1305). The key comes from the platform key store, never from the
+// seed: restoring the seed elsewhere brings no secret chat back.
+//
+// File names say nothing: a file is named by a keyed hash of the record name (BLAKE2b with a key
+// derived from the device key), and the name itself is sealed inside the file, so the directory
+// does not show who one talks to. The record name is the associated data of the contents and the
+// file name that of the sealed name, so a file copied or renamed over another record does not open.
+//
+// A write goes to a temporary file, which is flushed to the disk (fsync) before it replaces the
+// record in one rename; the directory is flushed after the rename.
 namespace SecretChat {
 
 class SecretStore {
@@ -40,19 +47,24 @@ public:
     SecretStore(const SecretStore &)            = delete;
     SecretStore &operator=(const SecretStore &) = delete;
 
-    // Names are letters, digits, '-' and '_' only
+    // Names are 1 to 255 bytes, without NUL
     bool                 put(const std::string &name, std::span<const std::uint8_t> data);
     std::optional<Bytes> get(const std::string &name) const;
     void                 remove(const std::string &name);
-    std::vector<std::string> names() const;
+    // Names of the records that start with `prefix`, sorted. Read from the records themselves (only
+    // their sealed names are opened): a file this key does not open is not listed.
+    std::vector<std::string> names(std::string_view prefix = {}) const;
     // Removes every record and the directory
     void wipe();
 
     static bool valid_name(const std::string &name);
 
 private:
+    std::string file_id(const std::string &name) const;
+
     std::filesystem::path dir_;
-    Key32                 key_ {};
+    Key32                 seal_key_ {};
+    Key32                 name_key_ {};
 };
 
 } // namespace SecretChat

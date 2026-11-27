@@ -406,32 +406,66 @@ void test_store() {
     const auto dir = std::filesystem::temp_directory_path() / ("secret-store-test-" + std::to_string(randombytes_random()));
     Key32      key {};
     randombytes_buf(key.data(), key.size());
+    auto files = [&] {
+        std::vector<std::string> out;
+        for (const auto &entry : std::filesystem::directory_iterator(dir))
+            out.push_back(entry.path().filename().string());
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    const std::string peer = "chat:0123456789abcdef";
     {
         SecretStore store(dir, key);
         const Bytes data { 1, 2, 3, 4, 5 };
-        CHECK(store.put("chat-ab", data));
-        CHECK(store.get("chat-ab") == data);
-        CHECK(!store.get("chat-cd").has_value());
-        CHECK(!store.put("../escape", data));
-        CHECK(!store.put("a b", data));
+        CHECK(store.put(peer, data));
+        CHECK(store.get(peer) == data);
+        CHECK(!store.get("chat:other").has_value());
+        CHECK(!store.put("", data));
+        CHECK(!store.put(std::string(256, 'n'), data));
+        CHECK(store.put("../escape", data)); // only a name: the file is named by its hash
         CHECK(store.put("state", Bytes {}));
         CHECK(store.get("state").has_value() && store.get("state")->empty());
-        CHECK((store.names() == std::vector<std::string> { "chat-ab", "state" }));
-        // On disk it is not readable, and a record moved under another name does not open
-        std::ifstream f(dir / "chat-ab.rec", std::ios::binary);
-        const Bytes   raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(std::search(raw.begin(), raw.end(), data.begin(), data.end()) == raw.end());
-        std::filesystem::copy_file(dir / "chat-ab.rec", dir / "chat-xy.rec");
-        CHECK(!store.get("chat-xy").has_value());
-        store.remove("chat-ab");
-        CHECK(!store.get("chat-ab").has_value());
+        CHECK((store.names() == std::vector<std::string> { "../escape", peer, "state" }));
+        CHECK((store.names("chat:") == std::vector<std::string> { peer }));
+        // On disk the names say nothing: three files named by 32 hex digits, none of the names
+        // or the contents readable in them, and no temporary file left behind
+        const auto listed = files();
+        CHECK(listed.size() == 3);
+        for (const auto &file : listed) {
+            CHECK(file.size() == 32 + 4 && file.ends_with(".rec"));
+            CHECK(file.find("chat") == std::string::npos && file.find("state") == std::string::npos);
+            std::ifstream f(dir / file, std::ios::binary);
+            const std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            CHECK(raw.find("0123456789abcdef") == std::string::npos && raw.find("state") == std::string::npos);
+            CHECK(raw.find(std::string("\x01\x02\x03\x04\x05")) == std::string::npos);
+        }
+        // A record copied over another one does not open as that one, and is not listed under
+        // either name
+        const auto before = files();
+        CHECK(store.put("chat:victim", Bytes { 9 }));
+        std::string victim_file;
+        for (const auto &file : files())
+            if (std::find(before.begin(), before.end(), file) == before.end())
+                victim_file = file;
+        CHECK(!victim_file.empty());
+        std::filesystem::copy_file(dir / before[0], dir / victim_file, std::filesystem::copy_options::overwrite_existing);
+        CHECK(!store.get("chat:victim").has_value());
+        CHECK(store.names("chat:victim").empty());
+        // Junk in the directory is passed over
+        std::ofstream(dir / "junk.rec") << "junk";
+        std::ofstream(dir / (std::string(32, 'a') + ".rec")) << "SCR";
+        CHECK((store.names() == std::vector<std::string> { "../escape", peer, "state" }));
+        store.remove(peer);
+        CHECK(!store.get(peer).has_value());
+        CHECK(store.names("chat:").empty());
     }
     {
-        // Another key opens nothing
+        // Another key opens nothing and lists nothing
         Key32 other = key;
         other[0] ^= 1;
         SecretStore store(dir, other);
         CHECK(!store.get("state").has_value());
+        CHECK(store.names().empty());
         store.wipe();
         CHECK(!std::filesystem::exists(dir));
     }
@@ -482,7 +516,7 @@ void test_restart_keeps_the_chat() {
                 hex[2 * i]     = digits[chat[i] >> 4];
                 hex[2 * i + 1] = digits[chat[i] & 15];
             }
-            return store->put("chat-" + hex, blob);
+            return store->put("chat:" + hex, blob);
         };
         c.engine.save_state = [&store](const Bytes &blob) { return store->put("state", blob); };
         d.client = std::make_unique<FloodClient>(std::move(c));
@@ -492,10 +526,8 @@ void test_restart_keeps_the_chat() {
         if (const auto state = store->get("state")) {
             d.client->engine().restore_state(*state);
         }
-        for (const auto &name : store->names()) {
-            if (name.starts_with("chat-")) {
-                d.client->engine().restore_chat(*store->get(name));
-            }
+        for (const auto &name : store->names("chat:")) {
+            d.client->engine().restore_chat(*store->get(name));
         }
     };
     make_bob(b);
