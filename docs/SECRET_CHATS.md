@@ -5,7 +5,8 @@ are implemented and tested (`secret_session`, `secret_payload`, `secret_engine`,
 `secret_flood`, `secret_store`, run by `tests/secret_session.py`),
 and `SecretChatService` puts them on the network. The first app screen is an online conversation
 started from a regular chat. Decisions of 2026-11-23, review fixes of 2026-11-24, online delivery,
-invitations and probing of 2026-11-25.
+invitations and probing of 2026-11-25, release review of 2026-11-27 (proven answers to invitations,
+the inbox, the queue for a person, key changes, limits, expiry of skipped keys, the store).
 
 ## Goal
 
@@ -57,7 +58,17 @@ in the tree. The protocols are implemented from Signal's specifications, not fro
   own label with a byte naming the KEM, so its signature cannot stand for the X25519 one.
   ML-KEM binds its public key into SS, so the key is not added to AD.
 - Session: Double Ratchet. X25519 DH ratchet, HKDF-SHA512 root chain, HMAC-SHA256 message
-  chains, XChaCha20-Poly1305 messages with a random nonce, encrypted headers. Bounded skipped-key window for out-of-order delivery.
+  chains, XChaCha20-Poly1305 messages with a random nonce, encrypted headers. Bounded skipped-key
+  window for out-of-order delivery: at most 100 keys skipped in one chain and 1000 kept in all, and
+  the keys of a chain are dropped once the session has turned the DH ratchet five times more (as
+  Signal keeps five old receiving chains; the step counter is part of the saved state). A skipped
+  key is found by the mailbox id its message came under, so a forged envelope under a watched id
+  costs one trial whatever the number of keys kept. The sender's side of the same rule: a message
+  still waiting for its receipt after three DH steps is sealed again in the current chain with its
+  id, before the other side can have dropped the key of the old bytes.
+- Key material (DH outputs, root and chain steps, skipped keys, serialized states) is wiped after
+  use on every path, and buffers that hold it are reserved in full first, so growing them leaves
+  no copies in freed memory.
 - Prekey bundle is public key material, published in the public `ChatProfile` dictionary that
   already exists. It reveals nothing beyond the profile.
 - Verification: a safety number (fingerprint of both identity keys) as digits and QR.
@@ -66,9 +77,24 @@ in the tree. The protocols are implemented from Signal's specifications, not fro
 
 ## Local storage
 
-Encrypted SQLite on the device: sessions, skipped keys, messages, per-chat settings. The key
-is wrapped by the device keystore and by the app passcode when one is set. Losing the device
-loses the chats. Expired messages (disappearing timer) are deleted from disk, not hidden.
+`SecretStore` (`secret_store.h`): one file per record in a folder of the profile, each sealed with a
+key of the device (XChaCha20-Poly1305). The key comes from the platform key store, never from the
+seed, so restoring the seed elsewhere brings no secret chat back. Losing the device loses the chats.
+
+- File names say nothing: a file is named by a keyed hash (BLAKE2b, key derived from the device
+  key) of the record name, and the name itself is sealed inside the file. The record name is the
+  associated data of the contents and the file name that of the sealed name, so a file copied or
+  renamed over another record does not open. Records are listed by name prefix, read from the
+  sealed names.
+- A write goes to a temporary file that is flushed to the disk (fsync) before it replaces the
+  record in one rename, and the folder is flushed after the rename.
+- Records of the service: `state` (first messages already opened), `peers` (chat to chat_main),
+  `chat:<chat>` (one per chat: session, queue, receipts), `queue:<chat_main>` (messages for a person
+  with no chat open), `inbox` (messages received and not yet taken by the application),
+  `hist:<chat_main>` (the conversation as the application shapes it, by person, so it outlives a chat
+  that ends or is replaced after a key change).
+
+Expired messages (disappearing timer) are deleted from disk by the application, not hidden.
 
 ## Sharing the network with other applications
 
@@ -137,14 +163,29 @@ the chat_main actor of the other person, whose key is already public:
   this chat_main, is within 10 minutes of its clock and carries a valid signature of an inviter
   whose key the device has. An unknown inviter's key is asked for from the network at most once a
   minute, and the next resend of the invitation opens once it is here. The person is asked.
-- Taking it starts a session on the prekey of the invitation with an empty first text, which
-  opens the chat without a message. That prekey was never seen by anyone else, so the answer can
-  only come from the holder of the invited chat_main key; the inviter accepts the chat because of
-  the prekey it arrived on and forgets the prekey. The safety number is there to compare anyway.
+- Taking it starts a session on the prekey of the invitation. Its first message (an answer, no
+  text) carries a signature by the invited chat_main key over the invitee's secret chat identity
+  key, the prekey of the invitation, the inviter's chat_main id and the invitee's chat_main id
+  (`sign_invite_answer`, ids framed with their lengths). The prekey alone proves nothing: it is
+  public key material, and whoever got hold of it could answer. The inviter's engine asks before it
+  takes the chat (`EngineConfig::admit_chat`): the answer must arrive on the prekey of one of our
+  invitations and its signature must hold with the key of the chat_main that invitation was sealed
+  to. Otherwise the first message is neither answered nor remembered and the invitation stays open.
+  A taken invitation's prekey is forgotten. The safety number is there to compare anyway.
+- An invitation from a person with whom an answered chat is open under the same identity key is
+  ignored: it is a replay or a stray copy, and taking it would replace the session the other side
+  goes on using. Under another identity key (a reinstall with a new key) the person is asked.
+- Invitations looked at are remembered for 30 minutes (an invitation is resent for 15 minutes and a
+  copy opens within 10 minutes of the time it carries); invitations from others that are not
+  answered are dropped after 15 minutes.
 - An invitation is sent again, sealed with the current time, at 5, 15, 30, 60, 120 and then every
-  300 seconds, and expires after 15 minutes. A declined one is simply not answered, so the inviter
-  does not learn whether the other side is online. When both invite each other, the side with the
-  smaller chat_main id takes the other's invitation.
+  300 seconds, and expires after 15 minutes. One whose other side's key is not here yet is kept and
+  sent as soon as the key is. A declined one is simply not answered, so the inviter does not learn
+  whether the other side is online. When both invite each other, the side with the smaller chat_main
+  id takes the other's invitation.
+- Every device tries to open every invitation it hears (one X25519 operation each), at most 10 a
+  minute from one sending profile (`CustomMessage::owner`) and 120 a minute in all; the rest are
+  dropped unopened and get through when they are resent.
 - No per-chat actor is made: nothing is written to the DFS.
 
 ### Transport now: broadcast
@@ -210,7 +251,8 @@ bursts of 8 and then one per 5 seconds; a route message of at most 4608 bytes (t
 envelope fits). Anything over a limit is dropped and the connection is logged once a minute.
 
 The device runs the engine in an online setting (`online_engine_config`): sessions, queues and
-the engine state stay in memory and are gone after a restart. A message is tried at once and after
+the engine state are kept in the store when the device has a key for it (see Local storage) and
+come back after a restart; without one they live in memory only. A message is tried at once and after
 2 and 6 seconds. If it is still not acknowledged the other side counts as **away**:
 
 - everything waiting for it is reported as not delivered yet ("waiting") and is not sent again
@@ -223,12 +265,22 @@ the engine state stay in memory and are gone after a restart. A message is tried
   short retries again;
 - a message written while the other side is away waits without being sent and brings the next
   probe forward to 5 seconds; "try again" sends a probe at once and starts the pauses over;
-- waiting messages are dropped after a day, or when the app closes.
+- a chat saved while the other side was away (messages marked failed) comes back away after a
+  restart and is probed at once, so delivery resumes without the other side announcing itself;
+- waiting messages are dropped after a day.
+
+Times are the wall clock: the same `now` dates every payload, which the other side compares with
+its own clock, and the plans saved with a chat must mean something after a reboot, which a
+monotonic clock does not. The engine does not let a clock that goes back hold anything up instead:
+nothing is ever planned further ahead than the longest pause, so a plan beyond that is taken as due,
+and the limits on answering count from the new reading.
 
 An acknowledgement comes from the other device itself while both are online, so "delivered" means
 the person's device has the message. The identity key is derived from the profile seed with its
-own label, so it, the person mailbox and the safety number survive a restart. After a restart the
-chats are gone on that side; the other side keeps probing until it is invited again.
+own label, so it, the person mailbox and the safety number survive a restart. A device without a
+store loses its chats with a restart; the other side keeps probing until it is invited again. A
+reinstall that keeps the seed keeps the identity key too, so the other side, whose chat is answered
+under that key, ignores invitations from it (see above) until that chat is ended there.
 
 Presence and delivery state:
 
@@ -245,16 +297,19 @@ Presence and delivery state:
   A hello has an id and is acknowledged. Until then every connection sends the same hello
   again, not a new one: new hellos lost while the contact is away would each use up one of the
   ids it watches, and after enough of them the chat could not be read any more. Hellos go only
-  to chats that are accepted and answered, not to strangers.
-- Messages that cannot be delivered before the windows overlap wait in the sender's memory while
-  the app runs, at most a day. Removing that limit is what the later mailbox is for.
+  to chats that are accepted and answered, not to strangers, and only to chats where something was
+  sent or read in the last 30 days. The same hello arriving again (its receipt was lost, or it is
+  replayed) sends the queue again at most once every 5 minutes; a new hello always does.
+- Messages that cannot be delivered before the windows overlap wait on the sender's device, at
+  most a day. Removing that limit is what the later mailbox is for.
 
 Abuse control in v1: nothing is stored on nodes, so storage cannot be filled; tagged messages are
 capped at 16 KiB and the node limits each connection as listed above. On the device the engine
 bounds what it keeps: messages waiting per chat (100 online, 500 with the engine defaults), at
 most 20 chats started by strangers that are not accepted yet (more first messages are dropped),
-at most 20 invitations waiting for an answer, and when the contact shows up the queue goes out 4
-at a time online (32 with the engine defaults).
+at most 20 invitations waiting for an answer, invitations opened per minute (10 per sending
+profile, 120 in all), 100 messages waiting per person with no chat, 1000 messages in the inbox,
+and when the contact shows up the queue goes out 4 at a time online (32 with the engine defaults).
 
 ## Messages above the session: receipts and reactions
 
@@ -268,8 +323,17 @@ bytes):
 - **Receipt**: delivered or read, up to 32 message ids. Delivered is one tick, read is two.
 - **Hello**: "I am here", with an id so it can be acknowledged.
 
+- **Answer**: the first message of a session that takes an invitation: an id and the proof of the
+  invited chat_main (see above), no text.
+
+Every payload carries the sender's time (payload version 3). `Payload::encode` refuses what the
+decoder refuses (sizes over the limits, invalid UTF-8, a zero id, an empty receipt) instead of
+cutting a length to fit its one-byte field.
+
 Text and reactions are tracked: they have an id and stay in the sender's queue until a delivery
-receipt names them. Receipts are sent once. Every delivery receipt also names the latest 15
+receipt names them. The id can come from the caller (`Engine::send_text(..., mid)`), so the
+application knows a message by one id from the moment it is written; an id the chat sent or
+queued already is refused. Receipts are sent once. Every delivery receipt also names the latest 15
 messages received, so a lost receipt is made up for by the next one. The same envelope arriving
 again is acknowledged again, because the first acknowledgement may have been lost, but at most
 three times with growing pauses (at once, after 1 minute, after 15 minutes): a relay that replays
@@ -292,12 +356,42 @@ uses a message key again, never repeats a keystream.
 Both sides may start the chat at the same moment. The start made by the side with the smaller
 identity key wins on both devices; the other side moves its waiting messages into that session,
 sealing them again with their original ids, and the first texts of both sides are shown once.
-A peer that starts again after the chat was answered (a reinstall) replaces the old session the
-same way, keeping the queue.
+The losing side's own first message may arrive after that side has moved into the winner's session
+and acknowledged there; it must not replace the live session. Each chat therefore keeps the latest
+time the other side put on anything read in the current session (saved with the chat), and a first
+message dated no later than that is not a restart. A peer that starts again after the chat was
+answered (a reinstall) is dated later and replaces the old session the same way, keeping the queue.
+Starting a chat with someone who already has one here does the same on our side: what still waited
+goes on in the new session after the first message, with the same ids. A start dropped because too
+many requests wait is not remembered as seen, so it opens when it is sent again.
 
 A lost message whose successors arrived is still accepted when it is sent again: the mailbox
 ids of passed-over messages stay in the list the recipient watches. The tests with 30% loss and
 reordering found this; without it a message lost once was ignored forever.
+
+## The service and the application
+
+`SecretChatService` puts the engine on the network for a signed-in profile and talks to the
+application in hex ids, every notice about a person carrying its chat_main id (`peer`).
+
+- **A person, not a chat**: `send_to_peer(peer, text, ttl_s, topic)` returns the message id at once.
+  With a chat open the text goes into it under that id. Otherwise it waits in that person's queue
+  (at most 100, saved as `queue:<peer>`), an invitation goes out unless one is pending (an
+  invitation from that person waiting for an answer is taken instead), and once the chat opens the
+  queue follows in order with the same ids. An invitation that expires reports the queued messages
+  as Failed; they stay queued, and `send_to_peer` or `retry_peer` invites again. Queued messages
+  are given up after a day. `cancel_message`, `waiting_for_peer`, `retry_peer` and `chat_of` work on
+  both queues by person.
+- **Inbox**: a message that arrives is written to the inbox (saved) before the engine acknowledges
+  it, so "delivered" on the other side never comes before the message is stored here. The
+  application moves `inbox()` entries into its history and then calls `clear_inbox(mids)`.
+- **Key change**: a chat that opens with a person who has a chat here under another identity key
+  ends the old chat (its session, saved record and peer entry) and carries nothing of its crypto
+  along; what still waited in it is sealed again in the new chat with the same ids
+  (`Engine::move_queue`). The notice `KeyChanged` names the new chat in `chat` and the old one in
+  `text`, so the application can ask the person to compare the safety number again.
+- **History by person**: `put_peer_history`, `peer_histories`, `remove_peer_history` keep the
+  application's conversation as `hist:<peer>`, untouched by a chat that ends or changes key.
 
 ## Later: mailbox for offline recipients
 
