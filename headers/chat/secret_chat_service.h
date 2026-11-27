@@ -25,12 +25,13 @@
 #include <extrachain_global.h>
 
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "chat/secret_flood.h"
@@ -43,19 +44,22 @@ struct CustomMessage;
 
 // What the secret chat device reports to the application. Ids are hex: `invite` names an
 // invitation, `chat` a chat (the identity key of the other side), `peer` the chat_main id of the
-// other side, `mid` a message.
+// other side, `mid` a message. Every notice about a person carries `peer`.
 struct SecretChatNotice {
     enum class Kind {
         InviteReceived, // someone invites us: accept_invite or decline_invite
-        InviteExpired,  // our invitation got no answer in time
+        InviteExpired,  // an invitation got no answer in time, or a chat with that person opened
         ChatStarted,    // a chat is open: we took an invitation or ours was taken
-        Message,
+        Message,        // kept in the inbox until clear_inbox
         Delivered,
         Read,
-        Failed,     // not delivered yet: the other side is away, the message waits for it
+        Failed,     // not delivered yet (the other side is away, or our invitation got no answer):
+                    // the message waits for it
         GaveUp,     // still not delivered after a day: dropped
         PeerOnline, // the other side answers again
         PeerAway,   // the other side stopped answering
+        KeyChanged, // the other side's identity key changed: `chat` is the new chat, `text` the old one,
+                    // which is gone; what waited in it went on in the new one with the same ids
     };
 
     Kind          kind = Kind::Message;
@@ -71,9 +75,14 @@ struct SecretChatNotice {
 
 // Secret chats on the network.
 //
-// A signed-in profile runs one device whose chats live in memory only and reach the other side
-// only while both are online. A chat starts with an invitation to the other side's chat_main,
-// delivered by broadcast like every envelope (see secret_flood.h).
+// A signed-in profile runs one device. A chat starts with an invitation to the other side's
+// chat_main, delivered by broadcast like every envelope (see secret_flood.h); the answer carries a
+// signature by the invited chat_main, checked before the chat is taken.
+//
+// The application addresses a person by chat_main id (send_to_peer): a message gets its id at once
+// and waits in a queue of that person until a chat is open, then goes into it with the same id.
+// A message that arrives is kept in the inbox before it is acknowledged, so "delivered" never comes
+// before the message is stored; the application moves it into its history and clears it.
 //
 // Not thread safe: call it on the thread of this object; notices come on the same thread.
 class EXTRACHAIN_EXPORT SecretChatService : public QObject {
@@ -84,8 +93,8 @@ public:
     ~SecretChatService() override;
 
     // The device of the signed-in profile; its identity comes from the profile seed. With a key of
-    // this device the chats and their history are kept on disk under it (see SecretStore) and come
-    // back after a restart; without one everything lives in memory only.
+    // this device the chats, queues, inbox and histories are kept on disk under it (see SecretStore)
+    // and come back after a restart; without one everything lives in memory only.
     bool start_client(std::optional<SecretChat::Key32> storage_key = std::nullopt);
     void stop_client();
     // Removes everything kept on disk for the signed-in profile (logout, wipe)
@@ -95,12 +104,39 @@ public:
     void set_notice_handler(std::function<void(const SecretChatNotice &)> handler);
 
     // Invites the owner of a chat_main actor; returns the invitation id. It is sent again at growing
-    // pauses until it is taken or expires.
+    // pauses until it is taken or expires (when the other side's key is not here yet, as soon as it is).
     std::expected<std::string, SecretChat::Error> invite(const std::string &peer_chat_main);
     void                                          cancel_invite(const std::string &invite);
     std::expected<std::string, SecretChat::Error> accept_invite(const std::string &invite);
     void                                          decline_invite(const std::string &invite);
 
+    // A text for a person; returns its message id at once. With a chat open it goes into the chat;
+    // otherwise it waits in that person's queue (at most 100), an invitation goes out unless one is
+    // pending (or theirs is taken), and once the chat opens the queue follows in order with the same
+    // ids. An invitation that expires reports the queued messages as Failed; they stay queued.
+    std::expected<std::string, SecretChat::Error> send_to_peer(const std::string &peer_chat_main, const std::string &text,
+                                                               std::uint32_t ttl_s, const std::string &topic);
+    // A message that has not reached the other side yet never will (from either queue)
+    bool                                          cancel_message(const std::string &peer_chat_main, const std::string &mid);
+    // Ids of the messages for a person not delivered yet, in both queues
+    std::vector<std::string>                      waiting_for_peer(const std::string &peer_chat_main) const;
+    // Look for the person now: probe the open chat, or invite again when there is none
+    std::expected<void, SecretChat::Error>        retry_peer(const std::string &peer_chat_main);
+    // The open chat with a person, empty when there is none
+    std::string                                   chat_of(const std::string &peer_chat_main) const;
+
+    // Messages received and not yet taken by the application (Kind::Message, with peer and chat)
+    std::vector<SecretChatNotice> inbox() const;
+    void                          clear_inbox(const std::vector<std::string> &mids);
+
+    // History of the conversation with a person as the application shapes it. Kept by person, not
+    // by chat, so it outlives a chat that ends or is replaced after a key change.
+    bool                                                   put_peer_history(const std::string &peer_chat_main,
+                                                                            const SecretChat::Bytes &data);
+    std::vector<std::pair<std::string, SecretChat::Bytes>> peer_histories() const;
+    void                                                   remove_peer_history(const std::string &peer_chat_main);
+
+    // By chat
     std::expected<std::string, SecretChat::Error> send_text(const std::string &chat, const std::string &text,
                                                             std::uint32_t ttl_s = 0, const std::string &topic = {});
     // Look for the other side now instead of at the next probe
@@ -109,16 +145,13 @@ public:
     bool                                   cancel(const std::string &chat, const std::string &mid);
     // Messages of a chat still waiting for the other side (hex ids, as send_text gave them)
     std::vector<std::string>               waiting(const std::string &chat) const;
+    // Ends a chat; the history of the person stays
     void                                   end_chat(const std::string &chat);
-    // History of a chat as the application shapes it, kept with the chat when there is a store
-    bool                                   put_history(const std::string &chat, const SecretChat::Bytes &data);
-    std::optional<SecretChat::Bytes>       history(const std::string &chat) const;
 
     std::vector<std::string>   chats() const;
     std::string                peer_of(const std::string &chat) const;
     bool                       is_away(const std::string &chat) const;
     std::optional<std::string> safety_number(const std::string &chat) const;
-
 
     static std::string                      to_hex(std::span<const std::uint8_t> bytes);
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
@@ -132,18 +165,45 @@ private:
         std::uint32_t            sends     = 0;
     };
 
-    void on_custom(const std::string &connection, const std::string &app, const std::string &data);
+    struct IncomingInvite {
+        SecretChat::Invite invite;
+        std::uint64_t      received = 0;
+    };
+
+    // A message for a person with no chat open yet
+    struct Queued {
+        SecretChat::MessageId mid {};
+        std::string           text;
+        std::string           topic;
+        std::uint32_t         ttl_s   = 0;
+        std::uint64_t         created = 0;
+        bool                  failed  = false; // reported as Failed already
+    };
+
+    void on_custom(const std::string &app, const std::string &data, const std::string &owner);
     void on_socket(const std::string &ip, const std::string &connection);
     void on_timer();
     void on_event(const SecretChat::Event &event);
     void on_invite(std::span<const std::uint8_t> sealed);
+    bool admit_chat(const SecretChat::Event &event);
+    void invitation_taken(const std::string &invite, const SecretChat::ChatId &chat);
+    void chat_started(const std::string &peer, const std::string &chat, const std::string &invite);
+    void reach(const std::string &peer);
+    void drain_queue(const std::string &peer);
+    void expire_queues(std::uint64_t now);
     bool send_invite(OutgoingInvite &invite, std::uint64_t now);
+    void forget_invite(std::map<std::string, OutgoingInvite>::iterator it);
     void drop_invites_with(const std::string &peer);
+    bool valid_peer(const std::string &peer) const;
     void save_peers() const;
+    void save_queue(const std::string &peer) const;
+    void save_inbox() const;
+    void run_deferred();
     std::filesystem::path store_dir() const;
     void broadcast(const SecretChat::Bytes &data);
     void notify(SecretChatNotice notice) const;
     std::optional<SecretChat::ChatId> chat_id(const std::string &chat) const;
+    static std::optional<SecretChat::MessageId> message_id(const std::string &mid);
     static std::uint64_t now_ms();
 
     ExtraChainNode                                   *node_;
@@ -152,9 +212,17 @@ private:
     std::unique_ptr<SecretChat::SecretStore>          store_;
     SecretChat::IdentityKeys                          identity_ {};
     std::map<std::string, OutgoingInvite>             outgoing_;
-    std::map<std::string, SecretChat::Invite>         incoming_;
-    std::set<std::string>                             seen_invites_;
+    std::map<std::string, IncomingInvite>             incoming_;
+    // Invitations already looked at, until when they are remembered
+    std::map<std::string, std::uint64_t>              seen_invites_;
+    // chat hex to chat_main id of the other side
     std::map<std::string, std::string>                peers_;
+    std::map<std::string, std::vector<Queued>>        queues_;
+    std::vector<SecretChatNotice>                     inbox_;
+    // Histories when there is no store
+    std::map<std::string, SecretChat::Bytes>          histories_;
     std::map<std::string, std::uint64_t>              key_requests_;
+    // Work that calls into the engine, put off until the engine call that asked for it returned
+    std::vector<std::function<void()>>                deferred_;
     std::function<void(const SecretChatNotice &)>     notice_handler_;
 };
