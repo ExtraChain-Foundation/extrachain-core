@@ -710,6 +710,39 @@ void test_replays_get_few_answers() {
     CHECK(first_answers.size() <= 1);
 }
 
+// Release review 27.11: a message replayed for hours is answered again at most eight times, the
+// pauses growing (at once, after a minute, ten minutes, an hour, then every hour), always with the
+// receipt sent for it at first
+void test_replays_are_answered_at_most_eight_times() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    CHECK(net.a.engine->send_text(chat, "msg", net.now).has_value());
+    const auto seen = net.a.log.back();
+    net.pump();
+    std::set<Bytes>            answers;
+    std::vector<std::uint64_t> at;
+    for (int i = 0; i < 24 * 120; ++i) {
+        net.now += 30'000;
+        const std::size_t before = net.b.log.size();
+        net.b.engine->on_envelope(seen.first, seen.second, net.now);
+        if (net.b.log.size() > before) {
+            at.push_back(net.now);
+            answers.insert(net.b.log.back().second);
+        }
+        net.queue.clear();
+    }
+    CHECK(at.size() == 8);
+    CHECK(answers.size() == 1);
+    const std::uint64_t pauses[] = { 60'000, 600'000, 3'600'000, 3'600'000, 3'600'000, 3'600'000, 3'600'000 };
+    for (std::size_t i = 1; i < at.size() && i <= std::size(pauses); ++i) {
+        CHECK(at[i] - at[i - 1] >= pauses[i - 1]);
+        CHECK(at[i] - at[i - 1] < pauses[i - 1] + 30'000);
+    }
+}
+
 // Review 5: ordinary messages of one step have the same size on the wire
 void test_envelope_sizes() {
     Net net;
@@ -1492,6 +1525,7 @@ int main() {
     test_simultaneous_start();
     test_replayed_first_message();
     test_replays_get_few_answers();
+    test_replays_are_answered_at_most_eight_times();
     test_envelope_sizes();
     test_rollback_does_not_reuse_the_keystream();
     test_unsaved_state_is_not_sent_from();

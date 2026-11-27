@@ -344,11 +344,14 @@ Text and reactions are tracked: they have an id and stay in the sender's queue u
 receipt names them. The id can come from the caller (`Engine::send_text(..., mid)`), so the
 application knows a message by one id from the moment it is written; an id the chat sent or
 queued already is refused. Receipts are sent once. Every delivery receipt also names the latest 15
-messages received, so a lost receipt is made up for by the next one. The same envelope arriving
-again is acknowledged again, because the first acknowledgement may have been lost, but at most
-three times with growing pauses (at once, after 1 minute, after 15 minutes): a relay that replays
-envelopes could otherwise make the recipient answer whenever it likes and so find out who it is.
-The repeated message is not shown twice. A read receipt is accepted only for a message this side
+messages received, so a lost receipt is made up for by the next one. The same message arriving
+again is acknowledged again, because the first acknowledgement may have been lost, with the very
+receipt sent for it at first (the same bytes, so a replay costs the ratchet nothing), but at most
+8 times per message with growing pauses (at once, after 1 minute, 10 minutes, an hour, then every
+hour): a relay that replays envelopes could otherwise make the recipient answer whenever it likes
+and so find out who it is. That copy is not saved; after a restart a new receipt is made instead,
+at most once per 10 minutes in a chat, as it takes one of the ids the other side watches. The
+repeated message is not shown twice. A read receipt is accepted only for a message this side
 sent.
 
 `secret_engine.h` is that logic without a network, clock or storage: envelopes come in as calls,

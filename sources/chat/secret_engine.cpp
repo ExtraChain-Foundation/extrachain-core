@@ -40,11 +40,13 @@ constexpr std::size_t MaxConsumed = 512;
 constexpr std::size_t MaxSeen     = 512;
 // Ids of our own messages kept so a read receipt is accepted only for something we sent
 constexpr std::size_t MaxSent = 1024;
-// The same envelope again is answered at most this many times, the pauses growing: a relay that
-// replays envelopes must not be able to make the recipient talk on the wire whenever it likes
-// An envelope read before is answered again with the very receipt sent for it then, at most this
-// often: the same bytes, not a new message, so a replay costs the ratchet nothing.
-constexpr std::uint64_t ReackGapMs = 60'000;
+// A message read before and arriving again is answered again (its receipt may have been lost) with
+// the very receipt sent for it then: the same bytes, not a new message, so a replay costs the ratchet
+// nothing. A relay that replays envelopes must not be able to make the recipient talk on the wire
+// whenever it likes, so each message is answered again at most MaxReacks times, after these pauses
+// from the answer before (the last one repeats).
+constexpr std::array<std::uint64_t, 4> ReackPausesMs { 0, 60'000, 600'000, 3'600'000 };
+constexpr std::uint32_t                MaxReacks = 8;
 // Without that copy (it is not saved, so after a restart) a receipt has to be a new message, which
 // takes one of the ids the other side watches: so rarely that replays cannot use them up.
 constexpr std::uint64_t FreshReackGapMs = 600'000;
@@ -119,7 +121,9 @@ struct Engine::Impl {
     };
 
     struct Reack {
-        std::uint64_t last = 0;
+        // When it was last answered again, and how many times
+        std::uint64_t last  = 0;
+        std::uint32_t count = 0;
         // The receipt sent for this message, kept to be sent again byte for byte
         MailboxId     id {};
         Bytes         wire;
@@ -357,10 +361,11 @@ struct Engine::Impl {
         if (is_zero(mid))
             return;
         auto &r = chat.reacked[mid];
-        if (r.last != 0 && now < r.last + ReackGapMs)
+        if (r.count >= MaxReacks || now < r.last + ReackPausesMs[std::min<std::size_t>(r.count, ReackPausesMs.size() - 1)])
             return;
         if (!r.wire.empty()) {
             r.last = now;
+            ++r.count;
             transmit(cid, r.id, r.wire);
             return;
         }
@@ -368,6 +373,7 @@ struct Engine::Impl {
             return;
         chat.last_fresh_reack = now;
         r.last                = now;
+        ++r.count;
         ack(cid, chat, mid, now);
     }
 
