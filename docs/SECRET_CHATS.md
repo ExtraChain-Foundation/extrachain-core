@@ -172,9 +172,11 @@ the chat_main actor of the other person, whose key is already public:
   invitations and its signature must hold with the key of the chat_main that invitation was sealed
   to. Otherwise the first message is neither answered nor remembered and the invitation stays open.
   A taken invitation's prekey is forgotten. The safety number is there to compare anyway.
-- An invitation from a person with whom an answered chat is open under the same identity key is
-  ignored: it is a replay or a stray copy, and taking it would replace the session the other side
-  goes on using. Under another identity key (a reinstall with a new key) the person is asked.
+- An invitation from a person with whom an answered chat is open under the same identity key means
+  that side lost its session (a new phone with the same profile, a reinstall: the identity key
+  comes from the seed). It is taken at once and what waits for that person moves into the new
+  session. A replay cannot pose as one: invitations are signed by chat_main, dated within ten
+  minutes and each is taken once. Under another identity key the person is asked.
 - Invitations looked at are remembered for 30 minutes (an invitation is resent for 15 minutes and a
   copy opens within 10 minutes of the time it carries); invitations from others that are not
   answered are dropped after 15 minutes.
@@ -279,8 +281,8 @@ An acknowledgement comes from the other device itself while both are online, so 
 the person's device has the message. The identity key is derived from the profile seed with its
 own label, so it, the person mailbox and the safety number survive a restart. A device without a
 store loses its chats with a restart; the other side keeps probing until it is invited again. A
-reinstall that keeps the seed keeps the identity key too, so the other side, whose chat is answered
-under that key, ignores invitations from it (see above) until that chat is ended there.
+reinstall that keeps the seed keeps the identity key too; its invitation restarts the chat on the
+other side (see above).
 
 Presence and delivery state:
 

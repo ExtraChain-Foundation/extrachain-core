@@ -1064,11 +1064,20 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         it = now >= it->second ? seen_invites_.erase(it) : std::next(it);
     }
 
-    // A live chat with this person under the same identity: the invitation is a replay or a stray
-    // copy, and taking it would replace the session the other side goes on using. Under another
-    // identity it is a reinstall (a new key), and the person is asked.
+    // A live chat with this person under the same identity: the other side lost its session (a new
+    // phone with the same profile, a reinstall) and starts again. A replay cannot pose as that: the
+    // invitation is signed by its chat_main, dated within minutes, and each one is taken once
+    // (seen_invites_). It is taken at once, and what still waits for that person moves into the new
+    // session. Under another identity it is a new key, and the person is asked.
     if (const auto chat = chat_id(chat_of(opened->from)); chat.has_value() && chat.value() == opened->bundle.identity_key
         && client_->engine().is_answered(chat.value())) {
+        if (seen_invites_.contains(id) || incoming_.size() >= MaxIncomingInvites) {
+            return;
+        }
+        seen_invites_[id] = now + SeenInviteMs;
+        incoming_.emplace(id, IncomingInvite { .invite = opened.value(), .received = now });
+        eLog("[SecretChat] Invitation {} from {}: the other side starts again", id.substr(0, 8), opened->from);
+        (void)accept_invite(id);
         return;
     }
 
