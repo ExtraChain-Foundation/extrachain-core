@@ -396,8 +396,11 @@ application in hex ids, every notice about a person carrying its chat_main id (`
   are given up after a day. `cancel_message`, `waiting_for_peer`, `retry_peer` and `chat_of` work on
   both queues by person.
 - **Inbox**: a message that arrives is written to the inbox (saved) before the engine acknowledges
-  it, so "delivered" on the other side never comes before the message is stored here. The
-  application moves `inbox()` entries into its history and then calls `clear_inbox(mids)`.
+  it, so "delivered" on the other side never comes before the message is stored here. It is also
+  written before anything else is saved or sent for the envelope it came in (the session past its
+  key, the state that remembers a first message, the queue that goes out because the other side is
+  back): saved the other way round, a crash in between would lose it. The application moves
+  `inbox()` entries into its history and then calls `clear_inbox(mids)`.
 - **Key change**: a chat that opens with a person who has a chat here under another identity key
   ends the old chat (its session, saved record and peer entry) and carries nothing of its crypto
   along; what still waited in it is sealed again in the new chat with the same ids

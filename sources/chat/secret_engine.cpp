@@ -492,10 +492,12 @@ struct Engine::Impl {
         }
     }
 
-    // Something from the other side was read: it is back, and what waited goes out a batch at a time
-    void came_back(const ChatId &cid, Chat &chat, std::uint64_t now) {
+    // Something from the other side was read: it is back. Only the state changes here; whoever
+    // calls it reports the other side online and sends what waited (a batch at a time) once the
+    // envelope itself is handled. Returns whether the other side was away.
+    bool mark_back(Chat &chat) {
         if (!chat.away)
-            return;
+            return false;
         chat.away   = false;
         chat.probes = 0;
         for (auto &o : chat.out) {
@@ -503,14 +505,12 @@ struct Engine::Impl {
             o.attempts   = 0;
             o.next_retry = UINT64_MAX;
         }
-        Event e;
-        e.kind = Event::Kind::PeerOnline;
-        e.chat = cid;
-        notify(e);
-        flush(cid, chat, now);
+        return true;
     }
 
-    void handle_payload(const ChatId &cid, Chat &chat, const Payload &p, const MailboxId &id, std::uint64_t now) {
+    // Returns whether what waits for the other side should go out now (a new hello)
+    bool handle_payload(const ChatId &cid, Chat &chat, const Payload &p, const MailboxId &id, std::uint64_t now) {
+        bool flush_wanted  = false;
         chat.answered      = true;
         chat.last_heard    = std::max(chat.last_heard, p.sent_at);
         chat.last_activity = now;
@@ -600,11 +600,11 @@ struct Engine::Impl {
             e.chat = cid;
             notify(e);
             ack(cid, chat, p.mid, now);
-            if (chat.last_flush != now)
-                flush(cid, chat, now);
+            flush_wanted = chat.last_flush != now;
             break;
         }
         }
+        return flush_wanted;
     }
 
     // The same envelope arrived again: its acknowledgement may have been lost
@@ -717,13 +717,14 @@ struct Engine::Impl {
         // identity key wins on both devices, and the other side moves its queue into it
         if (existing != chats.end() && !existing->second.answered
             && key_less(config.identity.public_key, cid)) {
-            remember_initial(digest, now);
             auto &chat = existing->second;
             if (!chat.seen.contains(payload->mid)) {
                 remember_seen(chat, payload->mid);
                 if (!payload->text.empty())
                     notify(message_event(cid, *payload));
             }
+            // Saved after the message reached the application (see on_envelope)
+            remember_initial(digest, now);
             persist(cid, chat);
             return true;
         }
@@ -752,7 +753,6 @@ struct Engine::Impl {
             created.proof = payload->proof;
         if (config.admit_chat && !config.admit_chat(created))
             return true;
-        remember_initial(digest, now);
 
         Chat chat(std::move(accepted->session));
         chat.initial_hash  = digest;
@@ -776,6 +776,8 @@ struct Engine::Impl {
         // An empty first text only opens the chat, as when an invitation is taken
         if ((fresh || restarted) && !payload->text.empty())
             notify(message_event(cid, *payload));
+        // Saved only once the message reached the application (see on_envelope)
+        remember_initial(digest, now);
         ack(cid, placed, payload->mid, now);
         // What was waiting goes out under the new session
         if (!placed.out.empty())
@@ -1110,11 +1112,23 @@ void Engine::on_envelope(const MailboxId &id, std::span<const std::uint8_t> enve
         if (!plain.has_value())
             return;
         impl_->reindex(cid, chat);
-        impl_->came_back(cid, chat, now);
-        auto payload = Payload::decode(*plain);
+        const bool back    = impl_->mark_back(chat);
+        auto       payload = Payload::decode(*plain);
         wipe_bytes(*plain);
+        // What the envelope carries comes first: a message reaches the application, which keeps it
+        // (the inbox), before anything is saved or sent for this envelope. Saving the session first
+        // and dying before the message is kept would lose it: the session is past its key by then.
+        bool flush = false;
         if (payload.has_value())
-            impl_->handle_payload(cid, chat, *payload, id, now);
+            flush = impl_->handle_payload(cid, chat, *payload, id, now);
+        if (back) {
+            Event e;
+            e.kind = Event::Kind::PeerOnline;
+            e.chat = cid;
+            impl_->notify(e);
+        }
+        if (back || flush)
+            impl_->flush(cid, chat, now);
         impl_->persist(cid, chat);
         return;
     }

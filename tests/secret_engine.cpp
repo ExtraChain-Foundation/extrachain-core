@@ -57,6 +57,8 @@ struct Node : Transport {
     bool                        fail_saves = false;
     Bytes                       state;
     std::vector<std::pair<MailboxId, Bytes>> log;
+    // In order: "send", "save" (a chat or the engine state), "message" (a Message event)
+    std::vector<std::string>    trace;
     IdentityKeys                identity;
     SignedPreKey                prekey;
 
@@ -136,14 +138,20 @@ struct Net {
         c.identity          = n.identity;
         c.prekeys           = { n.prekey };
         c.transport         = &n;
-        c.on_event          = [&n](const Event &e) { n.events.push_back(e); };
+        c.on_event          = [&n](const Event &e) {
+            n.events.push_back(e);
+            if (e.kind == Event::Kind::Message)
+                n.trace.push_back("message");
+        };
         c.save_chat         = [&n](const ChatId &id, const Bytes &blob) {
+            n.trace.push_back("save");
             if (n.fail_saves)
                 return false;
             n.saved[id] = blob;
             return true;
         };
         c.save_state        = [&n](const Bytes &blob) {
+            n.trace.push_back("save");
             n.state = blob;
             return true;
         };
@@ -1323,6 +1331,47 @@ void test_away_state_survives_a_restart() {
     CHECK(!net.a.engine->is_away(chat));
 }
 
+// Release review 27.11: a message from a contact who was away reaches the application before the
+// envelope it came in saves or sends anything. The application keeps it then (the inbox); a session
+// saved first, past the key of the message, would lose it to a crash in between.
+void test_message_is_kept_before_anything_is_saved() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    net.revive(net.b, probing_config());
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    // Alice is away while Bob writes to her
+    net.a.online = false;
+    const auto waiting = net.b.engine->send_text(bob_side, "waiting for alice", net.now).value();
+    run_for(net, 20);
+    CHECK(net.b.engine->is_away(bob_side));
+    // She is back and writes first
+    net.a.online = true;
+    net.b.trace.clear();
+    net.b.clear();
+    const auto mid = net.a.engine->send_text(chat, "back", net.now).value();
+    net.pump();
+    CHECK(got_message(net.b, mid));
+    CHECK(!net.b.trace.empty() && net.b.trace.front() == "message");
+    CHECK(net.b.count(Event::Kind::PeerOnline) == 1);
+    CHECK(!net.b.engine->is_away(bob_side));
+    // and what waited for her goes out at once
+    CHECK(got_message(net.a, waiting));
+    CHECK(net.b.engine->pending(bob_side).empty());
+
+    // The first message of a session as well: the message before the state that remembers it
+    Net first;
+    first.make(first.a, "alice", 1);
+    first.make(first.b, "bob", 2);
+    first.b.trace.clear();
+    first.a.engine->start_chat(first.b.prekey.bundle, "hello", first.now).value();
+    first.pump();
+    CHECK(first.b.count(Event::Kind::Message) == 1);
+    CHECK(!first.b.trace.empty() && first.b.trace.front() == "message");
+}
+
 // Review 27.11: the same hello played again makes the other side send its queue at most once per
 // five minutes, not every minute
 void test_replayed_hello_flushes_rarely() {
@@ -1500,6 +1549,7 @@ void test_admission_before_a_chat_is_taken() {
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
+    trace.push_back("send");
     log.emplace_back(id, wire);
     net->push(this, id, wire);
 }
@@ -1544,6 +1594,7 @@ int main() {
     test_new_start_keeps_the_queue();
     test_away_state_survives_a_restart();
     test_replayed_hello_flushes_rarely();
+    test_message_is_kept_before_anything_is_saved();
     test_caller_gives_the_message_id();
     test_start_over_the_limit_opens_later();
     test_hello_only_to_recent_chats();
