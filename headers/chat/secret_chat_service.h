@@ -165,6 +165,9 @@ public:
     bool                       is_away(const std::string &chat) const;
     std::optional<std::string> safety_number(const std::string &chat) const;
     std::optional<std::vector<std::string>> safety_emoji(const std::string &chat) const;
+    // Our secret chat identity key (hex), the one a chat with us is named by on the other side: what
+    // a QR code hands over in person so the other side can check it. Empty until the device runs.
+    std::string identity_key() const;
 
     static std::string                      to_hex(std::span<const std::uint8_t> bytes);
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
