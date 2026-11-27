@@ -470,6 +470,8 @@ void Utils::wipeDataFiles() {
     QDir("tmp").removeRecursively();
     QDir("encrypt").removeRecursively();
     QDir("tokens").removeRecursively();
+    // Secret chats of every profile on this device: sessions, queues, histories
+    QDir("secret-chats").removeRecursively();
     QFile(".auth_hash").remove();
     // (endif of the former QT_DEBUG gate removed together with the gate)
 
