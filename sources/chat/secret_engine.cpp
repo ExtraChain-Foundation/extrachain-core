@@ -721,6 +721,15 @@ struct Engine::Impl {
         // again after a request is settled
         if (existing == chats.end() && requests() >= config.max_requests)
             return true;
+        Event created;
+        created.kind    = Event::Kind::NewChat;
+        created.chat    = cid;
+        created.request = existing == chats.end() || !existing->second.accepted;
+        created.prekey  = prekey.public_key;
+        if (payload->type == Payload::Type::Answer)
+            created.proof = payload->proof;
+        if (config.admit_chat && !config.admit_chat(created))
+            return true;
         remember_initial(digest, now);
 
         Chat chat(std::move(accepted->session));
@@ -740,16 +749,8 @@ struct Engine::Impl {
         auto &placed = chats.emplace(cid, std::move(chat)).first->second;
         reindex(cid, placed);
 
-        if (!glare) {
-            Event created;
-            created.kind    = Event::Kind::NewChat;
-            created.chat    = cid;
-            created.request = !placed.accepted;
-            created.prekey  = prekey.public_key;
-            if (payload->type == Payload::Type::Answer)
-                created.proof = payload->proof;
+        if (!glare)
             notify(created);
-        }
         // An empty first text only opens the chat, as when an invitation is taken
         if ((fresh || restarted) && !payload->text.empty())
             notify(message_event(cid, *payload));
@@ -1095,10 +1096,18 @@ void Engine::on_envelope(const MailboxId &id, std::span<const std::uint8_t> enve
         return;
     }
 
+    // Copies: whoever hears of a new chat may take a prekey away meanwhile
+    std::vector<SignedPreKey> bucket;
     for (const auto &prekey : impl_->config.prekeys) {
-        if (is_initial_mailbox_id(id, prekey.public_key) && impl_->handle_initial(prekey, *wire, now))
-            return;
+        if (is_initial_mailbox_id(id, prekey.public_key))
+            bucket.push_back(prekey);
     }
+    for (auto &prekey : bucket) {
+        if (impl_->handle_initial(prekey, *wire, now))
+            break;
+    }
+    for (auto &prekey : bucket)
+        wipe_prekey(prekey);
 }
 
 void Engine::on_connected(std::uint64_t now) {

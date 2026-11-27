@@ -89,6 +89,11 @@ struct EngineConfig {
     std::function<bool(const ChatId &, const Bytes &)> save_chat;
     // State of the engine itself (first messages already seen); restore it with restore_state
     std::function<bool(const Bytes &)> save_state;
+    // Asked before a chat someone else starts is taken, with the NewChat event it would bring
+    // (chat, prekey, proof). False drops the first message unanswered and unremembered, so it is
+    // looked at again if it comes again. Unset: every start is taken. Called from inside the
+    // engine: it must not call back into it.
+    std::function<bool(const Event &)> admit_chat;
 
     // Pauses before each further attempt; the last one repeats
     std::vector<std::uint64_t> retry_ms { 10'000, 60'000, 300'000 };

@@ -1381,6 +1381,36 @@ void test_clock_going_back_does_not_hold_messages() {
     }
 }
 
+
+// A chat is admitted before it is taken: refused, the first message is neither answered nor
+// remembered, and the same bytes open once the answer is yes
+void test_admission_before_a_chat_is_taken() {
+    Net  net;
+    bool admit = false;
+    int  asked = 0;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    EngineConfig gate;
+    gate.admit_chat = [&](const Event &e) {
+        ++asked;
+        CHECK(e.kind == Event::Kind::NewChat && e.chat == net.a.identity.public_key
+              && e.prekey == net.b.prekey.public_key);
+        return admit;
+    };
+    net.revive(net.b, std::move(gate));
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "let me in", net.now).value();
+    const auto first = net.a.log.front();
+    net.pump();
+    CHECK(asked == 1 && net.b.engine->chats().empty() && net.b.events.empty());
+    CHECK(net.a.count(Event::Kind::Delivered) == 0);
+    admit = true;
+    net.b.engine->on_envelope(first.first, first.second, net.now + 1'000);
+    net.pump();
+    CHECK(asked == 2 && net.b.engine->chats().size() == 1 && got_message(net.b, net.b.of(Event::Kind::Message).at(0).mid));
+    CHECK(net.a.count(Event::Kind::Delivered) == 1);
+    (void)chat;
+}
+
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
@@ -1430,6 +1460,7 @@ int main() {
     test_start_over_the_limit_opens_later();
     test_hello_only_to_recent_chats();
     test_clock_going_back_does_not_hold_messages();
+    test_admission_before_a_chat_is_taken();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
