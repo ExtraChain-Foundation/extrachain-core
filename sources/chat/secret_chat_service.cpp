@@ -249,6 +249,14 @@ std::expected<std::string, Error> SecretChatService::accept_invite(const std::st
         return std::unexpected(Error::UnknownChat);
     }
     const Invite taken = it->second;
+    // Our own invitation to this person went out after theirs had arrived: the same rule as for
+    // crossed invitations, or both sides would take one and drop the other's prekey
+    const bool crossed = std::any_of(outgoing_.begin(), outgoing_.end(),
+                                     [&](const auto &entry) { return entry.second.peer == taken.from; });
+    const auto chat_main = node_->account_controller()->chat_actor();
+    if (crossed && chat_main.has_value() && !(chat_main->get().id().to_string() < taken.from)) {
+        return std::unexpected(Error::NotReady);
+    }
     incoming_.erase(it);
     // An empty first text only opens the chat on the other side
     const auto chat = client_->engine().start_chat(taken.bundle, std::string(), now_ms());
@@ -309,6 +317,29 @@ std::expected<void, Error> SecretChatService::retry(const std::string &chat) {
         return std::unexpected(client_ ? Error::UnknownChat : Error::NotReady);
     }
     return client_->engine().retry(cid.value(), now_ms());
+}
+
+bool SecretChatService::cancel(const std::string &chat, const std::string &mid) {
+    const auto cid = chat_id(chat);
+    const auto raw = from_hex(mid);
+    MessageId  id {};
+    if (!client_ || !cid.has_value() || !raw.has_value() || raw->size() != id.size()) {
+        return false;
+    }
+    std::copy(raw->begin(), raw->end(), id.begin());
+    return client_->engine().cancel(cid.value(), id);
+}
+
+std::vector<std::string> SecretChatService::waiting(const std::string &chat) const {
+    std::vector<std::string> out;
+    const auto               cid = chat_id(chat);
+    if (!client_ || !cid.has_value()) {
+        return out;
+    }
+    for (const auto &pending : client_->engine().pending(cid.value())) {
+        out.push_back(to_hex(pending.mid));
+    }
+    return out;
 }
 
 void SecretChatService::end_chat(const std::string &chat) {
@@ -541,6 +572,15 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         return;
     }
     const auto id = to_hex(opened->bundle.signed_prekey);
+    // Both invited each other: only the side with the smaller chat_main id takes the other's
+    // invitation. The larger side neither takes nor reports it, as the person would accept it and
+    // both sides would then drop the prekey the other one's first message is aimed at. It is not
+    // marked seen either, so a resend is looked at again once our own invitation is gone.
+    const bool crossed = std::any_of(outgoing_.begin(), outgoing_.end(),
+                                     [&](const auto &entry) { return entry.second.peer == opened->from; });
+    if (crossed && !(mine.id().to_string() < opened->from)) {
+        return;
+    }
     if (!seen_invites_.insert(id).second) {
         return;
     }
@@ -551,10 +591,7 @@ void SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
     if (incoming_.size() >= MaxIncomingInvites) {
         return;
     }
-    // Both invited each other: the side with the smaller chat_main id takes the other's invitation
-    const bool crossed = std::any_of(outgoing_.begin(), outgoing_.end(),
-                                     [&](const auto &entry) { return entry.second.peer == opened->from; });
-    if (crossed && mine.id().to_string() < opened->from) {
+    if (crossed) {
         incoming_.emplace(id, opened.value());
         (void)accept_invite(id);
         return;

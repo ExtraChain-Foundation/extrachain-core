@@ -135,6 +135,9 @@ public:
     // A chat someone else started stops being a request (sending in it does the same)
     std::expected<void, Error>      accept_chat(const ChatId &chat);
     bool                            is_request(const ChatId &chat) const;
+    // Takes a message that is still waiting out of the queue, so it never reaches the other side.
+    // False when it is not waiting any more (delivered, given up, or never queued here).
+    bool                            cancel(const ChatId &chat, const MessageId &mid);
     // Probing only: try to reach the other side now instead of at the next probe
     std::expected<void, Error>      retry(const ChatId &chat, std::uint64_t now);
     bool                            is_away(const ChatId &chat) const;

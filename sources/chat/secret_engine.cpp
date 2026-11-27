@@ -797,6 +797,19 @@ bool Engine::is_request(const ChatId &chat) const {
     return it != impl_->chats.end() && !it->second.accepted;
 }
 
+bool Engine::cancel(const ChatId &chat, const MessageId &mid) {
+    auto it = impl_->chats.find(chat);
+    if (it == impl_->chats.end())
+        return false;
+    auto      &c     = it->second;
+    const auto found = std::find_if(c.out.begin(), c.out.end(), [&](const Impl::Outgoing &o) { return o.mid == mid; });
+    if (found == c.out.end())
+        return false;
+    c.out.erase(found);
+    (void)impl_->persist(chat, c);
+    return true;
+}
+
 std::expected<void, Error> Engine::retry(const ChatId &chat, std::uint64_t now) {
     auto it = impl_->chats.find(chat);
     if (it == impl_->chats.end())

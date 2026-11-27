@@ -992,6 +992,48 @@ void test_payload_codec() {
     CHECK(!Payload::decode(cut).has_value());
 }
 
+void test_cancelled_message_never_arrives() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hello", net.now);
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "hello back", net.now).has_value());
+    net.pump();
+    net.clear();
+
+    // Bob is away: two messages wait; the first is taken back before he returns
+    net.b.online = false;
+    const auto kept      = net.a.engine->send_text(*chat, "kept", net.now).value();
+    const auto withdrawn = net.a.engine->send_text(*chat, "withdrawn", net.now).value();
+    net.pump();
+    CHECK(net.a.engine->cancel(*chat, withdrawn));
+    CHECK(!net.a.engine->cancel(*chat, withdrawn)); // gone already
+    CHECK(net.a.engine->pending(*chat).size() == 1);
+    CHECK(net.a.engine->pending(*chat).at(0).mid == kept);
+
+    // The queue survives a restart without it
+    auto blob = net.a.saved.at(*chat);
+    net.a.engine->remove_chat(*chat);
+    CHECK(net.a.engine->restore_chat(blob).has_value());
+    CHECK(net.a.engine->pending(*chat).size() == 1);
+
+    net.b.online = true;
+    net.b.engine->on_connected(net.now);
+    for (int step = 0; step < 30; ++step) {
+        net.now += 1'000;
+        net.a.engine->tick(net.now);
+        net.pump();
+    }
+    auto got = net.b.of(Event::Kind::Message);
+    CHECK(got.size() == 1);
+    CHECK(!got.empty() && got[0].text == "kept");
+    CHECK(net.a.engine->pending(*chat).empty());
+    // Not waiting any more: a delivered message cannot be taken back
+    CHECK(!net.a.engine->cancel(*chat, kept));
+}
+
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
@@ -1029,6 +1071,7 @@ int main() {
     test_foreign_envelopes_are_cheap();
     test_unsaved_state_sends_no_receipt();
     test_long_gap_is_still_read();
+    test_cancelled_message_never_arrives();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

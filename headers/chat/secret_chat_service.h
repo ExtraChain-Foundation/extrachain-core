@@ -107,6 +107,10 @@ public:
                                                             std::uint32_t ttl_s = 0, const std::string &topic = {});
     // Look for the other side now instead of at the next probe
     std::expected<void, SecretChat::Error> retry(const std::string &chat);
+    // A message that has not reached the other side yet never will: taken out of the queue
+    bool                                   cancel(const std::string &chat, const std::string &mid);
+    // Messages of a chat still waiting for the other side (hex ids, as send_text gave them)
+    std::vector<std::string>               waiting(const std::string &chat) const;
     void                                   end_chat(const std::string &chat);
     // History of a chat as the application shapes it, kept with the chat when there is a store
     bool                                   put_history(const std::string &chat, const SecretChat::Bytes &data);
