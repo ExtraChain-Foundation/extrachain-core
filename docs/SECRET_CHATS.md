@@ -64,8 +64,8 @@ in the tree. The protocols are implemented from Signal's specifications, not fro
   Signal keeps five old receiving chains; the step counter is part of the saved state). A skipped
   key is found by the mailbox id its message came under, so a forged envelope under a watched id
   costs one trial whatever the number of keys kept. The sender's side of the same rule: a message
-  still waiting for its receipt after three DH steps is sealed again in the current chain with its
-  id, before the other side can have dropped the key of the old bytes.
+  or a hello still waiting for its receipt after three DH steps is sealed again in the current chain
+  with its id, before the other side can have dropped the key of the old bytes.
 - Key material (DH outputs, root and chain steps, skipped keys, serialized states) is wiped after
   use on every path, and buffers that hold it are reserved in full first, so growing them leaves
   no copies in freed memory.
@@ -264,7 +264,8 @@ come back after a restart; without one they live in memory only. A message is tr
   message by message;
 - one **probe** goes out instead, at 5, 15, 30, 60, 120 and then every 300 seconds: in an answered
   session it is a hello, sent byte for byte again until it is acknowledged (so probing never moves
-  the session past the ids the other side watches); before an answer it is the first message;
+  the session past the ids the other side watches) and sealed again only once the session has taken
+  three DH steps since (see the hello below); before an answer it is the first message;
 - anything read from the other side, the acknowledgement of a probe included, means it is back:
   the queue goes out 4 at a time, the next batch two seconds later, each message with its own
   short retries again;
@@ -301,7 +302,11 @@ Presence and delivery state:
   is a setting; with it off no hello is sent and the queue goes out on the timer alone.
   A hello has an id and is acknowledged. Until then every connection sends the same hello
   again, not a new one: new hellos lost while the contact is away would each use up one of the
-  ids it watches, and after enough of them the chat could not be read any more. Hellos go only
+  ids it watches, and after enough of them the chat could not be read any more. A hello still not
+  acknowledged when the session has taken three DH steps since it was sealed is sealed again in the
+  current chain under the same message id (the step is saved with it): the contact drops the key of
+  the old bytes after five steps, and a hello sent byte for byte after that would never be read nor
+  acknowledged. Hellos go only
   to chats that are accepted and answered, not to strangers, and only to chats where something was
   sent or read in the last 30 days. The same hello arriving again (its receipt was lost, or it is
   replayed) sends the queue again at most once every 5 minutes; a new hello always does.

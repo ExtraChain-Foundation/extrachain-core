@@ -1134,6 +1134,59 @@ void test_old_message_is_sealed_again() {
     CHECK(net.a.engine->pending(chat).empty());
 }
 
+// Release review 27.11: a hello lost while the conversation went on for many turns of the ratchet.
+// The other side drops the key of the old bytes after MaxSkippedSteps steps, so a hello sent byte for
+// byte forever would never be read nor acknowledged; it is sealed again in the current chain.
+void test_lost_hello_is_sealed_again() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    bool lose = true;
+    net.drop  = [&](const Net::Packet &p) { return lose && p.from == &net.a; };
+    net.a.engine->on_connected(net.now);
+    const auto hello = net.a.log.back();
+    net.pump();
+    lose = false;
+    for (int i = 0; i < 3 * static_cast<int>(MaxSkippedSteps); ++i) {
+        CHECK(net.a.engine->send_text(chat, "a" + std::to_string(i), net.now).has_value());
+        net.pump();
+        CHECK(net.b.engine->send_text(bob_side, "b" + std::to_string(i), net.now).has_value());
+        net.pump();
+    }
+    // The old bytes cannot be read any more
+    net.b.clear();
+    net.b.engine->on_envelope(hello.first, hello.second, net.now);
+    net.pump();
+    CHECK(net.b.count(Event::Kind::PeerOnline) == 0);
+    // The next connection sends it sealed again: read, and acknowledged
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.back().second != hello.second);
+    net.pump();
+    CHECK(net.b.count(Event::Kind::PeerOnline) == 1);
+    // Acknowledged: the connection after that makes a new hello, which is read as well
+    net.b.clear();
+    net.a.engine->on_connected(net.now);
+    net.pump();
+    CHECK(net.b.count(Event::Kind::PeerOnline) == 1);
+    // A hello sealed in the current step is still sent byte for byte while it waits
+    net.b.online = false;
+    net.a.engine->on_connected(net.now);
+    const auto waiting = net.a.log.back().second;
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.back().second == waiting);
+    // and survives a restart with the step it was sealed at
+    const Bytes blob = net.a.saved.at(chat);
+    net.revive(net.a);
+    CHECK(net.a.engine->restore_chat(blob).has_value());
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.back().second == waiting);
+}
+
 
 EngineConfig probing_config() {
     EngineConfig c;
@@ -1452,6 +1505,7 @@ int main() {
     test_cancelled_message_never_arrives();
     test_replays_do_not_burn_the_window();
     test_old_message_is_sealed_again();
+    test_lost_hello_is_sealed_again();
     test_late_start_of_the_glare_loser();
     test_new_start_keeps_the_queue();
     test_away_state_survives_a_restart();

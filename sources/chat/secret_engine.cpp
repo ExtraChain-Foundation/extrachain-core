@@ -111,9 +111,11 @@ struct Engine::Impl {
     };
 
     struct Hello {
-        MessageId mid {};
-        MailboxId id {};
-        Bytes     wire;
+        MessageId     mid {};
+        MailboxId     id {};
+        Bytes         wire;
+        // Ratchet step of the session when `wire` was sealed
+        std::uint32_t step = 0;
     };
 
     struct Reack {
@@ -448,23 +450,37 @@ struct Engine::Impl {
         notify(e);
     }
 
-    // One envelope to find out whether the other side is back. In an answered session it is a
-    // hello, sent byte for byte again until it is acknowledged, so probing does not move the
-    // session past the ids the other side watches; before an answer it is the oldest message.
+    // The hello of a chat. One not acknowledged yet goes out again byte for byte, so hellos lost
+    // while the other side is away do not move the session past the ids it watches. Once the session
+    // has taken ResealSteps DH steps since it was sealed, the other side may soon drop the key of
+    // those bytes (and never read them), so it is sealed again in the current chain, under a new
+    // mailbox id with the same message id, as resend() does for a waiting message. Nothing made with
+    // the new state goes out before that state is saved.
+    void send_hello(const ChatId &cid, Chat &chat, std::uint64_t now) {
+        if (chat.hello.has_value() && chat.session.ratchet_steps() < chat.hello->step + ResealSteps) {
+            transmit(cid, chat.hello->id, chat.hello->wire);
+            return;
+        }
+        const MessageId mid     = chat.hello.has_value() ? chat.hello->mid : new_message_id();
+        auto            encoded = Payload::make_hello(mid, now).encode();
+        if (!encoded.has_value())
+            return;
+        auto sealed = seal(chat, *encoded);
+        if (!sealed.has_value())
+            return;
+        chat.hello = Hello { mid, sealed->first, std::move(sealed->second), chat.session.ratchet_steps() };
+        if (persist(cid, chat))
+            transmit(cid, chat.hello->id, chat.hello->wire);
+    }
+
+    // One envelope to find out whether the other side is back. In an answered session it is the
+    // hello (see send_hello), so probing does not move the session past the ids the other side
+    // watches; before an answer it is the oldest message.
     void probe(const ChatId &cid, Chat &chat, std::uint64_t now) {
         ++chat.probes;
         chat.next_probe = now + probe_pause(chat.probes);
         if (chat.answered) {
-            if (!chat.hello.has_value()) {
-                const MessageId mid    = new_message_id();
-                auto            sealed = seal(chat, Payload::make_hello(mid, now).encode().value());
-                if (!sealed.has_value())
-                    return;
-                chat.hello = Hello { mid, sealed->first, sealed->second };
-                if (!persist(cid, chat))
-                    return;
-            }
-            transmit(cid, chat.hello->id, chat.hello->wire);
+            send_hello(cid, chat, now);
         } else if (!chat.out.empty()) {
             transmit(cid, chat.out.front().id, chat.out.front().wire);
         }
@@ -825,12 +841,12 @@ struct Engine::Impl {
         std::size_t size    = 4 + 32 + 4 + session.size() + 32 + 8 + 1 + 16 + 1 + 4 + 4 + 4 + 4
                          + chat.consumed.size() * 25 + (chat.seen_order.size() + chat.sent_order.size()) * 8;
         if (chat.hello.has_value())
-            size += 8 + 16 + 4 + chat.hello->wire.size();
+            size += 8 + 16 + 4 + 4 + chat.hello->wire.size();
         for (const auto &o : chat.out)
             size += 8 + 16 + 4 + 8 + 8 + 1 + 4 + 4 + o.wire.size() + 4 + o.plain.size();
         Bytes out;
         out.reserve(size);
-        out.insert(out.end(), { 'S', 'C', 'C', 3 });
+        out.insert(out.end(), { 'S', 'C', 'C', 4 });
         put_bytes(out, chat.session.peer_identity());
         put_blob(out, session);
         wipe_bytes(session);
@@ -843,6 +859,7 @@ struct Engine::Impl {
         if (chat.hello.has_value()) {
             put_bytes(out, chat.hello->mid);
             put_bytes(out, chat.hello->id);
+            put_u32(out, chat.hello->step);
             put_blob(out, chat.hello->wire);
         }
         put_u32(out, static_cast<std::uint32_t>(chat.out.size()));
@@ -1121,21 +1138,8 @@ void Engine::on_connected(std::uint64_t now) {
         }
         // Only to chats in use lately: an old contact is not told whenever this device connects
         const bool recent = chat.last_activity + impl_->config.presence_window_ms >= now;
-        if (impl_->config.announce_presence && chat.accepted && chat.answered && recent) {
-            if (chat.hello.has_value()) {
-                // Not acknowledged yet: the same hello again, so hellos lost while the other side
-                // is away do not move it past the ids it watches
-                impl_->transmit(cid, chat.hello->id, chat.hello->wire);
-            } else {
-                const MessageId mid    = new_message_id();
-                auto            sealed = impl_->seal(chat, Payload::make_hello(mid, now).encode().value());
-                if (sealed.has_value()) {
-                    chat.hello = Impl::Hello { mid, sealed->first, sealed->second };
-                    if (impl_->persist(cid, chat))
-                        impl_->transmit(cid, chat.hello->id, chat.hello->wire);
-                }
-            }
-        }
+        if (impl_->config.announce_presence && chat.accepted && chat.answered && recent)
+            impl_->send_hello(cid, chat, now);
         impl_->flush(cid, chat, now);
     }
 }
@@ -1198,7 +1202,7 @@ void Engine::tick(std::uint64_t now) {
 std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> blob) {
     Reader                      r(blob);
     std::array<std::uint8_t, 4> magic {};
-    if (!r.take(magic) || magic != std::array<std::uint8_t, 4> { 'S', 'C', 'C', 3 })
+    if (!r.take(magic) || magic != std::array<std::uint8_t, 4> { 'S', 'C', 'C', 4 })
         return std::unexpected(Error::BadFormat);
     ChatId peer {};
     Bytes  session_bytes;
@@ -1224,7 +1228,7 @@ std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> bl
     chat.accepted = (flags & 2) != 0;
     if (has_hello == 1) {
         Impl::Hello hello;
-        if (!r.take(hello.mid) || !r.take(hello.id) || !Impl::take_blob(r, hello.wire))
+        if (!r.take(hello.mid) || !r.take(hello.id) || !r.u32(hello.step) || !Impl::take_blob(r, hello.wire))
             return std::unexpected(Error::BadFormat);
         chat.hello = std::move(hello);
     }
