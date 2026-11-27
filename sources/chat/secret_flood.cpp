@@ -87,10 +87,34 @@ std::expected<FloodMessage, Error> FloodMessage::decode(std::span<const std::uin
     return m;
 }
 
+RateLimiter::RateLimiter(std::size_t per_key, std::size_t total, std::uint64_t window_ms)
+    : per_key_(per_key), total_(total), window_ms_(window_ms) {}
+
+bool RateLimiter::allow(std::string_view key, std::uint64_t now) {
+    // A new window, also when the clock went back
+    if (now >= window_start_ + window_ms_ || now < window_start_) {
+        window_start_ = now;
+        count_        = 0;
+        counts_.clear();
+    }
+    // The total is checked first, so the map never holds more keys than the total allows
+    if (count_ >= total_)
+        return false;
+    auto it = counts_.find(key);
+    if (it == counts_.end())
+        it = counts_.emplace(std::string(key), 0).first;
+    if (it->second >= per_key_)
+        return false;
+    ++it->second;
+    ++count_;
+    return true;
+}
+
 struct FloodClient::Impl : Transport {
     FloodClientConfig       config;
     std::unique_ptr<Engine> engine;
     bool                    connected = false;
+    RateLimiter             invites { MaxInvitesPerSenderPerMinute, MaxInvitesPerMinute };
 
     void send(const MailboxId &id, const Bytes &wire) override {
         if (!connected || !config.broadcast)
@@ -105,6 +129,7 @@ struct FloodClient::Impl : Transport {
 
 FloodClient::FloodClient(FloodClientConfig config) : impl_(std::make_unique<Impl>()) {
     impl_->config   = std::move(config);
+    impl_->invites  = RateLimiter(impl_->config.invites_per_sender, impl_->config.invites_total);
     EngineConfig ec = impl_->config.engine;
     ec.identity     = impl_->config.identity;
     ec.prekeys      = impl_->config.prekeys;
@@ -130,13 +155,13 @@ void FloodClient::on_disconnected() {
     impl_->connected = false;
 }
 
-void FloodClient::on_message(std::span<const std::uint8_t> data, std::uint64_t now) {
+void FloodClient::on_message(std::span<const std::uint8_t> data, std::uint64_t now, std::string_view sender) {
     auto m = FloodMessage::decode(data);
     if (!m.has_value())
         return;
     if (m->kind == FloodKind::Envelope) {
         impl_->engine->on_envelope(m->id, m->body, now);
-    } else if (impl_->config.on_invite) {
+    } else if (impl_->config.on_invite && impl_->invites.allow(sender, now)) {
         impl_->config.on_invite(m->body);
     }
 }

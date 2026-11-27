@@ -149,7 +149,7 @@ struct Net {
             queue.pop_front();
             for (auto *d : devices) {
                 if (d != from && d->online) {
-                    d->client->on_message(data, now);
+                    d->client->on_message(data, now, from->name);
                 }
             }
         }
@@ -563,6 +563,47 @@ void test_restart_keeps_the_chat() {
     CHECK(a.of(Event::Kind::Message).back().text == "back from disk");
     store->wipe();
 }
+
+// Review 27.11: a profile that floods invitations makes every device open at most a few of them a
+// minute, and the network as a whole at most a bounded number
+void test_invitation_limits() {
+    RateLimiter limiter(3, 5);
+    const std::uint64_t t0 = 1'000'000;
+    CHECK(limiter.allow("a", t0) && limiter.allow("a", t0) && limiter.allow("a", t0));
+    CHECK(!limiter.allow("a", t0 + 1));
+    CHECK(limiter.allow("b", t0 + 2) && limiter.allow("c", t0 + 3));
+    CHECK(!limiter.allow("d", t0 + 4)); // five in all
+    CHECK(limiter.allow("a", t0 + 60'000));
+    CHECK(limiter.allow("a", t0)); // the clock went back: a new window
+
+    int        opened = 0;
+    const auto me     = identity(9);
+    FloodClientConfig c;
+    c.identity  = me;
+    c.broadcast = [](const Bytes &) {};
+    c.on_invite = [&](std::span<const std::uint8_t>) { ++opened; };
+    FloodClient client(std::move(c));
+    FloodMessage invite;
+    invite.kind = FloodKind::Invite;
+    invite.body = Bytes(InviteSealedSize, 7);
+    const Bytes wire = invite.encode();
+    std::uint64_t now = 1'800'000'000'000;
+    for (int i = 0; i < 25; ++i)
+        client.on_message(wire, now, "main-spammer");
+    CHECK(opened == static_cast<int>(MaxInvitesPerSenderPerMinute));
+    // Others still get through, up to the total for the minute
+    opened = 0;
+    for (int sender = 0; sender < 40; ++sender)
+        for (int i = 0; i < 5; ++i)
+            client.on_message(wire, now, "main-" + std::to_string(sender));
+    CHECK(opened == static_cast<int>(MaxInvitesPerMinute - MaxInvitesPerSenderPerMinute));
+    // A minute later the spammer is heard again, within its share
+    opened = 0;
+    now += 60'000;
+    for (int i = 0; i < 25; ++i)
+        client.on_message(wire, now, "main-spammer");
+    CHECK(opened == static_cast<int>(MaxInvitesPerSenderPerMinute));
+}
 } // namespace
 
 int main() {
@@ -577,6 +618,7 @@ int main() {
     test_invitation_to_someone_away();
     test_store();
     test_restart_keeps_the_chat();
+    test_invitation_limits();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -22,7 +22,9 @@
 #include "chat/secret_engine.h"
 
 #include <functional>
+#include <map>
 #include <memory>
+#include <string>
 #include <string_view>
 
 // Online secret chats delivered by broadcast, for a network whose nodes do not route them yet.
@@ -48,6 +50,27 @@ EngineConfig online_engine_config();
 // Older nodes do not know the tag and pass the message on, as newer ones do for this tag
 inline constexpr std::string_view CustomAppSecretFlood = "secret-chat/flood-1";
 
+// Every device tries to open every invitation it hears, one X25519 operation each. It tries at
+// most this many per minute from one sending profile and this many in all; the rest are dropped
+// unopened. An invitation is sent again for 15 minutes, so one dropped in a burst gets through.
+inline constexpr std::size_t MaxInvitesPerSenderPerMinute = 10;
+inline constexpr std::size_t MaxInvitesPerMinute          = 120;
+
+// Counts events per key and in all within fixed windows
+class RateLimiter {
+public:
+    RateLimiter(std::size_t per_key, std::size_t total, std::uint64_t window_ms = 60'000);
+    bool allow(std::string_view key, std::uint64_t now);
+
+private:
+    std::size_t                                per_key_;
+    std::size_t                                total_;
+    std::uint64_t                              window_ms_;
+    std::uint64_t                              window_start_ = 0;
+    std::size_t                                count_        = 0;
+    std::map<std::string, std::size_t, std::less<>> counts_;
+};
+
 enum class FloodKind : std::uint8_t {
     Envelope = 1, // mailbox id, framed envelope
     Invite   = 2, // sealed invitation
@@ -72,6 +95,8 @@ struct FloodClientConfig {
     // A sealed invitation arrived; whether it is for this device is for the receiver to find out
     std::function<void(std::span<const std::uint8_t> sealed)> on_invite;
     EngineConfig engine = online_engine_config();
+    std::size_t  invites_per_sender = MaxInvitesPerSenderPerMinute;
+    std::size_t  invites_total      = MaxInvitesPerMinute;
 };
 
 // Device side. Not thread safe: call it from one thread.
@@ -84,7 +109,9 @@ public:
 
     void on_connected(std::uint64_t now);
     void on_disconnected();
-    void on_message(std::span<const std::uint8_t> data, std::uint64_t now);
+    // `sender`: the profile the network message came from (CustomMessage::owner), for the limits
+    // on invitations
+    void on_message(std::span<const std::uint8_t> data, std::uint64_t now, std::string_view sender = {});
     // Call about once a second
     void tick(std::uint64_t now);
     bool send_invite(std::span<const std::uint8_t> sealed);
