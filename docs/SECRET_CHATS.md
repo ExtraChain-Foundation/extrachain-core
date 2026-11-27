@@ -199,9 +199,12 @@ envelope; invitation: the sealed invitation) and nothing else. Older nodes do no
 pass it on; newer ones register it as relayed. Each device keeps what it can open: an envelope
 under a mailbox id its engine watches, an invitation that opens with its chat_main key.
 
-The price, accepted for now: every device gets every envelope (framed to a few fixed sizes), and every network
-message names the profile that sent it (`system_actor`), so the whole network sees that a profile
-takes part in a secret chat and when, and can pair two profiles by timing, though not read anything.
+The price, accepted for now: every device gets every envelope (framed to a few fixed sizes). The
+network message does not name the profile: each goes out under a throwaway sender id, node
+identifier and signing key (`NetworkManager::send_anonymous_broadcast`; relays do not check the
+sender of what they pass on), and the `owner` of the Custom message is random. The first node a
+device is connected to still sees the connection a message came on and its time, and can pair two
+devices connected to it by timing; nothing is readable.
 The volume stays small because nothing is resent message by message (see probing below).
 
 ### Transport later: through the node

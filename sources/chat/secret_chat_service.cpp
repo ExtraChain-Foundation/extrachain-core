@@ -1200,11 +1200,16 @@ void SecretChatService::broadcast(const Bytes &data) {
     if (account == nullptr || account->empty()) {
         return;
     }
+    // Nothing in it names this profile: the owner is random and the network message goes out under a
+    // throwaway sender (send_anonymous_broadcast), so the network cannot tell who takes part in a
+    // secret chat. The first node still sees the connection the message came on.
+    std::array<std::uint8_t, 20> raw {};
+    randombytes_buf(raw.data(), raw.size());
     CustomMessage message;
-    message.owner = account->system_actor().id();
+    message.owner = ActorId(to_hex(raw));
     message.data.assign(data.begin(), data.end());
     message.app = std::string(CustomAppSecretFlood);
-    node_->network()->send_message(message, MessageType::Custom, SendMode::Broadcast);
+    node_->network()->send_anonymous_broadcast(message, MessageType::Custom);
 }
 
 std::uint64_t SecretChatService::now_ms() {

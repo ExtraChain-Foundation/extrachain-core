@@ -32,8 +32,9 @@
 // Every envelope and every invitation goes to the whole network as a tagged Custom message, and
 // each device keeps what it can open: an envelope under a mailbox id its engine watches, an
 // invitation that opens with its chat_main key. Nodes keep nothing. The price: every device gets
-// every envelope (framed to a few fixed sizes), and every network message names the profile that sent it, so
-// the network sees who is in a secret chat and when, though not with whom from the message itself.
+// every envelope (framed to a few fixed sizes). Messages go out under a throwaway sender
+// (NetworkManager::send_anonymous_broadcast), so the network does not learn which profile sent
+// one; only the first node sees the connection it came on and can time it.
 // Messages are few: the engine probes an away contact with one envelope instead of resending.
 namespace SecretChat {
 
