@@ -248,8 +248,6 @@ void test_flood_format() {
     CHECK(FloodMessage::decode(inv.encode()).has_value());
     inv.body.push_back(0);
     CHECK(!FloodMessage::decode(inv.encode()).has_value());
-    // Route messages are not flood messages
-    CHECK(!FloodMessage::decode(RouteMessage::key_request().encode()).has_value());
     CHECK(!FloodMessage::decode(Bytes { 1, 2, 3 }).has_value());
 }
 

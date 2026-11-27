@@ -20,7 +20,6 @@
 #pragma once
 
 #include "chat/secret_engine.h"
-#include "chat/secret_route.h"
 
 #include <functional>
 #include <memory>
@@ -35,6 +34,16 @@
 // the network sees who is in a secret chat and when, though not with whom from the message itself.
 // Messages are few: the engine probes an away contact with one envelope instead of resending.
 namespace SecretChat {
+
+// Largest flood message taken in: the largest first message (4096-byte step with its ML-KEM
+// ciphertext) is about 5.4 KB framed
+inline constexpr std::size_t MaxFloodMessage = 6144;
+
+// Engine settings for online delivery. A message is tried for about six seconds; then the other
+// side counts as away, everything waiting for it is reported as failed and one probe goes out at
+// growing pauses up to five minutes. When the other side answers the queue follows a batch at a
+// time. Messages are given up after a day.
+EngineConfig online_engine_config();
 
 // Older nodes do not know the tag and pass the message on, as newer ones do for this tag
 inline constexpr std::string_view CustomAppSecretFlood = "secret-chat/flood-1";

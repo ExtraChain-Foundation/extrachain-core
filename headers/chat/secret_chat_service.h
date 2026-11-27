@@ -35,7 +35,6 @@
 
 #include "chat/secret_flood.h"
 #include "chat/secret_invite.h"
-#include "chat/secret_route.h"
 #include "chat/secret_store.h"
 
 class ExtraChainNode;
@@ -74,8 +73,7 @@ struct SecretChatNotice {
 //
 // A signed-in profile runs one device whose chats live in memory only and reach the other side
 // only while both are online. A chat starts with an invitation to the other side's chat_main,
-// delivered by broadcast like every envelope (see secret_flood.h). A full node also runs a router
-// for devices that use one (secret_route.h); no device does yet.
+// delivered by broadcast like every envelope (see secret_flood.h).
 //
 // Not thread safe: call it on the thread of this object; notices come on the same thread.
 class EXTRACHAIN_EXPORT SecretChatService : public QObject {
@@ -121,8 +119,6 @@ public:
     bool                       is_away(const std::string &chat) const;
     std::optional<std::string> safety_number(const std::string &chat) const;
 
-    bool                    router_running() const;
-    SecretChat::RouterStats router_stats() const;
 
     static std::string                      to_hex(std::span<const std::uint8_t> bytes);
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
@@ -145,17 +141,13 @@ private:
     void drop_invites_with(const std::string &peer);
     void save_peers() const;
     std::filesystem::path store_dir() const;
-    void send_route(const std::string &connection, const SecretChat::Bytes &data);
     void broadcast(const SecretChat::Bytes &data);
-    void deliver_local(const SecretChat::Bytes &data);
     void notify(SecretChatNotice notice) const;
-    void log_abuse(const std::string &connection, std::string_view what);
     std::optional<SecretChat::ChatId> chat_id(const std::string &chat) const;
     static std::uint64_t now_ms();
 
     ExtraChainNode                                   *node_;
     QTimer                                            timer_;
-    std::unique_ptr<SecretChat::Router>               router_;
     std::unique_ptr<SecretChat::FloodClient>          client_;
     std::unique_ptr<SecretChat::SecretStore>          store_;
     SecretChat::IdentityKeys                          identity_ {};
@@ -163,7 +155,6 @@ private:
     std::map<std::string, SecretChat::Invite>         incoming_;
     std::set<std::string>                             seen_invites_;
     std::map<std::string, std::string>                peers_;
-    std::map<std::string, std::uint64_t>              abuse_logged_;
     std::map<std::string, std::uint64_t>              key_requests_;
     std::function<void(const SecretChatNotice &)>     notice_handler_;
 };

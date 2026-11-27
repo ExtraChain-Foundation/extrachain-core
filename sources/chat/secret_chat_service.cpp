@@ -39,7 +39,6 @@ using namespace SecretChat;
 // The secret chat identity is its own key, derived from the seed apart from every actor
 constexpr std::string_view IdentityLabel = "secret-chat/identity/v1";
 // One abuse line per connection in this long
-constexpr std::uint64_t AbuseLogEveryMs = 60'000;
 // An invitation is sent again at these pauses (the last one repeats) and expires after a while
 constexpr std::array<std::uint64_t, 6> InviteResendMs { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
 constexpr std::uint64_t                InviteLifetimeMs = 15 * 60'000;
@@ -66,26 +65,16 @@ std::optional<ActorId> actor_id(const std::string &id) {
 
 SecretChatService::SecretChatService(ExtraChainNode *node) : QObject(node), node_(node) {
     auto *network = node_->network();
+    // Reserved for delivery through the node (docs/SECRET_CHATS.md); nothing uses it yet, and it
+    // stays registered so that nodes do not pass such messages on
     network->register_custom_app(std::string(CustomAppSecretChat), false);
     // Broadcast secret chat messages travel through every node, the way older nodes pass them on
     network->register_custom_app(std::string(CustomAppSecretFlood), true);
 
-    if (!node_->is_client_application()) {
-        RouterConfig config;
-        config.keys     = RouteKeys::generate();
-        config.send     = [this](const std::string &connection, const Bytes &data) {
-            if (connection != LocalConnection) {
-                send_route(connection, data);
-            }
-        };
-        config.on_abuse = [this](const std::string &connection, std::string_view what) { log_abuse(connection, what); };
-        router_         = std::make_unique<Router>(std::move(config));
-    }
-
-    // The network calls these on its own threads; the router and the device live on this one
+    // The network calls these on its own threads; the device lives on this one
     connect(network, &NetworkManager::customMessageReceived, this,
             [this](const NetworkPackageStorage package, const CustomMessage custom) {
-                if (custom.app != CustomAppSecretChat && custom.app != CustomAppSecretFlood) {
+                if (custom.app != CustomAppSecretFlood) {
                     return;
                 }
                 QMetaObject::invokeMethod(this, [this, connection = package.prev_identifier, app = custom.app,
@@ -422,13 +411,6 @@ std::optional<std::string> SecretChatService::safety_number(const std::string &c
     return client_->engine().safety_number(cid.value());
 }
 
-bool SecretChatService::router_running() const {
-    return router_ != nullptr;
-}
-
-RouterStats SecretChatService::router_stats() const {
-    return router_ ? router_->stats() : RouterStats {};
-}
 
 std::string SecretChatService::to_hex(std::span<const std::uint8_t> bytes) {
     std::string out(bytes.size() * 2 + 1, '\0');
@@ -460,12 +442,9 @@ std::optional<ChatId> SecretChatService::chat_id(const std::string &chat) const 
 
 void SecretChatService::on_custom(const std::string &connection, const std::string &app, const std::string &data) {
     const auto now = now_ms();
-    if (app == CustomAppSecretFlood) {
-        if (client_) {
-            client_->on_message(as_bytes(data), now);
-        }
-    } else if (router_) {
-        router_->on_message(connection, as_bytes(data), now);
+    (void)connection;
+    if (app == CustomAppSecretFlood && client_) {
+        client_->on_message(as_bytes(data), now);
     }
 }
 
@@ -478,10 +457,6 @@ void SecretChatService::on_socket(const std::string &, const std::string &connec
 void SecretChatService::on_timer() {
     const auto now         = now_ms();
     const auto identifiers = node_->network()->active_connection_identifiers();
-    if (router_) {
-        const std::set<std::string> alive(identifiers.begin(), identifiers.end());
-        router_->prune([&alive](const std::string &c) { return alive.contains(c); });
-    }
     if (!client_) {
         return;
     }
@@ -667,20 +642,6 @@ void SecretChatService::notify(SecretChatNotice notice) const {
     }
 }
 
-void SecretChatService::send_route(const std::string &connection, const Bytes &data) {
-    auto *account = node_->account_controller();
-    if (account == nullptr || account->empty()) {
-        return;
-    }
-    CustomMessage message;
-    message.owner = account->system_actor().id();
-    message.data.assign(data.begin(), data.end());
-    message.app = std::string(CustomAppSecretChat);
-    Responder responder;
-    responder.add_identifier(connection);
-    node_->network()->send_message(message, MessageType::Custom, SendMode::Focused, MessageStatus::NoStatus, responder);
-}
-
 void SecretChatService::broadcast(const Bytes &data) {
     auto *account = node_->account_controller();
     if (account == nullptr || account->empty()) {
@@ -691,19 +652,6 @@ void SecretChatService::broadcast(const Bytes &data) {
     message.data.assign(data.begin(), data.end());
     message.app = std::string(CustomAppSecretFlood);
     node_->network()->send_message(message, MessageType::Custom, SendMode::Broadcast);
-}
-
-void SecretChatService::log_abuse(const std::string &connection, std::string_view what) {
-    const auto now = now_ms();
-    auto      &last = abuse_logged_[connection];
-    if (last != 0 && now < last + AbuseLogEveryMs) {
-        return;
-    }
-    last = now;
-    if (abuse_logged_.size() > 4096) {
-        abuse_logged_.clear();
-    }
-    eWarning("[SecretChat] Connection {} refused: {}", connection, what);
 }
 
 std::uint64_t SecretChatService::now_ms() {

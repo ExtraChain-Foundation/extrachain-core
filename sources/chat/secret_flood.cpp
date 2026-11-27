@@ -33,6 +33,21 @@ constexpr std::size_t MinFrame = 2;
 
 } // namespace
 
+EngineConfig online_engine_config() {
+    EngineConfig c;
+    // Tried at once and after 2 and 6 seconds; then the other side counts as away and is probed
+    c.retry_ms        = { 2'000, 4'000, 6'000 };
+    c.max_attempts    = 3;
+    c.probe_when_away = true;
+    c.probe_ms        = { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
+    c.flush_batch     = 4;
+    c.give_up_ms      = 24ull * 3600 * 1000;
+    c.max_queue       = 100;
+    c.save_chat       = [](const ChatId &, const Bytes &) { return true; };
+    c.save_state      = [](const Bytes &) { return true; };
+    return c;
+}
+
 Bytes FloodMessage::encode() const {
     Bytes out { FloodVersion, static_cast<std::uint8_t>(kind) };
     if (kind == FloodKind::Envelope)
@@ -42,7 +57,7 @@ Bytes FloodMessage::encode() const {
 }
 
 std::expected<FloodMessage, Error> FloodMessage::decode(std::span<const std::uint8_t> data) {
-    if (data.size() > MaxRouteMessage)
+    if (data.size() > MaxFloodMessage)
         return std::unexpected(Error::TooLarge);
     auto raw = open_custom_payload(data);
     if (!raw.has_value())

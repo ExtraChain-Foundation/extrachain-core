@@ -1,8 +1,8 @@
 # Secret chats (Signal-like)
 
-Status: the session library, the engine above it, invitations and online delivery (by broadcast
-now, through a node later) are implemented and tested (`secret_session`, `secret_payload`,
-`secret_engine`, `secret_invite`, `secret_flood`, `secret_route`, run by `tests/secret_session.py`),
+Status: the session library, the engine above it, invitations and online delivery by broadcast
+are implemented and tested (`secret_session`, `secret_payload`, `secret_engine`, `secret_invite`,
+`secret_flood`, `secret_store`, run by `tests/secret_session.py`),
 and `SecretChatService` puts them on the network. The first app screen is an online conversation
 started from a regular chat. Decisions of 2026-11-23, review fixes of 2026-11-24, online delivery,
 invitations and probing of 2026-11-25.
@@ -165,7 +165,8 @@ The volume stays small because nothing is resent message by message (see probing
 
 Flooding envelopes to everyone does not scale: every envelope would reach every phone, and a burst
 at start would hit all of them. Once nodes route, a device talks to the node it is connected to
-(`secret_route.h`; written and tested, no device uses it yet). Every route message is one MessagePack binary value in a tagged `Custom`
+(a first version, `secret_route.h`, was written and tested and then taken out while no device
+used it; it is in the history before the commit that removed it). Every route message is one MessagePack binary value in a tagged `Custom`
 message sent `Focused` to one connection; its body is a version byte, a kind and fixed fields:
 
 | Kind | Direction | Fields |
