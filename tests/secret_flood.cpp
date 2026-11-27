@@ -293,7 +293,7 @@ void test_invitation_opens_a_chat() {
     const auto got = b.of(Event::Kind::Message).back();
     CHECK(got.text == "gone in a day" && got.ttl_s == 86400 && got.topic == "owner:file");
     CHECK(!a.client->engine().send_text(created.chat, "x", net.now, {}, 0, std::string(MaxTopicBytes + 1, 'a')).has_value());
-    auto encoded = Payload::make_text(new_message_id(), "t", 1, {}, 5, "topic").encode();
+    auto encoded = Payload::make_text(new_message_id(), "t", 1, {}, 5, "topic").encode().value();
     CHECK(Payload::decode(encoded).has_value());
     encoded[2 + 8 + 8 + 8 + 4] = 200; // a topic longer than the rest
     CHECK(!Payload::decode(encoded).has_value());

@@ -206,7 +206,10 @@ struct Engine::Impl {
 
     // Fire and forget: receipts. Gives back what went out.
     std::optional<std::pair<MailboxId, Bytes>> send_untracked(const ChatId &cid, Chat &chat, const Payload &p) {
-        auto sealed = seal(chat, p.encode());
+        const auto plain = p.encode();
+        if (!plain.has_value())
+            return std::nullopt;
+        auto sealed = seal(chat, *plain);
         if (!sealed.has_value() || !persist(cid, chat))
             return std::nullopt;
         transmit(cid, sealed->first, sealed->second);
@@ -227,7 +230,10 @@ struct Engine::Impl {
     std::expected<MessageId, Error> send_tracked(const ChatId &cid, Chat &chat, const Payload &p, std::uint64_t now) {
         if (chat.out.size() >= config.max_queue)
             return std::unexpected(Error::QueueFull);
-        const Bytes plain  = p.encode();
+        auto encoded = p.encode();
+        if (!encoded.has_value())
+            return std::unexpected(encoded.error());
+        const Bytes plain  = std::move(*encoded);
         auto        sealed = seal(chat, plain);
         if (!sealed.has_value())
             return std::unexpected(sealed.error());
@@ -385,7 +391,7 @@ struct Engine::Impl {
         if (chat.answered) {
             if (!chat.hello.has_value()) {
                 const MessageId mid    = new_message_id();
-                auto            sealed = seal(chat, Payload::make_hello(mid).encode());
+                auto            sealed = seal(chat, Payload::make_hello(mid).encode().value());
                 if (!sealed.has_value())
                     return;
                 chat.hello = Hello { mid, sealed->first, sealed->second };
@@ -721,7 +727,10 @@ std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::s
         return std::unexpected(Error::InvalidArgument);
     const MessageId mid     = new_message_id();
     const Payload   payload = Payload::make_text(mid, std::move(first_text), now);
-    const Bytes     plain   = payload.encode();
+    auto            encoded = payload.encode();
+    if (!encoded.has_value())
+        return std::unexpected(encoded.error());
+    const Bytes plain   = std::move(*encoded);
     auto            started = Session::initiate(impl_->config.identity, peer, plain);
     if (!started.has_value())
         return std::unexpected(started.error());
@@ -779,11 +788,9 @@ std::expected<MessageId, Error> Engine::send_reaction(const ChatId &chat, const 
         return std::unexpected(Error::UnknownChat);
     if (is_zero(target))
         return std::unexpected(Error::InvalidArgument);
-    Payload p = Payload::make_reaction(new_message_id(), target, std::move(emoji), remove);
-    // The same checks the receiving side makes, so nothing is queued that the other side would refuse
-    if (!Payload::decode(p.encode()).has_value())
-        return std::unexpected(Error::InvalidArgument);
-    return impl_->send_tracked(chat, it->second, p, now);
+    // encode makes the same checks the receiving side makes, so nothing is queued that it would refuse
+    return impl_->send_tracked(chat, it->second, Payload::make_reaction(new_message_id(), target, std::move(emoji), remove),
+                               now);
 }
 
 std::expected<void, Error> Engine::send_read(const ChatId &chat, std::vector<MessageId> mids, std::uint64_t) {
@@ -910,7 +917,7 @@ void Engine::on_connected(std::uint64_t now) {
                 impl_->transmit(cid, chat.hello->id, chat.hello->wire);
             } else {
                 const MessageId mid    = new_message_id();
-                auto            sealed = impl_->seal(chat, Payload::make_hello(mid).encode());
+                auto            sealed = impl_->seal(chat, Payload::make_hello(mid).encode().value());
                 if (sealed.has_value()) {
                     chat.hello = Impl::Hello { mid, sealed->first, sealed->second };
                     if (impl_->persist(cid, chat))

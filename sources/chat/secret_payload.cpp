@@ -45,7 +45,38 @@ bool is_zero(const MessageId &id) {
     return std::all_of(id.begin(), id.end(), [](std::uint8_t b) { return b == 0; });
 }
 
-Bytes Payload::encode() const {
+namespace {
+
+bool printable_emoji(const std::string &emoji) {
+    return std::none_of(emoji.begin(), emoji.end(), [](char ch) {
+        return static_cast<std::uint8_t>(ch) < 0x20 || static_cast<std::uint8_t>(ch) == 0x7F;
+    });
+}
+
+// The rules both sides keep: the encoder refuses what the decoder would refuse, so a length never
+// has to be cut to fit its field
+bool valid(const Payload &p) {
+    switch (p.type) {
+    case Payload::Type::Text:
+        return !is_zero(p.mid) && p.topic.size() <= MaxTopicBytes && utf8_valid(p.topic)
+            && p.text.size() <= MaxTextBytes && utf8_valid(p.text);
+    case Payload::Type::Receipt:
+        return (p.kind == Payload::ReceiptKind::Delivered || p.kind == Payload::ReceiptKind::Read) && !p.mids.empty()
+            && p.mids.size() <= MaxReceiptMids;
+    case Payload::Type::Reaction:
+        return !is_zero(p.mid) && !is_zero(p.target) && p.emoji.size() <= MaxEmojiBytes && utf8_valid(p.emoji)
+            && (p.remove || !p.emoji.empty()) && printable_emoji(p.emoji);
+    case Payload::Type::Hello:
+        return !is_zero(p.mid);
+    }
+    return false;
+}
+
+} // namespace
+
+std::expected<Bytes, Error> Payload::encode() const {
+    if (!valid(*this))
+        return std::unexpected(Error::InvalidArgument);
     Bytes out { PayloadVersion, static_cast<std::uint8_t>(type) };
     switch (type) {
     case Type::Text:
@@ -87,20 +118,16 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     case static_cast<std::uint8_t>(Type::Text): {
         p.type = Type::Text;
         std::uint8_t topic_size = 0;
-        if (!r.take(p.mid) || is_zero(p.mid) || !r.take(p.reply_to) || !r.u64(p.sent_at) || !r.u32(p.ttl_s)
-            || !r.u8(topic_size) || topic_size > MaxTopicBytes || topic_size > r.remaining())
+        if (!r.take(p.mid) || !r.take(p.reply_to) || !r.u64(p.sent_at) || !r.u32(p.ttl_s) || !r.u8(topic_size)
+            || topic_size > r.remaining())
             return std::unexpected(Error::BadFormat);
         p.topic.resize(topic_size);
         if (topic_size > 0 && !r.take(reinterpret_cast<std::uint8_t *>(p.topic.data()), topic_size))
-            return std::unexpected(Error::BadFormat);
-        if (!utf8_valid(p.topic))
             return std::unexpected(Error::BadFormat);
         const auto rest = r.rest();
         if (rest.size() > MaxTextBytes)
             return std::unexpected(Error::BadFormat);
         p.text.assign(rest.begin(), rest.end());
-        if (!utf8_valid(p.text))
-            return std::unexpected(Error::BadFormat);
         break;
     }
     case static_cast<std::uint8_t>(Type::Receipt): {
@@ -123,29 +150,25 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     case static_cast<std::uint8_t>(Type::Reaction): {
         p.type = Type::Reaction;
         std::uint8_t flags = 0;
-        if (!r.take(p.mid) || is_zero(p.mid) || !r.take(p.target) || is_zero(p.target) || !r.u8(flags) || flags > 1)
+        if (!r.take(p.mid) || !r.take(p.target) || !r.u8(flags) || flags > 1)
             return std::unexpected(Error::BadFormat);
         p.remove = flags == 1;
         const auto rest = r.rest();
         if (rest.size() > MaxEmojiBytes)
             return std::unexpected(Error::BadFormat);
         p.emoji.assign(rest.begin(), rest.end());
-        if (!utf8_valid(p.emoji) || (!p.remove && p.emoji.empty()))
-            return std::unexpected(Error::BadFormat);
-        for (const char ch : p.emoji) {
-            if (static_cast<std::uint8_t>(ch) < 0x20 || static_cast<std::uint8_t>(ch) == 0x7F)
-                return std::unexpected(Error::BadFormat);
-        }
         break;
     }
     case static_cast<std::uint8_t>(Type::Hello):
         p.type = Type::Hello;
-        if (!r.take(p.mid) || is_zero(p.mid) || r.remaining() != 0)
+        if (!r.take(p.mid) || r.remaining() != 0)
             return std::unexpected(Error::BadFormat);
         break;
     default:
         return std::unexpected(Error::BadFormat);
     }
+    if (!valid(p))
+        return std::unexpected(Error::BadFormat);
     return p;
 }
 

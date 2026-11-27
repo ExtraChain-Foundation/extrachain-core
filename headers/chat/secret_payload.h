@@ -73,7 +73,9 @@ struct Payload {
 
     bool is_tracked() const { return type == Type::Text || type == Type::Reaction; }
 
-    Bytes                                encode() const;
+    // Refuses (InvalidArgument) what decode would refuse: sizes over the limits below, invalid
+    // UTF-8, a zero id, an empty receipt
+    std::expected<Bytes, Error>          encode() const;
     static std::expected<Payload, Error> decode(std::span<const std::uint8_t> data);
 
     static Payload make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to = {},

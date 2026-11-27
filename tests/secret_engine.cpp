@@ -909,7 +909,8 @@ void test_foreign_envelopes_are_cheap() {
         seed[0]    = 100;
         seed[1]    = static_cast<std::uint8_t>(i);
         auto peer  = IdentityKeys::from_seed(seed).value();
-        auto start = Session::initiate(peer, spk.bundle, Payload::make_text(new_message_id(), "x", 1'000'000).encode())
+        auto start = Session::initiate(peer, spk.bundle,
+                                       Payload::make_text(new_message_id(), "x", 1'000'000).encode().value())
                          .value();
         engine.on_envelope(start.mailbox_id, frame_envelope(start.wire), 1'000'000);
     }
@@ -969,41 +970,61 @@ void test_long_gap_is_still_read() {
 void test_payload_codec() {
     const MessageId m1 = new_message_id();
     const MessageId m2 = new_message_id();
-    auto text = Payload::decode(Payload::make_text(m1, "h\xC3\xA9llo \xF0\x9F\x98\x80", 12345, m2).encode());
+    auto text = Payload::decode(Payload::make_text(m1, "h\xC3\xA9llo \xF0\x9F\x98\x80", 12345, m2).encode().value());
     CHECK(text.has_value() && text->mid == m1 && text->reply_to == m2 && text->sent_at == 12345
           && text->text == "h\xC3\xA9llo \xF0\x9F\x98\x80");
-    auto receipt = Payload::decode(Payload::make_receipt(Payload::ReceiptKind::Read, { m1, m2 }).encode());
+    auto receipt = Payload::decode(Payload::make_receipt(Payload::ReceiptKind::Read, { m1, m2 }).encode().value());
     CHECK(receipt.has_value() && receipt->kind == Payload::ReceiptKind::Read && receipt->mids.size() == 2);
-    auto reaction = Payload::decode(Payload::make_reaction(m1, m2, "\xE2\x9D\xA4", false).encode());
+    auto reaction = Payload::decode(Payload::make_reaction(m1, m2, "\xE2\x9D\xA4", false).encode().value());
     CHECK(reaction.has_value() && reaction->target == m2 && reaction->emoji == "\xE2\x9D\xA4" && !reaction->remove);
-    CHECK(Payload::decode(Payload::make_hello(m1).encode()).has_value());
-    CHECK(!Payload::decode(Payload::make_hello(MessageId {}).encode()).has_value());
+    CHECK(Payload::decode(Payload::make_hello(m1).encode().value()).has_value());
 
     CHECK(!Payload::decode(Bytes {}).has_value());
     CHECK(!Payload::decode(Bytes { 2, 4 }).has_value());      // unknown version
     CHECK(!Payload::decode(Bytes { 1, 9 }).has_value());      // unknown type
-    Bytes long_hello = Payload::make_hello(m1).encode();
+    Bytes long_hello = Payload::make_hello(m1).encode().value();
     long_hello.push_back(0);
     CHECK(!Payload::decode(long_hello).has_value()); // trailing bytes on a hello
-    Bytes zero_mid = Payload::make_text(MessageId {}, "x", 1).encode();
+    Bytes zero_mid = Payload::make_text(m1, "x", 1).encode().value();
+    std::fill(zero_mid.begin() + 2, zero_mid.begin() + 10, 0);
     CHECK(!Payload::decode(zero_mid).has_value());
-    Bytes bad_utf8 = Payload::make_text(m1, "x", 1).encode();
+    Bytes bad_utf8 = Payload::make_text(m1, "x", 1).encode().value();
     bad_utf8.push_back(0xFF);
     CHECK(!Payload::decode(bad_utf8).has_value());
-    Bytes truncated_surrogate = Payload::make_text(m1, "", 1).encode();
+    Bytes truncated_surrogate = Payload::make_text(m1, "", 1).encode().value();
     for (std::uint8_t b : { 0xED, 0xA0, 0x80 }) // a UTF-16 surrogate encoded in UTF-8
         truncated_surrogate.push_back(b);
     CHECK(!Payload::decode(truncated_surrogate).has_value());
-    CHECK(!Payload::decode(Payload::make_text(m1, std::string(MaxTextBytes + 1, 'a'), 1).encode()).has_value());
-    CHECK(!Payload::decode(Payload::make_receipt(Payload::ReceiptKind::Read, {}).encode()).has_value());
-    CHECK(!Payload::decode(Payload::make_receipt(Payload::ReceiptKind::Read, std::vector<MessageId>(33, m1)).encode())
-               .has_value());
-    CHECK(!Payload::decode(Payload::make_reaction(m1, m2, "", false).encode()).has_value());
-    CHECK(Payload::decode(Payload::make_reaction(m1, m2, "", true).encode()).has_value());
-    CHECK(!Payload::decode(Payload::make_reaction(m1, MessageId {}, "x", false).encode()).has_value());
-    Bytes cut = Payload::make_text(m1, "hi", 1).encode();
+    Bytes long_text = Payload::make_text(m1, std::string(MaxTextBytes, 'a'), 1).encode().value();
+    long_text.push_back('a');
+    CHECK(!Payload::decode(long_text).has_value());
+    Bytes cut = Payload::make_text(m1, "hi", 1).encode().value();
     cut.resize(10);
     CHECK(!Payload::decode(cut).has_value());
+
+    // The encoder refuses what the decoder refuses instead of cutting a length to one byte: a
+    // topic of 256 bytes used to go out with a length of 0 and the topic glued to the text
+    CHECK(Payload::make_text(m1, std::string(MaxTextBytes, 'a'), 1, {}, 0, std::string(MaxTopicBytes, 't')).encode());
+    CHECK(Payload::make_text(m1, "x", 1, {}, 0, std::string(256, 't')).encode().error() == Error::InvalidArgument);
+    CHECK(!Payload::make_text(m1, "x", 1, {}, 0, std::string(MaxTopicBytes + 1, 't')).encode().has_value());
+    CHECK(!Payload::make_text(m1, std::string(MaxTextBytes + 1, 'a'), 1).encode().has_value());
+    CHECK(!Payload::make_text(m1, std::string("\xFF"), 1).encode().has_value());
+    CHECK(!Payload::make_text(m1, "x", 1, {}, 0, std::string("\xC0\x80")).encode().has_value());
+    CHECK(!Payload::make_text(MessageId {}, "x", 1).encode().has_value());
+    CHECK(!Payload::make_hello(MessageId {}).encode().has_value());
+    CHECK(!Payload::make_receipt(Payload::ReceiptKind::Read, {}).encode().has_value());
+    CHECK(Payload::make_receipt(Payload::ReceiptKind::Read, std::vector<MessageId>(MaxReceiptMids, m1)).encode());
+    CHECK(!Payload::make_receipt(Payload::ReceiptKind::Read, std::vector<MessageId>(MaxReceiptMids + 1, m1)).encode());
+    // 256 ids used to be written with a count of 0
+    CHECK(!Payload::make_receipt(Payload::ReceiptKind::Read, std::vector<MessageId>(256, m1)).encode().has_value());
+    auto odd_kind = Payload::make_receipt(Payload::ReceiptKind::Read, { m1 });
+    odd_kind.kind = static_cast<Payload::ReceiptKind>(7);
+    CHECK(!odd_kind.encode().has_value());
+    CHECK(!Payload::make_reaction(m1, m2, "", false).encode().has_value());
+    CHECK(Payload::make_reaction(m1, m2, "", true).encode().has_value());
+    CHECK(!Payload::make_reaction(m1, MessageId {}, "x", false).encode().has_value());
+    CHECK(!Payload::make_reaction(m1, m2, std::string(MaxEmojiBytes + 1, 'x'), false).encode().has_value());
+    CHECK(!Payload::make_reaction(m1, m2, "\x07", false).encode().has_value());
 }
 
 void test_cancelled_message_never_arrives() {
