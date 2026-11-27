@@ -1362,6 +1362,13 @@ std::optional<std::string> Engine::safety_number(const ChatId &chat) const {
     return it->second.session.safety_number();
 }
 
+std::optional<std::vector<std::string>> Engine::safety_emoji(const ChatId &chat) const {
+    const auto it = impl_->chats.find(chat);
+    if (it == impl_->chats.end())
+        return std::nullopt;
+    return it->second.session.safety_emoji();
+}
+
 std::vector<Payload> Engine::queued_payloads(const ChatId &chat) const {
     std::vector<Payload> out;
     const auto           it = impl_->chats.find(chat);

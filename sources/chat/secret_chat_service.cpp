@@ -989,6 +989,14 @@ bool SecretChatService::is_away(const std::string &chat) const {
     return client_ && cid.has_value() && client_->engine().is_away(cid.value());
 }
 
+std::optional<std::vector<std::string>> SecretChatService::safety_emoji(const std::string &chat) const {
+    const auto cid = chat_id(chat);
+    if (!client_ || !cid.has_value()) {
+        return std::nullopt;
+    }
+    return client_->engine().safety_emoji(cid.value());
+}
+
 std::optional<std::string> SecretChatService::safety_number(const std::string &chat) const {
     const auto cid = chat_id(chat);
     if (!client_ || !cid.has_value()) {

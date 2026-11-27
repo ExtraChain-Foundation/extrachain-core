@@ -528,6 +528,28 @@ void test_post_quantum_prekey() {
     CHECK(!PreKeyBundle::parse(cut).has_value());
 }
 
+// The emoji form of the safety number: same on both sides, 16 from a set of 256 distinct ones,
+// different for another pair, and the set itself has no repeats
+void test_safety_emoji() {
+    const auto &set = safety_emoji_set();
+    std::set<std::string> distinct(set.begin(), set.end());
+    CHECK(distinct.size() == 256);
+    auto alice = make_identity(1);
+    auto bob   = make_identity(2);
+    auto carol = make_identity(3);
+    const auto ab = safety_emoji(alice.public_key, bob.public_key);
+    const auto ba = safety_emoji(bob.public_key, alice.public_key);
+    CHECK(ab.size() == SafetyEmojiCount);
+    CHECK(ab == ba);
+    for (const auto &e : ab)
+        CHECK(distinct.contains(e));
+    CHECK(safety_emoji(alice.public_key, carol.public_key) != ab);
+    // From a session, as each side sees it
+    auto pair = connect();
+    CHECK(pair.a.safety_emoji() == pair.b.safety_emoji());
+    CHECK(pair.a.safety_emoji() == safety_emoji(pair.alice.public_key, pair.bob.public_key));
+}
+
 void test_safety_number() {
     auto a = make_identity(1);
     auto b = make_identity(2);
@@ -667,6 +689,7 @@ int main() {
     test_safety_number();
     test_custom_payload();
     test_post_quantum_prekey();
+    test_safety_emoji();
     test_skipped_keys_expire();
     test_skipped_key_is_found_by_id();
     std::printf("%d checks, %d failed\n", checks, failures);

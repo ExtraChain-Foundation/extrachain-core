@@ -190,6 +190,7 @@ public:
 
     std::vector<ChatId>        chats() const;
     std::optional<std::string> safety_number(const ChatId &chat) const;
+    std::optional<std::vector<std::string>> safety_emoji(const ChatId &chat) const;
 
     struct Pending {
         MessageId     mid {};

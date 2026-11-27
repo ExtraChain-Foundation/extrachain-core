@@ -138,6 +138,12 @@ std::expected<Bytes, Error> unframe_envelope(std::span<const std::uint8_t> frame
 
 // 60 digits in groups of five, equal for both sides, to compare out of band.
 std::string safety_number(const Key32 &identity_a, const Key32 &identity_b);
+// The same comparison as 16 emoji (128 bits) from a fixed set of 256 that look alike on Android, iOS
+// and desktop: easier to compare at a glance or read out than 60 digits, as strong for this use.
+inline constexpr std::size_t SafetyEmojiCount = 16;
+std::vector<std::string> safety_emoji(const Key32 &identity_a, const Key32 &identity_b);
+// The fixed set, in order; an emoji's index is the byte it stands for
+const std::array<const char *, 256> &safety_emoji_set();
 
 struct SessionState;
 
@@ -172,6 +178,7 @@ public:
 
     const Key32 &peer_identity() const;
     std::string  safety_number() const;
+    std::vector<std::string> safety_emoji() const;
 
     Bytes                                serialize() const;
     static std::expected<Session, Error> deserialize(std::span<const std::uint8_t> data);

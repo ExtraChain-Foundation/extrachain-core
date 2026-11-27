@@ -71,6 +71,27 @@ constexpr std::string_view PqxdhInfo  = "SecretChat_CURVE25519_SHA-512_ML-KEM-76
 constexpr std::string_view MailboxTag = "sc/mbox/v1";
 constexpr std::string_view InitialTag = "sc/init/v1";
 constexpr std::string_view SafetyTag  = "sc/safety/v1";
+constexpr std::string_view SafetyEmojiTag = "sc/safety-emoji/v1";
+
+// Single code points with emoji presentation, Emoji 11 or older, no look-alike pairs
+constexpr std::array<const char *, 256> SafetyEmojiSet {
+    "🐶", "🐱", "🐭", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔", "🐧",
+    "🐤", "🦆", "🦅", "🦉", "🦇", "🐺", "🐴", "🦄", "🐝", "🐛", "🦋", "🐌", "🐞", "🐜", "🐢", "🐍",
+    "🦎", "🐙", "🦑", "🦀", "🐠", "🐬", "🐳", "🦈", "🐊", "🦓", "🦍", "🐘", "🦏", "🐪", "🦒", "🦘",
+    "🐑", "🐐", "🦌", "🦃", "🦚", "🦜", "🦝", "🦔", "🦖", "🦕", "🐉", "🦂", "🦗", "🐚", "🦐", "🍎",
+    "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓", "🍒", "🍑", "🍍", "🥥", "🥝", "🍅", "🍆", "🥑", "🥦",
+    "🥒", "🌽", "🥕", "🥔", "🥐", "🍞", "🧀", "🥚", "🍳", "🥞", "🥓", "🍗", "🌭", "🍔", "🍟", "🍕",
+    "🥪", "🌮", "🍝", "🍲", "🍣", "🍤", "🍙", "🍦", "🍩", "🍪", "🎂", "🧁", "🍫", "🍬", "🍭", "🍯",
+    "🍼", "☕", "🥤", "🍺", "🍷", "🍸", "🥛", "🥜", "⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🏉", "🎱",
+    "🏓", "🏸", "🥊", "🎯", "🎳", "⛳", "🎣", "🎿", "🛷", "🎮", "🎲", "🧩", "🎸", "🎹", "🎺", "🎻",
+    "🥁", "🎤", "🎧", "🎨", "🎬", "📷", "📺", "📻", "💡", "🔦", "📚", "📌", "📎", "🔑", "🔨", "🧲",
+    "🧪", "🔭", "🔬", "💎", "💍", "👑", "🎩", "👓", "🧢", "👟", "👠", "👜", "🎒", "🌂", "🎁", "🎈",
+    "🎉", "🏆", "🏅", "⏰", "⌛", "📱", "💻", "📦", "🧸", "🧭", "⚓", "🔔", "🎵", "💯", "🧶", "🔮",
+    "🎃", "🎄", "🎆", "🧨", "🔋", "💰", "📮", "📐", "📏", "🛁", "🚪", "🚗", "🚌", "🚓", "🚑", "🚒",
+    "🚚", "🚜", "🚲", "🛵", "🚂", "🚀", "🛸", "🚁", "⛵", "🚤", "🛶", "🗽", "🗼", "🏰", "🏠", "⛺",
+    "🌋", "🗻", "🎡", "🎢", "🚦", "🚧", "🚢", "🗿", "⛲", "🌵", "🌳", "🌴", "🌱", "🍀", "🍁", "🍄",
+    "🌷", "🌹", "🌻", "🌸", "💐", "🌍", "🌙", "⭐", "🌞", "🌈", "⛄", "🔥", "💧", "🌊", "⚡", "🌾",
+};
 
 void ensure_sodium() {
     static std::once_flag flag;
@@ -580,6 +601,27 @@ std::string safety_number(const Key32 &identity_a, const Key32 &identity_b) {
     return out;
 }
 
+const std::array<const char *, 256> &safety_emoji_set() {
+    return SafetyEmojiSet;
+}
+
+std::vector<std::string> safety_emoji(const Key32 &identity_a, const Key32 &identity_b) {
+    ensure_sodium();
+    const bool a_first = std::lexicographical_compare(identity_a.begin(), identity_a.end(), identity_b.begin(), identity_b.end());
+    const Key32 &first  = a_first ? identity_a : identity_b;
+    const Key32 &second = a_first ? identity_b : identity_a;
+    Bytes input(SafetyEmojiTag.begin(), SafetyEmojiTag.end());
+    put_bytes(input, first);
+    put_bytes(input, second);
+    std::array<std::uint8_t, SafetyEmojiCount> digest {};
+    crypto_generichash(digest.data(), digest.size(), input.data(), input.size(), nullptr, 0);
+    std::vector<std::string> out;
+    out.reserve(SafetyEmojiCount);
+    for (const auto byte : digest)
+        out.emplace_back(SafetyEmojiSet[byte]);
+    return out;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Session state and the ratchet
 
@@ -973,6 +1015,10 @@ Session::~Session()                              = default;
 
 const Key32 &Session::peer_identity() const {
     return state_->peer_identity;
+}
+
+std::vector<std::string> Session::safety_emoji() const {
+    return SecretChat::safety_emoji(state_->self_identity, state_->peer_identity);
 }
 
 std::string Session::safety_number() const {
