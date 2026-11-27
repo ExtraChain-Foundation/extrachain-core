@@ -62,6 +62,8 @@ enum class Error {
     InvalidArgument,
     // Too many messages wait for the other side already
     QueueFull,
+    // The message id is taken in this chat already
+    DuplicateId,
 };
 
 // Largest plaintext of one message. The padded plaintext is one of a few fixed sizes.

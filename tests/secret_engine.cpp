@@ -471,8 +471,10 @@ void test_peer_that_reinstalls_replaces_the_chat() {
     auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "first life", net.now);
     net.pump();
     net.clear();
-    // Alice loses her state and starts again with the same identity
+    // Alice loses her state and starts again with the same identity, later than anything she
+    // said in the old session
     net.revive(net.a);
+    net.now += 1'000;
     auto again = net.a.engine->start_chat(net.b.prekey.bundle, "second life", net.now);
     CHECK(again.has_value() && *again == *chat);
     net.pump();
@@ -1132,6 +1134,253 @@ void test_old_message_is_sealed_again() {
     CHECK(net.a.engine->pending(chat).empty());
 }
 
+
+EngineConfig probing_config() {
+    EngineConfig c;
+    c.retry_ms        = { 2'000, 4'000, 6'000 };
+    c.max_attempts    = 3;
+    c.probe_when_away = true;
+    c.probe_ms        = { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
+    c.flush_batch     = 4;
+    return c;
+}
+
+// Review 27.11, glare: both start at once, and the losing side's first message arrives only after
+// that side moved into the winner's session and acknowledged there. It must not replace the live
+// session, or the winner talks into a session the other side no longer has.
+void test_late_start_of_the_glare_loser() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    const bool a_wins = std::lexicographical_compare(net.a.identity.public_key.begin(), net.a.identity.public_key.end(),
+                                                     net.b.identity.public_key.begin(), net.b.identity.public_key.end());
+    Node &w  = a_wins ? net.a : net.b;
+    Node &l  = a_wins ? net.b : net.a;
+    auto  cw = w.engine->start_chat(l.prekey.bundle, "from the winner", net.now).value();
+    auto  cl = l.engine->start_chat(w.prekey.bundle, "from the loser", net.now).value();
+    CHECK(net.queue.size() == 2 && net.queue[1].from == &l);
+    const auto late = net.queue[1];
+    net.queue.erase(net.queue.begin() + 1);
+    net.pump(); // the loser takes the winner's start, moves its text into it and acknowledges
+    CHECK(w.engine->is_answered(cw));
+    net.now += 1'000;
+    w.engine->on_envelope(late.id, late.wire, net.now);
+    net.pump();
+    run_for(net, 30);
+    auto m1 = w.engine->send_text(cw, "after", net.now).value();
+    auto m2 = l.engine->send_text(cl, "after too", net.now).value();
+    net.pump();
+    run_for(net, 30);
+    CHECK(got_message(l, m1));
+    CHECK(got_message(w, m2));
+    CHECK(w.engine->pending(cw).empty());
+    CHECK(l.engine->pending(cl).empty());
+    CHECK(w.count(Event::Kind::Message) == 2 && l.count(Event::Kind::Message) == 2); // nothing twice
+    CHECK(w.count(Event::Kind::NewChat) == 0);
+    CHECK(w.engine->safety_number(cw) == l.engine->safety_number(cl));
+}
+
+// Review 27.11: a new start with someone whose chat still holds a queue carries the queue over
+void test_new_start_keeps_the_queue() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    net.b.online = false;
+    const auto q1 = net.a.engine->send_text(chat, "waiting 1", net.now).value();
+    const auto q2 = net.a.engine->send_text(chat, "waiting 2", net.now).value();
+    net.pump();
+    net.now += 5'000;
+    MessageId first {};
+    auto      again = net.a.engine->start_chat(net.b.prekey.bundle, "", net.now, &first);
+    CHECK(again.has_value() && *again == chat);
+    const auto pending = net.a.engine->pending(chat);
+    CHECK(pending.size() == 3 && pending[0].mid == first && pending[1].mid == q1 && pending[2].mid == q2);
+    net.b.online = true;
+    run_for(net, 30);
+    CHECK(got_message(net.b, q1) && got_message(net.b, q2));
+    CHECK(net.b.count(Event::Kind::Message) == 3); // "hi" and the two; the empty first text only opened the session
+    CHECK(net.a.engine->pending(chat).empty());
+    CHECK(net.b.engine->send_text(bob_side, "in the new session", net.now).has_value());
+    net.pump();
+    CHECK(net.a.of(Event::Kind::Message).back().text == "in the new session");
+}
+
+// Review 27.11: probing state used to be lost with a restart; the failed messages then waited for
+// the other side to announce itself, which it never does when it only comes back to the network
+void test_away_state_survives_a_restart() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    net.revive(net.a, probing_config());
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    net.b.online = false;
+    const auto mid = net.a.engine->send_text(chat, "while you are away", net.now).value();
+    run_for(net, 20);
+    CHECK(net.a.engine->is_away(chat));
+    const Bytes blob = net.a.saved.at(chat);
+    net.revive(net.a, probing_config());
+    CHECK(net.a.engine->restore_chat(blob).has_value());
+    CHECK(net.a.engine->is_away(chat));
+    net.b.online = true; // back on the network, but says nothing
+    run_for(net, 30);
+    CHECK(got_message(net.b, mid));
+    CHECK(net.a.engine->pending(chat).empty());
+    CHECK(!net.a.engine->is_away(chat));
+}
+
+// Review 27.11: the same hello played again makes the other side send its queue at most once per
+// five minutes, not every minute
+void test_replayed_hello_flushes_rarely() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    net.a.engine->on_connected(net.now);
+    const auto hello = net.a.log.back();
+    net.pump();
+    net.a.online = false;
+    CHECK(net.b.engine->send_text(bob_side, "for alice", net.now).has_value());
+    const Bytes waiting = net.b.log.back().second;
+    net.pump();
+    int flushes = 0;
+    for (int i = 0; i < 60; ++i) {
+        net.now += 10'000;
+        const std::size_t before = net.b.log.size();
+        net.b.engine->on_envelope(hello.first, hello.second, net.now);
+        for (std::size_t k = before; k < net.b.log.size(); ++k)
+            flushes += net.b.log[k].second == waiting ? 1 : 0;
+        net.queue.clear();
+    }
+    CHECK(flushes >= 1 && flushes <= 2);
+    (void)chat;
+}
+
+// Review 27.11: the application names its messages from the start; an id used once is refused
+void test_caller_gives_the_message_id() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const MessageId mine = new_message_id();
+    auto            sent = net.a.engine->send_text(chat, "with my id", net.now, {}, 0, {}, mine);
+    CHECK(sent.has_value() && *sent == mine);
+    CHECK(net.a.engine->send_text(chat, "again", net.now, {}, 0, {}, mine).error() == Error::DuplicateId);
+    net.pump();
+    CHECK(got_message(net.b, mine));
+    CHECK(net.a.count(Event::Kind::Delivered) == 2 && net.a.of(Event::Kind::Delivered).back().mid == mine);
+    CHECK(net.a.engine->send_text(chat, "after delivery", net.now, {}, 0, {}, mine).error() == Error::DuplicateId);
+    const Bytes blob = net.a.saved.at(chat);
+    net.revive(net.a);
+    CHECK(net.a.engine->restore_chat(blob).has_value());
+    CHECK(net.a.engine->send_text(chat, "after a restart", net.now, {}, 0, {}, mine).error() == Error::DuplicateId);
+    CHECK(net.a.engine->send_text(chat, "a new one", net.now).has_value());
+}
+
+// Review 27.11: a first message dropped because too many requests wait is not remembered as seen,
+// so the same envelope opens once a request is settled
+void test_start_over_the_limit_opens_later() {
+    Net net;
+    net.make(net.b, "bob", 2);
+    EngineConfig small;
+    small.max_requests = 2;
+    net.revive(net.b, std::move(small));
+    struct Capture : Transport {
+        std::vector<std::pair<MailboxId, Bytes>> log;
+        void send(const MailboxId &id, const Bytes &wire) override { log.emplace_back(id, wire); }
+    };
+    std::vector<std::unique_ptr<Capture>> captures;
+    std::vector<std::unique_ptr<Engine>>  strangers;
+    std::vector<ChatId>                   ids;
+    for (int i = 0; i < 3; ++i) {
+        std::array<std::uint8_t, 32> seed {};
+        seed[0] = 70;
+        seed[1] = static_cast<std::uint8_t>(i);
+        captures.push_back(std::make_unique<Capture>());
+        EngineConfig c;
+        c.identity  = IdentityKeys::from_seed(seed).value();
+        c.transport = captures.back().get();
+        ids.push_back(c.identity.public_key);
+        strangers.push_back(std::make_unique<Engine>(std::move(c)));
+        CHECK(strangers.back()->start_chat(net.b.prekey.bundle, "hello " + std::to_string(i), net.now).has_value());
+        const auto &first = captures.back()->log.front();
+        net.b.engine->on_envelope(first.first, first.second, net.now);
+    }
+    CHECK(net.b.engine->chats().size() == 2);
+    net.b.engine->remove_chat(ids[0]);
+    const auto &third = captures[2]->log.front();
+    net.b.engine->on_envelope(third.first, third.second, net.now + 10'000);
+    const auto chats = net.b.engine->chats();
+    CHECK(chats.size() == 2 && std::find(chats.begin(), chats.end(), ids[2]) != chats.end());
+}
+
+// Review 27.11: a device says it is online only to chats used within the last 30 days
+void test_hello_only_to_recent_chats() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    const std::uint64_t day = 24ull * 3600 * 1000;
+    net.now += 29 * day;
+    std::size_t before = net.a.log.size();
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.size() == before + 1); // a hello
+    net.pump();
+    net.now += 31 * day;
+    before = net.a.log.size();
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.size() == before);
+    // Used again: announced again
+    CHECK(net.a.engine->send_text(chat, "a month later", net.now).has_value());
+    net.pump();
+    before = net.a.log.size();
+    net.a.engine->on_connected(net.now);
+    CHECK(net.a.log.size() == before + 1);
+}
+
+// Review 27.11: the wall clock going back a day must not hold a waiting message for a day
+void test_clock_going_back_does_not_hold_messages() {
+    for (const bool probing : { false, true }) {
+        Net net;
+        net.now = 100ull * 24 * 3600 * 1000;
+        net.make(net.a, "alice", 1);
+        net.make(net.b, "bob", 2);
+        if (probing)
+            net.revive(net.a, probing_config());
+        auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+        net.pump();
+        const ChatId bob_side = net.b.engine->chats().at(0);
+        CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+        net.pump();
+        net.b.online   = false;
+        const auto mid = net.a.engine->send_text(chat, "before the clock went back", net.now).value();
+        run_for(net, probing ? 20 : 12);
+        CHECK(!probing || net.a.engine->is_away(chat));
+        net.now -= 24ull * 3600 * 1000;
+        net.b.online = true;
+        run_for(net, 400);
+        CHECK(got_message(net.b, mid));
+        CHECK(net.a.engine->pending(chat).empty());
+    }
+}
+
 } // namespace
 
 void Node::send(const MailboxId &id, const Bytes &wire) {
@@ -1140,6 +1389,7 @@ void Node::send(const MailboxId &id, const Bytes &wire) {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (sodium_init() < 0)
         return 2;
     test_basic_flow();
@@ -1172,6 +1422,14 @@ int main() {
     test_cancelled_message_never_arrives();
     test_replays_do_not_burn_the_window();
     test_old_message_is_sealed_again();
+    test_late_start_of_the_glare_loser();
+    test_new_start_keeps_the_queue();
+    test_away_state_survives_a_restart();
+    test_replayed_hello_flushes_rarely();
+    test_caller_gives_the_message_id();
+    test_start_over_the_limit_opens_later();
+    test_hello_only_to_recent_chats();
+    test_clock_going_back_does_not_hold_messages();
     std::printf("%d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

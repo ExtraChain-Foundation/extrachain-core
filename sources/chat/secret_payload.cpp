@@ -29,8 +29,9 @@ namespace SecretChat {
 using namespace detail;
 
 namespace {
-// 2: a text carries its lifetime and topic
-constexpr std::uint8_t PayloadVersion = 2;
+// 3: every payload carries the sender's time, so the other side knows how recent the last thing
+// it heard in a session is (a late start of the same chat is told from a real restart by it)
+constexpr std::uint8_t PayloadVersion = 3;
 }
 
 MessageId new_message_id() {
@@ -89,6 +90,7 @@ std::expected<Bytes, Error> Payload::encode() const {
         out.insert(out.end(), text.begin(), text.end());
         break;
     case Type::Receipt:
+        put_u64(out, sent_at);
         out.push_back(static_cast<std::uint8_t>(kind));
         out.push_back(static_cast<std::uint8_t>(mids.size()));
         for (const auto &m : mids)
@@ -97,11 +99,13 @@ std::expected<Bytes, Error> Payload::encode() const {
     case Type::Reaction:
         put_bytes(out, mid);
         put_bytes(out, target);
+        put_u64(out, sent_at);
         out.push_back(remove ? 1 : 0);
         out.insert(out.end(), emoji.begin(), emoji.end());
         break;
     case Type::Hello:
         put_bytes(out, mid);
+        put_u64(out, sent_at);
         break;
     }
     return out;
@@ -134,7 +138,7 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
         p.type = Type::Receipt;
         std::uint8_t kind  = 0;
         std::uint8_t count = 0;
-        if (!r.u8(kind) || kind > 1 || !r.u8(count) || count == 0 || count > MaxReceiptMids)
+        if (!r.u64(p.sent_at) || !r.u8(kind) || kind > 1 || !r.u8(count) || count == 0 || count > MaxReceiptMids)
             return std::unexpected(Error::BadFormat);
         p.kind = static_cast<ReceiptKind>(kind);
         for (std::uint8_t i = 0; i < count; ++i) {
@@ -150,7 +154,7 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     case static_cast<std::uint8_t>(Type::Reaction): {
         p.type = Type::Reaction;
         std::uint8_t flags = 0;
-        if (!r.take(p.mid) || !r.take(p.target) || !r.u8(flags) || flags > 1)
+        if (!r.take(p.mid) || !r.take(p.target) || !r.u64(p.sent_at) || !r.u8(flags) || flags > 1)
             return std::unexpected(Error::BadFormat);
         p.remove = flags == 1;
         const auto rest = r.rest();
@@ -161,7 +165,7 @@ std::expected<Payload, Error> Payload::decode(std::span<const std::uint8_t> data
     }
     case static_cast<std::uint8_t>(Type::Hello):
         p.type = Type::Hello;
-        if (!r.take(p.mid) || r.remaining() != 0)
+        if (!r.take(p.mid) || !r.u64(p.sent_at) || r.remaining() != 0)
             return std::unexpected(Error::BadFormat);
         break;
     default:
@@ -185,28 +189,32 @@ Payload Payload::make_text(const MessageId &mid, std::string text, std::uint64_t
     return p;
 }
 
-Payload Payload::make_receipt(ReceiptKind kind, std::vector<MessageId> mids) {
+Payload Payload::make_receipt(ReceiptKind kind, std::vector<MessageId> mids, std::uint64_t sent_at) {
     Payload p;
-    p.type = Type::Receipt;
-    p.kind = kind;
-    p.mids = std::move(mids);
+    p.type    = Type::Receipt;
+    p.kind    = kind;
+    p.mids    = std::move(mids);
+    p.sent_at = sent_at;
     return p;
 }
 
-Payload Payload::make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove) {
+Payload Payload::make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove,
+                               std::uint64_t sent_at) {
     Payload p;
-    p.type   = Type::Reaction;
-    p.mid    = mid;
-    p.target = target;
-    p.emoji  = std::move(emoji);
-    p.remove = remove;
+    p.type    = Type::Reaction;
+    p.mid     = mid;
+    p.target  = target;
+    p.emoji   = std::move(emoji);
+    p.remove  = remove;
+    p.sent_at = sent_at;
     return p;
 }
 
-Payload Payload::make_hello(const MessageId &mid) {
+Payload Payload::make_hello(const MessageId &mid, std::uint64_t sent_at) {
     Payload p;
-    p.type = Type::Hello;
-    p.mid  = mid;
+    p.type    = Type::Hello;
+    p.mid     = mid;
+    p.sent_at = sent_at;
     return p;
 }
 

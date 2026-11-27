@@ -48,8 +48,9 @@ constexpr std::uint64_t ReackGapMs = 60'000;
 // Without that copy (it is not saved, so after a restart) a receipt has to be a new message, which
 // takes one of the ids the other side watches: so rarely that replays cannot use them up.
 constexpr std::uint64_t FreshReackGapMs = 600'000;
-// A repeated hello sends the queue again at most this often
-constexpr std::uint64_t ReflushGapMs = 60'000;
+// The same hello again (byte for byte: its receipt was lost, or someone replays it) sends the queue
+// again at most this often; a new hello always does
+constexpr std::uint64_t ReflushGapMs = 300'000;
 // Every delivery receipt also names this many of the latest messages received: a lost receipt is
 // made up for by the next one, without answering anything twice
 constexpr std::size_t AckTail = 15;
@@ -67,6 +68,22 @@ Key32 hash_of(std::span<const std::uint8_t> data) {
 
 bool key_less(const Key32 &a, const Key32 &b) {
     return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+}
+
+void wipe_bytes(Bytes &data) {
+    if (!data.empty())
+        sodium_memzero(data.data(), data.size());
+}
+
+void wipe_prekey(SignedPreKey &prekey) {
+    sodium_memzero(prekey.secret_key.data(), prekey.secret_key.size());
+    sodium_memzero(prekey.pq_secret_key.data(), prekey.pq_secret_key.size());
+}
+
+// A payload that only opened a session (an empty first text): nothing to deliver in another one
+bool only_opens(std::span<const std::uint8_t> plain) {
+    const auto p = Payload::decode(plain);
+    return p.has_value() && p->type == Payload::Type::Text && p->text.empty();
 }
 
 } // namespace
@@ -122,11 +139,17 @@ struct Engine::Impl {
         bool                             accepted = false;
         // The last change could not be saved: nothing goes out until it is
         bool                             unsaved = false;
+        // Latest time the other side put on anything read in this session (its clock): a first
+        // message dated no later than this is not a restart of the chat
+        std::uint64_t                    last_heard = 0;
+        // When anything was last sent or read in this chat (our clock)
+        std::uint64_t                    last_activity = 0;
         std::uint64_t                    last_flush = 0;
         std::map<MessageId, Reack>       reacked;
         std::uint64_t                    last_fresh_reack = 0;
         std::vector<MailboxId>           indexed;
-        // Probing only, never saved: the other side stopped answering and is probed instead
+        // Probing only: the other side stopped answering and is probed instead. Not saved as such: a
+        // chat restored with failed messages is away again and probed at once
         bool                             away       = false;
         std::uint32_t                    probes     = 0;
         std::uint64_t                    next_probe = 0;
@@ -141,6 +164,11 @@ struct Engine::Impl {
     std::map<Key32, std::uint64_t> known_initials;
 
     explicit Impl(EngineConfig c) : config(std::move(c)) {}
+    ~Impl() {
+        sodium_memzero(config.identity.secret_key.data(), config.identity.secret_key.size());
+        for (auto &prekey : config.prekeys)
+            wipe_prekey(prekey);
+    }
 
     void notify(const Event &e) const {
         if (config.on_event)
@@ -148,8 +176,13 @@ struct Engine::Impl {
     }
 
     bool persist(const ChatId &id, Chat &chat) const {
-        const bool ok = !config.save_chat || config.save_chat(id, serialize(chat));
-        chat.unsaved  = !ok;
+        bool ok = true;
+        if (config.save_chat) {
+            Bytes blob = serialize(chat);
+            ok         = config.save_chat(id, blob);
+            wipe_bytes(blob);
+        }
+        chat.unsaved = !ok;
         return ok;
     }
 
@@ -239,6 +272,11 @@ struct Engine::Impl {
         return std::move(*sealed);
     }
 
+    bool id_taken(const Chat &chat, const MessageId &mid) const {
+        return chat.sent.contains(mid)
+            || std::any_of(chat.out.begin(), chat.out.end(), [&](const Outgoing &o) { return o.mid == mid; });
+    }
+
     void remember_sent(Chat &chat, const MessageId &mid) {
         if (!chat.sent.insert(mid).second)
             return;
@@ -268,7 +306,8 @@ struct Engine::Impl {
         o.first_sent = now;
         o.step       = chat.session.ratchet_steps();
         remember_sent(chat, p.mid);
-        chat.accepted = true;
+        chat.accepted      = true;
+        chat.last_activity = now;
         if (config.probe_when_away && chat.away) {
             // The other side is away: the message waits for it and the next probe comes sooner
             o.failed        = true;
@@ -294,13 +333,14 @@ struct Engine::Impl {
     }
 
     // A delivery receipt for one message, naming the latest ones received as well
-    void ack(const ChatId &cid, Chat &chat, const MessageId &mid) {
+    void ack(const ChatId &cid, Chat &chat, const MessageId &mid, std::uint64_t now) {
         std::vector<MessageId> mids { mid };
         for (auto it = chat.seen_order.rbegin(); it != chat.seen_order.rend() && mids.size() <= AckTail; ++it) {
             if (*it != mid)
                 mids.push_back(*it);
         }
-        auto sent = send_untracked(cid, chat, Payload::make_receipt(Payload::ReceiptKind::Delivered, std::move(mids)));
+        auto sent =
+            send_untracked(cid, chat, Payload::make_receipt(Payload::ReceiptKind::Delivered, std::move(mids), now));
         if (sent.has_value() && !is_zero(mid)) {
             auto &r = chat.reacked[mid];
             r.id    = sent->first;
@@ -324,7 +364,7 @@ struct Engine::Impl {
             return;
         chat.last_fresh_reack = now;
         r.last                = now;
-        ack(cid, chat, mid);
+        ack(cid, chat, mid, now);
     }
 
     void remember_seen(Chat &chat, const MessageId &mid) {
@@ -415,7 +455,7 @@ struct Engine::Impl {
         if (chat.answered) {
             if (!chat.hello.has_value()) {
                 const MessageId mid    = new_message_id();
-                auto            sealed = seal(chat, Payload::make_hello(mid).encode().value());
+                auto            sealed = seal(chat, Payload::make_hello(mid, now).encode().value());
                 if (!sealed.has_value())
                     return;
                 chat.hello = Hello { mid, sealed->first, sealed->second };
@@ -447,7 +487,9 @@ struct Engine::Impl {
     }
 
     void handle_payload(const ChatId &cid, Chat &chat, const Payload &p, const MailboxId &id, std::uint64_t now) {
-        chat.answered = true;
+        chat.answered      = true;
+        chat.last_heard    = std::max(chat.last_heard, p.sent_at);
+        chat.last_activity = now;
         switch (p.type) {
         case Payload::Type::Text: {
             remember_consumed(cid, chat, id, p.mid, false);
@@ -466,7 +508,7 @@ struct Engine::Impl {
             e.topic    = p.topic;
             e.ttl_s    = p.ttl_s;
             notify(e);
-            ack(cid, chat, p.mid);
+            ack(cid, chat, p.mid, now);
             break;
         }
         case Payload::Type::Reaction: {
@@ -484,7 +526,7 @@ struct Engine::Impl {
             e.emoji   = p.emoji;
             e.removed = p.remove;
             notify(e);
-            ack(cid, chat, p.mid);
+            ack(cid, chat, p.mid, now);
             break;
         }
         case Payload::Type::Receipt: {
@@ -522,7 +564,7 @@ struct Engine::Impl {
             e.kind = Event::Kind::PeerOnline;
             e.chat = cid;
             notify(e);
-            ack(cid, chat, p.mid);
+            ack(cid, chat, p.mid, now);
             if (chat.last_flush != now)
                 flush(cid, chat, now);
             break;
@@ -564,16 +606,25 @@ struct Engine::Impl {
         persist_state();
     }
 
-    // Moves what waited in an old session of a chat into a new one, sealing it again
-    void carry_over(Chat &from, Chat &to, std::uint64_t now) {
-        to.seen       = from.seen;
-        to.seen_order = from.seen_order;
-        to.sent       = from.sent;
-        to.sent_order = from.sent_order;
+    // Moves what waits in one chat into another, sealed again with the same ids. What does not
+    // fit is reported as given up rather than dropped silently.
+    void carry_queue(const ChatId &to_id, Chat &from, Chat &to, std::uint64_t now) {
         for (auto &o : from.out) {
-            auto sealed = seal(to, o.plain);
-            if (!sealed.has_value())
+            if (only_opens(o.plain))
                 continue;
+            std::optional<std::pair<MailboxId, Bytes>> sealed;
+            if (to.out.size() <= config.max_queue) {
+                if (auto made = seal(to, o.plain); made.has_value())
+                    sealed = std::move(*made);
+            }
+            if (!sealed.has_value()) {
+                Event e;
+                e.kind = Event::Kind::GaveUp;
+                e.chat = to_id;
+                e.mid  = o.mid;
+                notify(e);
+                continue;
+            }
             Outgoing moved;
             moved.mid        = o.mid;
             moved.id         = sealed->first;
@@ -582,8 +633,24 @@ struct Engine::Impl {
             moved.first_sent = o.first_sent;
             moved.next_retry = now;
             moved.step       = to.session.ratchet_steps();
+            if (config.probe_when_away && to.away) {
+                moved.failed    = true;
+                moved.next_retry = UINT64_MAX;
+                to.next_probe   = std::min(to.next_probe, now + probe_pause(0));
+            }
+            remember_sent(to, moved.mid);
             to.out.push_back(std::move(moved));
         }
+        from.out.clear();
+    }
+
+    // Moves what waited in an old session of a chat into a new one, sealing it again
+    void carry_over(const ChatId &cid, Chat &from, Chat &to, std::uint64_t now) {
+        to.seen       = from.seen;
+        to.seen_order = from.seen_order;
+        to.sent       = from.sent;
+        to.sent_order = from.sent_order;
+        carry_queue(cid, from, to, now);
     }
 
     // A first message to one of our prekeys. Returns false when it does not open with this prekey.
@@ -602,11 +669,11 @@ struct Engine::Impl {
         if (!accepted.has_value())
             return false;
         auto payload = Payload::decode(accepted->plaintext);
+        wipe_bytes(accepted->plaintext);
         if (!payload.has_value() || payload->type != Payload::Type::Text)
             return true;
         if (payload->sent_at + config.max_initial_age_ms < now || payload->sent_at > now + config.max_clock_ahead_ms)
             return true;
-        remember_initial(digest, now);
 
         const ChatId cid      = accepted->session.peer_identity();
         auto         existing = chats.find(cid);
@@ -615,6 +682,7 @@ struct Engine::Impl {
         // identity key wins on both devices, and the other side moves its queue into it
         if (existing != chats.end() && !existing->second.answered
             && key_less(config.identity.public_key, cid)) {
+            remember_initial(digest, now);
             auto &chat = existing->second;
             if (!chat.seen.contains(payload->mid)) {
                 remember_seen(chat, payload->mid);
@@ -625,18 +693,32 @@ struct Engine::Impl {
             return true;
         }
 
+        // The chat is live and this start is no newer than what the other side last said in it:
+        // the start of the side that lost a glare, arriving after that side moved into ours, or
+        // an old start played again. Taking it would replace the session the other side goes on
+        // using. A real restart (a reinstall) is dated after everything of the old session.
+        if (existing != chats.end() && existing->second.answered && payload->sent_at <= existing->second.last_heard) {
+            remember_initial(digest, now);
+            return true;
+        }
+
         const bool glare      = existing != chats.end() && !existing->second.answered;
         const bool restarted  = existing != chats.end() && existing->second.answered;
+        // Remembered only once it is taken: a start dropped for the limit opens when it is sent
+        // again after a request is settled
         if (existing == chats.end() && requests() >= config.max_requests)
             return true;
+        remember_initial(digest, now);
 
         Chat chat(std::move(accepted->session));
-        chat.initial_hash = digest;
-        chat.first_mid    = payload->mid;
-        chat.answered     = true;
+        chat.initial_hash  = digest;
+        chat.first_mid     = payload->mid;
+        chat.answered      = true;
+        chat.last_heard    = payload->sent_at;
+        chat.last_activity = now;
         if (existing != chats.end()) {
             chat.accepted = existing->second.accepted;
-            carry_over(existing->second, chat, now);
+            carry_over(cid, existing->second, chat, now);
             unindex(cid, existing->second);
             chats.erase(existing);
         }
@@ -656,13 +738,42 @@ struct Engine::Impl {
         // An empty first text only opens the chat, as when an invitation is taken
         if ((fresh || restarted) && !payload->text.empty())
             notify(message_event(cid, *payload));
-        ack(cid, placed, payload->mid);
+        ack(cid, placed, payload->mid, now);
         // What was waiting goes out under the new session
         if (!placed.out.empty())
             flush(cid, placed, now);
         else
             persist(cid, placed);
         return true;
+    }
+
+    std::uint64_t longest_pause() const {
+        std::uint64_t longest = std::max<std::uint64_t>(config.failed_retry_ms, 300'000);
+        for (const auto pause : config.retry_ms)
+            longest = std::max(longest, pause);
+        for (const auto pause : config.probe_ms)
+            longest = std::max(longest, pause);
+        return longest;
+    }
+
+    // The wall clock went back (set by hand, corrected by the network): times planned from the
+    // later reading would hold everything up until the clock reached them again. Nothing is ever
+    // planned further ahead than the longest pause, so anything beyond that is due now, and the
+    // limits on answering count from now.
+    void rebase(Chat &chat, std::uint64_t now) const {
+        const std::uint64_t horizon = now + longest_pause();
+        for (auto &o : chat.out) {
+            if (o.next_retry != UINT64_MAX && o.next_retry > horizon)
+                o.next_retry = now;
+            o.first_sent = std::min(o.first_sent, now);
+        }
+        if (chat.next_probe > horizon)
+            chat.next_probe = now;
+        chat.last_flush       = std::min(chat.last_flush, now);
+        chat.last_fresh_reack = std::min(chat.last_fresh_reack, now);
+        chat.last_activity    = std::min(chat.last_activity, now);
+        for (auto &[mid, r] : chat.reacked)
+            r.last = std::min(r.last, now);
     }
 
     static Event message_event(const ChatId &cid, const Payload &p) {
@@ -692,12 +803,26 @@ struct Engine::Impl {
     }
 
     static Bytes serialize(const Chat &chat) {
-        Bytes out { 'S', 'C', 'C', 3 };
+        Bytes       session = chat.session.serialize();
+        // Reserved in full first: growing would leave copies of the session keys and the waiting
+        // texts in freed memory
+        std::size_t size    = 4 + 32 + 4 + session.size() + 32 + 8 + 1 + 16 + 1 + 4 + 4 + 4 + 4
+                         + chat.consumed.size() * 25 + (chat.seen_order.size() + chat.sent_order.size()) * 8;
+        if (chat.hello.has_value())
+            size += 8 + 16 + 4 + chat.hello->wire.size();
+        for (const auto &o : chat.out)
+            size += 8 + 16 + 4 + 8 + 8 + 1 + 4 + 4 + o.wire.size() + 4 + o.plain.size();
+        Bytes out;
+        out.reserve(size);
+        out.insert(out.end(), { 'S', 'C', 'C', 3 });
         put_bytes(out, chat.session.peer_identity());
-        put_blob(out, chat.session.serialize());
+        put_blob(out, session);
+        wipe_bytes(session);
         put_bytes(out, chat.initial_hash);
         put_bytes(out, chat.first_mid);
         out.push_back(static_cast<std::uint8_t>((chat.answered ? 1 : 0) | (chat.accepted ? 2 : 0)));
+        put_u64(out, chat.last_heard);
+        put_u64(out, chat.last_activity);
         out.push_back(chat.hello.has_value() ? 1 : 0);
         if (chat.hello.has_value()) {
             put_bytes(out, chat.hello->mid);
@@ -749,15 +874,12 @@ Engine::~Engine() = default;
 
 std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::string first_text, std::uint64_t now,
                                                 MessageId *first_mid) {
-    if (first_text.size() > MaxTextBytes || !utf8_valid(first_text))
-        return std::unexpected(Error::InvalidArgument);
     const MessageId mid     = new_message_id();
-    const Payload   payload = Payload::make_text(mid, std::move(first_text), now);
-    auto            encoded = payload.encode();
+    auto            encoded = Payload::make_text(mid, std::move(first_text), now).encode();
     if (!encoded.has_value())
         return std::unexpected(encoded.error());
     const Bytes plain   = std::move(*encoded);
-    auto            started = Session::initiate(impl_->config.identity, peer, plain);
+    auto        started = Session::initiate(impl_->config.identity, peer, plain);
     if (!started.has_value())
         return std::unexpected(started.error());
     auto framed = frame_envelope(started->wire);
@@ -765,13 +887,9 @@ std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::s
         return std::unexpected(Error::TooLarge);
 
     const ChatId cid = started->session.peer_identity();
-    if (auto old = impl_->chats.find(cid); old != impl_->chats.end()) {
-        impl_->unindex(cid, old->second);
-        impl_->chats.erase(old);
-    }
-    auto &chat    = impl_->chats.emplace(cid, Impl::Chat(std::move(started->session))).first->second;
-    chat.accepted = true;
-    impl_->reindex(cid, chat);
+    Impl::Chat   chat(std::move(started->session));
+    chat.accepted      = true;
+    chat.last_activity = now;
     Impl::Outgoing o;
     o.mid        = mid;
     o.id         = started->mailbox_id;
@@ -779,32 +897,44 @@ std::expected<ChatId, Error> Engine::start_chat(const PreKeyBundle &peer, std::s
     o.plain      = plain;
     o.first_sent = now;
     impl_->remember_sent(chat, mid);
-    const bool saved = impl_->persist(cid, chat);
-    if (saved) {
-        impl_->transmit(cid, o.id, o.wire);
-        o.attempts   = 1;
-        o.next_retry = now + impl_->pause_after(1);
-    } else {
-        o.next_retry = now;
-    }
     chat.out.push_back(std::move(o));
-    if (saved)
-        impl_->persist(cid, chat);
+    // What still waited for this person in an older session goes on in the new one, after the
+    // first message and with the same ids
+    if (auto old = impl_->chats.find(cid); old != impl_->chats.end()) {
+        impl_->carry_over(cid, old->second, chat, now);
+        impl_->unindex(cid, old->second);
+        impl_->chats.erase(old);
+    }
+    auto &placed = impl_->chats.emplace(cid, std::move(chat)).first->second;
+    impl_->reindex(cid, placed);
+    auto &first = placed.out.front();
+    if (impl_->persist(cid, placed)) {
+        impl_->transmit(cid, first.id, first.wire);
+        first.attempts   = 1;
+        first.next_retry = now + impl_->pause_after(1);
+        impl_->persist(cid, placed);
+    } else {
+        first.next_retry = now;
+    }
     if (first_mid)
         *first_mid = mid;
     return cid;
 }
 
 std::expected<MessageId, Error> Engine::send_text(const ChatId &chat, std::string text, std::uint64_t now,
-                                                  const MessageId &reply_to, std::uint32_t ttl_s, std::string topic) {
+                                                  const MessageId &reply_to, std::uint32_t ttl_s, std::string topic,
+                                                  const MessageId &mid) {
     auto it = impl_->chats.find(chat);
     if (it == impl_->chats.end())
         return std::unexpected(Error::UnknownChat);
-    if (text.size() > MaxTextBytes || !utf8_valid(text) || topic.size() > MaxTopicBytes || !utf8_valid(topic))
-        return std::unexpected(Error::InvalidArgument);
-    return impl_->send_tracked(
-        chat, it->second,
-        Payload::make_text(new_message_id(), std::move(text), now, reply_to, ttl_s, std::move(topic)), now);
+    MessageId id = mid;
+    if (is_zero(id))
+        id = new_message_id();
+    else if (impl_->id_taken(it->second, id))
+        return std::unexpected(Error::DuplicateId);
+    // encode refuses a text or topic the other side would refuse
+    return impl_->send_tracked(chat, it->second,
+                               Payload::make_text(id, std::move(text), now, reply_to, ttl_s, std::move(topic)), now);
 }
 
 std::expected<MessageId, Error> Engine::send_reaction(const ChatId &chat, const MessageId &target, std::string emoji,
@@ -815,24 +945,26 @@ std::expected<MessageId, Error> Engine::send_reaction(const ChatId &chat, const 
     if (is_zero(target))
         return std::unexpected(Error::InvalidArgument);
     // encode makes the same checks the receiving side makes, so nothing is queued that it would refuse
-    return impl_->send_tracked(chat, it->second, Payload::make_reaction(new_message_id(), target, std::move(emoji), remove),
-                               now);
+    return impl_->send_tracked(
+        chat, it->second, Payload::make_reaction(new_message_id(), target, std::move(emoji), remove, now), now);
 }
 
-std::expected<void, Error> Engine::send_read(const ChatId &chat, std::vector<MessageId> mids, std::uint64_t) {
+std::expected<void, Error> Engine::send_read(const ChatId &chat, std::vector<MessageId> mids, std::uint64_t now) {
     auto it = impl_->chats.find(chat);
     if (it == impl_->chats.end())
         return std::unexpected(Error::UnknownChat);
     if (mids.empty())
         return {};
-    it->second.accepted = true;
+    it->second.accepted      = true;
+    it->second.last_activity = now;
     // A receipt names a bounded number of messages; longer lists go in several
     for (std::size_t i = 0; i < mids.size(); i += MaxReceiptMids) {
         const std::size_t end = std::min(mids.size(), i + MaxReceiptMids);
         impl_->send_untracked(chat, it->second,
                               Payload::make_receipt(Payload::ReceiptKind::Read,
                                                     std::vector<MessageId>(mids.begin() + static_cast<std::ptrdiff_t>(i),
-                                                                           mids.begin() + static_cast<std::ptrdiff_t>(end))));
+                                                                           mids.begin() + static_cast<std::ptrdiff_t>(end)),
+                                                    now));
     }
     return {};
 }
@@ -883,11 +1015,34 @@ bool Engine::is_away(const ChatId &chat) const {
     return it != impl_->chats.end() && it->second.away;
 }
 
+bool Engine::is_answered(const ChatId &chat) const {
+    const auto it = impl_->chats.find(chat);
+    return it != impl_->chats.end() && it->second.answered;
+}
+
+std::size_t Engine::move_queue(const ChatId &from, const ChatId &to, std::uint64_t now) {
+    if (from == to)
+        return 0;
+    auto source = impl_->chats.find(from);
+    auto target = impl_->chats.find(to);
+    if (source == impl_->chats.end() || target == impl_->chats.end())
+        return 0;
+    const std::size_t before = target->second.out.size();
+    impl_->carry_queue(to, source->second, target->second, now);
+    impl_->persist(from, source->second);
+    impl_->persist(to, target->second);
+    return target->second.out.size() - before;
+}
+
 void Engine::add_prekey(const SignedPreKey &prekey) {
     impl_->config.prekeys.push_back(prekey);
 }
 
 void Engine::remove_prekey(const Key32 &public_key) {
+    for (auto &prekey : impl_->config.prekeys) {
+        if (prekey.public_key == public_key)
+            wipe_prekey(prekey);
+    }
     std::erase_if(impl_->config.prekeys, [&](const SignedPreKey &p) { return p.public_key == public_key; });
 }
 
@@ -915,6 +1070,7 @@ void Engine::on_envelope(const MailboxId &id, std::span<const std::uint8_t> enve
         impl_->reindex(cid, chat);
         impl_->came_back(cid, chat, now);
         auto payload = Payload::decode(*plain);
+        wipe_bytes(*plain);
         if (payload.has_value())
             impl_->handle_payload(cid, chat, *payload, id, now);
         impl_->persist(cid, chat);
@@ -936,14 +1092,16 @@ void Engine::on_connected(std::uint64_t now) {
             impl_->probe(cid, chat, now);
             continue;
         }
-        if (impl_->config.announce_presence && chat.accepted && chat.answered) {
+        // Only to chats in use lately: an old contact is not told whenever this device connects
+        const bool recent = chat.last_activity + impl_->config.presence_window_ms >= now;
+        if (impl_->config.announce_presence && chat.accepted && chat.answered && recent) {
             if (chat.hello.has_value()) {
                 // Not acknowledged yet: the same hello again, so hellos lost while the other side
                 // is away do not move it past the ids it watches
                 impl_->transmit(cid, chat.hello->id, chat.hello->wire);
             } else {
                 const MessageId mid    = new_message_id();
-                auto            sealed = impl_->seal(chat, Payload::make_hello(mid).encode().value());
+                auto            sealed = impl_->seal(chat, Payload::make_hello(mid, now).encode().value());
                 if (sealed.has_value()) {
                     chat.hello = Impl::Hello { mid, sealed->first, sealed->second };
                     if (impl_->persist(cid, chat))
@@ -957,6 +1115,7 @@ void Engine::on_connected(std::uint64_t now) {
 
 void Engine::tick(std::uint64_t now) {
     for (auto &[cid, chat] : impl_->chats) {
+        impl_->rebase(chat, now);
         if (chat.unsaved && !impl_->persist(cid, chat))
             continue;
         bool       changed = false;
@@ -1016,9 +1175,12 @@ std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> bl
         return std::unexpected(Error::BadFormat);
     ChatId peer {};
     Bytes  session_bytes;
-    if (!r.take(peer) || !Impl::take_blob(r, session_bytes))
+    if (!r.take(peer) || !Impl::take_blob(r, session_bytes)) {
+        wipe_bytes(session_bytes);
         return std::unexpected(Error::BadFormat);
+    }
     auto session = Session::deserialize(session_bytes);
+    wipe_bytes(session_bytes);
     if (!session.has_value())
         return std::unexpected(session.error());
     if (session->peer_identity() != peer)
@@ -1028,8 +1190,8 @@ std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> bl
     std::uint8_t  flags     = 0;
     std::uint8_t  has_hello = 0;
     std::uint32_t count     = 0;
-    if (!r.take(chat.initial_hash) || !r.take(chat.first_mid) || !r.u8(flags) || flags > 3 || !r.u8(has_hello)
-        || has_hello > 1)
+    if (!r.take(chat.initial_hash) || !r.take(chat.first_mid) || !r.u8(flags) || flags > 3 || !r.u64(chat.last_heard)
+        || !r.u64(chat.last_activity) || !r.u8(has_hello) || has_hello > 1)
         return std::unexpected(Error::BadFormat);
     chat.answered = (flags & 1) != 0;
     chat.accepted = (flags & 2) != 0;
@@ -1090,6 +1252,14 @@ std::expected<void, Error> Engine::restore_chat(std::span<const std::uint8_t> bl
     impl_->reindex(peer, placed);
     for (const auto &c : placed.consumed)
         impl_->consumed[c.id] = peer;
+    // The other side was away when this was saved: it still is until it answers, and it is probed
+    // at once instead of waiting for it to announce itself
+    if (impl_->config.probe_when_away
+        && std::any_of(placed.out.begin(), placed.out.end(), [](const Impl::Outgoing &o) { return o.failed; })) {
+        placed.away       = true;
+        placed.probes     = 0;
+        placed.next_probe = 0;
+    }
     return {};
 }
 

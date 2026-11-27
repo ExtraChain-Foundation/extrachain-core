@@ -53,9 +53,11 @@ struct Payload {
     // Text, Reaction and Hello: the id the receipt refers to
     MessageId mid {};
 
+    // Every kind: milliseconds, as the sender's clock said
+    std::uint64_t sent_at = 0;
+
     // Text
     MessageId     reply_to {}; // all zero: not a reply
-    std::uint64_t sent_at = 0; // milliseconds, as the sender's clock said
     // Seconds after which both sides delete the message once they have it; 0: kept
     std::uint32_t ttl_s = 0;
     // Where the application shows it, such as the regular chat it was written in; may be empty
@@ -80,9 +82,10 @@ struct Payload {
 
     static Payload make_text(const MessageId &mid, std::string text, std::uint64_t sent_at, const MessageId &reply_to = {},
                              std::uint32_t ttl_s = 0, std::string topic = {});
-    static Payload make_receipt(ReceiptKind kind, std::vector<MessageId> mids);
-    static Payload make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove);
-    static Payload make_hello(const MessageId &mid);
+    static Payload make_receipt(ReceiptKind kind, std::vector<MessageId> mids, std::uint64_t sent_at = 0);
+    static Payload make_reaction(const MessageId &mid, const MessageId &target, std::string emoji, bool remove,
+                                 std::uint64_t sent_at = 0);
+    static Payload make_hello(const MessageId &mid, std::uint64_t sent_at = 0);
 };
 
 // Largest text of one message in bytes and of one reaction

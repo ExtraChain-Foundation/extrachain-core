@@ -104,8 +104,10 @@ struct EngineConfig {
     // replayed later must not bring back a chat
     std::uint64_t              max_initial_age_ms  = 3ull * 24 * 3600 * 1000;
     std::uint64_t              max_clock_ahead_ms  = 24ull * 3600 * 1000;
-    // Tell each contact that this device is online whenever it connects
-    bool announce_presence = true;
+    // Tell each contact that this device is online whenever it connects, as long as something was
+    // sent or read in that chat within presence_window_ms
+    bool          announce_presence  = true;
+    std::uint64_t presence_window_ms = 30ull * 24 * 3600 * 1000;
     // Online delivery: once a message runs out of attempts the other side counts as away. Then
     // nothing waiting is sent again message by message; one probe goes out at these pauses (the
     // last one repeats) and the queue follows, a batch at a time, when the other side answers.
@@ -117,6 +119,10 @@ struct EngineConfig {
 // not be delivered, acknowledge, resend, react. No network, no clock and no storage of its own:
 // time comes in as arguments (milliseconds), envelopes as calls, everything else goes out
 // through the configured callbacks. Not thread safe: call it from one thread.
+//
+// Time is the wall clock: it dates every payload, which the other side compares with its own. A
+// clock that goes back does not hold anything up: nothing is planned further ahead than the
+// longest pause, so a plan beyond that is taken as due.
 class Engine {
 public:
     explicit Engine(EngineConfig config);
@@ -124,11 +130,15 @@ public:
     Engine(const Engine &)            = delete;
     Engine &operator=(const Engine &) = delete;
 
+    // Starts a session with the owner of a bundle. A chat with the same person already here is
+    // replaced, and what still waited in it goes on in the new session with the same ids.
     std::expected<ChatId, Error>    start_chat(const PreKeyBundle &peer, std::string first_text, std::uint64_t now,
                                                MessageId *first_mid = nullptr);
+    // `mid`: the id the message is known by from the moment the caller made it; a new one when it
+    // is zero. An id this chat sent or queued already is refused (DuplicateId).
     std::expected<MessageId, Error> send_text(const ChatId &chat, std::string text, std::uint64_t now,
                                               const MessageId &reply_to = {}, std::uint32_t ttl_s = 0,
-                                              std::string topic = {});
+                                              std::string topic = {}, const MessageId &mid = {});
     std::expected<MessageId, Error> send_reaction(const ChatId &chat, const MessageId &target, std::string emoji,
                                                   bool remove, std::uint64_t now);
     std::expected<void, Error>      send_read(const ChatId &chat, std::vector<MessageId> mids, std::uint64_t now);
@@ -141,6 +151,12 @@ public:
     // Probing only: try to reach the other side now instead of at the next probe
     std::expected<void, Error>      retry(const ChatId &chat, std::uint64_t now);
     bool                            is_away(const ChatId &chat) const;
+    // Something from the other side was read in the current session
+    bool                            is_answered(const ChatId &chat) const;
+    // Moves what still waits in one chat into another (the same person under a new identity key):
+    // sealed again in the other session with the same ids; nothing else of the old session goes
+    // along. Returns how many moved; what does not fit the queue is reported as given up.
+    std::size_t                     move_queue(const ChatId &from, const ChatId &to, std::uint64_t now);
 
     // A signed prekey for one start, such as an invitation; the published ones come with the config
     void add_prekey(const SignedPreKey &prekey);
@@ -153,6 +169,7 @@ public:
     // Call about once a second: resends what is due
     void tick(std::uint64_t now);
 
+    // A chat saved with messages that had failed comes back away (probing) and is probed at once
     std::expected<void, Error> restore_chat(std::span<const std::uint8_t> blob);
     std::expected<void, Error> restore_state(std::span<const std::uint8_t> blob);
     void                       remove_chat(const ChatId &chat);
