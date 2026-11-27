@@ -197,6 +197,10 @@ public:
         bool          failed   = false;
     };
     std::vector<Pending> pending(const ChatId &chat) const;
+    // What still waits in a chat for the other side, as it was written (oldest first, with its
+    // ids), leaving out a first message that only opened the session: for carrying it elsewhere,
+    // such as into a new session when a person starts over
+    std::vector<Payload> queued_payloads(const ChatId &chat) const;
 
 private:
     struct Impl;

@@ -408,13 +408,18 @@ reordering found this; without it a message lost once was ignored forever.
 `SecretChatService` puts the engine on the network for a signed-in profile and talks to the
 application in hex ids, every notice about a person carrying its chat_main id (`peer`).
 
-- **A person, not a chat**: `send_to_peer(peer, text, ttl_s, topic)` returns the message id at once.
-  With a chat open the text goes into it under that id. Otherwise it waits in that person's queue
-  (at most 100, saved as `queue:<peer>`), an invitation goes out unless one is pending (an
-  invitation from that person waiting for an answer is taken instead), and once the chat opens the
-  queue follows in order with the same ids. An invitation that expires (connected or not) reports
-  the queued messages as Failed; they stay queued, and `send_to_peer` or `retry_peer` invites
-  again. Queued messages are given up after a day.
+- **A person, not a chat**: `send_to_peer(peer, text, ttl_s, topic, mid)` returns the message id at
+  once. `mid` is the id the application gave the message (16 hex digits; a new one when empty) and
+  is used in the queue and in the chat alike. An id already queued for that person or used in the
+  open chat is refused with `DuplicateId` and nothing is sent, so the application may hand a message
+  over again (after a restart) without it going out twice. With a chat open the text goes into it
+  under that id. Otherwise it waits in that person's queue (at most 100, saved as `queue:<peer>`), an
+  invitation goes out unless one is pending (an invitation from that person waiting for an answer
+  is taken instead), and once the chat opens the queue follows in order with the same ids. An
+  invitation that expires (connected or not) reports the queued messages as Failed; they stay
+  queued, and `send_to_peer` or `retry_peer` invites again. Queued messages are given up after a
+  day. `cancel_message`, `waiting_for_peer`, `retry_peer` and `chat_of` work on both queues by
+  person; `mark_read` needs an open chat (`UnknownChat` otherwise).
 - **Our invitations survive a restart**: each is saved (`invites`) before it goes out, with the
   X25519 and ML-KEM secrets of its prekey, and comes back in `start_client` with its prekey given
   to the engine again, so an answer that arrives after a restart still opens and the queue moves.
@@ -422,8 +427,14 @@ application in hex ids, every notice about a person carrying its chat_main id (`
   reported as failed yet, no chat open and no invitation of ours pending (it could not be made, say
   before the chat_main key was here) is invited again, looked for every 5 seconds; messages already
   reported failed wait for `send_to_peer` or `retry_peer`, so an expired invitation is not made
-  again and again. `cancel_message`, `waiting_for_peer`, `retry_peer` and `chat_of` work on
-  both queues by person.
+  again and again.
+- **Starting over**: `restart_peer(peer)` is for a person who asked to start again. The open chat
+  with them ends (its session and saved record; their history and the inbox stay), what still
+  waited in it goes back to their queue as it was written, with the same ids and before what waited
+  outside the chat, and they are invited again with a new invitation (one of theirs waiting is taken
+  instead). On their side the invitation restarts the chat under the same identity key (see
+  "Starting a chat"), and the queue follows in the new session. Without an open chat it only
+  invites again.
 - **Inbox**: a message that arrives is written to the inbox (saved) before the engine acknowledges
   it, so "delivered" on the other side never comes before the message is stored here. It is also
   written before anything else is saved or sent for the envelope it came in (the session past its

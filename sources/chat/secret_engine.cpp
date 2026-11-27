@@ -1362,6 +1362,20 @@ std::optional<std::string> Engine::safety_number(const ChatId &chat) const {
     return it->second.session.safety_number();
 }
 
+std::vector<Payload> Engine::queued_payloads(const ChatId &chat) const {
+    std::vector<Payload> out;
+    const auto           it = impl_->chats.find(chat);
+    if (it == impl_->chats.end())
+        return out;
+    for (const auto &o : it->second.out) {
+        if (only_opens(o.plain))
+            continue;
+        if (auto p = Payload::decode(o.plain); p.has_value())
+            out.push_back(std::move(*p));
+    }
+    return out;
+}
+
 std::vector<Engine::Pending> Engine::pending(const ChatId &chat) const {
     std::vector<Pending> out;
     const auto           it = impl_->chats.find(chat);

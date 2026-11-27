@@ -1425,6 +1425,30 @@ void test_caller_gives_the_message_id() {
     CHECK(net.a.engine->send_text(chat, "a new one", net.now).has_value());
 }
 
+// Release review 27.11: what still waits in a chat can be taken out as it was written, to go into a
+// new session when the person starts over
+void test_queued_payloads_as_written() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "", net.now).value();
+    CHECK(net.a.engine->queued_payloads(chat).empty()); // the first message only opens the session
+    net.b.online = false;
+    const MessageId mine = new_message_id();
+    CHECK(net.a.engine->send_text(chat, "one", net.now, {}, 60, "owner:file", mine).has_value());
+    const auto two = net.a.engine->send_text(chat, "two", net.now + 1).value();
+    const auto waiting = net.a.engine->queued_payloads(chat);
+    CHECK(waiting.size() == 2);
+    if (waiting.size() == 2) {
+        CHECK(waiting[0].type == Payload::Type::Text && waiting[0].mid == mine && waiting[0].text == "one"
+              && waiting[0].ttl_s == 60 && waiting[0].topic == "owner:file" && waiting[0].sent_at == net.now);
+        CHECK(waiting[1].mid == two && waiting[1].text == "two");
+    }
+    CHECK(net.a.engine->pending(chat).size() == 3); // still waiting in the chat as well
+    net.a.engine->remove_chat(chat);
+    CHECK(net.a.engine->queued_payloads(chat).empty());
+}
+
 // Review 27.11: a first message dropped because too many requests wait is not remembered as seen,
 // so the same envelope opens once a request is settled
 void test_start_over_the_limit_opens_later() {
@@ -1596,6 +1620,7 @@ int main() {
     test_replayed_hello_flushes_rarely();
     test_message_is_kept_before_anything_is_saved();
     test_caller_gives_the_message_id();
+    test_queued_payloads_as_written();
     test_start_over_the_limit_opens_later();
     test_hello_only_to_recent_chats();
     test_clock_going_back_does_not_hold_messages();

@@ -114,15 +114,25 @@ public:
     // otherwise it waits in that person's queue (at most 100), an invitation goes out unless one is
     // pending (or theirs is taken), and once the chat opens the queue follows in order with the same
     // ids. An invitation that expires reports the queued messages as Failed; they stay queued.
+    // `mid`: the id the caller gave the message (16 hex digits), used in the queue and in the chat;
+    // a new one when empty. An id already queued for this person or used in the open chat is refused
+    // (DuplicateId) and nothing is sent, so handing the same message over again is harmless.
     std::expected<std::string, SecretChat::Error> send_to_peer(const std::string &peer_chat_main, const std::string &text,
-                                                               std::uint32_t ttl_s, const std::string &topic);
+                                                               std::uint32_t ttl_s, const std::string &topic,
+                                                               const std::string &mid = {});
     // A message that has not reached the other side yet never will (from either queue)
     bool                                          cancel_message(const std::string &peer_chat_main, const std::string &mid);
     // Ids of the messages for a person not delivered yet, in both queues
     std::vector<std::string>                      waiting_for_peer(const std::string &peer_chat_main) const;
     // Look for the person now: probe the open chat, or invite again when there is none
     std::expected<void, SecretChat::Error>        retry_peer(const std::string &peer_chat_main);
-    // Read receipts for messages of this person that were opened here (hex ids as in Message notices)
+    // The person asked to start over: the open chat with them ends (its session and saved record;
+    // their history stays), what still waited in it goes back to their queue as it was written,
+    // with the same ids, and they are invited again (an invitation of theirs waiting is taken
+    // instead). Without an open chat it only invites again.
+    std::expected<void, SecretChat::Error>        restart_peer(const std::string &peer_chat_main);
+    // Read receipts for messages of this person that were opened here (hex ids as in Message
+    // notices); UnknownChat when no chat with them is open
     std::expected<void, SecretChat::Error>        mark_read(const std::string &peer_chat_main, const std::vector<std::string> &mids);
     // The open chat with a person, empty when there is none
     std::string                                   chat_of(const std::string &peer_chat_main) const;
@@ -178,7 +188,7 @@ private:
     bool admit_chat(const SecretChat::Event &event);
     void invitation_taken(const std::string &invite, const SecretChat::ChatId &chat);
     void chat_started(const std::string &peer, const std::string &chat, const std::string &invite);
-    void reach(const std::string &peer);
+    std::expected<void, SecretChat::Error> reach(const std::string &peer);
     void reach_waiting(std::uint64_t now);
     void drain_queue(const std::string &peer);
     void expire_queues(std::uint64_t now);

@@ -510,51 +510,72 @@ std::string SecretChatService::chat_of(const std::string &peer_chat_main) const 
     return {};
 }
 
-void SecretChatService::reach(const std::string &peer) {
+std::expected<void, Error> SecretChatService::reach(const std::string &peer) {
     if (!invites_.outgoing_to(peer).empty()) {
-        return;
+        return {};
     }
     // They invited us and wait: writing to them takes their invitation
     if (const auto theirs = invites_.incoming_from(peer); !theirs.empty() && accept_invite(theirs).has_value()) {
-        return;
+        return {};
     }
-    // Not ready (no chat_main key yet) is tried again by the timer, without filling the log
-    if (const auto sent = invite(peer); !sent.has_value() && sent.error() != Error::NotReady) {
-        eWarning("[SecretChat] An invitation could not be made: error {}", static_cast<int>(sent.error()));
+    const auto sent = invite(peer);
+    if (!sent.has_value()) {
+        // Not ready (no chat_main key yet) is tried again by the timer, without filling the log
+        if (sent.error() != Error::NotReady) {
+            eWarning("[SecretChat] An invitation could not be made: error {}", static_cast<int>(sent.error()));
+        }
+        return std::unexpected(sent.error());
     }
+    return {};
 }
 
 std::expected<std::string, Error> SecretChatService::send_to_peer(const std::string &peer_chat_main,
                                                                   const std::string &text, std::uint32_t ttl_s,
-                                                                  const std::string &topic) {
+                                                                  const std::string &topic, const std::string &mid) {
     if (!client_) {
         return std::unexpected(Error::NotReady);
     }
     if (!valid_peer(peer_chat_main)) {
         return std::unexpected(Error::InvalidArgument);
     }
-    const MessageId mid = new_message_id();
+    MessageId id {};
+    if (mid.empty()) {
+        id = new_message_id();
+    } else {
+        const auto given = message_id(mid);
+        if (!given.has_value() || is_zero(given.value())) {
+            return std::unexpected(Error::InvalidArgument);
+        }
+        id = given.value();
+    }
     // The same checks the other side makes, before anything waits
-    if (!Payload::make_text(mid, text, 0, {}, ttl_s, topic).encode().has_value()) {
+    if (!Payload::make_text(id, text, 0, {}, ttl_s, topic).encode().has_value()) {
         return std::unexpected(Error::InvalidArgument);
+    }
+    // Handed over before (the application gives a message again after a restart): nothing is sent
+    if (const auto queued = queues_.find(peer_chat_main);
+        queued != queues_.end()
+        && std::any_of(queued->second.begin(), queued->second.end(), [&](const Queued &q) { return q.mid == id; })) {
+        return std::unexpected(Error::DuplicateId);
     }
     const auto now  = now_ms();
     const auto chat = chat_of(peer_chat_main);
     if (!chat.empty()) {
-        const auto sent = client_->engine().send_text(chat_id(chat).value(), text, now, {}, ttl_s, topic, mid);
+        // The chat refuses an id it sent or queued already (DuplicateId) before anything is sealed
+        const auto sent = client_->engine().send_text(chat_id(chat).value(), text, now, {}, ttl_s, topic, id);
         if (!sent.has_value()) {
             return std::unexpected(sent.error());
         }
-        return to_hex(mid);
+        return to_hex(id);
     }
     auto &queue = queues_[peer_chat_main];
     if (queue.size() >= MaxQueued) {
         return std::unexpected(Error::QueueFull);
     }
-    queue.push_back({ .mid = mid, .text = text, .topic = topic, .ttl_s = ttl_s, .created = now });
+    queue.push_back({ .mid = id, .text = text, .topic = topic, .ttl_s = ttl_s, .created = now });
     save_queue(peer_chat_main);
-    reach(peer_chat_main);
-    return to_hex(mid);
+    (void)reach(peer_chat_main);
+    return to_hex(id);
 }
 
 // The chat with a person is open: what waited for it goes in, in order, with its ids
@@ -689,8 +710,63 @@ std::expected<void, Error> SecretChatService::retry_peer(const std::string &peer
         }
         save_queue(peer_chat_main);
     }
-    reach(peer_chat_main);
+    (void)reach(peer_chat_main);
     return {};
+}
+
+std::expected<void, Error> SecretChatService::restart_peer(const std::string &peer_chat_main) {
+    if (!client_) {
+        return std::unexpected(Error::NotReady);
+    }
+    if (!valid_peer(peer_chat_main)) {
+        return std::unexpected(Error::InvalidArgument);
+    }
+    const auto now = now_ms();
+    // What still waited in the chat, as it was written and with its ids, goes before what waited
+    // for the person outside it (written later)
+    std::vector<Queued> moved;
+    if (const auto chat = chat_of(peer_chat_main); !chat.empty()) {
+        for (const auto &p : client_->engine().queued_payloads(chat_id(chat).value())) {
+            if (p.type != Payload::Type::Text) {
+                // Only texts wait for a person; the service sends nothing else that is tracked
+                notify({ .kind = SecretChatNotice::Kind::GaveUp, .peer = peer_chat_main, .mid = to_hex(p.mid) });
+                continue;
+            }
+            moved.push_back({ .mid     = p.mid,
+                              .text    = p.text,
+                              .topic   = p.topic,
+                              .ttl_s   = p.ttl_s,
+                              .created = std::min(p.sent_at, now) });
+        }
+        // Its session and saved record go; the person's history and the inbox stay
+        end_chat(chat);
+    }
+    if (const auto it = queues_.find(peer_chat_main); it != queues_.end()) {
+        for (auto &q : it->second) {
+            if (std::none_of(moved.begin(), moved.end(), [&](const Queued &w) { return w.mid == q.mid; })) {
+                moved.push_back(std::move(q));
+            }
+        }
+    }
+    while (moved.size() > MaxQueued) {
+        notify({ .kind = SecretChatNotice::Kind::GaveUp, .peer = peer_chat_main, .mid = to_hex(moved.back().mid) });
+        moved.pop_back();
+    }
+    // Reported again if the new invitation goes unanswered
+    for (auto &q : moved) {
+        q.failed = false;
+    }
+    if (moved.empty()) {
+        queues_.erase(peer_chat_main);
+    } else {
+        queues_[peer_chat_main] = std::move(moved);
+    }
+    save_queue(peer_chat_main);
+    // A new invitation, not one of ours made before
+    for (auto id = invites_.outgoing_to(peer_chat_main); !id.empty(); id = invites_.outgoing_to(peer_chat_main)) {
+        forget_invite(id);
+    }
+    return reach(peer_chat_main);
 }
 
 std::expected<std::string, Error> SecretChatService::send_text(const std::string &chat, const std::string &text,
@@ -1078,7 +1154,7 @@ void SecretChatService::reach_waiting(std::uint64_t now) {
         }
     }
     for (const auto &peer : lost) {
-        reach(peer);
+        (void)reach(peer);
     }
 }
 
