@@ -189,6 +189,7 @@ private:
     bool valid_peer(const std::string &peer) const;
     void save_peers() const;
     void save_outgoing() const;
+    void save_seen() const;
     void save_queue(const std::string &peer) const;
     void save_inbox() const;
     void run_deferred();

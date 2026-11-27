@@ -59,6 +59,7 @@ constexpr std::uint64_t ReachEveryMs = 5'000;
 constexpr std::string_view StateRecord   = "state";
 constexpr std::string_view PeersRecord   = "peers";
 constexpr std::string_view InvitesRecord = "invites";
+constexpr std::string_view SeenRecord    = "seen";
 constexpr std::string_view InboxRecord   = "inbox";
 constexpr std::string_view ChatPrefix    = "chat:";
 constexpr std::string_view QueuePrefix   = "queue:";
@@ -192,6 +193,12 @@ bool SecretChatService::start_client(std::optional<Key32> storage_key) {
             sodium_memzero(invites->data(), invites->size());
             for (const auto &[id, pending] : invites_.outgoing) {
                 client_->engine().add_prekey(pending.prekey);
+            }
+        }
+        // Invitations looked at: one taken before must not be taken again after a restart
+        if (const auto seen = store_->get(std::string(SeenRecord))) {
+            if (!invites_.restore_seen(seen.value(), now_ms())) {
+                eWarning("[SecretChat] Saved invitations looked at could not be read");
             }
         }
         if (const auto peers = store_->get(std::string(PeersRecord))) {
@@ -368,6 +375,7 @@ std::expected<std::string, Error> SecretChatService::accept_invite(const std::st
         return std::unexpected(proof.error());
     }
     invites_.incoming.erase(it);
+    save_seen();
     const auto chat = client_->engine().start_chat(taken.bundle, std::string(), now_ms(), nullptr, proof.value());
     if (!chat.has_value()) {
         return std::unexpected(chat.error());
@@ -383,14 +391,21 @@ void SecretChatService::drop_invites_with(const std::string &peer) {
         notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = id, .peer = peer });
         forget_invite(id);
     }
+    bool dropped = false;
     for (auto id = invites_.incoming_from(peer); !id.empty(); id = invites_.incoming_from(peer)) {
         notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = id, .peer = peer });
         invites_.incoming.erase(id);
+        dropped = true;
+    }
+    if (dropped) {
+        save_seen();
     }
 }
 
 void SecretChatService::decline_invite(const std::string &invite) {
-    invites_.incoming.erase(invite);
+    if (invites_.incoming.erase(invite) > 0) {
+        save_seen(); // not asked about again after a restart
+    }
 }
 
 // A chat with a person is open (we took an invitation, or ours was taken). Older chats with the
@@ -815,6 +830,15 @@ void SecretChatService::save_outgoing() const {
     sodium_memzero(blob.data(), blob.size());
 }
 
+void SecretChatService::save_seen() const {
+    if (!store_) {
+        return;
+    }
+    if (!store_->put(std::string(SeenRecord), invites_.save_seen())) {
+        eWarning("[SecretChat] Invitations looked at could not be saved");
+    }
+}
+
 void SecretChatService::save_queue(const std::string &peer) const {
     if (!store_ || !SecretStore::valid_name(record(QueuePrefix, peer))) {
         return;
@@ -965,13 +989,18 @@ void SecretChatService::on_timer() {
     }
     const auto now = now_ms();
     expire_queues(now);
+    bool unanswered = false;
     for (auto it = invites_.incoming.begin(); it != invites_.incoming.end();) {
         if (now >= it->second.received + InviteLifetimeMs) {
             notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = it->first, .peer = it->second.invite.from });
-            it = invites_.incoming.erase(it);
+            it         = invites_.incoming.erase(it);
+            unanswered = true;
         } else {
             ++it;
         }
+    }
+    if (unanswered) {
+        save_seen();
     }
     // Connected or not: what waits for the person is reported failed on time
     expire_outgoing(now);
@@ -1125,6 +1154,7 @@ bool SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
         std::string replaced;
         const auto  kept = invites_.keep_incoming(id, opened.value(), now, &replaced);
         if (!replaced.empty()) {
+            save_seen();
             notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = replaced, .peer = opened->from });
         }
         return kept == InviteBook::Kept::Yes || kept == InviteBook::Kept::Replaced;
@@ -1132,12 +1162,15 @@ bool SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {
 
     // A live chat with this person under the same identity: the other side lost its session (a new
     // phone with the same profile, a reinstall) and starts again. A replay cannot pose as that: the
-    // invitation is signed by its chat_main, dated within minutes, and each one is taken once
-    // (InviteBook::seen). It is taken at once, and what still waits for that person moves into the
-    // new session. Under another identity it is a new key, and the person is asked.
+    // invitation is signed by its chat_main, dated within minutes, each one is taken once
+    // (InviteBook::seen, kept across a restart), and only one dated after everything heard in the
+    // chat counts, so a copy recorded before the other side last spoke cannot replace the live
+    // session. An older one is ignored, and not remembered: a later copy carries a later time. It is
+    // taken at once, and what still waits for that person moves into the new session. Under another
+    // identity it is a new key, and the person is asked.
     if (const auto chat = chat_id(chat_of(opened->from)); chat.has_value() && chat.value() == opened->bundle.identity_key
         && client_->engine().is_answered(chat.value())) {
-        if (!keep()) {
+        if (!invite_restarts_chat(opened.value(), client_->engine().last_heard(chat.value())) || !keep()) {
             return true;
         }
         eLog("[SecretChat] Invitation {}: the other side starts again", id.substr(0, 8));

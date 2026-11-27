@@ -32,8 +32,9 @@ namespace {
 
 // 2: the bundle carries an ML-KEM-768 prekey (PQXDH) and its length is four bytes
 constexpr std::array<std::uint8_t, 4> InviteMagic { 'S', 'C', 'I', 2 };
-// Our invitations as the device keeps them
+// Our invitations as the device keeps them, and those looked at
 constexpr std::array<std::uint8_t, 4> OutgoingMagic { 'S', 'C', 'O', 1 };
+constexpr std::array<std::uint8_t, 4> SeenMagic { 'S', 'C', 'V', 1 };
 
 void put_string(Bytes &out, const std::string &s) {
     out.push_back(static_cast<std::uint8_t>(s.size()));
@@ -191,6 +192,10 @@ std::string invite_id(const Key32 &signed_prekey) {
     return out;
 }
 
+bool invite_restarts_chat(const Invite &invite, std::uint64_t last_heard) {
+    return invite.time_ms > last_heard;
+}
+
 InviteBook::~InviteBook() {
     clear();
 }
@@ -336,6 +341,49 @@ bool InviteBook::restore_outgoing(std::span<const std::uint8_t> blob, const Key3
         outgoing[id] = invite;
     }
     drop();
+    return true;
+}
+
+Bytes InviteBook::save_seen() const {
+    Bytes         out;
+    std::uint32_t count = 0;
+    put_bytes(out, SeenMagic);
+    put_u32(out, 0);
+    for (const auto &[id, until] : seen) {
+        if (incoming.contains(id) || id.empty() || id.size() > MaxInviteActorId)
+            continue;
+        put_string(out, id);
+        put_u64(out, until);
+        ++count;
+    }
+    for (int i = 0; i < 4; ++i)
+        out[SeenMagic.size() + i] = static_cast<std::uint8_t>(count >> (8 * i));
+    return out;
+}
+
+bool InviteBook::restore_seen(std::span<const std::uint8_t> blob, std::uint64_t now) {
+    Reader                      r(blob);
+    std::array<std::uint8_t, 4> magic {};
+    std::uint32_t               count = 0;
+    if (!r.take(magic) || magic != SeenMagic || !r.u32(count) || count > MaxSeenInvites)
+        return false;
+    std::map<std::string, std::uint64_t> restored;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::string   id;
+        std::uint64_t until = 0;
+        if (!take_string(r, id) || !r.u64(until))
+            return false;
+        if (until > now)
+            restored[id] = std::min(until, now + SeenInviteMs);
+    }
+    if (r.remaining() != 0)
+        return false;
+    for (const auto &[id, until] : restored)
+        seen[id] = std::max(seen[id], until);
+    while (seen.size() > MaxSeenInvites) {
+        seen.erase(std::min_element(seen.begin(), seen.end(),
+                                    [](const auto &a, const auto &b) { return a.second < b.second; }));
+    }
     return true;
 }
 

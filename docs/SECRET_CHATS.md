@@ -91,7 +91,8 @@ seed, so restoring the seed elsewhere brings no secret chat back. Losing the dev
 - Records of the service: `state` (first messages already opened), `peers` (chat to chat_main),
   `chat:<chat>` (one per chat: session, queue, receipts), `queue:<chat_main>` (messages for a person
   with no chat open), `invites` (our invitations waiting for an answer, with the secrets of their
-  prekeys), `inbox` (messages received and not yet taken by the application),
+  prekeys), `seen` (invitations looked at, until when each is remembered), `inbox` (messages
+  received and not yet taken by the application),
   `hist:<chat_main>` (the conversation as the application shapes it, by person, so it outlives a chat
   that ends or is replaced after a key change).
 
@@ -177,10 +178,16 @@ the chat_main actor of the other person, whose key is already public:
   that side lost its session (a new phone with the same profile, a reinstall: the identity key
   comes from the seed). It is taken at once and what waits for that person moves into the new
   session. A replay cannot pose as one: invitations are signed by chat_main, dated within ten
-  minutes and each is taken once. Under another identity key the person is asked.
+  minutes, each is taken once (invitations looked at are remembered across a restart, see below),
+  and it counts only when it is dated after the latest time that side put on anything read from it
+  in the chat (`Engine::last_heard`, `invite_restarts_chat`; both are its clock). A copy recorded
+  before the other side last spoke is ignored, without asking and without being remembered (a later
+  copy of a real restart carries a later time). Under another identity key the person is asked.
 - Invitations looked at are remembered for 30 minutes (an invitation is resent for 15 minutes and a
-  copy opens within 10 minutes of the time it carries); invitations from others that are not
-  answered are dropped after 15 minutes. At most 20 wait for an answer, and at most one per inviter:
+  copy opens within 10 minutes of the time it carries), across a restart too (`seen`, with until
+  when each is remembered), so one taken before is not taken again after the application starts
+  again. Those still waiting for an answer are not kept: after a restart they are asked about
+  again. Invitations from others that are not answered are dropped after 15 minutes. At most 20 wait for an answer, and at most one per inviter:
   a newer one (by the time it carries) replaces the older, which is reported expired, and an older
   one is dropped without being remembered. So one person, however many invitations they make,
   takes one place and cannot keep others out (`InviteBook::keep_incoming`).

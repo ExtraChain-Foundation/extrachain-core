@@ -776,6 +776,80 @@ void test_one_invitation_waits_per_inviter() {
     CHECK(!book.seen.contains(last));
 }
 
+// Release review 27.11: an invitation from a person whose answered chat is open under the same key
+// restarts the chat only when it is dated after everything heard from them in it, and invitations
+// looked at are remembered across a restart, so a recorded copy cannot replace the live session
+void test_invitation_restarts_only_a_newer_session() {
+    Invite at_1000;
+    at_1000.time_ms = 1'000;
+    CHECK(invite_restarts_chat(at_1000, 0));
+    CHECK(invite_restarts_chat(at_1000, 999));
+    CHECK(!invite_restarts_chat(at_1000, 1'000));
+    CHECK(!invite_restarts_chat(at_1000, 5'000));
+
+    // What the engine heard last is the latest time the other side put on anything read
+    Net         net;
+    Net::Device a, b;
+    net.make(a, "alice", 1);
+    net.make(b, "bob", 2);
+    net.connect(a);
+    net.connect(b);
+    net.invite(a, b);
+    const auto invited = b.invites.at(0);
+    CHECK(a.client->engine().last_heard(b.keys.public_key) == 0);
+    const std::uint64_t answered_at = net.now;
+    const ChatId        alice       = b.client->engine().start_chat(invited.bundle, "", net.now).value();
+    net.pump();
+    const ChatId bob = a.of(Event::Kind::NewChat).at(0).chat;
+    a.client->engine().accept_chat(bob);
+    CHECK(a.client->engine().last_heard(bob) == answered_at);
+    // Bob invites Alice again (a copy recorded now), then goes on talking in the chat
+    net.advance(30'000);
+    const auto recorded = SignedPreKey::generate(b.keys, 9).value();
+    Invite     copy { .from = b.actor.id, .to = a.actor.id, .time_ms = net.now, .bundle = recorded.bundle };
+    net.advance(30'000);
+    CHECK(b.client->engine().send_text(alice, "still here", net.now).has_value());
+    net.pump();
+    CHECK(a.client->engine().last_heard(bob) == net.now);
+    // The copy is older than what Bob said since: it does not restart the chat. A real restart is
+    // dated after it.
+    CHECK(!invite_restarts_chat(copy, a.client->engine().last_heard(bob)));
+    copy.time_ms = net.now + 1;
+    CHECK(invite_restarts_chat(copy, a.client->engine().last_heard(bob)));
+    CHECK(a.client->engine().last_heard(a.keys.public_key) == 0); // no such chat
+
+    // Invitations looked at survive a restart, except those still waiting for an answer
+    const std::uint64_t now  = net.now;
+    InviteBook          book;
+    auto                make = [&](const std::string &from) {
+        Invite invite { .from = from, .to = a.actor.id, .time_ms = now, .bundle = SignedPreKey::generate(b.keys, 3).value().bundle };
+        return std::pair { invite_id(invite.bundle.signed_prekey), invite };
+    };
+    const auto [taken, taken_invite]     = make("main-bob");
+    const auto [waiting, waiting_invite] = make("main-carol");
+    CHECK(book.keep_incoming(taken, taken_invite, now) == InviteBook::Kept::Yes);
+    CHECK(book.keep_incoming(waiting, waiting_invite, now) == InviteBook::Kept::Yes);
+    book.incoming.erase(taken); // taken, as a restart of the chat is
+    const Bytes saved = book.save_seen();
+    InviteBook  back;
+    CHECK(back.restore_seen(saved, now + 60'000));
+    CHECK(back.seen.contains(taken) && back.seen.at(taken) == book.seen.at(taken));
+    CHECK(!back.seen.contains(waiting));
+    // The taken one played again after the restart is not taken twice; the waiting one is asked again
+    CHECK(back.keep_incoming(taken, taken_invite, now + 60'000) == InviteBook::Kept::Seen);
+    CHECK(back.keep_incoming(waiting, waiting_invite, now + 60'000) == InviteBook::Kept::Yes);
+    // Due ones do not come back, and a clock that went back keeps none longer than SeenInviteMs
+    InviteBook later;
+    CHECK(later.restore_seen(saved, now + SeenInviteMs) && later.seen.empty());
+    InviteBook earlier;
+    CHECK(earlier.restore_seen(saved, now - 3'600'000) && earlier.seen.at(taken) == now - 3'600'000 + SeenInviteMs);
+    InviteBook damaged;
+    Bytes      longer = saved;
+    longer.push_back(0);
+    CHECK(!damaged.restore_seen(longer, now) && damaged.seen.empty());
+    CHECK(!damaged.restore_seen(Bytes { 'S', 'C', 'V', 1, 9 }, now));
+}
+
 // Review 27.11: the answer to an invitation proves that it comes from the invited chat_main. The
 // prekey alone does not: it is public key material, and whoever got hold of it could answer.
 void test_invitation_answer_is_bound() {
@@ -878,6 +952,7 @@ int main() {
     test_invitation_answer_is_bound();
     test_invitation_survives_a_restart();
     test_one_invitation_waits_per_inviter();
+    test_invitation_restarts_only_a_newer_session();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

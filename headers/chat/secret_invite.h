@@ -76,6 +76,12 @@ std::expected<Invite, Error> open_invite(std::span<const std::uint8_t> sealed, c
 // The id of an invitation: the public key of its prekey in hex
 std::string invite_id(const Key32 &signed_prekey);
 
+// An invitation from a person whose answered chat is open here under the same identity key: that
+// side lost its session and starts again. Only when the invitation is dated after everything read
+// from that side in the chat (`last_heard`, Engine::last_heard; both are that side's clock): a copy
+// recorded before the other side last spoke there cannot replace the live session.
+bool invite_restarts_chat(const Invite &invite, std::uint64_t last_heard);
+
 // Invitations from others waiting for an answer: at most one per inviter and this many in all
 inline constexpr std::size_t MaxIncomingInvites = 20;
 // An invitation looked at is remembered this long: it is resent for 15 minutes, and a copy opens up
@@ -145,6 +151,12 @@ struct InviteBook {
     // Adds ours as save_outgoing gave them; one made under another identity is left out. Restored
     // invitations are sent again at once. False, and nothing added, when the record is damaged.
     bool  restore_outgoing(std::span<const std::uint8_t> blob, const Key32 &identity);
+    // Those looked at, with until when each is remembered, so a restart does not let one be taken
+    // twice. Not those still waiting for an answer: after a restart they are asked about again.
+    Bytes save_seen() const;
+    // Adds what save_seen gave; those due by `now` are left out, and none is kept longer than
+    // SeenInviteMs from `now` (the clock may have gone back). False, and nothing added, when damaged.
+    bool  restore_seen(std::span<const std::uint8_t> blob, std::uint64_t now);
 };
 
 } // namespace SecretChat

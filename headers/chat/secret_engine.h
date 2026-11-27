@@ -164,6 +164,9 @@ public:
     bool                            is_away(const ChatId &chat) const;
     // Something from the other side was read in the current session
     bool                            is_answered(const ChatId &chat) const;
+    // The latest time the other side put on anything read from it in the current session (its
+    // clock, milliseconds); 0 when nothing was read or there is no such chat
+    std::uint64_t                   last_heard(const ChatId &chat) const;
     // Moves what still waits in one chat into another (the same person under a new identity key):
     // sealed again in the other session with the same ids; nothing else of the old session goes
     // along. Returns how many moved; what does not fit the queue is reported as given up.

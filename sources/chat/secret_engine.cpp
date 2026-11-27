@@ -1064,6 +1064,11 @@ bool Engine::is_answered(const ChatId &chat) const {
     return it != impl_->chats.end() && it->second.answered;
 }
 
+std::uint64_t Engine::last_heard(const ChatId &chat) const {
+    const auto it = impl_->chats.find(chat);
+    return it == impl_->chats.end() ? 0 : it->second.last_heard;
+}
+
 std::size_t Engine::move_queue(const ChatId &from, const ChatId &to, std::uint64_t now) {
     if (from == to)
         return 0;
