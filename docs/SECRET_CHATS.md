@@ -6,7 +6,11 @@ are implemented and tested (`secret_session`, `secret_payload`, `secret_engine`,
 and `SecretChatService` puts them on the network. The first app screen is an online conversation
 started from a regular chat. Decisions of 2026-11-23, review fixes of 2026-11-24, online delivery,
 invitations and probing of 2026-11-25, release review of 2026-11-27 (proven answers to invitations,
-the inbox, the queue for a person, key changes, limits, expiry of skipped keys, the store).
+the inbox, the queue for a person, key changes, limits, expiry of skipped keys, the store) and its
+second round (invitations and those looked at kept across a restart, restarts by invitation only
+when newer than the chat, hellos sealed again, capped re-acknowledgements, the inbox before any
+save, one waiting invitation per inviter and a budget charged only for one's own, logs without
+people, ids given by the application and starting over with a person).
 
 ## Goal
 
@@ -377,7 +381,8 @@ sent.
 
 `secret_engine.h` is that logic without a network, clock or storage: envelopes come in as calls,
 time as an argument, and everything else goes out through callbacks (transport, events, saving a
-chat and the engine state). Resends send the same bytes, never a re-encrypted copy. A message that
+chat and the engine state). Resends send the same bytes, never a re-encrypted copy, until the
+session has taken three DH steps since they were sealed (see Cryptography). A message that
 used up its attempts is reported once as failed and is still tried every 15 minutes, so delivery
 does not depend on the peer announcing itself; after 7 days it is taken out of the queue and
 reported as given up.
