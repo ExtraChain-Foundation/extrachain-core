@@ -33,7 +33,7 @@ namespace {
 // 2: the bundle carries an ML-KEM-768 prekey (PQXDH) and its length is four bytes
 constexpr std::array<std::uint8_t, 4> InviteMagic { 'S', 'C', 'I', 2 };
 // Our invitations as the device keeps them, and those looked at
-constexpr std::array<std::uint8_t, 4> OutgoingMagic { 'S', 'C', 'O', 1 };
+constexpr std::array<std::uint8_t, 4> OutgoingMagic { 'S', 'C', 'O', 2 };
 constexpr std::array<std::uint8_t, 4> SeenMagic { 'S', 'C', 'V', 1 };
 
 void put_string(Bytes &out, const std::string &s) {
@@ -271,7 +271,7 @@ Bytes InviteBook::save_outgoing() const {
     std::size_t        size = OutgoingMagic.size() + 4;
     for (const auto &[id, invite] : outgoing) {
         bundles.push_back(invite.prekey.bundle.serialize());
-        size += 1 + invite.peer.size() + 8 + 4 + 32 + 32 + invite.prekey.pq_secret_key.size() + 4 + bundles.back().size();
+        size += 1 + invite.peer.size() + 8 + 8 + 4 + 32 + 32 + invite.prekey.pq_secret_key.size() + 4 + bundles.back().size();
     }
     // Reserved in full first: growing would leave copies of the secrets in freed memory
     Bytes out;
@@ -282,6 +282,7 @@ Bytes InviteBook::save_outgoing() const {
     for (const auto &[id, invite] : outgoing) {
         put_string(out, invite.peer);
         put_u64(out, invite.created);
+        put_u64(out, invite.first_sent);
         put_u32(out, invite.prekey.id);
         put_bytes(out, invite.prekey.public_key);
         put_bytes(out, invite.prekey.secret_key);
@@ -307,7 +308,8 @@ bool InviteBook::restore_outgoing(std::span<const std::uint8_t> blob, const Key3
     for (std::uint32_t i = 0; i < count; ++i) {
         OutgoingInvite invite;
         std::uint32_t  bundle_size = 0;
-        bool ok = take_string(r, invite.peer) && r.u64(invite.created) && r.u32(invite.prekey.id)
+        bool ok = take_string(r, invite.peer) && r.u64(invite.created) && r.u64(invite.first_sent)
+               && r.u32(invite.prekey.id)
                && r.take(invite.prekey.public_key) && r.take(invite.prekey.secret_key)
                && r.take(invite.prekey.pq_secret_key) && r.u32(bundle_size) && bundle_size <= r.remaining();
         if (ok) {

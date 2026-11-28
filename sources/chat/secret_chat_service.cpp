@@ -256,8 +256,8 @@ bool SecretChatService::start_client(std::optional<Key32> storage_key) {
              restored, invites_.outgoing.size(), queues_.size(), inbox_.size());
     }
 
-    if (!node_->network()->active_connection_identifiers().empty()) {
-        client_->on_connected(now_ms());
+    if (!offline()) {
+        connect_client(now_ms());
     }
     eLog("[SecretChat] Device started");
     return true;
@@ -961,6 +961,23 @@ void SecretChatService::save_inbox() const {
     sodium_memzero(out.data(), out.size());
 }
 
+bool SecretChatService::offline() const {
+    return test_offline_ || node_->network()->active_connection_identifiers().empty();
+}
+
+std::uint64_t SecretChatService::invite_lifetime() const {
+    return test_invite_lifetime_ > 0 ? test_invite_lifetime_ : InviteLifetimeMs;
+}
+
+void SecretChatService::set_test_offline(bool offline) {
+    test_offline_ = offline;
+    eLog("[SecretChat] Test: {}", offline ? "offline" : "online");
+}
+
+void SecretChatService::set_test_invite_lifetime(std::uint64_t ms) {
+    test_invite_lifetime_ = ms;
+}
+
 std::filesystem::path SecretChatService::store_dir() const {
     // In the node's data directory, one folder per profile
     auto *account = node_->account_controller();
@@ -1060,15 +1077,15 @@ void SecretChatService::run_deferred() {
 }
 
 void SecretChatService::on_custom(const std::string &app, const std::string &data, const std::string &owner) {
-    if (app == CustomAppSecretFlood && client_) {
+    if (app == CustomAppSecretFlood && client_ && !test_offline_) {
         client_->on_message(as_bytes(data), now_ms(), owner);
         run_deferred();
     }
 }
 
 void SecretChatService::on_socket(const std::string &, const std::string &connection) {
-    if (client_ && !connection.empty()) {
-        client_->on_connected(now_ms());
+    if (client_ && !connection.empty() && !test_offline_) {
+        connect_client(now_ms());
         run_deferred();
     }
 }
@@ -1094,11 +1111,11 @@ void SecretChatService::on_timer() {
     }
     // Connected or not: what waits for the person is reported failed on time
     expire_outgoing(now);
-    if (node_->network()->active_connection_identifiers().empty()) {
+    if (offline()) {
         client_->on_disconnected();
         return;
     }
-    client_->on_connected(now);
+    connect_client(now);
     client_->tick(now);
     run_deferred();
 
@@ -1121,11 +1138,14 @@ void SecretChatService::on_timer() {
 }
 
 // Our invitations that got no answer in time. What waits for the person is reported as not
-// delivered yet; it stays for the next invitation (send_to_peer, retry_peer).
+// delivered yet; it stays for the next invitation (send_to_peer, retry_peer, or the device connecting
+// again). The time counts from when an invitation first went out: one made while the device is
+// offline only goes once the queue it was made for gives up.
 void SecretChatService::expire_outgoing(std::uint64_t now) {
     std::vector<std::string> expired;
     for (const auto &[id, pending] : invites_.outgoing) {
-        if (now >= pending.created + InviteLifetimeMs) {
+        const bool out = pending.first_sent > 0;
+        if (now >= (out ? pending.first_sent + invite_lifetime() : pending.created + QueueGiveUpMs)) {
             expired.push_back(id);
         }
     }
@@ -1199,7 +1219,36 @@ bool SecretChatService::send_invite(OutgoingInvite &pending, std::uint64_t now) 
     }
     pending.next_send = now + InviteResendMs[std::min<std::size_t>(pending.sends, InviteResendMs.size() - 1)];
     ++pending.sends;
+    if (pending.first_sent == 0) {
+        pending.first_sent = now;
+        save_outgoing();
+    }
     return true;
+}
+
+void SecretChatService::connect_client(std::uint64_t now) {
+    const bool was = client_->connected();
+    client_->on_connected(now);
+    if (!was) {
+        connected_again();
+    }
+}
+
+// Messages reported failed wait for the person to be written to again, so that an invitation that
+// expires is not made over and over. Connecting again is the exception, once per connection: the
+// invitation may have expired while this device was offline (or the other side was).
+void SecretChatService::connected_again() {
+    std::vector<std::string> failed;
+    for (const auto &[peer, queue] : queues_) {
+        const bool any = std::any_of(queue.begin(), queue.end(), [](const Queued &q) { return q.failed; });
+        if (any && invites_.outgoing_to(peer).empty() && chat_of(peer).empty()) {
+            failed.push_back(peer);
+        }
+    }
+    for (const auto &peer : failed) {
+        eLog("[SecretChat] Connected again: inviting once more for {} waiting messages", queues_.at(peer).size());
+        (void)retry_peer(peer);
+    }
 }
 
 bool SecretChatService::on_invite(std::span<const std::uint8_t> sealed) {

@@ -94,8 +94,11 @@ struct OutgoingInvite {
     std::string   peer;   // chat_main id of the invited person
     SignedPreKey  prekey; // made for this invitation: the answer is sealed to it
     std::uint64_t created   = 0;
-    std::uint64_t next_send = 0;
-    std::uint32_t sends     = 0;
+    // When it first went out (0: not yet). Its life is counted from then: made while the device is
+    // offline, it would otherwise expire before anyone could see it
+    std::uint64_t first_sent = 0;
+    std::uint64_t next_send  = 0;
+    std::uint32_t sends      = 0;
 };
 
 // An invitation from someone else, waiting for the person to answer

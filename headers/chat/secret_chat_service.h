@@ -169,6 +169,11 @@ public:
     // a QR code hands over in person so the other side can check it. Empty until the device runs.
     std::string identity_key() const;
 
+    // Tests only (the application's test bridge): act as if no node were connected, so nothing goes
+    // out or comes in; and a shorter life for our invitations (0: the usual 15 minutes)
+    void set_test_offline(bool offline);
+    void set_test_invite_lifetime(std::uint64_t ms);
+
     static std::string                      to_hex(std::span<const std::uint8_t> bytes);
     static std::optional<SecretChat::Bytes> from_hex(const std::string &hex);
 
@@ -197,6 +202,10 @@ private:
     void drain_queue(const std::string &peer);
     void expire_queues(std::uint64_t now);
     void expire_outgoing(std::uint64_t now);
+    // Tell the client the device is connected; when it was not, invite again whoever has messages
+    // reported failed (connected_again)
+    void connect_client(std::uint64_t now);
+    void connected_again();
     bool send_invite(SecretChat::OutgoingInvite &invite, std::uint64_t now);
     void forget_invite(const std::string &invite);
     void drop_invites_with(const std::string &peer);
@@ -208,6 +217,8 @@ private:
     void save_inbox() const;
     void run_deferred();
     std::filesystem::path store_dir() const;
+    bool                  offline() const;
+    std::uint64_t         invite_lifetime() const;
     void broadcast(const SecretChat::Bytes &data);
     void notify(SecretChatNotice notice) const;
     std::optional<SecretChat::ChatId> chat_id(const std::string &chat) const;
@@ -233,4 +244,6 @@ private:
     // Work that calls into the engine, put off until the engine call that asked for it returned
     std::vector<std::function<void()>>                deferred_;
     std::function<void(const SecretChatNotice &)>     notice_handler_;
+    bool                                              test_offline_          = false;
+    std::uint64_t                                     test_invite_lifetime_ = 0;
 };
