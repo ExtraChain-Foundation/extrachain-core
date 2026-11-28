@@ -180,6 +180,10 @@ public:
     void on_envelope(const MailboxId &id, std::span<const std::uint8_t> envelope, std::uint64_t now);
     // The device connected to the network
     void on_connected(std::uint64_t now);
+    // A few seconds after connecting: what went out at that moment may have been lost while the
+    // connection was still being set up. Hellos not acknowledged yet go again (the same bytes) and
+    // chats of others who are away are probed; nothing new is sealed for an acknowledged hello.
+    void announce_again(std::uint64_t now);
     // Call about once a second: resends what is due
     void tick(std::uint64_t now);
 

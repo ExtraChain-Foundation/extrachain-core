@@ -113,7 +113,8 @@ public:
     // A text for a person; returns its message id at once. With a chat open it goes into the chat;
     // otherwise it waits in that person's queue (at most 100), an invitation goes out unless one is
     // pending (or theirs is taken), and once the chat opens the queue follows in order with the same
-    // ids. An invitation that expires reports the queued messages as Failed; they stay queued.
+    // ids. An invitation unanswered for a while reports the queued messages as Failed; they stay
+    // queued, and the invitation keeps going out at the longest pause while anything waits.
     // `mid`: the id the caller gave the message (16 hex digits), used in the queue and in the chat;
     // a new one when empty. An id already queued for this person or used in the open chat is refused
     // (DuplicateId) and nothing is sent, so handing the same message over again is harmless.
@@ -124,8 +125,13 @@ public:
     bool                                          cancel_message(const std::string &peer_chat_main, const std::string &mid);
     // Ids of the messages for a person not delivered yet, in both queues
     std::vector<std::string>                      waiting_for_peer(const std::string &peer_chat_main) const;
-    // Look for the person now: probe the open chat, or invite again when there is none
+    // Look for the person now: probe the open chat, or send the invitation again (a new one when
+    // there is none), at the short pauses again as if it were new
     std::expected<void, SecretChat::Error>        retry_peer(const std::string &peer_chat_main);
+    // Something of this person came in by another way just now (a fresh message in an ordinary
+    // chat): they are online. What waits for them is tried at once instead of at the next probe or
+    // resend of the invitation; at most once every PeerActiveEveryMs per person.
+    void                                          peer_active(const std::string &peer_chat_main);
     // The person asked to start over: the open chat with them ends (its session and saved record;
     // their history stays), what still waited in it goes back to their queue as it was written,
     // with the same ids, and they are invited again (an invitation of theirs waiting is taken
@@ -239,8 +245,12 @@ private:
     // Histories when there is no store
     std::map<std::string, SecretChat::Bytes>          histories_;
     std::map<std::string, std::uint64_t>              key_requests_;
+    // When each person was last looked for because of peer_active
+    std::map<std::string, std::uint64_t>              active_at_;
     // When people with messages waiting and no invitation are looked for again
     std::uint64_t                                     next_reach_ = 0;
+    // After connecting: when what went out at that moment goes again (see connect_client)
+    std::vector<std::uint64_t>                        settle_at_;
     // Work that calls into the engine, put off until the engine call that asked for it returned
     std::vector<std::function<void()>>                deferred_;
     std::function<void(const SecretChatNotice &)>     notice_handler_;

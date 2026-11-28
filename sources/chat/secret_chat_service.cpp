@@ -54,6 +54,14 @@ constexpr std::size_t MaxInbox = 1000;
 // People with messages waiting, no chat and no invitation (it could not be made) are looked for
 // again this often
 constexpr std::uint64_t ReachEveryMs = 5'000;
+// What goes out the moment the device connects is often lost while the connection is still being
+// set up (seen on the live network: hellos sent then never arrived). It goes again this long after.
+constexpr std::array<std::uint64_t, 2> SettleMs { 4'000, 15'000 };
+// A person seen online by another way (peer_active) is looked for at most this often
+constexpr std::uint64_t PeerActiveEveryMs = 10'000;
+// A message of the other side in an ordinary chat this fresh (by its own clock, either way) means
+// that they are online now; one caught up after a while offline tells nothing
+constexpr std::uint64_t FreshChatMessageMs = 2 * 60'000;
 
 // Record names in the store; on disk every file is named by a keyed hash of its name
 constexpr std::string_view StateRecord   = "state";
@@ -125,6 +133,27 @@ SecretChatService::SecretChatService(ExtraChainNode *node) : QObject(node), node
             [this](const std::string ip, const std::string identifier) {
                 QMetaObject::invokeMethod(this, [this, ip, identifier] { on_socket(ip, identifier); },
                                           Qt::QueuedConnection);
+            }, Qt::DirectConnection);
+    // A fresh message of the other side in a dialogue: they are online now (see peer_active)
+    connect(node_, &ExtraChainNode::messageAdded, this,
+            [this](const ActorId owner_id, const std::string file_id, const Chat::Message message) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, owner_id, file_id, author = message.actor, time = message.timestamp] {
+                        const auto now = now_ms();
+                        if (!client_ || time + FreshChatMessageMs < now || time > now + FreshChatMessageMs) {
+                            return;
+                        }
+                        const auto chat = node_->chat_manager()->get_chat(owner_id, file_id);
+                        if (!chat.has_value() || !chat->peer_chat_main_id.has_value()
+                            || (chat->chat.chat_type.has_value() && chat->chat.chat_type.value() != Chat::Dialogue)
+                            || (chat->my_per_chat_id.has_value() && chat->my_per_chat_id.value() == author)
+                            || node_->chat_manager()->my_chat_main_id() == author) {
+                            return;
+                        }
+                        peer_active(chat->peer_chat_main_id->to_string());
+                    },
+                    Qt::QueuedConnection);
             }, Qt::DirectConnection);
     connect(&timer_, &QTimer::timeout, this, &SecretChatService::on_timer);
     timer_.start(1000);
@@ -270,6 +299,8 @@ void SecretChatService::stop_client() {
     store_.reset();
     invites_.clear();
     next_reach_ = 0;
+    settle_at_.clear();
+    active_at_.clear();
     peers_.clear();
     queues_.clear();
     inbox_.clear();
@@ -571,9 +602,15 @@ std::expected<std::string, Error> SecretChatService::send_to_peer(const std::str
     if (queue.size() >= MaxQueued) {
         return std::unexpected(Error::QueueFull);
     }
+    // Written to again after our invitation went unanswered: it goes again at once, as if new
+    const bool unanswered = std::any_of(queue.begin(), queue.end(), [](const Queued &q) { return q.failed; });
     queue.push_back({ .mid = id, .text = text, .topic = topic, .ttl_s = ttl_s, .created = now });
     save_queue(peer_chat_main);
-    (void)reach(peer_chat_main);
+    if (unanswered) {
+        (void)retry_peer(peer_chat_main);
+    } else {
+        (void)reach(peer_chat_main);
+    }
     return to_hex(id);
 }
 
@@ -709,8 +746,51 @@ std::expected<void, Error> SecretChatService::retry_peer(const std::string &peer
         }
         save_queue(peer_chat_main);
     }
+    // Ours is still out: it goes again at once and at the short pauses, and its time to report the
+    // messages failed starts over from this send
+    if (const auto id = invites_.outgoing_to(peer_chat_main); !id.empty()) {
+        auto      &pending = invites_.outgoing.at(id);
+        const auto now     = now_ms();
+        pending.first_sent = 0;
+        pending.sends      = 0;
+        pending.next_send  = now;
+        save_outgoing();
+        if (!offline()) {
+            (void)send_invite(pending, now);
+        }
+        return {};
+    }
     (void)reach(peer_chat_main);
     return {};
+}
+
+void SecretChatService::peer_active(const std::string &peer_chat_main) {
+    if (!client_ || offline() || !valid_peer(peer_chat_main)) {
+        return;
+    }
+    const auto now  = now_ms();
+    auto      &last = active_at_[peer_chat_main];
+    if (last != 0 && now < last + PeerActiveEveryMs && last <= now) {
+        return;
+    }
+    if (const auto chat = chat_id(chat_of(peer_chat_main)); chat.has_value()) {
+        auto &engine = client_->engine();
+        // Only when something waits: a probe of an idle chat would tell nothing new
+        if (engine.is_away(chat.value()) || !engine.pending(chat.value()).empty()) {
+            last = now;
+            eLog("[SecretChat] The other side is active: looking for it now");
+            (void)engine.retry(chat.value(), now);
+            run_deferred();
+        }
+        return;
+    }
+    const auto queued = queues_.find(peer_chat_main);
+    if (queued == queues_.end() || queued->second.empty()) {
+        return;
+    }
+    last = now;
+    eLog("[SecretChat] The person is active: inviting now for {} waiting messages", queued->second.size());
+    (void)retry_peer(peer_chat_main);
 }
 
 std::expected<void, Error> SecretChatService::restart_peer(const std::string &peer_chat_main) {
@@ -1112,9 +1192,17 @@ void SecretChatService::on_timer() {
     expire_outgoing(now);
     if (offline()) {
         client_->on_disconnected();
+        settle_at_.clear();
         return;
     }
     connect_client(now);
+    if (!settle_at_.empty() && now >= settle_at_.front()) {
+        settle_at_.erase(settle_at_.begin());
+        client_->engine().announce_again(now);
+        for (auto &[id, pending] : invites_.outgoing) {
+            pending.next_send = now;
+        }
+    }
     client_->tick(now);
     run_deferred();
 
@@ -1136,42 +1224,52 @@ void SecretChatService::on_timer() {
     }
 }
 
-// Our invitations that got no answer in time. What waits for the person is reported as not
-// delivered yet; it stays for the next invitation (send_to_peer, retry_peer, or the device connecting
-// again). The time counts from when an invitation first went out: one made while the device is
-// offline only goes once the queue it was made for gives up.
+// Our invitations that got no answer in time. The time counts from when an invitation first went
+// out: one made while the device is offline only goes once the queue it was made for gives up.
+// While messages wait for the person, the invitation stays and keeps going out at the longest pause
+// (the person may come back any time within the day the queue waits); the messages are reported
+// as not delivered yet. With nothing waiting it is forgotten.
 void SecretChatService::expire_outgoing(std::uint64_t now) {
     std::vector<std::string> expired;
+    std::vector<std::string> unanswered;
     for (const auto &[id, pending] : invites_.outgoing) {
         const bool out = pending.first_sent > 0;
-        if (now >= (out ? pending.first_sent + invite_lifetime() : pending.created + QueueGiveUpMs)) {
+        if (now < (out ? pending.first_sent + invite_lifetime() : pending.created + QueueGiveUpMs)) {
+            continue;
+        }
+        const auto queue = queues_.find(pending.peer);
+        if (out && queue != queues_.end() && !queue->second.empty()) {
+            unanswered.push_back(pending.peer);
+        } else {
             expired.push_back(id);
+        }
+    }
+    for (const auto &peer : unanswered) {
+        auto &queue   = queues_.at(peer);
+        bool  changed = false;
+        for (auto &q : queue) {
+            if (!q.failed) {
+                q.failed = true;
+                changed  = true;
+                notify({ .kind = SecretChatNotice::Kind::Failed, .peer = peer, .mid = to_hex(q.mid) });
+            }
+        }
+        if (changed) {
+            save_queue(peer);
         }
     }
     for (const auto &id : expired) {
         const std::string peer = invites_.outgoing.at(id).peer;
         notify({ .kind = SecretChatNotice::Kind::InviteExpired, .invite = id, .peer = peer });
         forget_invite(id);
-        if (const auto queue = queues_.find(peer); queue != queues_.end()) {
-            bool changed = false;
-            for (auto &q : queue->second) {
-                if (!q.failed) {
-                    q.failed = true;
-                    changed  = true;
-                    notify({ .kind = SecretChatNotice::Kind::Failed, .peer = peer, .mid = to_hex(q.mid) });
-                }
-            }
-            if (changed) {
-                save_queue(peer);
-            }
-        }
     }
 }
 
 // A person with messages waiting that are not reported failed yet, no chat open and no invitation
 // of ours pending: the invitation could not be made (no key of our chat_main yet, say) or was lost.
-// Looked for again. Messages already reported failed wait for send_to_peer or retry_peer instead,
-// so an invitation that expires is not made again and again.
+// Looked for again. Messages reported failed have our invitation going out at the longest pause
+// (see expire_outgoing); when there is none they wait for send_to_peer, retry_peer, peer_active or
+// the device connecting again.
 void SecretChatService::reach_waiting(std::uint64_t now) {
     if (now < next_reach_ && next_reach_ <= now + ReachEveryMs) {
         return;
@@ -1227,16 +1325,27 @@ bool SecretChatService::send_invite(OutgoingInvite &pending, std::uint64_t now) 
 
 void SecretChatService::connect_client(std::uint64_t now) {
     const bool was = client_->connected();
+    if (!was) {
+        eLog("[SecretChat] Connected: telling recent chats and sending what waits");
+        settle_at_.clear();
+        for (const auto pause : SettleMs) {
+            settle_at_.push_back(now + pause);
+        }
+    }
     client_->on_connected(now);
     if (!was) {
         connected_again();
     }
 }
 
-// Messages reported failed wait for the person to be written to again, so that an invitation that
-// expires is not made over and over. Connecting again is the exception, once per connection: the
-// invitation may have expired while this device was offline (or the other side was).
+// Connected again, once per connection: our invitations still out go at once instead of at their
+// next pause, and whoever has messages reported failed with no invitation of ours (it could not be
+// kept, say) is invited again.
 void SecretChatService::connected_again() {
+    const auto now = now_ms();
+    for (auto &[id, pending] : invites_.outgoing) {
+        pending.next_send = now;
+    }
     std::vector<std::string> failed;
     for (const auto &[peer, queue] : queues_) {
         const bool any = std::any_of(queue.begin(), queue.end(), [](const Queued &q) { return q.failed; });
@@ -1380,9 +1489,11 @@ void SecretChatService::on_event(const Event &event) {
         notice.kind = SecretChatNotice::Kind::GaveUp;
         break;
     case Event::Kind::PeerOnline:
+        eLog("[SecretChat] Chat {} answers again", chat.substr(0, 8));
         notice.kind = SecretChatNotice::Kind::PeerOnline;
         break;
     case Event::Kind::PeerAway:
+        eLog("[SecretChat] Chat {} stopped answering: probing it", chat.substr(0, 8));
         notice.kind = SecretChatNotice::Kind::PeerAway;
         break;
     case Event::Kind::Reaction:

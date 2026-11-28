@@ -192,8 +192,8 @@ the chat_main actor of the other person, whose key is already public:
   in the chat (`Engine::last_heard`, `invite_restarts_chat`; both are its clock). A copy recorded
   before the other side last spoke is ignored, without asking and without being remembered (a later
   copy of a real restart carries a later time). Under another identity key the person is asked.
-- Invitations looked at are remembered for 30 minutes (an invitation is resent for 15 minutes and a
-  copy opens within 10 minutes of the time it carries), across a restart too (`seen`, with until
+- Invitations looked at are remembered for 30 minutes (a copy opens within 10 minutes of the time
+  it carries), across a restart too (`seen`, with until
   when each is remembered), so one taken before is not taken again after the application starts
   again. Those still waiting for an answer are not kept: after a restart they are asked about
   again. Invitations from others that are not answered are dropped after 15 minutes. At most 20 wait for an answer, and at most one per inviter:
@@ -201,8 +201,14 @@ the chat_main actor of the other person, whose key is already public:
   one is dropped without being remembered. So one person, however many invitations they make,
   takes one place and cannot keep others out (`InviteBook::keep_incoming`).
 - An invitation is sent again, sealed with the current time, at 5, 15, 30, 60, 120 and then every
-  300 seconds, and expires 15 minutes after it first went out (one made while the device is offline
-  waits for the connection; unsent, it goes when the queue it was made for gives up, after a day).
+  300 seconds. Unanswered 15 minutes after it first went out, the messages waiting for the person
+  are reported not delivered yet ("waiting"), and the invitation keeps going out every 300 seconds
+  for as long as anything waits for that person (a day at most), so a person who comes back any
+  time within the day is reached without the sender doing anything; with nothing waiting it
+  expires then. One made while the device is offline waits for the connection (unsent, it goes
+  when the queue it was made for gives up, after a day). Writing to the person again, "try again",
+  a fresh message of theirs in an ordinary dialogue (see Presence below) and connecting again send
+  it at once and at the short pauses again.
   One whose other side's key is not here yet is kept and sent as soon as the key is. A declined one is simply not answered, so the inviter does not learn
   whether the other side is online. When both invite each other, the side with the smaller chat_main
   id takes the other's invitation.
@@ -296,7 +302,8 @@ come back after a restart; without one they live in memory only. A message is tr
   session it is a hello, sent byte for byte again until it is acknowledged (so probing never moves
   the session past the ids the other side watches) and sealed again only once the session has taken
   three DH steps since (see the hello below); before an answer it is the first message;
-- anything read from the other side, the acknowledgement of a probe included, means it is back:
+- anything read from the other side, the acknowledgement of a probe included, means it is back,
+  and so does the hello read before that it says again on connecting (see the hello below):
   the queue goes out 4 at a time, the next batch two seconds later, each message with its own
   short retries again;
 - a message written while the other side is away waits without being sent and brings the next
@@ -339,7 +346,17 @@ Presence and delivery state:
   acknowledged. Hellos go only
   to chats that are accepted and answered, not to strangers, and only to chats where something was
   sent or read in the last 30 days. The same hello arriving again (its receipt was lost, or it is
-  replayed) sends the queue again at most once every 5 minutes; a new hello always does.
+  replayed) sends the queue again at most once every 5 minutes, counted from the last time a
+  repeated hello did; a new hello always does. It is the usual case after a short visit: the
+  contact opens the app, its hello is read here, it closes before our receipt arrives, and the next
+  time it connects it says the same hello. A contact away by then is taken as back.
+- What goes out the moment a device connects is often lost while the connection is still being set
+  up (seen on the live network). Four and fifteen seconds after connecting the device says again
+  what is still unacknowledged: hellos byte for byte, probes of contacts away, our invitations.
+- A fresh message (two minutes old at most, by its own clock) of the other side in an ordinary
+  dialogue means it is online now: a chat with it that waits (away or with messages out) is probed
+  at once, and without a chat our invitation goes at once. At most once every 10 seconds per person
+  (`SecretChatService::peer_active`). Nothing is sent for it when nothing waits.
 - Messages that cannot be delivered before the windows overlap wait on the sender's device, at
   most a day. Removing that limit is what the later mailbox is for.
 

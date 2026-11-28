@@ -1403,6 +1403,80 @@ void test_replayed_hello_flushes_rarely() {
     (void)chat;
 }
 
+// Live test 28.11: the hello sent the moment a device connects was lost on the real network every
+// time. A few seconds later the device says it again (the same bytes while unacknowledged), and the
+// other side, probing slowly by then, sends what waited at once instead of at its next probe.
+void test_hello_lost_at_connect_goes_again() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    net.revive(net.a, probing_config());
+    net.revive(net.b, probing_config());
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    net.b.online = false;
+    const auto mid = net.a.engine->send_text(chat, "while you are away", net.now).value();
+    run_for(net, 240); // away, probed at 5, 20, 50, 110 and 230 s: the next probe is minutes off
+    CHECK(net.a.engine->is_away(chat));
+    net.b.online = true;
+    net.drop = [&](const Net::Packet &packet) { return packet.from == &net.b; };
+    net.b.engine->on_connected(net.now);
+    net.pump();
+    net.drop = nullptr;
+    CHECK(net.a.engine->is_away(chat));
+    CHECK(!got_message(net.b, mid));
+    net.now += 4'000;
+    const std::size_t before = net.b.log.size();
+    net.b.engine->announce_again(net.now);
+    CHECK(net.b.log.size() == before + 1);
+    net.pump();
+    CHECK(!net.a.engine->is_away(chat));
+    CHECK(got_message(net.b, mid));
+    CHECK(net.a.engine->pending(chat).empty());
+    // Acknowledged now: saying it again seals nothing new and sends nothing
+    const std::size_t after = net.b.log.size();
+    net.now += 11'000;
+    net.b.engine->announce_again(net.now);
+    CHECK(net.b.log.size() == after);
+}
+
+// Live test 28.11: the other side opened the app for a moment, its hello was read here and it closed
+// before our receipt for it came. Opening again a few minutes later it says the same hello byte for
+// byte. That used to send nothing while the last flush here was under five minutes old, and what
+// waited went only at the next probe, up to five minutes on.
+void test_repeated_hello_brings_back_the_away_side() {
+    Net net;
+    net.make(net.a, "alice", 1);
+    net.make(net.b, "bob", 2);
+    net.revive(net.a, probing_config());
+    net.revive(net.b, probing_config());
+    auto chat = net.a.engine->start_chat(net.b.prekey.bundle, "hi", net.now).value();
+    net.pump();
+    const ChatId bob_side = net.b.engine->chats().at(0);
+    CHECK(net.b.engine->send_text(bob_side, "ready", net.now).has_value());
+    net.pump();
+    // Bob's hello reaches Alice, her receipt for it is lost
+    net.drop = [&](const Net::Packet &packet) { return packet.from == &net.a; };
+    net.b.engine->on_connected(net.now);
+    net.pump();
+    net.drop = nullptr;
+    net.b.online = false;
+    const auto mid = net.a.engine->send_text(chat, "while you are away", net.now).value();
+    run_for(net, 240); // away, probed at 5, 20, 50, 110 and 230 s; the hello came under 5 minutes ago
+    CHECK(net.a.engine->is_away(chat));
+    net.a.clear();
+    net.b.online = true;
+    net.b.engine->on_connected(net.now); // the same hello again: Alice has read it before
+    net.pump();
+    CHECK(net.a.count(Event::Kind::PeerOnline) == 1);
+    CHECK(!net.a.engine->is_away(chat));
+    CHECK(got_message(net.b, mid));
+    CHECK(net.a.engine->pending(chat).empty());
+}
+
 // Review 27.11: the application names its messages from the start; an id used once is refused
 void test_caller_gives_the_message_id() {
     Net net;
@@ -1618,6 +1692,8 @@ int main() {
     test_new_start_keeps_the_queue();
     test_away_state_survives_a_restart();
     test_replayed_hello_flushes_rarely();
+    test_hello_lost_at_connect_goes_again();
+    test_repeated_hello_brings_back_the_away_side();
     test_message_is_kept_before_anything_is_saved();
     test_caller_gives_the_message_id();
     test_queued_payloads_as_written();

@@ -51,7 +51,7 @@ constexpr std::uint32_t                MaxReacks = 8;
 // takes one of the ids the other side watches: so rarely that replays cannot use them up.
 constexpr std::uint64_t FreshReackGapMs = 600'000;
 // The same hello again (byte for byte: its receipt was lost, or someone replays it) sends the queue
-// again at most this often; a new hello always does
+// again at most this often, counted from the last time a repeated hello did; a new hello always does
 constexpr std::uint64_t ReflushGapMs = 300'000;
 // Every delivery receipt also names this many of the latest messages received: a lost receipt is
 // made up for by the next one, without answering anything twice
@@ -151,6 +151,8 @@ struct Engine::Impl {
         // When anything was last sent or read in this chat (our clock)
         std::uint64_t                    last_activity = 0;
         std::uint64_t                    last_flush = 0;
+        // When a repeated hello last sent the queue (see handle_repeat)
+        std::uint64_t                    last_reflush = 0;
         std::map<MessageId, Reack>       reacked;
         std::uint64_t                    last_fresh_reack = 0;
         std::vector<MailboxId>           indexed;
@@ -613,8 +615,21 @@ struct Engine::Impl {
             return;
         const Consumed entry = *it;
         reack(cid, chat, entry.mid, now);
-        if (entry.hello && (chat.last_flush == 0 || now >= chat.last_flush + ReflushGapMs))
-            flush(cid, chat, now);
+        if (!entry.hello || (chat.last_reflush != 0 && now < chat.last_reflush + ReflushGapMs))
+            return;
+        // The other side connected again and says the hello we read before, as our receipt for it
+        // never reached it (it went offline at once, say). It is back as much as with a new hello:
+        // what waits goes now, not at the next probe minutes later. Counted apart from other
+        // flushes, so a recent send does not hold it back; a replay still gets one every
+        // ReflushGapMs at most.
+        chat.last_reflush = now;
+        if (mark_back(chat)) {
+            Event e;
+            e.kind = Event::Kind::PeerOnline;
+            e.chat = cid;
+            notify(e);
+        }
+        flush(cid, chat, now);
     }
 
     std::size_t requests() const {
@@ -808,6 +823,7 @@ struct Engine::Impl {
         if (chat.next_probe > horizon)
             chat.next_probe = now;
         chat.last_flush       = std::min(chat.last_flush, now);
+        chat.last_reflush     = std::min(chat.last_reflush, now);
         chat.last_fresh_reack = std::min(chat.last_fresh_reack, now);
         chat.last_activity    = std::min(chat.last_activity, now);
         for (auto &[mid, r] : chat.reacked)
@@ -1164,6 +1180,19 @@ void Engine::on_connected(std::uint64_t now) {
         if (impl_->config.announce_presence && chat.accepted && chat.answered && recent)
             impl_->send_hello(cid, chat, now);
         impl_->flush(cid, chat, now);
+    }
+}
+
+void Engine::announce_again(std::uint64_t now) {
+    for (auto &[cid, chat] : impl_->chats) {
+        if (chat.unsaved && !impl_->persist(cid, chat))
+            continue;
+        if (impl_->config.probe_when_away && chat.away) {
+            impl_->probe(cid, chat, now);
+            continue;
+        }
+        if (chat.hello.has_value())
+            impl_->send_hello(cid, chat, now);
     }
 }
 
