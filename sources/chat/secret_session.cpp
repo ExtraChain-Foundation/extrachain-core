@@ -69,9 +69,10 @@ constexpr std::string_view KdfRkInfo  = "SecretChat/RK/v1";
 // PQXDH's info: application, curve, hash and KEM joined with '_'
 constexpr std::string_view PqxdhInfo  = "SecretChat_CURVE25519_SHA-512_ML-KEM-768";
 constexpr std::string_view MailboxTag = "sc/mbox/v1";
-constexpr std::string_view InitialTag = "sc/init/v1";
-constexpr std::string_view SafetyTag  = "sc/safety/v1";
-constexpr std::string_view SafetyEmojiTag = "sc/safety-emoji/v1";
+// BLAKE3 contexts (key derivation mode), one per purpose
+constexpr std::string_view InitialContext     = "RaccoonLine 2026-11-28 secret-chat initial mailbox";
+constexpr std::string_view SafetyContext      = "RaccoonLine 2026-11-28 secret-chat safety number";
+constexpr std::string_view SafetyEmojiContext = "RaccoonLine 2026-11-28 secret-chat safety emoji";
 
 // Single code points with emoji presentation, Emoji 11 or older, no look-alike pairs
 constexpr std::array<const char *, 256> SafetyEmojiSet {
@@ -515,13 +516,8 @@ std::expected<Bytes, Error> open_custom_payload(std::span<const std::uint8_t> da
 
 namespace {
 std::uint8_t initial_bucket(const Key32 &signed_prekey) {
-    std::array<std::uint8_t, crypto_generichash_BYTES> digest {};
-    crypto_generichash(digest.data(),
-                       digest.size(),
-                       signed_prekey.data(),
-                       signed_prekey.size(),
-                       reinterpret_cast<const std::uint8_t *>(InitialTag.data()),
-                       InitialTag.size());
+    std::array<std::uint8_t, 32> digest {};
+    blake3_derive(InitialContext, signed_prekey, digest);
     return digest[0];
 }
 } // namespace
@@ -582,11 +578,11 @@ std::string safety_number(const Key32 &identity_a, const Key32 &identity_b) {
     const bool a_first = std::lexicographical_compare(identity_a.begin(), identity_a.end(), identity_b.begin(), identity_b.end());
     const Key32 &first  = a_first ? identity_a : identity_b;
     const Key32 &second = a_first ? identity_b : identity_a;
-    Bytes input(SafetyTag.begin(), SafetyTag.end());
+    Bytes input;
     put_bytes(input, first);
     put_bytes(input, second);
     std::array<std::uint8_t, 64> digest {};
-    crypto_generichash(digest.data(), digest.size(), input.data(), input.size(), nullptr, 0);
+    blake3_derive(SafetyContext, input, digest);
     std::string out;
     for (int group = 0; group < 12; ++group) {
         std::uint64_t value = 0;
@@ -610,11 +606,11 @@ std::vector<std::string> safety_emoji(const Key32 &identity_a, const Key32 &iden
     const bool a_first = std::lexicographical_compare(identity_a.begin(), identity_a.end(), identity_b.begin(), identity_b.end());
     const Key32 &first  = a_first ? identity_a : identity_b;
     const Key32 &second = a_first ? identity_b : identity_a;
-    Bytes input(SafetyEmojiTag.begin(), SafetyEmojiTag.end());
+    Bytes input;
     put_bytes(input, first);
     put_bytes(input, second);
     std::array<std::uint8_t, SafetyEmojiCount> digest {};
-    crypto_generichash(digest.data(), digest.size(), input.data(), input.size(), nullptr, 0);
+    blake3_derive(SafetyEmojiContext, input, digest);
     std::vector<std::string> out;
     out.reserve(SafetyEmojiCount);
     for (const auto byte : digest)

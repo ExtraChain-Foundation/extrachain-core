@@ -21,6 +21,9 @@
 
 #include "chat/secret_session.h"
 
+#include <blake3.h>
+#include <sodium.h>
+
 #include <cstring>
 #include <string_view>
 
@@ -118,6 +121,37 @@ inline bool utf8_valid(std::string_view s) {
         i += n + 1;
     }
     return true;
+}
+
+// BLAKE3, the hash of the rest of the core. Everything derived here goes through it; BLAKE2b is left
+// only inside libsodium's own constructions (the sealed box of an invitation).
+
+// Key derivation mode: `context` is a hardcoded string naming one purpose, `material` what the
+// output is derived from. Any output length.
+inline void blake3_derive(std::string_view context, std::span<const std::uint8_t> material, std::span<std::uint8_t> out) {
+    blake3_hasher h;
+    blake3_hasher_init_derive_key_raw(&h, context.data(), context.size());
+    blake3_hasher_update(&h, material.data(), material.size());
+    blake3_hasher_finalize(&h, out.data(), out.size());
+    sodium_memzero(&h, sizeof(h));
+}
+
+// Keyed mode: a MAC of `data` under `key`
+inline void blake3_keyed(const Key32 &key, std::span<const std::uint8_t> data, std::span<std::uint8_t> out) {
+    blake3_hasher h;
+    blake3_hasher_init_keyed(&h, key.data());
+    blake3_hasher_update(&h, data.data(), data.size());
+    blake3_hasher_finalize(&h, out.data(), out.size());
+    sodium_memzero(&h, sizeof(h));
+}
+
+inline Key32 blake3_hash(std::span<const std::uint8_t> data) {
+    Key32         out {};
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, data.data(), data.size());
+    blake3_hasher_finalize(&h, out.data(), out.size());
+    return out;
 }
 
 } // namespace SecretChat::detail

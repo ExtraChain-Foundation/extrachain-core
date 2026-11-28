@@ -39,7 +39,7 @@ using namespace SecretChat;
 using namespace SecretChat::detail;
 
 // The secret chat identity is its own key, derived from the seed apart from every actor
-constexpr std::string_view IdentityLabel = "secret-chat/identity/v1";
+constexpr std::string_view IdentityContext = "RaccoonLine 2026-11-28 secret-chat identity";
 // An invitation is sent again at these pauses (the last one repeats) and expires after a while
 constexpr std::array<std::uint64_t, 6> InviteResendMs { 5'000, 15'000, 30'000, 60'000, 120'000, 300'000 };
 constexpr std::uint64_t                InviteLifetimeMs = 15 * 60'000;
@@ -143,8 +143,7 @@ bool SecretChatService::start_client(std::optional<Key32> storage_key) {
     }
     const auto                   seed = account->profile_seed.seed();
     std::array<std::uint8_t, 32> secret {};
-    crypto_generichash(secret.data(), secret.size(), reinterpret_cast<const unsigned char *>(IdentityLabel.data()),
-                       IdentityLabel.size(), seed.data(), seed.size());
+    blake3_derive(IdentityContext, { reinterpret_cast<const std::uint8_t *>(seed.data()), seed.size() }, secret);
     auto identity = IdentityKeys::from_seed(secret);
     sodium_memzero(secret.data(), secret.size());
     if (!identity.has_value()) {

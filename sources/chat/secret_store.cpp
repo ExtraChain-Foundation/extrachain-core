@@ -18,6 +18,7 @@
  */
 
 #include "chat/secret_store.h"
+#include "secret_util.h"
 
 #include <sodium.h>
 
@@ -38,8 +39,8 @@ namespace SecretChat {
 
 namespace {
 
-// 2: opaque file names, the record name sealed inside
-constexpr std::array<std::uint8_t, 4> StoreMagic { 'S', 'C', 'R', 2 };
+// 2: opaque file names, the record name sealed inside. 3: keys and names by BLAKE3
+constexpr std::array<std::uint8_t, 4> StoreMagic { 'S', 'C', 'R', 3 };
 constexpr std::string_view            Extension = ".rec";
 constexpr std::string_view            TempExtension = ".tmp";
 constexpr std::size_t                 MaxRecord = 64 * 1024 * 1024;
@@ -49,14 +50,14 @@ constexpr std::size_t                 TagSize   = crypto_aead_xchacha20poly1305_
 // Magic, nonce and length of the sealed name
 constexpr std::size_t                 HeadSize  = 4 + NonceSize + 2;
 constexpr std::size_t                 FileIdSize = 16;
-constexpr std::string_view            SealLabel = "secret-store/seal/v2";
-constexpr std::string_view            NameLabel = "secret-store/name/v2";
-constexpr std::string_view            NameAd    = "secret-store/name-of/v2:";
+// BLAKE3 contexts of the two keys made from the device key
+constexpr std::string_view            SealLabel = "RaccoonLine 2026-11-28 secret-store seal";
+constexpr std::string_view            NameLabel = "RaccoonLine 2026-11-28 secret-store name";
+constexpr std::string_view            NameAd    = "secret-store/name-of/v3:";
 
 Key32 derive(const Key32 &key, std::string_view label) {
     Key32 out {};
-    crypto_generichash(out.data(), out.size(), reinterpret_cast<const unsigned char *>(label.data()), label.size(),
-                       key.data(), key.size());
+    SecretChat::detail::blake3_derive(label, key, out);
     return out;
 }
 
@@ -152,6 +153,29 @@ SecretStore::SecretStore(std::filesystem::path dir, const Key32 &key) : dir_(std
     (void)sodium_init();
     seal_key_ = derive(key, SealLabel);
     name_key_ = derive(key, NameLabel);
+    drop_older();
+}
+
+// Records of an older format are named and sealed with keys this one does not make: nothing could
+// open them again, so they go instead of lying in the folder for good
+void SecretStore::drop_older() {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir_, ec)) {
+        return;
+    }
+    for (const auto &entry : std::filesystem::directory_iterator(dir_, ec)) {
+        if (!entry.is_regular_file(ec) || entry.path().extension() != Extension) {
+            continue;
+        }
+        std::array<std::uint8_t, 4> magic {};
+        std::ifstream               in(entry.path(), std::ios::binary);
+        const bool                  read = static_cast<bool>(in.read(reinterpret_cast<char *>(magic.data()), magic.size()));
+        in.close();
+        if (read && magic[0] == StoreMagic[0] && magic[1] == StoreMagic[1] && magic[2] == StoreMagic[2]
+            && magic[3] < StoreMagic[3]) {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
 }
 
 SecretStore::~SecretStore() {
@@ -165,8 +189,7 @@ bool SecretStore::valid_name(const std::string &name) {
 
 std::string SecretStore::file_id(const std::string &name) const {
     std::array<std::uint8_t, FileIdSize> hash {};
-    crypto_generichash(hash.data(), hash.size(), reinterpret_cast<const unsigned char *>(name.data()), name.size(),
-                       name_key_.data(), name_key_.size());
+    SecretChat::detail::blake3_keyed(name_key_, { reinterpret_cast<const std::uint8_t *>(name.data()), name.size() }, hash);
     std::string hex(hash.size() * 2 + 1, '\0');
     sodium_bin2hex(hex.data(), hex.size(), hash.data(), hash.size());
     hex.pop_back();

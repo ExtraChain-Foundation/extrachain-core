@@ -51,9 +51,13 @@ talks to whom even if the payload is encrypted.
 All primitives are in libsodium (1.0.22 or later, which has ML-KEM-768); there is no libsignal
 in the tree. The protocols are implemented from Signal's specifications, not from their code.
 
-- Identity: the per-secret-chat identity key is derived from the profile seed with its own
-  label, separate from `chat_main` and every per-chat actor, so it cannot be linked to the
-  regular chat identity.
+- Identity: the per-secret-chat identity key (Ed25519) is derived from the profile seed by BLAKE3
+  in its key derivation mode with its own context, separate from `chat_main` and every per-chat
+  actor, so it cannot be linked to the regular chat identity.
+- Hashing: everything the secret chats derive or hash themselves is BLAKE3, the hash of the rest
+  of the core (`secret_util.h`: key derivation mode with one hardcoded context per purpose, keyed
+  mode, plain hash). BLAKE2b is left only inside libsodium's own constructions (the sealed box of an
+  invitation). HKDF-SHA512 and HMAC-SHA256 stay where the Signal specifications name them.
 - Session start: PQXDH (Signal's specification, revision 3) with curve X25519, hash SHA-512,
   pqkem ML-KEM-768 and info `SecretChat_CURVE25519_SHA-512_ML-KEM-768`. The bundle has the
   identity key, a signed X25519 prekey and a signed ML-KEM-768 prekey (the specification's
@@ -75,7 +79,8 @@ in the tree. The protocols are implemented from Signal's specifications, not fro
   no copies in freed memory.
 - Prekey bundle is public key material, published in the public `ChatProfile` dictionary that
   already exists. It reveals nothing beyond the profile.
-- Verification: a safety number (fingerprint of both identity keys) as digits and QR.
+- Verification: a safety number (BLAKE3 of both identity keys, in order) as 60 digits and as 16
+  emoji (128 bits), and a QR code that carries the full identity key.
 - Wire version 3. A first message carries the ML-KEM ciphertext (1088 bytes) beside the
   ephemeral key, inside the seal to the signed prekey.
 
@@ -85,8 +90,8 @@ in the tree. The protocols are implemented from Signal's specifications, not fro
 key of the device (XChaCha20-Poly1305). The key comes from the platform key store, never from the
 seed, so restoring the seed elsewhere brings no secret chat back. Losing the device loses the chats.
 
-- File names say nothing: a file is named by a keyed hash (BLAKE2b, key derived from the device
-  key) of the record name, and the name itself is sealed inside the file. The record name is the
+- File names say nothing: a file is named by a keyed hash (BLAKE3 keyed mode, key derived from the
+  device key) of the record name, and the name itself is sealed inside the file. The record name is the
   associated data of the contents and the file name that of the sealed name, so a file copied or
   renamed over another record does not open. Records are listed by name prefix, read from the
   sealed names.
@@ -196,8 +201,9 @@ the chat_main actor of the other person, whose key is already public:
   one is dropped without being remembered. So one person, however many invitations they make,
   takes one place and cannot keep others out (`InviteBook::keep_incoming`).
 - An invitation is sent again, sealed with the current time, at 5, 15, 30, 60, 120 and then every
-  300 seconds, and expires after 15 minutes. One whose other side's key is not here yet is kept and
-  sent as soon as the key is. A declined one is simply not answered, so the inviter does not learn
+  300 seconds, and expires 15 minutes after it first went out (one made while the device is offline
+  waits for the connection; unsent, it goes when the queue it was made for gives up, after a day).
+  One whose other side's key is not here yet is kept and sent as soon as the key is. A declined one is simply not answered, so the inviter does not learn
   whether the other side is online. When both invite each other, the side with the smaller chat_main
   id takes the other's invitation.
 - Every device tries to open every invitation it hears (one X25519 operation each), as it cannot
@@ -432,7 +438,9 @@ application in hex ids, every notice about a person carrying its chat_main id (`
   reported as failed yet, no chat open and no invitation of ours pending (it could not be made, say
   before the chat_main key was here) is invited again, looked for every 5 seconds; messages already
   reported failed wait for `send_to_peer` or `retry_peer`, so an expired invitation is not made
-  again and again.
+  again and again. The one exception is the device connecting again (once per connection, the start
+  included): the invitation may have expired while it was offline, so whoever has failed messages
+  waiting, no chat and no invitation pending is invited once more.
 - **Starting over**: `restart_peer(peer)` is for a person who asked to start again. The open chat
   with them ends (its session and saved record; their history and the inbox stay), what still
   waited in it goes back to their queue as it was written, with the same ids and before what waited

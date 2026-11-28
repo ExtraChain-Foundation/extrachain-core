@@ -63,9 +63,7 @@ constexpr std::size_t MaxKnownInitials = 4096;
 constexpr std::uint32_t ResealSteps = MaxSkippedSteps - 2;
 
 Key32 hash_of(std::span<const std::uint8_t> data) {
-    Key32 out {};
-    crypto_generichash(out.data(), out.size(), data.data(), data.size(), nullptr, 0);
-    return out;
+    return blake3_hash(data);
 }
 
 bool key_less(const Key32 &a, const Key32 &b) {

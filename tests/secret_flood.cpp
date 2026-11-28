@@ -487,6 +487,38 @@ void test_store() {
 }
 
 // A device restarts with its chats on disk: the session goes on and what waited is delivered
+// 28.11, BLAKE3: records of the older format (keys and names by BLAKE2b) cannot be opened any more,
+// so opening the store removes them; anything else in the folder is left alone
+void test_store_drops_older_format() {
+    const auto dir = std::filesystem::temp_directory_path() / ("secret-store-old-" + std::to_string(randombytes_random()));
+    std::filesystem::create_directories(dir);
+    auto write = [&](const std::string &name, std::uint8_t version) {
+        std::ofstream out(dir / name, std::ios::binary);
+        const char    head[] = { 'S', 'C', 'R', static_cast<char>(version), 1, 2, 3, 4 };
+        out.write(head, sizeof(head));
+    };
+    write(std::string(32, 'a') + ".rec", 2);
+    write(std::string(32, 'b') + ".rec", 3);
+    write("notes.txt", 2);
+    Key32 key {};
+    randombytes_buf(key.data(), key.size());
+    {
+        SecretStore store(dir, key);
+        CHECK(!std::filesystem::exists(dir / (std::string(32, 'a') + ".rec")));
+        CHECK(std::filesystem::exists(dir / (std::string(32, 'b') + ".rec")));
+        CHECK(std::filesystem::exists(dir / "notes.txt"));
+        const Bytes data { 7, 8, 9 };
+        CHECK(store.put("state", data));
+        CHECK(store.get("state") == data);
+    }
+    {
+        // What this format wrote stays
+        SecretStore store(dir, key);
+        CHECK(store.get("state") == (Bytes { 7, 8, 9 }));
+    }
+    std::filesystem::remove_all(dir);
+}
+
 void test_restart_keeps_the_chat() {
     const auto dir = std::filesystem::temp_directory_path() / ("secret-restart-test-" + std::to_string(randombytes_random()));
     Key32      key {};
@@ -947,6 +979,7 @@ int main() {
     test_message_from_away_contact_brings_queue();
     test_invitation_to_someone_away();
     test_store();
+    test_store_drops_older_format();
     test_restart_keeps_the_chat();
     test_invitation_limits();
     test_invitation_answer_is_bound();

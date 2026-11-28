@@ -61,6 +61,7 @@ public:
 
 private:
     std::string file_id(const std::string &name) const;
+    void        drop_older();
 
     std::filesystem::path dir_;
     Key32                 seal_key_ {};

@@ -1,4 +1,4 @@
-"""Build and run the secret chat session tests. Needs libsodium: set RACCOON_TEST_SODIUM to a
+"""Build and run the secret chat session tests. Needs libsodium and BLAKE3: set RACCOON_TEST_SODIUM to a
 prefix that holds include/ and lib/ (a vcpkg installed triplet works)."""
 import os
 from pathlib import Path
@@ -28,7 +28,7 @@ class SecretSessionTests(unittest.TestCase):
                  '-I', str(root / 'sources/chat'),
                  *[str(root / 'sources/chat' / (name + '.cpp')) for name in sources],
                  str(root / 'tests' / (test + '.cpp')),
-                 str(prefix / 'lib/libsodium.a'), '-o', str(binary)],
+                 str(prefix / 'lib/libsodium.a'), str(prefix / 'lib/libblake3.a'), '-o', str(binary)],
                 capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)
             run = subprocess.run([str(binary)], capture_output=True, text=True)
