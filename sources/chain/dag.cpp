@@ -3856,6 +3856,29 @@ void Dag::network_request_file_sections(const SectionId &from, const SectionId &
     });
 }
 
+bool Dag::resolves_previous_sections(
+    const std::map<SectionId, std::pair<std::set<std::string>, std::set<std::string>>> &links) const {
+    for (const auto &[section_id, link] : links) {
+        const auto &references = link.second;
+        if (references.empty() || section_id <= SectionId(0)) {
+            continue;
+        }
+        const auto previous_id = section_id - SectionId(1);
+        const auto received    = links.find(previous_id);
+        if (received != links.end()) {
+            if (!std::ranges::includes(received->second.first, references)) {
+                return false;
+            }
+            continue;
+        }
+        const auto local = read_section(previous_id);
+        if (!local.has_value() || !std::ranges::includes(local->hashs(), references)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Dag::oversized_file_range(const SectionId &from, const SectionId &to) {
     std::lock_guard lock(oversized_file_ranges_mutex_);
     const auto      now = std::chrono::steady_clock::now();
@@ -3927,6 +3950,12 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
         return;
     }
     bool peer_legacy = meta->is_legacy_dag();
+    // Read here: the storage task holds file_sync_response_mutex_, which sync takes after this lock.
+    const bool light_source = [&] {
+        std::lock_guard sync_lock(sync_last_info_mutex_);
+        const auto      info = last_info_.find(peer_id);
+        return info != last_info_.end() && info->second.mode == DagMode::Light;
+    }();
 
     auto reservation = file_sync_budget_.reserve(peer_id, compressed.size() + declared_size.value());
     if (!reservation) {
@@ -3936,6 +3965,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                         compressed,
                         responder,
                         peer_legacy,
+                        light_source,
                         declared_bytes = static_cast<std::size_t>(declared_size.value()),
                         reservation    = std::move(reservation)]() {
         if (reservation->stopped()) {
@@ -4001,7 +4031,9 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
         }
 
         std::map<SectionId, std::string> received_sections;
-        std::optional<SectionId>         invalid_controls_from;
+        // Transaction hashes and previous-section references of each received section.
+        std::map<SectionId, std::pair<std::set<std::string>, std::set<std::string>>> links;
+        std::optional<SectionId>                                                     invalid_controls_from;
         for (const auto &section_data : file_sync->sections) {
             if (mode_ == DagMode::Light) {
                 eLog("[Dag] Skip file section write: light mode");
@@ -4046,12 +4078,22 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                 // control is valid only for the peer's exact preceding control chain.
                 section->control.reset();
                 disk_bytes = Json::serialize(section.value());
+                links.emplace(section_data.section_id, std::pair { section->hashs(), section->prev_hashs() });
             }
 
             if (!received_sections.emplace(section_data.section_id, std::move(disk_bytes)).second) {
                 eWarning("[Dag] Reject duplicate section in a sync batch");
                 return;
             }
+        }
+
+        // A Light peer has no control chain to prove its sections. A section that misses a
+        // transaction breaks a reference of the next section, so each reference must resolve.
+        if (light_source && !resolves_previous_sections(links)) {
+            eWarning("[Dag] Reject Light peer sections {}..{} with an unresolved previous-section reference",
+                     expected_range->first,
+                     expected_range->second);
+            return;
         }
 
         for (const auto &[section_id, bytes] : received_sections) {

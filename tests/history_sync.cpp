@@ -110,7 +110,11 @@ namespace {
 
     // A Full node that fell behind gets the missing tail from a Light peer that keeps it,
     // a Light peer reports its range, and a Light node does not take its snapshot from a Light peer.
-    void check_light_source(Dag &dag, Peer &peer, ExtraChain::Core::ExtraChainNode &node) {
+    void check_light_source(Dag                              &dag,
+                            Peer                             &peer,
+                            ExtraChain::Core::ExtraChainNode &node,
+                            const Actor<KeyPrivate>          &owner,
+                            const Actor<KeyPrivate>          &token) {
         const auto light_info = [](const SectionId &first) {
             return DagLastInfo { .last_section_id         = SectionId(40),
                                  .last_control_section_id = SectionId(-1),
@@ -131,12 +135,12 @@ namespace {
         response.add_identifier(peer.identifier());
         peer.enable_pack_sync();
 
-        // The Light peer does not keep section 21, so it is not a source.
+        // The Light peer does not keep section 21, so it is not a source. The sync decision
+        // returns the node to Ready, so no request after that means none was made.
         dag.start_sync();
         dag.network_status_sync_response(light_info(SectionId(30)), response);
-        std::this_thread::sleep_for(std::chrono::milliseconds(600));
-        TEST_REQUIRE(peer.last_request().empty());
         wait_ready();
+        TEST_REQUIRE(peer.last_request().empty());
 
         // The Light peer keeps sections 10..40: file sections 21..40, no pack sync.
         dag.start_sync();
@@ -149,6 +153,76 @@ namespace {
         TEST_REQUIRE_EQ(peer.range().first, SectionId(21));
         TEST_REQUIRE_EQ(peer.range().second, SectionId(40));
         TEST_REQUIRE_EQ(peer.pack_requests(), 0u);
+
+        // Each previous-section reference of Light peer data must name a known transaction.
+        const auto transaction = [&](int amount, unsigned stamp, int section, std::set<std::string> previous) {
+            Transaction tx;
+            tx.set_type(TransactionType::Conversion);
+            tx.set_sender(owner.id());
+            tx.set_receiver(owner.id());
+            tx.set_token(token.id());
+            tx.set_meta(owner.id().to_string());
+            tx.set_section(SectionId(section));
+            tx.set_amount(BigNumberFloat(amount));
+            tx.set_timestamp(stamp);
+            tx.set_prev_hashs(previous);
+            TEST_REQUIRE(tx.sign(owner));
+            return tx;
+        };
+        const auto first  = transaction(2, 1, 21, {});
+        const auto broken = transaction(1, 2, 22, { std::string(64, 'f') });
+        const auto linked = transaction(1, 2, 22, { first.hash() });
+        const auto links  = [](const std::vector<Section> &sections) {
+            std::map<SectionId, std::pair<std::set<std::string>, std::set<std::string>>> result;
+            for (const auto &section : sections) {
+                result.emplace(section.id, std::pair { section.hashs(), section.prev_hashs() });
+            }
+            return result;
+        };
+        const Section first_section { .id = SectionId(21), .transactions = { first } };
+        TEST_REQUIRE(DagAdmissionTestFixture::resolves_previous_sections(dag,
+                                                                         links({ first_section,
+                                                                                 Section { .id = SectionId(22),
+                                                                                           .transactions = {
+                                                                                               linked } } })));
+        TEST_REQUIRE(!DagAdmissionTestFixture::resolves_previous_sections(dag,
+                                                                          links({ first_section,
+                                                                                  Section { .id = SectionId(22),
+                                                                                            .transactions = {
+                                                                                                broken } } })));
+        // Section 20 is local and has no transaction, so a reference from section 21 cannot resolve.
+        TEST_REQUIRE(!DagAdmissionTestFixture::resolves_previous_sections(dag,
+                                                                          links({ Section {
+                                                                              .id           = SectionId(21),
+                                                                              .transactions = { linked } } })));
+
+        Responder source(node.network());
+        source.add_identifier(peer.identifier());
+        source.set_message_id(peer.last_request());
+        const auto deliver = [&](const Section &last) {
+            WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+            FileSectionsSync  packet { .to = SectionId(40), .sections = {}, .last_section = SectionId(40) };
+            packet.sections.push_back({ SectionId(21), Json::serialize(first_section) });
+            packet.sections.push_back({ SectionId(22), Json::serialize(last) });
+            for (SectionId id(23); id <= SectionId(40); ++id) {
+                packet.sections.push_back({ id, Json::serialize(Section { .id = id }) });
+            }
+            const auto compressed = LegacyCompression::compress(MessagePack::serialize(packet));
+            TEST_REQUIRE(compressed.has_value());
+            dag.network_file_sections_response(compressed.value(), source);
+        };
+        deliver(Section { .id = SectionId(22), .transactions = { broken } });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        TEST_REQUIRE(!dag.read_section(SectionId(21)).has_value());
+        deliver(Section { .id = SectionId(22), .transactions = { linked } });
+        const auto stored_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!dag.read_section(SectionId(22)).has_value()
+               && std::chrono::steady_clock::now() < stored_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_REQUIRE(dag.read_section(SectionId(22)).value().transactions.contains(linked));
+        TEST_REQUIRE(dag.read_section(SectionId(21)).value().transactions.contains(first));
+        wait_ready();
 
         // A Light node reports its tip and first kept section, without a control.
         dag.set_mode(DagMode::Light);
@@ -166,7 +240,7 @@ namespace {
         // A Light node takes its snapshot only from a Full peer.
         dag.start_sync();
         dag.network_status_sync_response(light_info(SectionId(10)), response);
-        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        wait_ready();
         TEST_REQUIRE_EQ(peer.light_requests(), 0u);
     }
 } // namespace
@@ -229,7 +303,7 @@ int main(int argc, char** argv) {
         const auto expected = dag.read_control(SectionId(20)).value().control;
         const auto balances = dag.cache().read_cached_balances();
         if (scenario == "light") {
-            check_light_source(dag, *peer, *node);
+            check_light_source(dag, *peer, *node, owner, token);
         } else if (tip) {
             dag.start_sync();
             Responder response(node->network());
@@ -267,7 +341,10 @@ int main(int argc, char** argv) {
             }
             TEST_REQUIRE_EQ(dag.read_control(SectionId(20)).value().control, expected);
         }
-        TEST_REQUIRE_EQ(dag.cache().read_cached_balances(), balances);
+        // The light scenario accepts new transactions, so only the other scenarios keep the balances.
+        if (scenario != "light") {
+            TEST_REQUIRE_EQ(dag.cache().read_cached_balances(), balances);
+        }
         TEST_REQUIRE(dag.read_section(SectionId(1)).value().transactions.contains(initial));
         node->cleanUp();
         peer.reset();

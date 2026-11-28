@@ -64,6 +64,12 @@ public:
         dag.first_saved_section_ = SectionId(0);
     }
 
+    static bool resolves_previous_sections(
+        Dag&                                                                                dag,
+        const std::map<SectionId, std::pair<std::set<std::string>, std::set<std::string>>>& links) {
+        return dag.resolves_previous_sections(links);
+    }
+
     // A Light node keeps the sections from its snapshot.
     static void set_first_saved_section(Dag& dag, const SectionId& section) {
         dag.first_saved_section_ = section;
