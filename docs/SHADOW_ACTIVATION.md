@@ -99,5 +99,9 @@ committee only logs timeout certificates; heights advance when requests arrive.
   `Transfer ... submitted as intent <hash>`; the committee writes the final transaction,
   which has a different hash. Other legacy transaction types are refused with
   `IntentRequired`.
+- `ExtraChainNode::submit_transfer` returns the intent hash with the transaction. Use it
+  to follow the transfer: `ConsensusService::intent_receipt` reports the status
+  (`Accepted`, `Certified`, `Finalized`, `Rejected` or `Expired`). The console REST API
+  returns this hash from `/transaction/send` and the status from `/transaction/intent`.
 - Console clients that include the Crow REST API must build with `CROW_USE_BOOST`.
   Core headers include Boost.Asio, and standalone Asio conflicts with it.

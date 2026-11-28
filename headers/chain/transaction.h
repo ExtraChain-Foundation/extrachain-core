@@ -19,6 +19,9 @@
 
 #pragma once
 
+#include <optional>
+#include <string>
+
 #include "chain/actor.h"
 #include "utils/bignumber.h"
 #include "utils/bignumber_float.h"
@@ -426,3 +429,15 @@ struct TransactionInfo {
     std::string                hash;
 };
 BOOST_DESCRIBE_STRUCT(TransactionInfo, (), (operation, transaction))
+
+/**
+ * @brief Result of a transfer submission.
+ *
+ * Under Shadow finality a transfer is a signed intent: the committee orders it and writes the
+ * final transaction, which has another hash. intent_hash identifies the operation then; without
+ * finality it is empty and transaction is the stored legacy transaction.
+ */
+struct TransferSubmission {
+    Transaction                transaction;
+    std::optional<std::string> intent_hash;
+};
