@@ -340,6 +340,11 @@ compare the result with the sorted cache rows. The section in `balance_cache_met
 `dag/range.last_cached` must also match that cached section. A matching SQLite file hash
 is not proof because valid SQLite files can have different physical bytes.
 
+For a change to the choice of a DAG sync source, run `tests/light_source_sync.sh` after
+the general combined stand. A Light peer serves a copy of the seed, and an empty Full node
+has only that peer. The Full node must reach the seed tip, pass the DAG audit, and show the
+balance snapshot of the seed.
+
 Stand hacks live in the stand worktree and must never appear in a commit. The ritual for
 every commit: strip the hacks, commit, restore the hacks, rebuild the console. To split a
 mixed working tree into meaningful commits, temporarily revert the unrelated hunk, commit
