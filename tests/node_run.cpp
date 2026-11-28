@@ -82,6 +82,7 @@ int main(int argc, char* argv[]) {
     if (argc < 3) {
         std::printf(
             "usage: %s serve <home> [listen-port] [dfs-payload-bytes] | "
+            "serve-light <home> [listen-port] | "
             "join <home> <peer-ip> <target-section> [listen-port] [peer-port] "
             "[dfs-owner] [dfs-name] [dfs-payload-bytes] | "
             "committee <home> <seed|joiner> <index> <listen-port> <first-port> "
@@ -92,7 +93,7 @@ int main(int argc, char* argv[]) {
     const std::string mode        = argv[1];
     const std::string home        = argv[2];
     std::uint16_t     listen_port = 17593;
-    if (mode == "serve" && argc > 3) {
+    if ((mode == "serve" || mode == "serve-light") && argc > 3) {
         listen_port = static_cast<std::uint16_t>(std::atoi(argv[3]));
     } else if (mode == "join" && argc > 5) {
         listen_port = static_cast<std::uint16_t>(std::atoi(argv[5]));
@@ -1095,14 +1096,15 @@ int main(int argc, char* argv[]) {
         return (progressed || restored_idle) && all_finalized && wave + 1 == wave_count ? 0 : 6;
     }
 
-    if (mode == "serve") {
-        // The core/creator: load its existing profile + chain and serve.
+    if (mode == "serve" || mode == "serve-light") {
+        // The core/creator: load its existing profile + chain and serve. serve-light keeps the
+        // same sections in Light mode, as a Light node that is the only up-to-date peer.
         auto res = node->login(Utils::calculate_hash(LOGIN + PASSWORD)); // calls node->start()
         if (!res.has_value()) {
             std::printf("[node-run] serve login failed (error %d)\n", static_cast<int>(res.error()));
             return 2;
         }
-        node->dag()->set_mode(DagMode::Full);
+        node->dag()->set_mode(mode == "serve-light" ? DagMode::Light : DagMode::Full);
 
         if (argc > 4) {
             const auto                payload_size = static_cast<std::size_t>(std::strtoull(argv[4], nullptr, 10));
