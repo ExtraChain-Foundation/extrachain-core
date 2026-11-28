@@ -676,6 +676,10 @@ public:
     bool oversized_file_range(const SectionId &from, const SectionId &to);
     void remember_oversized_file_range(const SectionId &from, const SectionId &to);
     void network_file_sections_response(const std::string &compressed, const Responder &responder);
+    // True when each previous-section reference of the received sections names a transaction of
+    // the received or the local previous section. Key: section; value: its hashes and references.
+    bool resolves_previous_sections(
+        const std::map<SectionId, std::pair<std::set<std::string>, std::set<std::string>>> &links) const;
 
     // Pack-level sync (peers with dag_version >= 100 only).
     // Server side: respond to peer's queries about our packs.
