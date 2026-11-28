@@ -1986,7 +1986,9 @@ void NetworkService::message_received(const std::string &message,
         return;
     }
 
-    if (message.size() < crypto_sign_BYTES || message.size() > 72 * 1024 * 1024) {
+    // A signed frame is a nonempty body followed by the signature. A signature-only frame
+    // has nothing to parse and must not reach the duplicate cache.
+    if (message.size() <= crypto_sign_BYTES || message.size() > 72 * 1024 * 1024) {
         return;
     }
     const std::string_view msg(message.data(), message.size() - crypto_sign_BYTES);
