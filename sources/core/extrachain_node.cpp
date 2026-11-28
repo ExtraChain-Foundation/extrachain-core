@@ -2644,7 +2644,8 @@ namespace ExtraChain::Core {
         if (!transaction_result.has_value()) {
             return std::unexpected(transaction_result.error());
         }
-        return TransferSubmission { .transaction = std::move(transaction_result.value()), .intent_hash = std::nullopt };
+        return TransferSubmission { .transaction = std::move(transaction_result.value()),
+                                    .intent_hash = std::nullopt };
     }
 
     std::string ExtraChainNode::transaction_error_description(const TransactionError& error) {
