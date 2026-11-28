@@ -64,6 +64,11 @@ public:
         dag.first_saved_section_ = SectionId(0);
     }
 
+    // A Light node keeps the sections from its snapshot.
+    static void set_first_saved_section(Dag& dag, const SectionId& section) {
+        dag.first_saved_section_ = section;
+    }
+
     static void pack_hot(Dag& dag) {
         dag.pack_hot_sections(SectionId(0), dag.first_saved_section_, dag.pack_hot_generation_.load());
     }

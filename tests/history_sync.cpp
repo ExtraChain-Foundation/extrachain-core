@@ -41,6 +41,22 @@ namespace {
                 return;
             const auto body = MessagePack::deserialize<MessageBody>(
                 std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size() - crypto_sign_BYTES));
+            if (body.has_value() && body.value().status == MessageStatus::Request) {
+                if (body.value().message_type == MessageType::DagPackList) {
+                    ++pack_requests_;
+                }
+                if (body.value().message_type == MessageType::DagLightData) {
+                    ++light_requests_;
+                }
+            }
+            if (body.has_value() && body.value().message_type == MessageType::DagSyncLastInfo
+                && body.value().status == MessageStatus::Response) {
+                const auto info = MessagePack::deserialize<DagLastInfo>(body.value().data);
+                TEST_REQUIRE(info.has_value());
+                std::lock_guard lock(mutex_);
+                last_info_ = info.value();
+                return;
+            }
             if (body.has_value() && body.value().message_type == MessageType::DagFileSections
                 && body.value().status == MessageStatus::Response) {
                 ++file_responses_;
@@ -71,13 +87,88 @@ namespace {
         unsigned file_responses() const {
             return file_responses_.load();
         }
+        unsigned pack_requests() const {
+            return pack_requests_.load();
+        }
+        unsigned light_requests() const {
+            return light_requests_.load();
+        }
+        std::optional<DagLastInfo> last_info() {
+            std::lock_guard lock(mutex_);
+            return last_info_;
+        }
 
     private:
         std::mutex  mutex_;
         std::string last_request_;
         std::pair<SectionId, SectionId> range_;
+        std::optional<DagLastInfo>      last_info_;
         std::atomic<unsigned>           file_responses_ { 0 };
+        std::atomic<unsigned>           pack_requests_ { 0 };
+        std::atomic<unsigned>           light_requests_ { 0 };
     };
+
+    // A Full node that fell behind gets the missing tail from a Light peer that keeps it,
+    // a Light peer reports its range, and a Light node does not take its snapshot from a Light peer.
+    void check_light_source(Dag &dag, Peer &peer, ExtraChain::Core::ExtraChainNode &node) {
+        const auto light_info = [](const SectionId &first) {
+            return DagLastInfo { .last_section_id         = SectionId(40),
+                                 .last_control_section_id = SectionId(-1),
+                                 .last_control_hash       = std::string(),
+                                 .zero_date               = 0,
+                                 .status                  = DagStatus::Ready,
+                                 .mode                    = DagMode::Light,
+                                 .first_section_id        = first };
+        };
+        const auto wait_ready = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (dag.status() != DagStatus::Ready && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            TEST_REQUIRE_EQ(dag.status(), DagStatus::Ready);
+        };
+        Responder response(node.network());
+        response.add_identifier(peer.identifier());
+        peer.enable_pack_sync();
+
+        // The Light peer does not keep section 21, so it is not a source.
+        dag.start_sync();
+        dag.network_status_sync_response(light_info(SectionId(30)), response);
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        TEST_REQUIRE(peer.last_request().empty());
+        wait_ready();
+
+        // The Light peer keeps sections 10..40: file sections 21..40, no pack sync.
+        dag.start_sync();
+        dag.network_status_sync_response(light_info(SectionId(10)), response);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (peer.last_request().empty() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_REQUIRE(!peer.last_request().empty());
+        TEST_REQUIRE_EQ(peer.range().first, SectionId(21));
+        TEST_REQUIRE_EQ(peer.range().second, SectionId(40));
+        TEST_REQUIRE_EQ(peer.pack_requests(), 0u);
+
+        // A Light node reports its tip and first kept section, without a control.
+        dag.set_mode(DagMode::Light);
+        DagAdmissionTestFixture::set_first_saved_section(dag, SectionId(10));
+        DagAdmissionTestFixture::leave_sync(dag);
+        dag.network_status_sync_request(response);
+        const auto reported = peer.last_info();
+        TEST_REQUIRE(reported.has_value());
+        TEST_REQUIRE_EQ(reported->mode, DagMode::Light);
+        TEST_REQUIRE_EQ(reported->first_section_id, SectionId(10));
+        TEST_REQUIRE_EQ(reported->last_section_id, dag.current_section());
+        TEST_REQUIRE_EQ(reported->last_control_section_id, SectionId(-1));
+        TEST_REQUIRE(reported->last_control_hash.empty());
+
+        // A Light node takes its snapshot only from a Full peer.
+        dag.start_sync();
+        dag.network_status_sync_response(light_info(SectionId(10)), response);
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        TEST_REQUIRE_EQ(peer.light_requests(), 0u);
+    }
 } // namespace
 
 int main(int argc, char** argv) {
@@ -113,9 +204,10 @@ int main(int argc, char** argv) {
     dag.set_status(DagStatus::Ready);
     auto peer = std::make_shared<Peer>(*node->network());
     node->network()->connections()->insert(peer);
-    if (argc == 2 && (std::string_view(argv[1]) == "controls" || std::string_view(argv[1]) == "tip")) {
-        const bool tip = std::string_view(argv[1]) == "tip";
-        if (!tip) {
+    const std::string_view scenario = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+    if (scenario == "controls" || scenario == "tip" || scenario == "light") {
+        const bool tip = scenario == "tip";
+        if (scenario == "controls") {
             peer->enable_pack_sync();
         }
         Transaction genesis;
@@ -136,7 +228,9 @@ int main(int argc, char** argv) {
         TEST_REQUIRE(dag.generate_hash_from_section(SectionId(0), Force::Active, Force::None).has_value());
         const auto expected = dag.read_control(SectionId(20)).value().control;
         const auto balances = dag.cache().read_cached_balances();
-        if (tip) {
+        if (scenario == "light") {
+            check_light_source(dag, *peer, *node);
+        } else if (tip) {
             dag.start_sync();
             Responder response(node->network());
             response.add_identifier(peer->identifier());
