@@ -295,7 +295,9 @@ enum class WriteResult {
  * @brief Information about the last state of the chain
  *
  * Contains the ID of the last section, its previous hashes,
- * and the timestamp of the genesis section / transaction
+ * and the timestamp of the genesis section / transaction.
+ * A Light node keeps only the sections from first_section_id to its tip and
+ * reports no control, because its control chain starts at its own snapshot.
  */
 struct DagLastInfo {
     SectionId     last_section_id;
@@ -303,10 +305,13 @@ struct DagLastInfo {
     std::string   last_control_hash;
     std::uint64_t zero_date;
     DagStatus     status;
+    DagMode       mode             = DagMode::Full;
+    SectionId     first_section_id = SectionId(0);
 };
-BOOST_DESCRIBE_STRUCT(DagLastInfo,
-                      (),
-                      (last_section_id, last_control_hash, last_control_section_id, zero_date, status))
+BOOST_DESCRIBE_STRUCT(
+    DagLastInfo,
+    (),
+    (last_section_id, last_control_hash, last_control_section_id, zero_date, status, mode, first_section_id))
 
 struct DagControlRangeRequest {
     SectionId from;

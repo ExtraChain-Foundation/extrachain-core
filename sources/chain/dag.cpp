@@ -3651,6 +3651,27 @@ void Dag::network_status_sync_request(const Responder &responder) {
     eLog("[Dag] Peer asked for our height; we are at {}", current_section_.to_string());
 
     if (mode_ == DagMode::Light) {
+        // A Light node is the only up-to-date peer of a Full node that fell behind
+        // when no other Full node is online. Report the tip and the first kept
+        // section, so that the Full node can fetch the missing tail as file sections.
+        // The Light control chain starts at the local snapshot, so it is not reported.
+        if (status_ != DagStatus::Ready || first_saved_section_ < SectionId(0)) {
+            return;
+        }
+        auto section = this->read_section(current_section_);
+        if (!section.has_value()) {
+            return;
+        }
+        responder.send_response(DagLastInfo { .last_section_id         = section->id,
+                                              .last_control_section_id = SectionId(-1),
+                                              .last_control_hash       = std::string(),
+                                              .zero_date               = 0,
+                                              .status                  = status_,
+                                              .mode                    = DagMode::Light,
+                                              .first_section_id        = first_saved_section_ },
+                                MessageType::DagSyncLastInfo,
+                                SendMode::Focused,
+                                MessageStatus::Response);
         return;
     }
 
@@ -3678,6 +3699,8 @@ void Dag::network_status_sync_request(const Responder &responder) {
         .last_control_hash       = last_control.has_value() ? last_control.value().control : std::string(),
         .zero_date               = zero_section.has_value() ? zero_timestamp : 0,
         .status                  = status_,
+        .mode                    = DagMode::Full,
+        .first_section_id        = std::max(first_saved_section_, SectionId(0)),
     };
     // eLog("network_status_sync_request, send: {}", last_info);,
     responder.send_response(last_info, MessageType::DagSyncLastInfo, SendMode::Focused, MessageStatus::Response);
@@ -4566,10 +4589,31 @@ void Dag::handle_sync_request() {
         }
     }
 
+    // The first section that this node must get from a peer.
+    const auto needed_from = [&] {
+        if (hot_gap_from.has_value()) {
+            return hot_gap_from.value();
+        }
+        const auto zero = this->read_section(SectionId(0));
+        if (!zero.has_value() || zero->transactions.empty() || current_section_ < SectionId(0)) {
+            return SectionId(0);
+        }
+        return current_section_ + SectionId(1);
+    }();
+    // A Full peer can send any range. A Light peer keeps only its recent sections and has no
+    // snapshot to give, so it is a source only for a Full node whose gap starts in that range.
+    const auto can_serve = [&](const DagLastInfo &info) {
+        if (info.mode != DagMode::Light) {
+            return true;
+        }
+        return mode_ == DagMode::Full && info.first_section_id >= SectionId(0)
+               && info.first_section_id <= needed_from;
+    };
+
     if (!section.has_value()) {
         for (const auto &[_, info] : last_info_) {
             // eLog("----- {}", info);
-            if (info.last_section_id >= 0 || (info.last_section_id == SectionId(0))) {
+            if (can_serve(info) && info.last_section_id >= SectionId(0)) {
                 need_sync = true;
                 break;
             }
@@ -4581,6 +4625,15 @@ void Dag::handle_sync_request() {
 
         // TODO: better cons
         for (const auto &[_, info] : last_info_) {
+            if (info.mode == DagMode::Light) {
+                // A Light control is local to its snapshot and is not compared.
+                if (can_serve(info) && info.last_section_id > my_index) {
+                    need_sync = true;
+                    break;
+                }
+                continue;
+            }
+
             if (info.last_section_id > my_index) {
                 // Matching closed controls cannot prove that a peer's newer tail is already local.
                 need_sync = true;
@@ -4657,9 +4710,13 @@ void Dag::handle_sync_request() {
     int connections = requests_count_;
     int max_nodes   = std::min(connections, 1);
 
+    // A control request needs the control chain of a Full peer.
+    const bool control_request = need_recontrol && !need_sync;
+
     std::vector<std::pair<std::string, SectionId>> nodes_by_block;
     for (const auto &[id, info] : last_info_) {
-        if (info.last_section_id >= 0 || (info.last_section_id == SectionId(0))) {
+        if (info.last_section_id >= SectionId(0) && can_serve(info)
+            && (!control_request || info.mode == DagMode::Full)) {
             nodes_by_block.emplace_back(id, info.last_section_id);
         }
     }
@@ -4789,9 +4846,12 @@ void Dag::handle_sync_request() {
             // Pack-capable peer: fetch cold history wholesale, then file-sync only the
             // hot tail once pack-sync finishes (see issue_next_pack_request) so the
             // two paths never overlap. Legacy peers fall straight through to file-sync.
-            auto peer_id = responder.identifiers().empty() ? std::string() : *responder.identifiers().begin();
-            auto meta    = node->network()->peer_meta_for(peer_id);
-            if (!hot_gap_from.has_value() && meta.has_value() && meta->supports_pack_sync()) {
+            // A Light peer has no full packs, so it always sends file sections.
+            auto peer_id      = responder.identifiers().empty() ? std::string() : *responder.identifiers().begin();
+            auto meta         = node->network()->peer_meta_for(peer_id);
+            const auto source = last_info_.find(peer_id);
+            const bool light_source = source != last_info_.end() && source->second.mode == DagMode::Light;
+            if (!hot_gap_from.has_value() && !light_source && meta.has_value() && meta->supports_pack_sync()) {
                 start_pack_sync(responder);
             } else {
                 const auto request_to = std::min(sync_last_index_, sync_index + file_sync_batch());
