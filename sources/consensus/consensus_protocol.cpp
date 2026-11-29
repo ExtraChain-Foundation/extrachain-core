@@ -234,9 +234,25 @@ namespace ExtraChain::Consensus {
             input.verified_inputs = input.requested_inputs.value();
         input.requested_inputs.reset();
         const auto request = Json::serialize(input);
-        if (request.size() > IntentPoolLimits {}.maximum_metadata_bytes)
+        const auto maximum = input.method == "import_legacy" && input.legacy_migration.has_value()
+                                 ? MaximumLegacyImportRequestBytes
+                                 : IntentPoolLimits {}.maximum_metadata_bytes;
+        if (request.size() > maximum)
             return std::unexpected(ConsensusError::DataTooLarge);
         return request;
+    }
+
+    std::size_t maximum_request_metadata_bytes(IntentOperation  operation,
+                                               std::string_view metadata,
+                                               std::size_t      pool_limit) {
+        if (operation != IntentOperation::ContractCall || metadata.size() <= pool_limit
+            || metadata.size() > MaximumLegacyImportRequestBytes) {
+            return pool_limit;
+        }
+        const auto request = Json::deserialize<ContractTransactionData>(metadata);
+        return request.has_value() && request->method == "import_legacy" && request->legacy_migration.has_value()
+                   ? MaximumLegacyImportRequestBytes
+                   : pool_limit;
     }
 
     std::string intent_metadata_hash(std::string_view metadata, IntentOperation operation) {
@@ -411,7 +427,9 @@ namespace ExtraChain::Consensus {
             || intent.account_nonce - committed_nonce > limits_.maximum_nonce_gap) {
             return std::unexpected(ConsensusError::InvalidNonce);
         }
-        if (envelope.metadata.size() > limits_.maximum_metadata_bytes) {
+        if (envelope.metadata.size() > maximum_request_metadata_bytes(intent.operation,
+                                                                      envelope.metadata,
+                                                                      limits_.maximum_metadata_bytes)) {
             return std::unexpected(ConsensusError::DataTooLarge);
         }
         const auto hash = hash_intent(intent);

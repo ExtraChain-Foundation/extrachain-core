@@ -123,16 +123,6 @@ namespace ExtraChain::Consensus {
                                                        section });
         }
 
-        std::string token_registry_state_value(const TokenData& token) {
-            return token_registry_state_value(token.owner_id.to_string(),
-                                              token.smart,
-                                              token.kind,
-                                              token.language,
-                                              token.tx_hash.value_or(std::string {}),
-                                              static_cast<std::uint64_t>(
-                                                  token.section_id.value_or(SectionId(0)).to_int().value_or(0)));
-        }
-
         std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> advance_nonces(
             std::map<ActorId, std::uint64_t> nonces,
             const std::vector<Transaction>&  transactions) {
@@ -2975,8 +2965,11 @@ namespace ExtraChain::Consensus {
                 account_state.emplace("@nonce:" + actor.to_string(), std::to_string(nonce));
         }
 
+        // Tokens come from the DAG like contracts do. The registry vector is written after
+        // finality and replicated through ExDFS, so validators saw different rows of it.
         std::map<std::string, std::string>           contract_state;
         std::map<std::string, std::string>           contract_owners;
+        std::map<std::string, std::string>           token_state;
         ExtraChain::Contracts::ContractCatalogFilter filter { .limit = 100 };
         do {
             const auto page = node_.dag()->cache().list_contracts(filter);
@@ -2985,15 +2978,31 @@ namespace ExtraChain::Consensus {
                     contract_state.insert_or_assign(summary.contract_id, contract_state_value(summary));
                     contract_owners.insert_or_assign(summary.contract_id, summary.owner_id);
                 }
+                if (ExtraChain::Contracts::is_system_token_kind(summary.kind)
+                    && summary.deploy_section < batch.manifest.first_section) {
+                    token_state.insert_or_assign(summary.contract_id,
+                                                 token_registry_state_value(summary.owner_id,
+                                                                            summary.contract_id,
+                                                                            summary.kind,
+                                                                            summary.language,
+                                                                            summary.deploy_transaction_hash,
+                                                                            summary.deploy_section));
+                }
             }
             filter.cursor = page.next_cursor;
         } while (filter.cursor.has_value());
-
-        std::map<std::string, std::string> token_state;
-        for (const auto& token : node_.token_manager()->read_registry()) {
-            const auto section = token.section_id.has_value() ? token.section_id.value().to_int().value_or(0) : 0;
-            if (section < batch.manifest.first_section) {
-                token_state.insert_or_assign(token.token_id.to_string(), token_registry_state_value(token));
+        for (const auto& imported : node_.dag()->cache().token_imports()) {
+            const auto section = imported.section.to_int();
+            if (section.has_value() && section.value() >= 0
+                && static_cast<std::uint64_t>(section.value()) < batch.manifest.first_section) {
+                token_state.insert_or_assign(imported.token_id.to_string(),
+                                             token_registry_state_value(imported.owner_id.to_string(),
+                                                                        imported.contract_id.to_string(),
+                                                                        imported.kind,
+                                                                        imported.language,
+                                                                        imported.transaction_hash,
+                                                                        static_cast<std::uint64_t>(
+                                                                            section.value())));
             }
         }
 

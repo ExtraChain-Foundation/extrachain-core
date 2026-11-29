@@ -8,6 +8,31 @@ what we deliberately postponed.
 
 ## Open
 
+### 0.-2 A standard token call costs work for every balance it holds
+
+The fungible token keeps all balances in one state value. Every call, a transfer or a
+query, decodes and encodes all of them inside the 5,000,000 instruction budget of the ABI.
+Measured on storage1 (`ContractManager`, 2026-11-29):
+
+| Module | Largest import | First failing transfer |
+| --- | --- | --- |
+| Rust | 190 balances | about 200 balances |
+| AssemblyScript | 6 balances | 8 balances |
+
+With a larger budget a Rust transfer takes 41 ms at 1,000 balances and 188 ms at 4,500,
+and the 256 KiB result limit stops the state at about 4,700 balances. One contract
+change goes into a Shadow height. A token with thousands of holders and frequent
+transfers, such as ROCC, needs a per-entry contract state first. Until then
+`TokenManager::link_legacy_token` runs the import before it freezes a legacy token and
+refuses a snapshot the target cannot execute.
+
+### 0.-1 The AssemblyScript standard token rejects a request above about 57 KB
+
+`fungible_token_assemblyscript.wasm` answers `Invalid contract request` for any call whose
+arguments exceed 57-59 KB, also with an unlimited instruction budget. The Rust module
+accepts the same request. The host places the input with `wasm_runtime_module_malloc`;
+the AssemblyScript allocator probably uses the same memory. Not investigated further.
+
 ### 0. Vectors and dictionaries need concurrent load testing
 
 A two-node stand covers vector and dictionary creation, row replication, a node restart,

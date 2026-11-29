@@ -38,6 +38,9 @@ namespace ExtraChain::Consensus {
     inline constexpr std::size_t   MaximumBootstrapEntries    = 64;
     inline constexpr std::size_t   MaximumBootstrapBytes      = 4ULL * 1024ULL * 1024ULL;
     inline constexpr std::size_t   MaximumContractMetadataBytes = 8ULL * 1024ULL * 1024ULL;
+    // A legacy token import carries every balance of the snapshot: 16,384 holders take about
+    // 1.9 MB of base64 arguments. Other requests keep the pool limit.
+    inline constexpr std::size_t MaximumLegacyImportRequestBytes = 4ULL * 1024ULL * 1024ULL;
 
     [[nodiscard]] constexpr bool valid_committee_size(std::size_t count) noexcept {
         return count >= MinimumCommitteeSize && count <= MaximumCommitteeSize;
@@ -390,6 +393,12 @@ namespace ExtraChain::Consensus {
         std::uint64_t maximum_nonce_gap      = 64;
         std::size_t   maximum_metadata_bytes = 256ULL * 1024ULL;
     };
+
+    // The request limit for this metadata: MaximumLegacyImportRequestBytes for a legacy token
+    // import, otherwise `pool_limit`.
+    [[nodiscard]] EXTRACHAIN_EXPORT std::size_t maximum_request_metadata_bytes(IntentOperation  operation,
+                                                                               std::string_view metadata,
+                                                                               std::size_t      pool_limit);
 
     class EXTRACHAIN_EXPORT IntentPool {
     public:

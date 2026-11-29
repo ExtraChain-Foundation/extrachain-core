@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <vector>
 #include <optional>
 
@@ -225,6 +226,41 @@ public:
     };
     std::optional<std::pair<std::vector<IndexedTokenMigration>, SectionId>> indexed_token_migrations();
 
+    // A legacy token whose balances a contract imported keeps its token id. Its contract
+    // effects are booked under that id, so balance reads and the state commitment see one
+    // token before and after the import.
+    struct TokenImport {
+        TokenId       token_id;
+        ActorId       contract_id;
+        ActorId       owner_id;
+        std::string   kind;
+        std::string   language;
+        std::string   transaction_hash;
+        SectionId     section;
+        std::uint32_t decimals = 0;
+    };
+    std::optional<TokenImport> token_import(const TokenId& token_id);
+    std::optional<TokenImport> contract_import(const ActorId& contract_id);
+    std::vector<TokenImport>   token_imports();
+
+    // Non-native tokens of the legacy history: the largest number of decimal places their
+    // amounts use and, when one exists, the InitContract transaction that created them.
+    struct LegacyTokenRecord {
+        TokenId                    token_id;
+        std::uint32_t              decimals = 0;
+        std::optional<ActorId>     owner_id;
+        std::optional<std::string> meta;
+        BigNumberFloat             count;
+        std::optional<SectionId>   section;
+        std::optional<std::string> transaction_hash;
+    };
+    // Records the cache pass has indexed, and the section it has covered.
+    std::optional<std::pair<std::vector<LegacyTokenRecord>, SectionId>> indexed_legacy_tokens();
+    // Returns the token whose record changed.
+    static std::optional<TokenId> index_legacy_transaction(const Transaction&                    transaction,
+                                                           std::map<TokenId, LegacyTokenRecord>& records);
+    static std::uint32_t          decimal_places(const BigNumberFloat& amount);
+
 private:
     ExtraChain::Core::ExtraChainNode* node;                            // Node reference
     Dag*                              dag;                             // Dag reference
@@ -273,5 +309,25 @@ private:
     bool rebuild_token_migrations();
     bool token_migrations_follow_cache();
     bool mark_token_migrations_follow_cache();
+    bool ensure_token_index_schema();
+    void ensure_contract_catalog();
+    void load_token_imports();
+    void record_token_import(const TokenImport& record);
+    // The token and decimal places a contract books its effects under, for an import.
+    std::optional<std::pair<TokenId, std::uint32_t>> booked_token(const ActorId& contract_id) const;
+    void                                             project_token_import(const Transaction& transaction);
+    bool                                             load_legacy_tokens();
+    bool                                             rebuild_legacy_tokens();
+    bool write_legacy_tokens(const std::map<TokenId, LegacyTokenRecord>& records,
+                             const std::set<TokenId>&                    changed);
+    bool legacy_tokens_follow_cache();
+    bool mark_legacy_tokens_follow_cache();
+
+    std::map<TokenId, TokenImport>                       token_imports_;
+    std::map<ActorId, std::pair<TokenId, std::uint32_t>> projected_imports_;
+    mutable std::shared_mutex                            token_import_mutex_;
+    bool                                                 token_imports_loaded_ = false;
+    std::map<TokenId, LegacyTokenRecord>                 legacy_tokens_;
+    bool                                                 legacy_tokens_loaded_ = false;
     friend Dag;
 };

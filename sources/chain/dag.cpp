@@ -2916,6 +2916,20 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         save_lock.unlock();
         cache_.check_and_update_cache_thread(current_section_);
     }
+    if (save_lock.owns_lock()) {
+        save_lock.unlock();
+    }
+    // Validation of the next batch reads the token imports of this one; the cache pass
+    // reaches these sections only CACHE_LAG_SECTIONS later.
+    for (const auto &[_, bytes] : sections) {
+        const auto section = Json::deserialize<Section>(bytes);
+        if (!section.has_value()) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        for (const auto &transaction : section.value().transactions) {
+            cache_.index_contract_transaction(transaction);
+        }
+    }
     update_range(true);
     return {};
 }
@@ -3216,7 +3230,7 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     }
 
     if (tx.type() == TransactionType::Regular && !tx.token().is_zero()) {
-        if (node->token_manager()->is_contract_token(tx.token())) {
+        if (node->token_manager()->is_contract_token(tx.token(), tx.section())) {
             return TransactionProveError::InvalidContractPayload;
         }
     }
@@ -3252,8 +3266,8 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
 
     // Validate Minting transactions (owner-only)
     if (tx.type() == TransactionType::Minting) {
-        static const ActorId minting_owner("46710a2d823c23db9fc2ac01e0f84212a8128373");
-        static const TokenId minting_token("468faf2f1be6504a9a26f7f027f7e43380b0d77d");
+        static const ActorId minting_owner(ChainConst::ROCC_OWNER_ID);
+        static const TokenId minting_token(ChainConst::ROCC_TOKEN_ID);
 
         if (targetSender != minting_owner) {
             return TransactionProveError::InvalidSignature;

@@ -522,6 +522,11 @@ namespace ChainConst {
     };
 
     static const auto MAX_TOKEN_COUNT = BigNumberFloat("1000000000000");
+
+    // ROCC is the reward token of the legacy network. It has no InitContract transaction;
+    // only its issuer may mint it.
+    static const std::string ROCC_TOKEN_ID = "468faf2f1be6504a9a26f7f027f7e43380b0d77d";
+    static const std::string ROCC_OWNER_ID = "46710a2d823c23db9fc2ac01e0f84212a8128373";
 } // namespace ChainConst
 MSGPACK_ADD_ENUM(ChainConst::DataRowType)
 
