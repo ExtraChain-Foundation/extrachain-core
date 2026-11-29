@@ -741,15 +741,19 @@ std::expected<Transaction, CreateTokenError> TokenManager::publish_legacy_token_
     if (!found.has_value()) {
         return std::unexpected(CreateTokenError::InvalidTx);
     }
-    auto owner = node->account_controller()->current_profile().get_actor(found->owner_id);
-    if (!owner.has_value()) {
+    if (!node->account_controller()->current_profile().get_actor(found->owner_id).has_value()) {
         return std::unexpected(CreateTokenError::InvalidOwnerId);
     }
     auto module = ExtraChain::Contracts::standard_token_module(ExtraChain::Contracts::FungibleTokenKind, language);
     if (!module.has_value()) {
         return std::unexpected(CreateTokenError::InvalidTx);
     }
-    auto target    = node->account_controller()->create_service();
+    auto target = node->account_controller()->create_service();
+    // create_service adds an actor to the profile, which moves its actors: take the owner after it.
+    auto owner = node->account_controller()->current_profile().get_actor(found->owner_id);
+    if (!owner.has_value()) {
+        return std::unexpected(CreateTokenError::InvalidOwnerId);
+    }
     auto arguments = migration_target_arguments(*found);
     auto block     = static_cast<std::uint64_t>(node->dag()->current_section().to_int().value_or(0)) + 1;
     auto deployment =
@@ -1736,12 +1740,16 @@ std::expected<TokenData, CreateTokenError> TokenManager::create_nft_collection(
     if (!module.has_value()) {
         return std::unexpected(CreateTokenError::InvalidTx);
     }
+    if (!node->account_controller()->current_profile().get_actor(owner_id).has_value()) {
+        return std::unexpected(CreateTokenError::InvalidOwnerId);
+    }
+    auto collection_actor = node->account_controller()->create_service();
+    // create_service adds an actor to the profile, which moves its actors: take the owner after it.
     auto owner_actor = node->account_controller()->current_profile().get_actor(owner_id);
     if (!owner_actor.has_value()) {
         return std::unexpected(CreateTokenError::InvalidOwnerId);
     }
-    auto collection_actor = node->account_controller()->create_service();
-    auto arguments        = collection_init_arguments(collection_name, Utils::str_to_upper(symbol));
+    auto arguments = collection_init_arguments(collection_name, Utils::str_to_upper(symbol));
     auto deployment =
         node->contract_manager()->prepare_deploy(collection_actor.id().to_string(),
                                                  owner_id.to_string(),
