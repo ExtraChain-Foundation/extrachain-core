@@ -311,18 +311,21 @@ namespace ExtraChain::Core {
         const auto limits = runtime_limits();
         prepare_folders();
 
-        // Auto-migrate legacy hex-shard DAG layout into decimal hot/ + packs/.
-        // No-op when storage is already up to date. Must run before `new Dag(...)`
-        // so the constructor reads range/sections in the new layout.
+        // Must run before the Dag is created, so it reads the converted layout.
         if (DagMigration::needs_migration()) {
             eLog("[Node] Legacy DAG layout detected — migrating");
-            auto res = DagMigration::migrate([](const DagMigration::Progress& p) {
-                if (p.processed % 10000 == 0 || p.stage == "done") {
-                    eLog("[Node] Migration {}: {}/{}", p.stage, p.processed, p.total);
-                }
-            });
+            auto last_log = std::chrono::steady_clock::time_point {};
+            auto res =
+                DagMigration::migrate(runtime_profile_ != RuntimeProfile::FullNode,
+                                      [&last_log](const DagMigration::Progress& p) {
+                                          const auto now = std::chrono::steady_clock::now();
+                                          if (now - last_log < std::chrono::seconds(10) && p.stage != "done")
+                                              return;
+                                          last_log = now;
+                                          eLog("[Node] Migration {}: {}/{}", p.stage, p.processed, p.total);
+                                      });
             if (!res.has_value()) {
-                eCritical("[Node] DAG migration failed: error {}", static_cast<int>(res.error()));
+                eCritical("[Node] DAG migration failed: {}", magic_enum::enum_name(res.error()));
                 node_enabled.store(false);
                 return;
             } else {

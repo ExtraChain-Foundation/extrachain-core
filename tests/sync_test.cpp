@@ -50,8 +50,10 @@
 #include "network/wire_format.h"
 #include "utils/bignumber.h"
 #include "utils/bignumber_float.h"
+#include "utils/db_connector.h"
 #include "utils/exc_logs.h"
 #include "utils/exc_utils.h"
+#include "utils/file_io.h"
 #include "test_support.h"
 
 namespace {
@@ -919,73 +921,183 @@ public:
         TEST_REQUIRE_MESSAGE(mtx.verify(signer_pub), "signature must still verify after migration");
     }
 
-    void migrationKeepsRecoverableLegacyBackup() {
+    // A legacy dag/ folder: sections [0, last] in hex shards, without the files of `gaps`
+    // (a legacy node stores no file for a section without transactions).
+    static void write_legacy_dag(const std::filesystem::path &root, int last, const std::vector<int> &gaps) {
+        namespace fs = std::filesystem;
+        WireFormat::Scope legacy(WireFormat::Mode::Legacy);
+        for (int id = 0; id <= last; ++id) {
+            if (std::ranges::find(gaps, id) != gaps.end())
+                continue;
+            Transaction tx;
+            tx.set_section(SectionId(id));
+            tx.set_type(TransactionType::Regular);
+            tx.set_amount(BigNumberFloat("100"));
+            tx.set_timestamp(1774951775152ULL + id);
+            const auto shard = root / "dag" / fmt::format("{:x}", id / 10000);
+            fs::create_directories(shard);
+            std::ofstream(shard / fmt::format("{:x}", id), std::ios::binary)
+                << Json::serialize(Section { .id = SectionId(id), .transactions = { tx } });
+        }
+        std::ofstream(root / "dag" / "range", std::ios::binary)
+            << Json::serialize(SectionRange { .first       = "0",
+                                              .last        = fmt::format("{:x}", last),
+                                              .last_cached = fmt::format("{:x}", last - 15) });
+        fs::create_directories(root / "dag" / "cache");
+        DbConnector balances((root / "dag" / "cache" / "BalanceCache.db").string());
+        balances.open();
+        balances.query("CREATE TABLE IF NOT EXISTS balance_cache(actor_id TEXT, token_id TEXT, balance TEXT)");
+        balances.query("INSERT INTO balance_cache VALUES('a', 't', 'ff')");
+    }
+
+    static std::optional<Section> packed_section(const std::filesystem::path &packs, int id) {
+        Pack::Registry registry(packs);
+        registry.rescan();
+        const auto payload = registry.read_section(SectionId(id));
+        if (!payload.has_value())
+            return std::nullopt;
+        WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+        auto              section = Json::deserialize<Section>(payload.value());
+        return section.has_value() ? std::optional<Section>(section.value()) : std::nullopt;
+    }
+
+    static std::string balance_of(const std::filesystem::path &root) {
+        DbConnector balances((root / "dag" / "cache" / "BalanceCache.db").string());
+        balances.open(false);
+        const auto rows = balances.select("SELECT balance FROM balance_cache");
+        return rows.empty() ? std::string() : rows.front().at("balance");
+    }
+
+    // Sealed ranges become packs in place, gaps become empty sections, the tail lands in
+    // the hot store and the legacy shards are gone; no copy of the history is left.
+    void migrationPacksLegacyShardsInPlace() {
         namespace fs             = std::filesystem;
         const auto original_path = fs::current_path();
-        const auto root          = fs::temp_directory_path() / "exc_staged_migration";
+        const auto root          = fs::temp_directory_path() / "exc_inplace_migration";
         fs::remove_all(root);
-        fs::create_directories(root / "dag" / "0");
+        fs::create_directories(root);
+        const int last = 10000 + HOT_PACK_LAG + 20;
+        write_legacy_dag(root, last, { 7, 9999, 10005 });
+        std::ofstream(root / "dag" / "0" / "notes.tar.gz") << "operator archive";
+        std::ofstream(root / "dag" / "0" / "._5") << "macOS metadata";
         fs::current_path(root);
 
-        Transaction tx;
-        tx.set_section(SectionId(0));
-        tx.set_type(TransactionType::Genesis);
-        tx.set_sender(ActorId());
-        tx.set_receiver(ActorId());
-        Section section { .id = SectionId(0), .transactions = { tx } };
-
-        {
-            WireFormat::Scope legacy(WireFormat::Mode::Legacy);
-            std::ofstream     section_file(root / "dag" / "0" / "0", std::ios::binary);
-            section_file << Json::serialize(section);
-            std::ofstream range_file(root / "dag" / "range", std::ios::binary);
-            range_file << Json::serialize(SectionRange { .first = "0", .last = "0", .last_cached = "0" });
-        }
-
-        const auto migrated = DagMigration::migrate();
+        TEST_REQUIRE(DagMigration::needs_migration());
+        const auto migrated = DagMigration::migrate(false);
+        const bool pending  = DagMigration::needs_migration();
+        const auto settings = Utils::read_settings();
         fs::current_path(original_path);
 
-        TEST_REQUIRE_MESSAGE(migrated.has_value(), "staged migration must succeed");
-        TEST_REQUIRE(fs::exists(root / "dag" / "hot" / "0"));
-        TEST_REQUIRE(fs::exists(root / "dag.legacy-backup" / "0" / "0"));
-        TEST_REQUIRE(!fs::exists(root / "dag.migration-staging"));
+        TEST_REQUIRE_MESSAGE(migrated.has_value(), "in-place migration must succeed");
+        TEST_REQUIRE(!pending);
+        TEST_REQUIRE_EQ(settings.dag_version.value_or(0), CURRENT_DAG_VERSION);
+        TEST_REQUIRE(fs::exists(root / "dag" / "packs" / "0.pack"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "packs" / "1.pack"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "0"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "1"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "legacy-migration"));
+        TEST_REQUIRE(fs::exists(root / "dag" / "legacy-extra" / "0" / "notes.tar.gz"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "legacy-extra" / "0" / "._5"));
+        for (const auto &entry : fs::directory_iterator(root / "dag"))
+            TEST_REQUIRE(!entry.path().filename().string().starts_with(".retired-"));
+
+        const auto section = packed_section(root / "dag" / "packs", 4096);
+        TEST_REQUIRE(section.has_value());
+        TEST_REQUIRE_EQ(section->transactions.size(), static_cast<std::size_t>(1));
+        TEST_REQUIRE(section->transactions.begin()->section() == SectionId(4096));
+        TEST_REQUIRE(section->transactions.begin()->amount() == BigNumberFloat("100"));
+        const auto gap = packed_section(root / "dag" / "packs", 7);
+        TEST_REQUIRE(gap.has_value());
+        TEST_REQUIRE(gap->transactions.empty());
+
+        {
+            HotSectionStore hot(root / "dag" / "hot" / "HotSections.db");
+            TEST_REQUIRE(hot.get(SectionId(10000)).has_value());
+            TEST_REQUIRE(hot.get(SectionId(last)).has_value());
+            TEST_REQUIRE(!hot.get(SectionId(10005)).has_value());
+            const auto committed = hot.committed_range();
+            TEST_REQUIRE(committed.has_value());
+            TEST_REQUIRE(committed->second == SectionId(last));
+        }
+
+        const auto range = FileIo::read_all(root / "dag" / "range");
+        TEST_REQUIRE(range.has_value());
+        const auto decimal = Json::deserialize<SectionRange>(range.value());
+        TEST_REQUIRE(decimal.has_value());
+        TEST_REQUIRE_EQ(decimal->last, std::to_string(last));
+        TEST_REQUIRE_EQ(balance_of(root), std::string("255"));
 
         fs::remove_all(root);
     }
 
-    void migrationRecoversInterruptedActivation() {
+    // A stop can leave a torn pack, a renamed shard that was not deleted yet, and the state
+    // file after the balance cache was converted. A rerun repairs all three and does not
+    // read the decimal balances as hex again.
+    void migrationResumesAfterStop() {
         namespace fs             = std::filesystem;
         const auto original_path = fs::current_path();
-        const auto root          = fs::temp_directory_path() / "exc_staged_migration_recovery";
+        const auto root          = fs::temp_directory_path() / "exc_inplace_migration_resume";
         fs::remove_all(root);
-        fs::create_directories(root / "dag" / "0");
+        fs::create_directories(root);
+        const int last = 10000 + HOT_PACK_LAG + 20;
+        write_legacy_dag(root, last, {});
         fs::current_path(root);
 
-        Transaction tx;
-        tx.set_section(SectionId(0));
-        tx.set_type(TransactionType::Genesis);
-        Section section { .id = SectionId(0), .transactions = { tx } };
+        const auto first = DagMigration::migrate(false);
+        TEST_REQUIRE_MESSAGE(first.has_value(), "first run must succeed");
+        const auto range = FileIo::read_all(root / "dag" / "range");
+        TEST_REQUIRE(range.has_value());
 
+        write_legacy_dag(root, 9999, {});
+        std::ofstream(root / "dag" / "legacy-migration", std::ios::trunc) << "{\"range\":" << range.value() << "}";
+        std::ofstream(root / "dag" / "range", std::ios::trunc) << range.value();
+        std::ofstream(root / "dag" / "packs" / "0.pack", std::ios::trunc) << "torn";
+        fs::create_directories(root / "dag" / ".retired-5");
+        std::ofstream(root / "dag" / ".retired-5" / "c350") << "{}";
         {
-            WireFormat::Scope legacy(WireFormat::Mode::Legacy);
-            std::ofstream     section_file(root / "dag" / "0" / "0", std::ios::binary);
-            section_file << Json::serialize(section);
-            std::ofstream range_file(root / "dag" / "range", std::ios::binary);
-            range_file << Json::serialize(SectionRange { .first = "0", .last = "0", .last_cached = "0" });
+            DbConnector balances((root / "dag" / "cache" / "BalanceCache.db").string());
+            balances.open(false);
+            balances.query("DELETE FROM balance_cache WHERE balance = 'ff'");
         }
 
-        fs::copy(root / "dag", root / "dag.migration-staging", fs::copy_options::recursive);
-        std::ofstream(root / "dag.migration-staging" / "copy.complete") << "complete";
-        fs::rename(root / "dag", root / "dag.legacy-backup");
-
         TEST_REQUIRE(DagMigration::needs_migration());
-        const auto migrated = DagMigration::migrate();
+        const auto resumed = DagMigration::migrate(false);
+        const bool pending = DagMigration::needs_migration();
         fs::current_path(original_path);
 
-        TEST_REQUIRE_MESSAGE(migrated.has_value(), "migration must resume between activation renames");
-        TEST_REQUIRE(fs::exists(root / "dag" / "hot" / "0"));
-        TEST_REQUIRE(fs::exists(root / "dag.legacy-backup" / "0" / "0"));
-        TEST_REQUIRE(!fs::exists(root / "dag.migration-staging"));
+        TEST_REQUIRE_MESSAGE(resumed.has_value(), "rerun after a stop must succeed");
+        TEST_REQUIRE(!pending);
+        TEST_REQUIRE(!fs::exists(root / "dag" / ".retired-5"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "0"));
+        TEST_REQUIRE(packed_section(root / "dag" / "packs", 9999).has_value());
+        TEST_REQUIRE_EQ(balance_of(root), std::string("255"));
+
+        fs::remove_all(root);
+    }
+
+    // A Light node keeps a sparse history, so nothing is sealed and gaps stay absent.
+    void migrationKeepsLightHistoryHot() {
+        namespace fs             = std::filesystem;
+        const auto original_path = fs::current_path();
+        const auto root          = fs::temp_directory_path() / "exc_inplace_migration_light";
+        fs::remove_all(root);
+        fs::create_directories(root);
+        const int last = 10000 + HOT_PACK_LAG + 20;
+        write_legacy_dag(root, last, { 7 });
+        fs::current_path(root);
+
+        const auto migrated = DagMigration::migrate(true);
+        fs::current_path(original_path);
+
+        TEST_REQUIRE_MESSAGE(migrated.has_value(), "Light migration must succeed");
+        TEST_REQUIRE(!fs::exists(root / "dag" / "packs" / "0.pack"));
+        TEST_REQUIRE(!fs::exists(root / "dag" / "0"));
+        {
+            HotSectionStore hot(root / "dag" / "hot" / "HotSections.db");
+            TEST_REQUIRE(hot.get(SectionId(6)).has_value());
+            TEST_REQUIRE(!hot.get(SectionId(7)).has_value());
+            TEST_REQUIRE(hot.get(SectionId(last)).has_value());
+        }
 
         fs::remove_all(root);
     }
@@ -1063,11 +1175,14 @@ int main() {
     runner.run("migration value and signature", [&] {
         tests.migrationPreservesValuesAndSignature();
     });
-    runner.run("migration backup", [&] {
-        tests.migrationKeepsRecoverableLegacyBackup();
+    runner.run("migration packs legacy shards in place", [&] {
+        tests.migrationPacksLegacyShardsInPlace();
     });
-    runner.run("migration interrupted activation", [&] {
-        tests.migrationRecoversInterruptedActivation();
+    runner.run("migration resumes after a stop", [&] {
+        tests.migrationResumesAfterStop();
+    });
+    runner.run("migration keeps Light history hot", [&] {
+        tests.migrationKeepsLightHistoryHot();
     });
     return runner.result();
 }

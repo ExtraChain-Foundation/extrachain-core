@@ -36,34 +36,29 @@ enum class Error {
     WriteFailed,
     ParseFailed,
     PackFailed,
-    CheckpointFailed,
-    CopyFailed,
-    ValidationFailed,
-    ActivationFailed,
-    BackupExists
+    ValidationFailed
 };
 
 struct Progress {
     std::uint64_t processed;   // sections converted so far
     std::uint64_t total;       // estimated total sections
-    std::string   stage;       // "sections" | "packing" | "balance_cache" | "done"
+    std::string   stage;       // "sections" | "hot" | "done"
 };
 
 using ProgressCallback = std::function<void(const Progress &)>;
 
 /**
- * Returns true if dag/ on disk contains the pre-decimal, pre-pack layout
- * (hex shard folders containing hex-named section files).
+ * True while dag/ holds legacy hex shard folders or an unfinished conversion.
  */
 EXTRACHAIN_EXPORT bool needs_migration();
 
 /**
- * Convert legacy hex-indexed DAG into decimal hot/ files and packed cold packs.
- * The conversion runs in a sibling staging directory. The live DAG is replaced
- * only after validation, and the legacy directory remains as a backup.
- * Idempotent — safe to call on already-migrated storage (returns AlreadyCurrent).
+ * Convert the legacy hex-sharded DAG in place: every sealed range becomes one pack, the
+ * tail goes to the hot section store, then the range file, the balance cache and
+ * dag_version follow. Each shard is deleted once its pack reads back equal, so the
+ * conversion needs no second copy of the history. A rerun after a stop resumes.
+ * A Light node seals nothing: its missing sections are not empty ones.
  */
-EXTRACHAIN_EXPORT std::expected<void, Error>
-migrate(ProgressCallback on_progress = {});
+EXTRACHAIN_EXPORT std::expected<void, Error> migrate(bool light, ProgressCallback on_progress = {});
 
 } // namespace DagMigration
