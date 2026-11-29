@@ -106,6 +106,12 @@ committee only logs timeout certificates; heights advance when requests arrive.
 - Console clients that include the Crow REST API must build with `CROW_USE_BOOST`.
   Core headers include Boost.Asio, and standalone Asio conflicts with it.
   extrachain-console-client sets it in its CMake target.
+- An observer is often connected to one validator only. It asks only connected
+  validators for a missing batch, and it keeps a batch that arrives before its parent
+  until the parent is staged. Before this, an observer three heights behind needed
+  5.5 minutes to see a transfer finalized (stand run of 2026-11-29); now about 3 s.
+- A finalized batch publishes the `TokensRegistry` row of a token the node created, as
+  the legacy admission path does.
 
 ## Users who upgrade later
 
