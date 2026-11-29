@@ -63,6 +63,28 @@ static constexpr std::uint64_t PACK_SYNC_MAX_ID =
 // every accepted section.
 static constexpr long long RANGE_PERSIST_INTERVAL = 256;
 
+// Contract intents execute against the applied state only. When two of them touch the same
+// contract and the first is not applied yet, the second names a state that will be gone: its
+// certified batch could not be installed. The nested calls also name the state of their contract.
+static std::set<std::string> touched_contracts(const Transaction &transaction) {
+    std::set<std::string> result;
+    if (!transaction.consensus_intent().has_value() || !is_contract_transaction(transaction.type()))
+        return result;
+    result.insert(transaction.receiver().to_string());
+    const auto metadata = Json::deserialize<ContractTransactionData>(transaction.meta().value_or(""));
+    if (metadata.has_value()) {
+        for (const auto &transition : metadata.value().transitions)
+            result.insert(transition.contract_id);
+    }
+    return result;
+}
+
+static bool intersects(const std::set<std::string> &left, const std::set<std::string> &right) {
+    return std::ranges::any_of(left, [&](const auto &value) {
+        return right.contains(value);
+    });
+}
+
 Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     : node(node)
     , transaction_cache_(node)
@@ -2461,7 +2483,8 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
                               std::string                                               previous_section_root,
                               std::optional<Transaction>                                settlement,
                               std::vector<std::string>                                 *rejected_contracts,
-                              std::vector<std::string>                                 *deferred_contracts) {
+                              std::vector<std::string>                                 *deferred_contracts,
+                              const std::vector<Transaction>                           &staged_ancestors) {
     using namespace ExtraChain::Consensus;
     constexpr std::size_t MaximumTransactionsPerSection = 256;
     if (first_section < SectionId(0) || last_section < first_section
@@ -2519,6 +2542,9 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     }
     std::size_t       included = 0;
     std::set<ActorId> blocked_senders;
+    std::set<std::string> busy_contracts;
+    for (const auto &transaction : staged_ancestors)
+        busy_contracts.merge(touched_contracts(transaction));
     for (std::size_t index = 0; index < intents.size(); ++index) {
         if (blocked_senders.contains(intents[index].intent.sender))
             continue;
@@ -2532,8 +2558,16 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         if (!materialized.has_value()) {
             return std::unexpected(materialized.error());
         }
+        std::set<std::string> contracts;
         if (is_contract_operation(intents[index].intent.operation)) {
-            const auto result = node->complete_contract_intent(materialized.value());
+            // A request for a busy contract waits: it is valid or stale only after the apply.
+            auto result = TransactionProveError::ContractDependencyMissing;
+            if (!busy_contracts.contains(materialized.value().receiver().to_string())) {
+                result    = node->complete_contract_intent(materialized.value());
+                contracts = touched_contracts(materialized.value());
+                if (result == TransactionProveError::NoError && intersects(contracts, busy_contracts))
+                    result = TransactionProveError::ContractDependencyMissing;
+            }
             if (result != TransactionProveError::NoError) {
                 auto *requests = result == TransactionProveError::ContractDependencyMissing ? deferred_contracts
                                                                                             : rejected_contracts;
@@ -2558,6 +2592,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         if (!transactions.insert(materialized.value()).second)
             return std::unexpected(ConsensusError::InvalidIntent);
         encoded_payload_bytes += added_bytes;
+        busy_contracts.merge(contracts);
         ++included;
         if ((position + 1) % MaximumTransactionsPerSection == 0 && section_index + 1 < sections.size()) {
             previous_hashes = sections[section_index].hashs();
@@ -2730,11 +2765,21 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::validate_shadow_
         for (const auto &transaction : staged_ancestors)
             cache_.process_transaction(transaction, balances);
     }
+    std::set<std::string> busy_contracts;
+    for (const auto &transaction : staged_ancestors)
+        busy_contracts.merge(touched_contracts(transaction));
     std::set<Transaction> accepted_transactions = std::move(staged_ancestors);
     for (auto &section : sections) {
         while (!section.transactions.empty()) {
-            const auto transaction        = section.transactions.begin();
-            bool       dependency_missing = false;
+            const auto transaction = section.transactions.begin();
+            auto       contracts   = touched_contracts(*transaction);
+            if (intersects(contracts, busy_contracts)) {
+                eWarning("[Dag] Batch transaction {} uses a contract that an unapplied transaction changes",
+                         transaction->hash());
+                return std::unexpected(ConsensusError::InvalidRoot);
+            }
+            busy_contracts.merge(contracts);
+            bool dependency_missing = false;
             if (!validate_repair_transaction(*transaction,
                                              accepted_transactions,
                                              true,

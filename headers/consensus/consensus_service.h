@@ -241,6 +241,11 @@ namespace ExtraChain::Consensus {
             std::uint64_t                first_section,
             std::string*                 missing_ancestor = nullptr,
             std::optional<std::uint64_t> applied_height   = std::nullopt) const;
+        /// The certified transactions that this node has not applied yet.
+        [[nodiscard]] std::expected<std::vector<Transaction>, ConsensusError> unapplied_ancestor_transactions(
+            const QuorumCertificate& parent,
+            std::uint64_t            first_section,
+            std::string*             missing_ancestor = nullptr) const;
         /// Ancestors as a set, ready for the DAG's balance proofs. An empty set means
         /// the parent is already canonical; a broken ancestor chain is an error, not
         /// an empty set, so a proposal is never accepted on a silently weaker check.
