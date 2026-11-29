@@ -518,6 +518,7 @@ private:
     std::unordered_map<std::string, Dfs::DirRow> files_ready_status_;
     std::set<std::pair<ActorId, std::string>>    files_waiting_;
 
+    bool repair_local_file_state(const ActorId &owner_id, const Dfs::DirRow &row);
     void check_all_files(std::string identifier);
 
     // for store_vector and store_dictionary
