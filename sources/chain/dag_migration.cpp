@@ -497,7 +497,13 @@ namespace DagMigration {
                     const auto index = next.fetch_add(1);
                     if (index >= sealed.size())
                         return;
-                    const auto      packed = pack_shard(dag_root, sealed[index], empty);
+                    std::expected<void, Error> packed;
+                    try {
+                        packed = pack_shard(dag_root, sealed[index], empty);
+                    } catch (const std::exception &error) {
+                        eCritical("[Migration] Shard {} failed: {}", sealed[index].index, error.what());
+                        packed = std::unexpected(Error::ReadFailed);
+                    }
                     std::lock_guard lock(mutex);
                     if (!packed.has_value()) {
                         if (!failure.has_value())
@@ -570,7 +576,13 @@ namespace DagMigration {
         // nothing may be sealed with placeholders.
         light = light || settings.dag_mode == DagMode::Light;
         eLog("[Migration] Converting the legacy DAG in place{}", light ? " (Light: hot store only)" : "");
-        auto migrated = migrate_at(ChainConst::DAG_FOLDER, light, on_progress);
+        std::expected<void, Error> migrated;
+        try {
+            migrated = migrate_at(ChainConst::DAG_FOLDER, light, on_progress);
+        } catch (const std::exception &error) {
+            eCritical("[Migration] Stopped: {}", error.what());
+            migrated = std::unexpected(Error::ReadFailed);
+        }
         if (migrated.has_value())
             eLog("[Migration] Complete");
         return migrated;
