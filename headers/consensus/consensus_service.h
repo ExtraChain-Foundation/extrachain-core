@@ -149,6 +149,13 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] bool activation_pending() const noexcept;
         /** @brief The last legacy section that a pending activation needs, if one is pending. */
         [[nodiscard]] std::optional<std::uint64_t> pending_activation_boundary() const noexcept;
+        /**
+         * @brief Send again the pending intents that this process submitted.
+         *
+         * A Full node sends an intent once. A send can be lost, for example while the node
+         * still follows the committee after a start, and the intent then waits until it expires.
+         */
+        void               resend_local_intents();
         [[nodiscard]] bool voting() const noexcept;
         [[nodiscard]] bool controls_section(std::uint64_t section) const;
         [[nodiscard]] bool requires_intent_v2() const noexcept;
@@ -305,6 +312,8 @@ namespace ExtraChain::Consensus {
         std::optional<std::uint64_t>                                  pending_activation_section_;
         std::unique_ptr<IntentStore>                                  intent_store_;
         IntentPool                                                    intent_pool_;
+        // Senders of intents submitted by this process; their pending intents are sent again.
+        std::set<ActorId>                                             local_senders_;
         std::map<std::string, std::chrono::steady_clock::time_point>  deferred_contract_intents_;
         bool                                                          pending_intents_restored_ = false;
         std::map<ActorId, std::uint64_t>                              committed_nonces_;

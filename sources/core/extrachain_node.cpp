@@ -3109,6 +3109,9 @@ namespace ExtraChain::Core {
         if (consensus_service_ && consensus_service_->activation_pending()) {
             activate_consensus();
         }
+        if (consensus_service_) {
+            consensus_service_->resend_local_intents();
+        }
     }
 
     void ExtraChainNode::dagSyncCheck() {

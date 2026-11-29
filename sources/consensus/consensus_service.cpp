@@ -1295,7 +1295,33 @@ namespace ExtraChain::Consensus {
         const auto     accepted = accept_intent(envelope, true);
         if (!accepted.has_value())
             return std::unexpected(accepted.error());
+        local_senders_.insert(sender.id());
         return envelope;
+    }
+
+    void ConsensusService::resend_local_intents() {
+        std::vector<IntentEnvelope> pending;
+        {
+            std::lock_guard lock(mutex_);
+            // A Light node sends its pending intents to each new peer (see peer_connected).
+            if (!consensus_ || node_.dag()->mode() == DagMode::Light || local_senders_.empty())
+                return;
+            for (auto& envelope : intent_pool_.ready(committed_nonces_, intent_height(), 64, 4 * 1024 * 1024)) {
+                if (local_senders_.contains(envelope.intent.sender))
+                    pending.push_back(std::move(envelope));
+            }
+        }
+        // Receivers ignore an intent that they already hold (DuplicateIntent).
+        for (const auto& envelope : pending) {
+            if (!send_relay(MessageType::ConsensusIntent,
+                            MessageStatus::NoStatus,
+                            MessagePack::serialize(envelope))) {
+                node_.network()->send_message(envelope,
+                                              MessageType::ConsensusIntent,
+                                              SendMode::Broadcast,
+                                              MessageStatus::NoStatus);
+            }
+        }
     }
 
     std::vector<IntentEnvelope> ConsensusService::ready_intents(std::size_t maximum_count,
