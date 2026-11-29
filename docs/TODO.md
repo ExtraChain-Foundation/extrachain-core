@@ -8,30 +8,30 @@ what we deliberately postponed.
 
 ## Open
 
-### 0.-2 A standard token call costs work for every balance it holds
+### 0.-2 A standard token call costs work for every balance it holds — done 2026-11-29
 
-The fungible token keeps all balances in one state value. Every call, a transfer or a
-query, decodes and encodes all of them inside the 5,000,000 instruction budget of the ABI.
-Measured on storage1 (`ContractManager`, 2026-11-29):
+ABI 5 stores a contract state as a root and sorted entries. A module receives only the
+root and reads and writes entries through `exc_state_get` and `exc_state_set`. The
+standard fungible ledger keeps balances, allowances and locks as entries, so a call reads
+only the entries it uses. `import_legacy` takes ordered parts of 256 balances. Measured
+on storage1 with 50,000 holders and the 5,000,000 instruction budget:
 
-| Module | Largest import | First failing transfer |
-| --- | --- | --- |
-| Rust | 190 balances | about 200 balances |
-| AssemblyScript | 6 balances | 8 balances |
+| Module | Import part (256 balances) | Transfer at 50,000 holders | Transfer at 1 holder |
+| --- | --- | --- | --- |
+| Rust | 1,457,072 | 82,734 | 77,721 |
+| AssemblyScript | 2,373,426 | 169,363 | 148,369 |
 
-With a larger budget a Rust transfer takes 41 ms at 1,000 balances and 188 ms at 4,500,
-and the 256 KiB result limit stops the state at about 4,700 balances. One contract
-change goes into a Shadow height. A token with thousands of holders and frequent
-transfers, such as ROCC, needs a per-entry contract state first. Until then
-`TokenManager::link_legacy_token` runs the import before it freezes a legacy token and
-refuses a snapshot the target cannot execute.
+Both languages give the same state (1,452,864 bytes, about 29 bytes for each holder). The
+host still copies, merges and hashes the complete state for each change, about 1 ms for a
+`ContractManager` call at 50,000 holders. A state is at most 4 MiB, about 100,000 holders.
+A Merkle state commitment would remove the linear host cost; these sizes do not need it.
+Under Shadow the import parts go one after the other, one height or more each.
 
-### 0.-1 The AssemblyScript standard token rejects a request above about 57 KB
+### 0.-1 The AssemblyScript standard token rejects a request above about 57 KB — done 2026-11-29
 
-`fungible_token_assemblyscript.wasm` answers `Invalid contract request` for any call whose
-arguments exceed 57-59 KB, also with an unlimited instruction budget. The Rust module
-accepts the same request. The host places the input with `wasm_runtime_module_malloc`;
-the AssemblyScript allocator probably uses the same memory. Not investigated further.
+WAMR placed the request in a host heap at the end of the initial memory, where the
+AssemblyScript stub allocator grows. In ABI 5 the module allocates the request buffer and
+copies the request with `exc_request`; the runtime has no host heap.
 
 ### 0. Vectors and dictionaries need concurrent load testing
 

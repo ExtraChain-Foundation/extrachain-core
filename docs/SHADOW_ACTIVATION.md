@@ -146,24 +146,28 @@ fungible contract that keeps the token id. On a Full node with the issuer key an
 `TokensRegistry` (`--create-token-cache` on the network creator):
 
 1. `POST /token/migration/publish-target` with `token_id` and `language` publishes an empty
-   target contract (a ContractDeploy intent). Use `rust`: an AssemblyScript token holds
-   fewer than 8 balances within the call budget (see `docs/TODO.md`).
+   target contract (a ContractDeploy intent). Both `rust` and `assemblyscript` targets hold
+   up to 100,000 balances.
 2. `POST /token/migration/link` with `token_id` and `target_contract_id` sends the plan as a
-   TokenMigration intent. The node first runs the import of the current balances and
-   refuses the link if the contract cannot execute it. The cutoff is a multiple of 20 at
-   least 200 sections ahead; the window ends 2,000 sections after the cutoff.
+   TokenMigration intent. The node first runs the first import part of the current balances
+   and refuses the link if the contract cannot execute it. The cutoff is a multiple of 20 at
+   least 200 sections ahead; the window ends 33,280 sections after the cutoff (2,000
+   sections and four heights for each of the at most 391 import parts).
 3. After the plan, minting, burning and conversion of the token stop. Until the cutoff a
    transfer may not use more decimal places than the target. After the cutoff transfers
    stop.
-4. 15 sections after the cutoff the issuer node sends `import_legacy` with every positive
-   balance at the cutoff, sorted by actor. Every validator computes the same snapshot from
-   the DAG at the import section and rejects a different one.
-5. `GET /token/migration/status` reports `Completed` when the import is in the DAG. The
+4. 15 sections after the cutoff the issuer node sends `import_legacy` with the positive
+   balances at the cutoff, sorted by actor, in ordered parts of 256 balances. It sends a
+   part when the previous part is in the contract state; the status names the part. Every
+   validator computes the same snapshot from the DAG at the import section and rejects a
+   part that differs from its slice of the snapshot.
+5. `GET /token/migration/status` reports `Completed` when the last part is in the DAG. The
    registry row keeps the old token id and names the contract in `smart`.
 
 After the import a regular send of the token becomes a contract `transfer` call. The
 balance view keeps the old token id and whole-token amounts; the contract counts base
 units. Validators find contract tokens and imports in the DAG, not in the registry.
 `tests/legacy_token_import.cpp` (`ctest -R legacy-token-import`) checks the index, the
-freeze of finer amounts, the booking of contract effects under the token id, and the
-request limit of an import.
+freeze of finer amounts, the booking of contract effects under the token id, that only the
+last part moves the token, and the request limit of an import. `ctest -R contract-runtime`
+imports and transfers 50,000 balances in both languages.
