@@ -20,6 +20,7 @@
 #include <barrier>
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -58,10 +59,16 @@ namespace {
     }
 
     void append_array(Bytes &output, std::size_t length) {
-        if (length > 15) {
+        if (length <= 15) {
+            output.push_back(static_cast<std::uint8_t>(0x90 | length));
+            return;
+        }
+        if (length > 0xffff) {
             throw std::runtime_error("Test array is too large");
         }
-        output.push_back(static_cast<std::uint8_t>(0x90 | length));
+        output.push_back(0xdc);
+        output.push_back(static_cast<std::uint8_t>(length >> 8));
+        output.push_back(static_cast<std::uint8_t>(length));
     }
 
     void append_string(Bytes &output, std::string_view value) {
@@ -482,7 +489,8 @@ namespace {
         }
 
         std::expected<void, ExtraChain::Contracts::ContractFailure> stage(
-            const ExtraChain::Contracts::ContractRecord &) override {
+            const ExtraChain::Contracts::ContractRecord &,
+            bool) override {
             ++stage_count;
             return {};
         }
@@ -1034,6 +1042,66 @@ namespace {
         return record->versions.back().revisions.back().state;
     }
 
+    // Every standard token call decodes and encodes all balances, so its cost grows with the
+    // holders. Core runs the import before it freezes a legacy token; an import over the
+    // instruction budget must fail without a state change, and one within it keeps every
+    // balance and leaves the token transferable.
+    Bytes test_legacy_import_budget(const Bytes &module, std::string_view contract_id, std::size_t holders) {
+        const auto holder = [](std::size_t index) {
+            return std::format("{:040x}", index + 1);
+        };
+        const auto arguments = [&](std::size_t count) {
+            Bytes         result;
+            std::uint64_t supply = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                supply += 1'000'000 + index;
+            }
+            append_array(result, 3);
+            append_string(result, "5555555555555555555555555555555555555555");
+            append_string(result, std::to_string(supply));
+            append_array(result, count);
+            for (std::size_t index = 0; index < count; ++index) {
+                append_array(result, 2);
+                append_string(result, holder(index));
+                append_string(result, std::to_string(1'000'000 + index));
+            }
+            return result;
+        };
+        ExtraChain::Contracts::ContractManager manager;
+        require(manager
+                    .deploy(std::string(contract_id),
+                            Alice,
+                            "fungible-token",
+                            module,
+                            migration_target_argument(),
+                            1)
+                    .has_value(),
+                "Migration target deployment failed before the import budget test");
+        const auto deployed = manager.inspect(std::string(contract_id));
+        require(!manager.call(std::string(contract_id), Alice, "import_legacy", arguments(1'000), 2).has_value()
+                    && manager.inspect(std::string(contract_id))->versions.back().revisions.size()
+                           == deployed->versions.back().revisions.size(),
+                "An import over the instruction budget changed the contract");
+        const auto imported =
+            manager.call(std::string(contract_id), Alice, "import_legacy", arguments(holders), 2);
+        if (!imported.has_value()) {
+            throw std::runtime_error("Legacy import within the budget failed: " + imported.error().detail);
+        }
+        for (const auto index : { std::size_t(0), holders / 2, holders - 1 }) {
+            const auto balance =
+                manager.query(std::string(contract_id), Alice, "balance_of", string_argument(holder(index)), 2);
+            require(balance.has_value() && Reader(balance->data).string() == std::to_string(1'000'000 + index),
+                    "A balance changed in the import");
+        }
+        const auto record = manager.inspect(std::string(contract_id));
+        require(record.has_value(), "Imported contract record is missing");
+        const auto state = record->versions.back().revisions.back().state;
+        require(manager.call(std::string(contract_id), holder(0), "transfer", pair_argument(Bob, 1), 3)
+                    .has_value(),
+                "An imported token within the budget is not transferable");
+        return state;
+    }
+
     void test_language_lock(const Bytes &rust_module, const Bytes &assemblyscript_module) {
         ExtraChain::Contracts::ContractManager rust_manager;
         require(rust_manager.deploy("rust-token", Alice, "fungible-token", rust_module, token_init_argument(), 1)
@@ -1364,6 +1432,12 @@ int main(int argc, char **argv) {
         const auto as_migration_state   = test_legacy_import(as_fungible_module, "as-migration-target");
         require(rust_migration_state == as_migration_state,
                 "Rust and AssemblyScript migration target states differ");
+        // Measured on storage1: with the 5,000,000 instruction budget a Rust token handles about
+        // 190 balances, an AssemblyScript token fewer than 8.
+        require(test_legacy_import_budget(rust_fungible_module, "rust-budget-target", 6)
+                    == test_legacy_import_budget(as_fungible_module, "as-budget-target", 6),
+                "Rust and AssemblyScript import states differ");
+        static_cast<void>(test_legacy_import_budget(rust_fungible_module, "rust-budget-target", 150));
         test_language_lock(rust_fungible_module, as_fungible_module);
         benchmark_token_x(runtime, rust_fungible_module, "rust");
         benchmark_token_x(runtime, as_fungible_module, "assemblyscript");
