@@ -2505,6 +2505,37 @@ size_t DfsController::load_manager_downloads_size() {
     return load_manager_.active_downloads_size();
 }
 
+// A peer downloads only from a node that reports the file as Ready, so a complete file under a stale
+// Known or Partial row is served by no node
+bool DfsController::repair_local_file_state(const ActorId &owner_id, const Dfs::DirRow &row) {
+    if (row.type != Dfs::FileType::File
+        || (row.state != Dfs::FileState::Known && row.state != Dfs::FileState::Partial)) {
+        return false;
+    }
+
+    auto file_path = Dfs::Path::file_path(owner_id, row.file_id);
+    if (!file_path.has_value() || !file_path.value().exists()) {
+        return false;
+    }
+
+    auto size = file_path.value().file_size();
+    if (!size.has_value() || size.value() != row.size) {
+        return false;
+    }
+
+    auto hash = Utils::calculate_hash_file(file_path.value());
+    if (!hash.has_value() || hash.value() != row.hash) {
+        return false;
+    }
+
+    Dfs::Tables::DirsFile::ActorSpace::update_file_state(dirs_manager_.get_db_instance(),
+                                                         owner_id,
+                                                         row.file_id,
+                                                         Dfs::FileState::Ready);
+    eLog("[Dfs] Local file is complete, state is Ready: {} / {}", owner_id, row.file_id);
+    return true;
+}
+
 void DfsController::check_all_files(std::string identifier) {
     auto db_instance = dirs_manager_.get_db_instance();
     auto dirs        = Dfs::Tables::DirsFile::DirsSpace::load_all(db_instance);
@@ -2523,6 +2554,10 @@ void DfsController::check_all_files(std::string identifier) {
         }
 
         for (const auto &row : dir_rows.value()) {
+            if (repair_local_file_state(dir.actor_id, row)) {
+                continue;
+            }
+
             if (row.type == Dfs::FileType::File && !need_load) {
                 continue;
             }
