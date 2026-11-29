@@ -355,6 +355,8 @@ namespace ExtraChain::Core {
             periodic_task(std::chrono::milliseconds(MINING_TIMER_TICK), &ExtraChainNode::timer_reward_request);
         info_timer_       = periodic_task(std::chrono::seconds(10), &ExtraChainNode::timer_info_print);
         luminance_timer_  = periodic_task(std::chrono::seconds(30), &ExtraChainNode::timer_luminance_autoremove);
+        // An import of many holders goes in hundreds of parts, one after the other.
+        migration_timer_  = periodic_task(std::chrono::seconds(2), &ExtraChainNode::timer_legacy_migrations);
         dfs_              = create_dfs_service();
         contract_manager_ = std::make_unique<ExtraChain::Contracts::ContractManager>(
             std::make_unique<ExtraChain::Contracts::DfsContractStorage>(dfs_.get(),
@@ -430,6 +432,7 @@ namespace ExtraChain::Core {
             reward_timer_->start();
             info_timer_->start();
             luminance_timer_->start();
+            migration_timer_->start();
         }
 
         connect_signals();
@@ -481,6 +484,9 @@ namespace ExtraChain::Core {
         if (luminance_timer_) {
             luminance_timer_->stop();
         }
+        if (migration_timer_) {
+            migration_timer_->stop();
+        }
     }
 
     void ExtraChainNode::release_core() {
@@ -496,6 +502,7 @@ namespace ExtraChain::Core {
         reward_timer_.reset();
         info_timer_.reset();
         luminance_timer_.reset();
+        migration_timer_.reset();
         if (dmm_)
             dmm_->prepare_shutdown();
         if (consensus_service_) {
@@ -2721,6 +2728,14 @@ namespace ExtraChain::Core {
         luminance_manager_->remove_old();
     }
 
+    void ExtraChainNode::timer_legacy_migrations() {
+#ifndef IS_APP_CLIENT
+        if (dag_->status() == DagStatus::Ready) {
+            token_manager_->process_legacy_migrations();
+        }
+#endif
+    }
+
     void ExtraChainNode::timer_info_print() {
         // Q_OS_LINUX is a Qt macro, so the Qt-free node build never compiled this call.
 #if defined(__linux__) && !defined(__ANDROID__) && defined(__GLIBC__)
@@ -2745,7 +2760,6 @@ namespace ExtraChain::Core {
         // when it does fire it is the cheapest place to check.
         if (dag_->status() == DagStatus::Ready) {
             dag_->start_check();
-            token_manager_->process_legacy_migrations();
         }
 #endif
 

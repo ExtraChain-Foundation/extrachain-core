@@ -47,10 +47,16 @@ namespace {
     constexpr std::uint64_t    MigrationLeadSections   = 2 * CONTROL_INTERVAL_MOD;
     // Shadow heights advance 20 sections each, every 2 s on an idle network with mining.
     // 200 sections were 20 s: the 10 s migration tick and the intent latency missed them.
-    constexpr std::uint64_t MigrationWindowSections = 100 * CONTROL_INTERVAL_MOD;
+    // Each import part waits for the previous one; allow four heights for a part.
+    constexpr std::uint64_t MaximumImportParts =
+        (MaximumLegacyTokenHolders + ExtraChain::Contracts::LegacyImportPartHolders - 1)
+        / ExtraChain::Contracts::LegacyImportPartHolders;
+    constexpr std::uint64_t MigrationWindowSections =
+        100 * CONTROL_INTERVAL_MOD + 4 * MaximumImportParts * CONTROL_INTERVAL_MOD;
     // A link sent as an intent lands in a batch the committee builds later.
     constexpr std::uint64_t    MigrationIntentDelaySections = 10 * CONTROL_INTERVAL_MOD;
     constexpr auto             ImportResubmitDelay          = std::chrono::minutes(2);
+    constexpr std::size_t      MaximumCachedSnapshots       = 16;
     constexpr auto             ReadinessRetry           = std::chrono::seconds(5);
     constexpr std::size_t      MaximumReadinessRequests = 1024;
 
@@ -213,25 +219,39 @@ namespace {
         return std::vector<std::uint8_t>(begin, begin + buffer.size());
     }
 
+    std::uint32_t legacy_import_parts(std::size_t holders) {
+        const auto size = ExtraChain::Contracts::LegacyImportPartHolders;
+        return static_cast<std::uint32_t>(std::max<std::size_t>(1, (holders + size - 1) / size));
+    }
+
+    // One ordered part of the sorted snapshot. Every part carries the supply of the snapshot,
+    // so the last part can check the total.
     std::expected<std::vector<std::uint8_t>, CreateTokenError> legacy_import_arguments(
         const TokenId                                         &token_id,
         std::uint32_t                                          decimals,
-        const std::vector<std::pair<ActorId, BigNumberFloat>> &balances) {
+        const std::vector<std::pair<ActorId, BigNumberFloat>> &balances,
+        std::uint32_t                                          part) {
         BigNumberFloat supply(0);
         for (const auto &[_, balance] : balances) {
             supply += balance;
         }
         auto supply_units = base_units(supply, decimals);
-        if (!supply_units.has_value() || supply_units.value() == "0") {
+        const auto parts        = legacy_import_parts(balances.size());
+        if (!supply_units.has_value() || supply_units.value() == "0" || part >= parts) {
             return std::unexpected(CreateTokenError::InvalidAmount);
         }
+        const auto       first = static_cast<std::size_t>(part) * ExtraChain::Contracts::LegacyImportPartHolders;
+        const auto       last  = std::min(balances.size(), first + ExtraChain::Contracts::LegacyImportPartHolders);
         msgpack::sbuffer buffer;
         msgpack::packer  packer(buffer);
-        packer.pack_array(3);
+        packer.pack_array(5);
         packer.pack(token_id.to_string());
         packer.pack(supply_units.value());
-        packer.pack_array(static_cast<std::uint32_t>(balances.size()));
-        for (const auto &[actor_id, balance] : balances) {
+        packer.pack(part);
+        packer.pack(parts);
+        packer.pack_array(static_cast<std::uint32_t>(last - first));
+        for (auto index = first; index < last; ++index) {
+            const auto &[actor_id, balance] = balances[index];
             auto units = base_units(balance, decimals);
             if (!units.has_value() || units.value() == "0") {
                 return std::unexpected(CreateTokenError::InvalidAmount);
@@ -674,7 +694,22 @@ bool TokenManager::shadow_finality() const {
     return node->consensus() != nullptr && node->consensus()->requires_intent_v2();
 }
 
-std::expected<TokenData, CreateTokenError> TokenManager::submit_legacy_import(const TokenId &token_id) {
+std::optional<std::uint32_t> TokenManager::imported_legacy_parts(const ActorId &target_contract_id) const {
+    const auto block = static_cast<std::uint64_t>(node->dag()->current_section().to_int().value_or(0));
+    const auto parts = node->contract_manager()->query(target_contract_id.to_string(),
+                                                       target_contract_id.to_string(),
+                                                       "legacy_imported_parts",
+                                                       no_arguments(),
+                                                       block);
+    const auto value = parts.has_value() ? decode_unsigned(parts->data) : std::nullopt;
+    if (!value.has_value() || value.value() > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(value.value());
+}
+
+std::expected<TokenData, CreateTokenError> TokenManager::submit_legacy_import(const TokenId &token_id,
+                                                                              std::uint32_t  part) {
     const auto record = migration_plan(token_id);
     if (!record.has_value()) {
         return std::unexpected(CreateTokenError::InvalidTx);
@@ -691,7 +726,8 @@ std::expected<TokenData, CreateTokenError> TokenManager::submit_legacy_import(co
     if (!owner.has_value()) {
         return std::unexpected(CreateTokenError::InvalidOwnerId);
     }
-    auto arguments = legacy_import_arguments(token_id, record->plan.decimals, snapshot.value().balances);
+    const auto parts = legacy_import_parts(snapshot.value().balances.size());
+    auto arguments   = legacy_import_arguments(token_id, record->plan.decimals, snapshot.value().balances, part);
     if (!arguments.has_value()) {
         return std::unexpected(arguments.error());
     }
@@ -707,6 +743,8 @@ std::expected<TokenData, CreateTokenError> TokenManager::submit_legacy_import(co
         .balances_hash       = snapshot.value().readiness.balances_hash,
         .supply              = snapshot.value().readiness.supply,
         .decimals            = record.value().plan.decimals,
+        .part                = part,
+        .parts               = parts,
     };
     auto sent = node->submit_legacy_token_import(owner.value(),
                                                  record.value().plan.target_contract_id,
@@ -715,7 +753,10 @@ std::expected<TokenData, CreateTokenError> TokenManager::submit_legacy_import(co
     if (!sent.has_value()) {
         return std::unexpected(CreateTokenError::InvalidTx);
     }
-    auto migrated  = *found;
+    auto migrated = *found;
+    if (!completes_legacy_import(manifest)) {
+        return migrated;
+    }
     migrated.count = BigNumberFloat(0);
     for (const auto &[_, balance] : snapshot->balances) {
         migrated.count += balance;
@@ -842,13 +883,12 @@ std::expected<Transaction, CreateTokenError> TokenManager::link_legacy_token(con
     if (!supply_units.has_value() || supply_units.value() == "0") {
         return std::unexpected(CreateTokenError::InvalidAmount);
     }
-    // A standard token call costs work for every balance it holds. Run the import of the
-    // current balances before freezing the token, so a snapshot the contract cannot execute
-    // within its budget is refused here and not in the batch.
+    // Run the first import part of the current balances before freezing the token, so a
+    // target that rejects the import is refused here and not in the batch.
     std::ranges::sort(holdings, {}, [](const auto &entry) {
         return entry.first.to_string();
     });
-    const auto trial = legacy_import_arguments(token_id, found->decimals, holdings);
+    const auto trial = legacy_import_arguments(token_id, found->decimals, holdings, 0);
     if (holdings.size() > MaximumLegacyTokenHolders || !trial.has_value()
         || !node->contract_manager()
                 ->prepare_call(target_contract_id.to_string(),
@@ -1176,6 +1216,15 @@ std::expected<TokenManager::MigrationSnapshot, CreateTokenError> TokenManager::m
     if (at < record.plan.cutoff_section + SectionId(CACHE_LAG_SECTIONS) || at > record.plan.expires_section) {
         return std::unexpected(CreateTokenError::InvalidTx);
     }
+    // The snapshot reads only the sealed cutoff section. Every import part checks it, so a
+    // token with many holders reads its balances once and not once for each part.
+    {
+        std::scoped_lock lock(snapshot_cache_mutex_);
+        const auto       cached = snapshot_cache_.find(record.transaction_hash);
+        if (cached != snapshot_cache_.end()) {
+            return cached->second;
+        }
+    }
     const auto cutoff  = node->dag()->read_section(record.plan.cutoff_section);
     const auto control = node->dag()->read_control(record.plan.cutoff_section);
     if (!cutoff.has_value() || !control.has_value() || !legacy_token(record.plan.legacy_token_id).has_value()) {
@@ -1209,7 +1258,7 @@ std::expected<TokenManager::MigrationSnapshot, CreateTokenError> TokenManager::m
         || balances_hash.empty()) {
         return std::unexpected(CreateTokenError::InvalidAmount);
     }
-    return MigrationSnapshot {
+    MigrationSnapshot snapshot {
         .readiness =
             TokenMigrationReadinessResponse {
                 .plan_transaction_hash = record.transaction_hash,
@@ -1225,6 +1274,12 @@ std::expected<TokenManager::MigrationSnapshot, CreateTokenError> TokenManager::m
             },
         .balances = std::move(balances),
     };
+    std::scoped_lock lock(snapshot_cache_mutex_);
+    if (snapshot_cache_.size() >= MaximumCachedSnapshots) {
+        snapshot_cache_.erase(snapshot_cache_.begin());
+    }
+    snapshot_cache_.insert_or_assign(record.transaction_hash, snapshot);
+    return snapshot;
 }
 
 TransactionProveError TokenManager::validate_legacy_import(const Transaction             &transaction,
@@ -1250,11 +1305,14 @@ TransactionProveError TokenManager::validate_legacy_import(const Transaction    
     if (!snapshot.has_value() || manifest.cutoff_section_hash != snapshot->readiness.cutoff_section_hash
         || manifest.cutoff_control_hash != snapshot->readiness.cutoff_control_hash
         || manifest.balances_hash != snapshot->readiness.balances_hash
-        || manifest.supply != snapshot->readiness.supply) {
+        || manifest.supply != snapshot->readiness.supply
+        || manifest.parts != legacy_import_parts(snapshot->balances.size()) || manifest.part >= manifest.parts) {
         return TransactionProveError::TokenMigrationInvalid;
     }
-    const auto expected =
-        legacy_import_arguments(record->plan.legacy_token_id, record->plan.decimals, snapshot->balances);
+    const auto expected = legacy_import_arguments(record->plan.legacy_token_id,
+                                                  record->plan.decimals,
+                                                  snapshot->balances,
+                                                  manifest.part);
     return expected.has_value() && std::ranges::equal(*expected, arguments)
                ? TransactionProveError::NoError
                : TransactionProveError::TokenMigrationInvalid;
@@ -1455,24 +1513,41 @@ void TokenManager::process_legacy_migrations() {
             continue;
         }
 
+        // The parts go one at a time: a part names the state that the previous part made.
+        const auto parts = legacy_import_parts(snapshot->balances.size());
+        const auto done  = imported_legacy_parts(record.plan.target_contract_id);
+        if (!done.has_value() || done.value() >= parts) {
+            continue;
+        }
+        const auto part     = done.value();
+        const auto progress = fmt::format("Part {} of {}.", part + 1, parts);
+        const auto due      = [&] {
+            std::scoped_lock lock(migration_mutex_);
+            const auto       key  = fmt::format("{}:{}", record.transaction_hash, part);
+            const auto       sent = import_submitted_.find(key);
+            if (sent != import_submitted_.end()
+                && std::chrono::steady_clock::now() - sent->second < ImportResubmitDelay) {
+                return false;
+            }
+            std::erase_if(import_submitted_, [&](const auto &entry) {
+                return entry.first.starts_with(record.transaction_hash + ":");
+            });
+            import_submitted_.insert_or_assign(key, std::chrono::steady_clock::now());
+            return true;
+        };
+
         if (shadow) {
-            {
-                std::scoped_lock lock(migration_mutex_);
-                const auto       sent = import_submitted_.find(record.transaction_hash);
-                if (sent != import_submitted_.end()
-                    && std::chrono::steady_clock::now() - sent->second < ImportResubmitDelay) {
-                    continue;
-                }
-                import_submitted_.insert_or_assign(record.transaction_hash, std::chrono::steady_clock::now());
+            if (!due()) {
+                continue;
             }
             publish_migration_status(LegacyTokenMigrationStatus {
                 .legacy_token_id       = record.plan.legacy_token_id,
                 .target_contract_id    = record.plan.target_contract_id,
                 .state                 = LegacyTokenMigrationState::Importing,
                 .plan_transaction_hash = record.transaction_hash,
-                .detail                = "The import is an intent; every validator checks the snapshot.",
+                .detail = "The import is an intent; every validator checks the snapshot. " + progress,
             });
-            if (!submit_legacy_import(record.plan.legacy_token_id).has_value()) {
+            if (!submit_legacy_import(record.plan.legacy_token_id, part).has_value()) {
                 publish_migration_status(LegacyTokenMigrationStatus {
                     .legacy_token_id       = record.plan.legacy_token_id,
                     .target_contract_id    = record.plan.target_contract_id,
@@ -1529,13 +1604,17 @@ void TokenManager::process_legacy_migrations() {
             });
             continue;
         }
+        if (!due()) {
+            continue;
+        }
         publish_migration_status(LegacyTokenMigrationStatus {
             .legacy_token_id       = record.plan.legacy_token_id,
             .target_contract_id    = record.plan.target_contract_id,
             .state                 = LegacyTokenMigrationState::Importing,
             .plan_transaction_hash = record.transaction_hash,
+            .detail                = progress,
         });
-        const auto migrated = submit_legacy_import(record.plan.legacy_token_id);
+        const auto migrated = submit_legacy_import(record.plan.legacy_token_id, part);
         if (!migrated.has_value()) {
             publish_migration_status(LegacyTokenMigrationStatus {
                 .legacy_token_id       = record.plan.legacy_token_id,

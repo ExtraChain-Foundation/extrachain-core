@@ -204,21 +204,34 @@ int main() {
     TEST_REQUIRE(!tokens->legacy_transaction_allowed(
         rocc_transaction(TransactionType::Regular, holders[0], holders[1], "0.0001", 201)));
 
-    // The import keeps the token id; contract base units are booked as whole tokens.
-    const LegacyTokenMigrationData manifest {
+    // The import keeps the token id; contract base units are booked as whole tokens. The
+    // token moves to the contract with the last import part only.
+    LegacyTokenMigrationData manifest {
         .plan_transaction_hash = link.hash(),
         .legacy_token_id       = Rocc.to_string(),
         .target_contract_id    = target.id().to_string(),
         .supply                = "326395",
         .decimals              = 4,
+        .part                  = 1,
+        .parts                 = 2,
     };
+    auto first_manifest = manifest;
+    first_manifest.part = 0;
     const auto deploy =
         contract_transaction(TransactionType::ContractDeploy, owner.id(), target.id(), "init", 1, {}, {}, 81);
+    const auto first_part    = contract_transaction(TransactionType::ContractCall,
+                                                 owner.id(),
+                                                 target.id(),
+                                                 "import_legacy",
+                                                 2,
+                                                    {},
+                                                 first_manifest,
+                                                 229);
     const auto imported      = contract_transaction(TransactionType::ContractCall,
                                                owner.id(),
                                                target.id(),
                                                "import_legacy",
-                                               2,
+                                               3,
                                                     {},
                                                manifest,
                                                230);
@@ -226,7 +239,7 @@ int main() {
                                                owner.id(),
                                                target.id(),
                                                "transfer",
-                                               3,
+                                               4,
                                                     { transfer_effect(target.id(), holders[0], holders[1], "5005") },
                                                     {},
                                                231);
@@ -235,6 +248,9 @@ int main() {
     TEST_REQUIRE_EQ(before_first, BigNumberFloat::create("15.4695").value());
     TEST_REQUIRE_EQ(before_second, BigNumberFloat::create("15.67").value());
     store(81, { deploy });
+    store(229, { first_part });
+    static_cast<void>(dag->cache().list_contracts());
+    TEST_REQUIRE(!dag->cache().token_import(Rocc).has_value());
     store(230, { imported });
     store(231, { transfer });
     store_tip(240);

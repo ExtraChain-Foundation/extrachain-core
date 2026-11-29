@@ -184,8 +184,9 @@ enum class CreateTokenError {
     TooManyHolders
 };
 
-// The standard fungible ledger holds at most this many balances (MAX_LEDGER_ENTRIES).
-inline constexpr std::size_t MaximumLegacyTokenHolders = 16'384;
+// A balance entry of the standard fungible token uses about 30 bytes of the contract state
+// (Contracts::ContractMaximumStateBytes).
+inline constexpr std::size_t MaximumLegacyTokenHolders = 100'000;
 
 class TokenManager {
 public:
@@ -263,7 +264,8 @@ private:
     std::optional<std::string> registry_file_id() const;
     bool                       registry_row_valid(TokenData &token_data) const;
     void                       track_token_creation(const Transaction &transaction, TokenData token_data);
-    std::expected<TokenData, CreateTokenError> submit_legacy_import(const TokenId &token_id);
+    std::expected<TokenData, CreateTokenError> submit_legacy_import(const TokenId &token_id, std::uint32_t part);
+    std::optional<std::uint32_t>               imported_legacy_parts(const ActorId &target_contract_id) const;
     // Every legacy token of the history, migrated or not.
     std::vector<TokenData>   legacy_token_records() const;
     std::optional<TokenData> legacy_token(const TokenId &token_id) const;
@@ -305,6 +307,8 @@ private:
     mutable std::vector<TokenData>             legacy_cache_;
     std::map<std::string, std::chrono::steady_clock::time_point> import_submitted_;
     mutable std::mutex                         migration_mutex_;
+    mutable std::mutex                                           snapshot_cache_mutex_;
+    mutable std::map<std::string, MigrationSnapshot>             snapshot_cache_;
     mutable std::optional<SectionId>           migration_plan_cache_section_;
     mutable std::vector<MigrationPlanRecord>   migration_plan_cache_;
     struct MigrationReadinessSlot {
