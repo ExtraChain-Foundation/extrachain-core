@@ -105,3 +105,25 @@ committee only logs timeout certificates; heights advance when requests arrive.
   returns this hash from `/transaction/send` and the status from `/transaction/intent`.
 - Console clients that include the Crow REST API must build with `CROW_USE_BOOST`.
   Core headers include Boost.Asio, and standalone Asio conflicts with it.
+  extrachain-console-client sets it in its CMake target.
+
+## Users who upgrade later
+
+A user node does not run `--prepare`. It needs the new binary and the observer documents
+(the `consensus/` folder without `identity.msgpack`) in its data directory.
+
+- On the first start the node converts a legacy DAG folder to packs and the hot store
+  (`Legacy DAG layout detected — migrating`, then `DAG migration complete`). A stopped
+  conversion resumes on the next start. `--prepare` does the same conversion on a
+  prepared node.
+- A node at the boundary seals its legacy prefix and logs
+  `Sealed legacy DAG transition at section <boundary>`, then
+  `Shadow certification enabled`.
+- A node that stopped before the boundary logs
+  `Shadow activation waits for the legacy history up to section <boundary>`. Until
+  activation it synchronizes legacy sections only up to the boundary, takes no later
+  section or pack without a finality proof, and refuses legacy transfers with
+  `IntentRequired`. It retries the activation every watchdog tick (15 s) and activates
+  when its DAG reaches the boundary.
+- A Light node activates from the trust anchor and a verified balance snapshot; it keeps
+  no legacy prefix.

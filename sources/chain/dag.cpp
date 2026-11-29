@@ -768,7 +768,8 @@ std::expected<Transaction, TransactionError> Dag::send_transaction(const Transac
         return std::unexpected(TransactionError::NotReady);
     }
     if (mode_ == DagMode::Light || shadow_transition_sealed_.load(std::memory_order_acquire)
-        || (node->consensus() != nullptr && node->consensus()->requires_intent_v2())) {
+        || (node->consensus() != nullptr
+            && (node->consensus()->requires_intent_v2() || node->consensus()->activation_pending()))) {
         return std::unexpected(TransactionError::IntentRequired);
     }
 
@@ -801,7 +802,8 @@ std::expected<void, TransactionProveError> Dag::network_transaction_immediate(co
         return std::unexpected(TransactionProveError::StateUnavailable);
     }
     if (mode_ == DagMode::Light || shadow_transition_sealed_.load(std::memory_order_acquire)
-        || (node->consensus() != nullptr && node->consensus()->requires_intent_v2())) {
+        || (node->consensus() != nullptr
+            && (node->consensus()->requires_intent_v2() || node->consensus()->activation_pending()))) {
         return std::unexpected(TransactionProveError::IntentRequired);
     }
     if (status_ != DagStatus::Final) {
@@ -4593,6 +4595,17 @@ void Dag::set_sync_status(DagSyncStatus status) {
     sync_status_ = status;
 }
 
+std::optional<SectionId> Dag::pending_activation_boundary() const {
+    if (mode_ != DagMode::Full || node->consensus() == nullptr) {
+        return std::nullopt;
+    }
+    const auto boundary = node->consensus()->pending_activation_boundary();
+    if (!boundary.has_value()) {
+        return std::nullopt;
+    }
+    return SectionId(boundary.value());
+}
+
 void Dag::handle_sync_request() {
     timer_stop_event_.publish();
 
@@ -4842,6 +4855,11 @@ void Dag::handle_sync_request() {
     }
 
     sync_last_index_ = nodes_by_block.front().second;
+    // A node with pending Shadow documents takes legacy history only up to the activation
+    // boundary. Later sections need finality proofs, which it verifies after activation.
+    if (const auto boundary = pending_activation_boundary(); boundary.has_value()) {
+        sync_last_index_ = std::min(sync_last_index_, boundary.value());
+    }
 
     // A control mismatch can be a consequence of a missing section. Fetch the
     // section first; accepting a peer control before its source data would hide
@@ -5135,6 +5153,7 @@ void Dag::network_pack_list_response(const PackList &list, const Responder &resp
     std::vector<Pack::PackId> missing;
     missing.reserve(list.packs.size());
     std::unordered_set<Pack::PackId> advertised;
+    const auto                       boundary = pending_activation_boundary();
     for (const auto &p : list.packs) {
         if (p.pack_id > PACK_SYNC_MAX_ID) {
             eWarning("[Dag] Reject pack list with overflowing id {}", p.pack_id);
@@ -5147,7 +5166,9 @@ void Dag::network_pack_list_response(const PackList &list, const Responder &resp
             eWarning("[Dag] Reject pack list with invalid range for pack {}", p.pack_id);
             return;
         }
-        if (!std::binary_search(local_ids.begin(), local_ids.end(), p.pack_id)) {
+        // A pending Shadow activation takes no pack past its boundary (see handle_sync_request).
+        if (!std::binary_search(local_ids.begin(), local_ids.end(), p.pack_id)
+            && (!boundary.has_value() || expected_last <= boundary.value())) {
             missing.push_back(p.pack_id);
         }
     }

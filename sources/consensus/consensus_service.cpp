@@ -206,6 +206,11 @@ namespace ExtraChain::Consensus {
         }
         const auto& configuration = loaded.value()->configuration();
         const auto& safety        = loaded.value()->engine().safety_state();
+        // Installed Finality documents govern this node from now on, also while it cannot start
+        // them: it takes no later sections without proofs and sends no legacy transactions.
+        if (configuration.mode == ShadowMode::Finality) {
+            pending_activation_section_ = configuration.activation_dag_section;
+        }
         if (configuration.mode == ShadowMode::Finality
             && safety.finalized_height < configuration.activation_height) {
             if (configuration.activation_dag_section < ShadowSectionInterval) {
@@ -309,6 +314,7 @@ namespace ExtraChain::Consensus {
                 });
             }
         }));
+        pending_activation_section_.reset();
         eInfo("[Consensus] Shadow certification enabled for epoch {} with {} validators",
               consensus_->engine().validators().document().epoch,
               consensus_->engine().validators().active().size());
@@ -375,6 +381,7 @@ namespace ExtraChain::Consensus {
         }
         intent_batch_task_.reset();
         consensus_.reset();
+        pending_activation_section_.reset();
         applied_checkpoint_.reset();
         finalized_mining_.reset();
         staged_mining_.clear();
@@ -1834,9 +1841,27 @@ namespace ExtraChain::Consensus {
         return consensus_ && voting_enabled_ && consensus_->engine().identity().has_value();
     }
 
+    bool ConsensusService::activation_pending() const noexcept {
+        std::lock_guard lock(mutex_);
+        return !consensus_ && pending_activation_section_.has_value();
+    }
+
+    std::optional<std::uint64_t> ConsensusService::pending_activation_boundary() const noexcept {
+        std::lock_guard lock(mutex_);
+        if (consensus_ || !pending_activation_section_.has_value()
+            || pending_activation_section_.value() < ShadowSectionInterval) {
+            return std::nullopt;
+        }
+        return pending_activation_section_.value() - ShadowSectionInterval;
+    }
+
     bool ConsensusService::controls_section(std::uint64_t section) const {
         std::lock_guard lock(mutex_);
-        return consensus_ && consensus_->configuration().mode == ShadowMode::Finality
+        if (!consensus_) {
+            // A pending activation still owns the sections from its activation section on.
+            return pending_activation_section_.has_value() && section >= pending_activation_section_.value();
+        }
+        return consensus_->configuration().mode == ShadowMode::Finality
                && section >= consensus_->configuration().activation_dag_section;
     }
 

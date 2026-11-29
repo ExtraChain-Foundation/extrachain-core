@@ -139,6 +139,16 @@ namespace ExtraChain::Consensus {
         std::expected<bool, ConsensusError> repair_local_nonce_gap(const Actor<KeyPrivate>& sender);
         [[nodiscard]] bool verify_mining_transaction(const Transaction& transaction) const;
         [[nodiscard]] bool active() const noexcept;
+        /**
+         * @brief True while Finality documents are installed but the local DAG cannot start them yet.
+         *
+         * A node that stopped before the activation boundary receives the documents with its
+         * update. Until it holds the legacy history up to the boundary it must not take later
+         * sections without finality proofs or send legacy transactions.
+         */
+        [[nodiscard]] bool activation_pending() const noexcept;
+        /** @brief The last legacy section that a pending activation needs, if one is pending. */
+        [[nodiscard]] std::optional<std::uint64_t> pending_activation_boundary() const noexcept;
         [[nodiscard]] bool voting() const noexcept;
         [[nodiscard]] bool controls_section(std::uint64_t section) const;
         [[nodiscard]] bool requires_intent_v2() const noexcept;
@@ -291,6 +301,8 @@ namespace ExtraChain::Consensus {
         std::set<ActorId>                                             watched_light_contracts_;
         std::filesystem::path                                         directory_;
         std::unique_ptr<ShadowConsensus>                              consensus_;
+        // Activation DAG section of installed Finality documents that are not active yet.
+        std::optional<std::uint64_t>                                  pending_activation_section_;
         std::unique_ptr<IntentStore>                                  intent_store_;
         IntentPool                                                    intent_pool_;
         std::map<std::string, std::chrono::steady_clock::time_point>  deferred_contract_intents_;
