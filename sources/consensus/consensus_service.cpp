@@ -206,6 +206,11 @@ namespace ExtraChain::Consensus {
         }
         const auto& configuration = loaded.value()->configuration();
         const auto& safety        = loaded.value()->engine().safety_state();
+        // Installed Finality documents govern this node from now on, also while it cannot start
+        // them: it takes no later sections without proofs and sends no legacy transactions.
+        if (configuration.mode == ShadowMode::Finality) {
+            pending_activation_section_ = configuration.activation_dag_section;
+        }
         if (configuration.mode == ShadowMode::Finality
             && safety.finalized_height < configuration.activation_height) {
             if (configuration.activation_dag_section < ShadowSectionInterval) {
@@ -309,12 +314,20 @@ namespace ExtraChain::Consensus {
                 });
             }
         }));
+        pending_activation_section_.reset();
         eInfo("[Consensus] Shadow certification enabled for epoch {} with {} validators",
               consensus_->engine().validators().document().epoch,
               consensus_->engine().validators().active().size());
         reset_timeout();
         schedule_recovery_activation();
         queue_next_checkpoint();
+        // The socket subscription above sees only later connections. A node that activates
+        // after it connected (a delayed activation) must challenge its current peers, or it
+        // drops their batches and certificates as unauthenticated and stops following.
+        for (const auto& identifier :
+             node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY)) {
+            challenge_peer(identifier, true);
+        }
         return true;
     }
 
@@ -375,6 +388,7 @@ namespace ExtraChain::Consensus {
         }
         intent_batch_task_.reset();
         consensus_.reset();
+        pending_activation_section_.reset();
         applied_checkpoint_.reset();
         finalized_mining_.reset();
         staged_mining_.clear();
@@ -1288,7 +1302,33 @@ namespace ExtraChain::Consensus {
         const auto     accepted = accept_intent(envelope, true);
         if (!accepted.has_value())
             return std::unexpected(accepted.error());
+        local_senders_.insert(sender.id());
         return envelope;
+    }
+
+    void ConsensusService::resend_local_intents() {
+        std::vector<IntentEnvelope> pending;
+        {
+            std::lock_guard lock(mutex_);
+            // A Light node sends its pending intents to each new peer (see peer_connected).
+            if (!consensus_ || node_.dag()->mode() == DagMode::Light || local_senders_.empty())
+                return;
+            for (auto& envelope : intent_pool_.ready(committed_nonces_, intent_height(), 64, 4 * 1024 * 1024)) {
+                if (local_senders_.contains(envelope.intent.sender))
+                    pending.push_back(std::move(envelope));
+            }
+        }
+        // Receivers ignore an intent that they already hold (DuplicateIntent).
+        for (const auto& envelope : pending) {
+            if (!send_relay(MessageType::ConsensusIntent,
+                            MessageStatus::NoStatus,
+                            MessagePack::serialize(envelope))) {
+                node_.network()->send_message(envelope,
+                                              MessageType::ConsensusIntent,
+                                              SendMode::Broadcast,
+                                              MessageStatus::NoStatus);
+            }
+        }
     }
 
     std::vector<IntentEnvelope> ConsensusService::ready_intents(std::size_t maximum_count,
@@ -1834,9 +1874,27 @@ namespace ExtraChain::Consensus {
         return consensus_ && voting_enabled_ && consensus_->engine().identity().has_value();
     }
 
+    bool ConsensusService::activation_pending() const noexcept {
+        std::lock_guard lock(mutex_);
+        return !consensus_ && pending_activation_section_.has_value();
+    }
+
+    std::optional<std::uint64_t> ConsensusService::pending_activation_boundary() const noexcept {
+        std::lock_guard lock(mutex_);
+        if (consensus_ || !pending_activation_section_.has_value()
+            || pending_activation_section_.value() < ShadowSectionInterval) {
+            return std::nullopt;
+        }
+        return pending_activation_section_.value() - ShadowSectionInterval;
+    }
+
     bool ConsensusService::controls_section(std::uint64_t section) const {
         std::lock_guard lock(mutex_);
-        return consensus_ && consensus_->configuration().mode == ShadowMode::Finality
+        if (!consensus_) {
+            // A pending activation still owns the sections from its activation section on.
+            return pending_activation_section_.has_value() && section >= pending_activation_section_.value();
+        }
+        return consensus_->configuration().mode == ShadowMode::Finality
                && section >= consensus_->configuration().activation_dag_section;
     }
 

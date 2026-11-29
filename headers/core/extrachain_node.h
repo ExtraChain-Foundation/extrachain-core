@@ -170,6 +170,9 @@ namespace ExtraChain::Core {
         std::unique_ptr<ExtraChain::Contracts::ContractManager>   contract_manager_;
         std::unique_ptr<ExtraChain::Contracts::ToolchainRegistry> toolchain_registry_;
         std::unique_ptr<ExtraChain::Consensus::ConsensusService>  consensus_service_;
+        // Last reported Shadow activation wait (boundary) and failure (error code), logged once.
+        std::optional<std::uint64_t>                                                   activation_wait_logged_;
+        std::optional<std::uint8_t>                                                    activation_error_logged_;
         std::mutex                                                pending_contracts_mutex_;
         std::unordered_map<std::string, ExtraChain::Contracts::PreparedContractChange> pending_contracts_;
         std::unique_ptr<ExtraChain::Core::NetworkRuntime>                              runtime_;
@@ -453,6 +456,8 @@ namespace ExtraChain::Core {
         void dagPeerInfoTimerTick();
         void dagWatchdogTick();
         void dagSyncCheck();
+        /** @brief Start Shadow certification, or wait while the legacy history is short of the boundary. */
+        void activate_consensus();
 
         friend class ::Dag;
     };

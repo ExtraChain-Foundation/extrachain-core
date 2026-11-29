@@ -1125,23 +1125,54 @@ namespace ExtraChain::Core {
         return renames;
     }
 
-    void ExtraChainNode::start() {
-        static_cast<void>(node_identifier());
-        if (consensus_service_ && (!actor_index_->network_id().is_zero() || dag_->mode() == DagMode::Light)) {
-            auto activated = consensus_service_->activate(actor_index_->network_id());
-            if (!activated.has_value() && activated.error() == Consensus::ConsensusError::BootstrapIncomplete) {
-                const auto prepared = consensus_service_->prepare_observer_bootstrap(actor_index_->network_id());
-                if (prepared.has_value()) {
-                    activated = consensus_service_->activate(actor_index_->network_id());
-                } else {
-                    activated = std::unexpected(prepared.error());
-                }
+    void ExtraChainNode::activate_consensus() {
+        if (!consensus_service_ || (actor_index_->network_id().is_zero() && dag_->mode() != DagMode::Light)) {
+            return;
+        }
+        // A node that stopped before the boundary first takes the legacy history up to it.
+        // The boundary is known once a first attempt has read the installed documents.
+        const auto waiting = [this] {
+            const auto boundary = consensus_service_->pending_activation_boundary();
+            if (!boundary.has_value() || dag_->current_section() >= SectionId(boundary.value())) {
+                return false;
             }
-            if (!activated.has_value()) {
-                eCritical("[Consensus] Cannot activate shadow certification: {}",
-                          std::to_underlying(activated.error()));
+            if (activation_wait_logged_ != boundary) {
+                activation_wait_logged_ = boundary;
+                eWarning("[Consensus] Shadow activation waits for the legacy history up to section {} (local {})",
+                         boundary.value(),
+                         dag_->current_section().to_string());
+            }
+            return true;
+        };
+        if (waiting()) {
+            return;
+        }
+        auto activated = consensus_service_->activate(actor_index_->network_id());
+        if (!activated.has_value() && activated.error() == Consensus::ConsensusError::BootstrapIncomplete) {
+            const auto prepared = consensus_service_->prepare_observer_bootstrap(actor_index_->network_id());
+            if (prepared.has_value()) {
+                activated = consensus_service_->activate(actor_index_->network_id());
+            } else {
+                activated = std::unexpected(prepared.error());
             }
         }
+        if (activated.has_value() || waiting()
+            || activation_error_logged_ == std::to_underlying(activated.error())) {
+            return;
+        }
+        activation_error_logged_ = std::to_underlying(activated.error());
+        if (consensus_service_->activation_pending()) {
+            // The node retries on each watchdog tick, for example after its DAG is Ready again.
+            eWarning("[Consensus] Shadow activation is pending: {}", magic_enum::enum_name(activated.error()));
+        } else {
+            eCritical("[Consensus] Cannot activate shadow certification: {}",
+                      magic_enum::enum_name(activated.error()));
+        }
+    }
+
+    void ExtraChainNode::start() {
+        static_cast<void>(node_identifier());
+        activate_consensus();
         if (!started_) {
             started_     = true;
             ready_timer_ = DeadlineTask::create(serial_executor(), [this] {
@@ -3073,6 +3104,13 @@ namespace ExtraChain::Core {
     void ExtraChainNode::dagWatchdogTick() {
         if (dag_ != nullptr) {
             dag_->watchdog_tick();
+        }
+        // Installed Shadow documents that could not start yet: retry as the history grows.
+        if (consensus_service_ && consensus_service_->activation_pending()) {
+            activate_consensus();
+        }
+        if (consensus_service_) {
+            consensus_service_->resend_local_intents();
         }
     }
 

@@ -1140,6 +1140,11 @@ private:
     void handle_sync_request();
 
     /**
+     * @brief The last legacy section that a Full node takes while its Shadow activation is pending
+     */
+    std::optional<SectionId> pending_activation_boundary() const;
+
+    /**
      * @brief Write a section to storage
      *
      * @param section The section to write
