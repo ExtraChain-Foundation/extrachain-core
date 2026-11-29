@@ -127,3 +127,7 @@ A user node does not run `--prepare`. It needs the new binary and the observer d
   when its DAG reaches the boundary.
 - A Light node activates from the trust anchor and a verified balance snapshot; it keeps
   no legacy prefix.
+- `tests/shadow_late_activation.cpp` (`ctest -R shadow-late-activation`) checks this path
+  on one Full observer node with a connected validator peer: the pending activation, the
+  `IntentRequired` refusal, the activation at the boundary, the challenge of the peer that
+  was connected before the activation, and the resend of local intents only.
