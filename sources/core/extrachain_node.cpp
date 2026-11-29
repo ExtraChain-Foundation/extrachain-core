@@ -1501,11 +1501,7 @@ namespace ExtraChain::Core {
             if (!arguments.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }
-            const auto token = token_manager_->token(tx.token());
-            if (!token.has_value()) {
-                return std::unexpected(TransactionError::Unknown);
-            }
-            const auto contract_id = ActorId::create(token->smart);
+            const auto contract_id = token_manager_->token_contract(tx.token());
             if (!contract_id.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }
@@ -2635,11 +2631,7 @@ namespace ExtraChain::Core {
             if (!arguments.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }
-            const auto token = token_manager_->token(transaction.token());
-            if (!token.has_value()) {
-                return std::unexpected(TransactionError::Unknown);
-            }
-            const auto contract_id = ActorId::create(token->smart);
+            const auto contract_id = token_manager_->token_contract(transaction.token());
             if (!contract_id.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }

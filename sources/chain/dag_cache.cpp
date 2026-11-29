@@ -21,7 +21,9 @@
 #include "chain/dag.h"
 #include "contracts/contract_codec.h"
 #include "contracts/contract_transaction.h"
+#include "contracts/standard_token.h"
 #include "core/extrachain_node.h"
+#include "managers/token_manager.h"
 #include "network/network_service.h"
 #include "utils/db_connector.h"
 #include "utils/msgpack_limits.h"
@@ -55,7 +57,21 @@ namespace {
         return balance != balances.end() && balance->second < 0;
     }
 
-    std::vector<ContractDelta> fungible_contract_deltas(const Transaction& transaction) {
+    // "1234" base units with 3 decimal places is "1.234".
+    std::string whole_units(std::string units, std::uint32_t decimals) {
+        if (decimals == 0 || units.empty() || !std::ranges::all_of(units, [](char digit) {
+                return digit >= '0' && digit <= '9';
+            })) {
+            return units;
+        }
+        if (units.size() <= decimals) {
+            units.insert(0, decimals + 1 - units.size(), '0');
+        }
+        units.insert(units.size() - decimals, 1, '.');
+        return units;
+    }
+
+    std::vector<ContractDelta> fungible_contract_deltas(const Transaction& transaction, std::uint32_t decimals) {
         if (!is_contract_transaction(transaction.type()) || !transaction.meta().has_value()) {
             return {};
         }
@@ -73,8 +89,8 @@ namespace {
             return {};
         }
 
-        auto amount = [](const std::string& value, bool positive) {
-            const auto result = BigNumberFloat::create(value);
+        auto amount = [decimals](const std::string& value, bool positive) {
+            const auto result = BigNumberFloat::create(whole_units(value, decimals));
             if (!result.has_value() || result.value() < 0) {
                 throw std::invalid_argument("Invalid contract balance delta");
             }
@@ -134,10 +150,51 @@ namespace {
         }
     }
 
-    void apply_contract_deltas(const Transaction& transaction, Balances& balances, bool reverse) {
-        for (auto& [actor_id, delta] : fungible_contract_deltas(transaction)) {
-            balances[{ actor_id, transaction.receiver() }] += reverse ? -delta : delta;
+    void apply_contract_deltas(const Transaction& transaction,
+                               const TokenId&     token_id,
+                               std::uint32_t      decimals,
+                               Balances&          balances,
+                               bool               reverse) {
+        for (auto& [actor_id, delta] : fungible_contract_deltas(transaction, decimals)) {
+            balances[{ actor_id, token_id }] += reverse ? -delta : delta;
         }
+    }
+
+    std::optional<DagCache::TokenImport> legacy_import(const Transaction& transaction) {
+        // The metadata of an import holds every balance; skip the parse for other calls.
+        if (transaction.type() != TransactionType::ContractCall || !transaction.meta().has_value()
+            || transaction.meta()->find("\"legacy_migration\"") == std::string::npos) {
+            return std::nullopt;
+        }
+        const auto metadata = Json::deserialize<ContractTransactionData>(*transaction.meta());
+        if (!metadata.has_value() || metadata->schema != 4 || metadata->method != "import_legacy"
+            || metadata->kind != ExtraChain::Contracts::FungibleTokenKind
+            || !metadata->legacy_migration.has_value()
+            || metadata->legacy_migration->target_contract_id != transaction.receiver().to_string()) {
+            return std::nullopt;
+        }
+        const auto token_id = TokenId::create(metadata->legacy_migration->legacy_token_id);
+        if (!token_id.has_value() || token_id->is_zero() || metadata->legacy_migration->decimals > 18) {
+            return std::nullopt;
+        }
+        return DagCache::TokenImport {
+            .token_id         = token_id.value(),
+            .contract_id      = transaction.receiver(),
+            .owner_id         = transaction.sender(),
+            .kind             = metadata->kind,
+            .language         = metadata->language,
+            .transaction_hash = transaction.hash(),
+            .section          = transaction.section(),
+            .decimals         = metadata->legacy_migration->decimals,
+        };
+    }
+
+    std::optional<std::string> row_value(const DbRow& row, std::string_view key) {
+        const auto value = row.find(std::string(key));
+        if (value == row.end() || value->second.empty()) {
+            return std::nullopt;
+        }
+        return value->second;
     }
 } // namespace
 
@@ -798,7 +855,14 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
     std::map<SectionId, Section> sections;
     SectionId                    read_through = start_section - 1;
 
-    if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION")) {
+    if (!load_legacy_tokens() || !cache_db_->query("BEGIN IMMEDIATE TRANSACTION")) {
+        return { false, start_section };
+    }
+    // Changed on a copy: a rolled back pass must not leave its records in memory.
+    auto legacy_tokens = cached_section_ == BigNumber(-1) ? decltype(legacy_tokens_) {} : legacy_tokens_;
+    std::set<TokenId> changed_legacy_tokens;
+    if (cached_section_ == BigNumber(-1) && !cache_db_->query("DELETE FROM legacy_tokens")) {
+        static_cast<void>(cache_db_->query("ROLLBACK"));
         return { false, start_section };
     }
 
@@ -855,6 +919,9 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
             // every one of them, so the contract catalog follows it here.
             index_contract_transaction(tx);
             index_token_migration(tx);
+            if (const auto changed = index_legacy_transaction(tx, legacy_tokens)) {
+                changed_legacy_tokens.insert(changed.value());
+            }
         }
     }
 
@@ -866,14 +933,16 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
     }
 
     // A pass from the first saved section has indexed the whole history.
-    if (!write_cache_section(genesis_section)
+    if (!write_legacy_tokens(legacy_tokens, changed_legacy_tokens) || !write_cache_section(genesis_section)
         || (cached_section_ == BigNumber(-1)
-            && (!mark_contract_catalog_follows_cache() || !mark_token_migrations_follow_cache()))
+            && (!mark_contract_catalog_follows_cache() || !mark_token_migrations_follow_cache()
+                || !mark_legacy_tokens_follow_cache()))
         || !cache_db_->query("COMMIT")) {
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return { false, start_section };
     }
     cached_section_ = genesis_section;
+    legacy_tokens_  = std::move(legacy_tokens);
     return { true, start_section };
 }
 
@@ -954,7 +1023,10 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
         return;
     }
     if (is_contract_transaction(tx.type())) {
-        apply_contract_deltas(tx, balances, reverse);
+        project_token_import(tx);
+        const auto booked =
+            booked_token(tx.receiver()).value_or(std::pair<TokenId, std::uint32_t> { tx.receiver(), 0 });
+        apply_contract_deltas(tx, booked.first, booked.second, balances, reverse);
         return;
     }
 
@@ -1011,8 +1083,8 @@ bool DagCache::init_db() {
     }
 
     if (cache_db_ && cache_db_->is_open()) {
-        db_initialized_ =
-            ensure_balance_cache_schema() && ensure_contract_catalog_schema() && ensure_token_migration_schema();
+        db_initialized_ = ensure_balance_cache_schema() && ensure_contract_catalog_schema()
+                          && ensure_token_migration_schema() && ensure_token_index_schema();
         return db_initialized_;
     }
 
@@ -1031,7 +1103,8 @@ bool DagCache::init_db() {
 
     // Create table if it doesn't exist
     bool success = cache_db_->query(Config::DataStorage::DagCacheCreate) && ensure_balance_cache_schema()
-                   && ensure_contract_catalog_schema() && ensure_token_migration_schema();
+                   && ensure_contract_catalog_schema() && ensure_token_migration_schema()
+                   && ensure_token_index_schema();
 
     if (!success) {
         eLog("[DagCache] Failed to create cache table");
@@ -1066,8 +1139,8 @@ bool DagCache::reset_db() {
     if (!init_db() || !cache_db_->query("BEGIN IMMEDIATE TRANSACTION")
         || !cache_db_->query("DELETE FROM balance_cache") || !cache_db_->query("DELETE FROM balance_cache_meta")
         || !cache_db_->query("DELETE FROM contract_catalog") || !cache_db_->query("DELETE FROM token_migrations")
-        || !write_cache_section(SectionId(-1))
-        || !cache_db_->query("COMMIT")) {
+        || !cache_db_->query("DELETE FROM token_imports") || !cache_db_->query("DELETE FROM legacy_tokens")
+        || !write_cache_section(SectionId(-1)) || !cache_db_->query("COMMIT")) {
         if (cache_db_ != nullptr) {
             static_cast<void>(cache_db_->query("ROLLBACK"));
         }
@@ -1076,6 +1149,12 @@ bool DagCache::reset_db() {
     }
     contract_catalog_scanned_ = false;
     cached_section_           = SectionId(-1);
+    {
+        std::unique_lock import_lock(token_import_mutex_);
+        token_imports_.clear();
+        projected_imports_.clear();
+    }
+    legacy_tokens_.clear();
     return true;
 }
 
@@ -1291,6 +1370,10 @@ void DagCache::index_contract_transaction(const Transaction& transaction) {
     }
     summary.replay_depth = summary.revision - summary.checkpoint_revision;
     cache_db_->replace("contract_catalog", Utils::to_dbrow(summary));
+    if (const auto imported = legacy_import(transaction);
+        imported.has_value() && imported->owner_id.to_string() == summary.owner_id) {
+        record_token_import(imported.value());
+    }
 
     for (const auto& transition : metadata->transitions) {
         auto rows = cache_db_->select("SELECT * FROM contract_catalog WHERE contract_id = ?",
@@ -1331,20 +1414,7 @@ ExtraChain::Contracts::ContractCatalogPage DagCache::list_contracts(
         return page;
     }
 
-    {
-        // Scanning the whole history used to happen on every start of a node whose catalog
-        // was empty, which is every node of a network without contracts: on the Ubuntu stand
-        // it read 640 MB of sections inside login and held a restarted validator silent for
-        // two minutes, growing with the chain. Now it runs once, for a catalog that predates
-        // indexing in the cache pass.
-        std::unique_lock<std::mutex> lock(contract_catalog_mutex_);
-        if (!contract_catalog_scanned_) {
-            if (!contract_catalog_follows_cache()) {
-                rebuild_contract_catalog();
-            }
-            contract_catalog_scanned_ = true;
-        }
-    }
+    ensure_contract_catalog();
 
     if (dag != nullptr && dag->mode() == DagMode::Full) {
         const auto first = std::max(dag->first_saved_section(), cached_section_ + SectionId(1));
@@ -1399,8 +1469,14 @@ ExtraChain::Contracts::ContractCatalogPage DagCache::list_contracts(
 
 bool DagCache::rebuild_contract_catalog() {
     std::lock_guard lock(mutex_);
-    if (!init_db() || dag == nullptr || !cache_db_->query("DELETE FROM contract_catalog")) {
+    if (!init_db() || dag == nullptr || !cache_db_->query("DELETE FROM contract_catalog")
+        || !cache_db_->query("DELETE FROM token_imports")) {
         return false;
+    }
+    {
+        std::unique_lock import_lock(token_import_mutex_);
+        token_imports_.clear();
+        projected_imports_.clear();
     }
     const auto first = dag->first_saved_section();
     const auto last  = dag->current_section();
@@ -1417,4 +1493,323 @@ bool DagCache::rebuild_contract_catalog() {
         }
     }
     return mark_contract_catalog_follows_cache();
+}
+
+void DagCache::ensure_contract_catalog() {
+    std::lock_guard lock(mutex_);
+    // Scanning the whole history used to happen on every start of a node whose catalog
+    // was empty, which is every node of a network without contracts: on the Ubuntu stand
+    // it read 640 MB of sections inside login and held a restarted validator silent for
+    // two minutes, growing with the chain. Now it runs once, for a catalog that predates
+    // indexing in the cache pass.
+    std::unique_lock<std::mutex> catalog_lock(contract_catalog_mutex_);
+    if (!contract_catalog_scanned_) {
+        if (!contract_catalog_follows_cache()) {
+            rebuild_contract_catalog();
+        }
+        contract_catalog_scanned_ = true;
+    }
+}
+
+bool DagCache::ensure_token_index_schema() {
+    if (cache_db_ == nullptr) {
+        return false;
+    }
+    // A catalog indexed before imports were recorded is rebuilt once to find them.
+    const bool imports_created = !cache_db_->table_exists("token_imports");
+    const bool legacy_created  = !cache_db_->table_exists("legacy_tokens");
+    return cache_db_->query(
+               "CREATE TABLE IF NOT EXISTS token_imports (token_id TEXT PRIMARY KEY, "
+               "contract_id TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, "
+               "language TEXT NOT NULL, transaction_hash TEXT NOT NULL, section TEXT NOT NULL, "
+               "decimals INTEGER NOT NULL)")
+           && cache_db_->query(
+               "CREATE TABLE IF NOT EXISTS legacy_tokens (token_id TEXT PRIMARY KEY, "
+               "decimals INTEGER NOT NULL, owner_id TEXT, meta TEXT, count TEXT, section TEXT, "
+               "transaction_hash TEXT)")
+           && cache_db_->query(
+               "CREATE TABLE IF NOT EXISTS legacy_token_meta "
+               "(id INTEGER PRIMARY KEY CHECK (id = 1), follows_cache INTEGER NOT NULL)")
+           && (!imports_created || cache_db_->query("DELETE FROM contract_catalog_meta"))
+           && (!legacy_created || cache_db_->query("DELETE FROM legacy_token_meta"));
+}
+
+void DagCache::load_token_imports() {
+    std::lock_guard lock(mutex_);
+    if (token_imports_loaded_ || !init_db()) {
+        return;
+    }
+    std::map<TokenId, TokenImport> records;
+    for (const auto& row : cache_db_->select_all("token_imports")) {
+        const auto token    = TokenId::create(row_value(row, "token_id").value_or(""));
+        const auto contract = ActorId::create(row_value(row, "contract_id").value_or(""));
+        const auto owner    = ActorId::create(row_value(row, "owner_id").value_or(""));
+        const auto section  = SectionId::create(row_value(row, "section").value_or(""));
+        if (!token.has_value() || !contract.has_value() || !owner.has_value() || !section.has_value()) {
+            continue;
+        }
+        std::uint32_t decimals = 0;
+        try {
+            decimals = static_cast<std::uint32_t>(std::stoul(row_value(row, "decimals").value_or("0")));
+        } catch (const std::exception&) {
+            continue;
+        }
+        records.insert_or_assign(token.value(),
+                                 TokenImport {
+                                     .token_id         = token.value(),
+                                     .contract_id      = contract.value(),
+                                     .owner_id         = owner.value(),
+                                     .kind             = row_value(row, "kind").value_or(""),
+                                     .language         = row_value(row, "language").value_or(""),
+                                     .transaction_hash = row_value(row, "transaction_hash").value_or(""),
+                                     .section          = section.value(),
+                                     .decimals         = decimals,
+                                 });
+    }
+    std::unique_lock import_lock(token_import_mutex_);
+    for (const auto& [token_id, record] : records) {
+        projected_imports_.insert_or_assign(record.contract_id, std::pair { token_id, record.decimals });
+    }
+    token_imports_        = std::move(records);
+    token_imports_loaded_ = true;
+}
+
+void DagCache::record_token_import(const TokenImport& record) {
+    load_token_imports();
+    cache_db_->replace("token_imports",
+                       { { "token_id", record.token_id.to_string() },
+                         { "contract_id", record.contract_id.to_string() },
+                         { "owner_id", record.owner_id.to_string() },
+                         { "kind", record.kind },
+                         { "language", record.language },
+                         { "transaction_hash", record.transaction_hash },
+                         { "section", record.section.to_string() },
+                         { "decimals", std::to_string(record.decimals) } });
+    std::unique_lock import_lock(token_import_mutex_);
+    token_imports_.insert_or_assign(record.token_id, record);
+    projected_imports_.insert_or_assign(record.contract_id, std::pair { record.token_id, record.decimals });
+}
+
+std::optional<std::pair<TokenId, std::uint32_t>> DagCache::booked_token(const ActorId& contract_id) const {
+    std::shared_lock import_lock(token_import_mutex_);
+    const auto       found = projected_imports_.find(contract_id);
+    return found == projected_imports_.end() ? std::nullopt
+                                             : std::optional<std::pair<TokenId, std::uint32_t>>(found->second);
+}
+
+void DagCache::project_token_import(const Transaction& transaction) {
+    // A replay can reach an import before any index pass has recorded it. The import has no
+    // balance effect of its own, so recording it here only books the calls after it.
+    const auto imported = legacy_import(transaction);
+    if (!imported.has_value()) {
+        return;
+    }
+    load_token_imports();
+    std::unique_lock import_lock(token_import_mutex_);
+    projected_imports_.insert_or_assign(imported->contract_id,
+                                        std::pair { imported->token_id, imported->decimals });
+}
+
+std::optional<DagCache::TokenImport> DagCache::token_import(const TokenId& token_id) {
+    ensure_contract_catalog();
+    load_token_imports();
+    std::shared_lock import_lock(token_import_mutex_);
+    const auto       found = token_imports_.find(token_id);
+    return found == token_imports_.end() ? std::nullopt : std::optional<TokenImport>(found->second);
+}
+
+std::optional<DagCache::TokenImport> DagCache::contract_import(const ActorId& contract_id) {
+    ensure_contract_catalog();
+    load_token_imports();
+    std::shared_lock import_lock(token_import_mutex_);
+    const auto       found = std::ranges::find_if(token_imports_, [&](const auto& entry) {
+        return entry.second.contract_id == contract_id;
+    });
+    return found == token_imports_.end() ? std::nullopt : std::optional<TokenImport>(found->second);
+}
+
+std::vector<DagCache::TokenImport> DagCache::token_imports() {
+    ensure_contract_catalog();
+    load_token_imports();
+    std::shared_lock         import_lock(token_import_mutex_);
+    std::vector<TokenImport> result;
+    result.reserve(token_imports_.size());
+    for (const auto& [_, record] : token_imports_) {
+        result.push_back(record);
+    }
+    return result;
+}
+
+std::uint32_t DagCache::decimal_places(const BigNumberFloat& amount) {
+    auto       value = amount.to_string();
+    const auto dot   = value.find('.');
+    if (dot == std::string::npos) {
+        return 0;
+    }
+    while (!value.empty() && value.back() == '0') {
+        value.pop_back();
+    }
+    return static_cast<std::uint32_t>(std::min<std::size_t>(18, value.size() - dot - 1));
+}
+
+std::optional<TokenId> DagCache::index_legacy_transaction(const Transaction&                    transaction,
+                                                          std::map<TokenId, LegacyTokenRecord>& records) {
+    std::optional<TokenId> changed;
+    if (!transaction.token().is_zero()) {
+        const auto [record, created] =
+            records.try_emplace(transaction.token(), LegacyTokenRecord { .token_id = transaction.token() });
+        const auto decimals = decimal_places(transaction.amount());
+        if (created || decimals > record->second.decimals) {
+            record->second.decimals = std::max(record->second.decimals, decimals);
+            changed                 = transaction.token();
+        }
+    }
+    if (transaction.type() != TransactionType::InitContract || transaction.receiver().is_zero()
+        || !transaction.meta().has_value()
+        || !Json::deserialize<TokenDataShort>(*transaction.meta()).has_value()) {
+        return changed;
+    }
+    auto& record =
+        records.try_emplace(transaction.receiver(), LegacyTokenRecord { .token_id = transaction.receiver() })
+            .first->second;
+    record.owner_id         = transaction.sender();
+    record.meta             = transaction.meta();
+    record.count            = transaction.amount();
+    record.section          = transaction.section();
+    record.transaction_hash = transaction.hash();
+    return transaction.receiver();
+}
+
+bool DagCache::load_legacy_tokens() {
+    std::lock_guard lock(mutex_);
+    if (legacy_tokens_loaded_) {
+        return true;
+    }
+    if (!init_db()) {
+        return false;
+    }
+    std::map<TokenId, LegacyTokenRecord> records;
+    for (const auto& row : cache_db_->select_all("legacy_tokens")) {
+        const auto token = TokenId::create(row_value(row, "token_id").value_or(""));
+        if (!token.has_value()) {
+            continue;
+        }
+        LegacyTokenRecord record { .token_id = token.value() };
+        try {
+            record.decimals = static_cast<std::uint32_t>(std::stoul(row_value(row, "decimals").value_or("0")));
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (const auto owner = row_value(row, "owner_id"); owner.has_value()) {
+            const auto owner_id = ActorId::create(owner.value());
+            const auto count    = BigNumberFloat::create(row_value(row, "count").value_or("0"));
+            const auto section  = SectionId::create(row_value(row, "section").value_or(""));
+            if (!owner_id.has_value() || !count.has_value() || !section.has_value()) {
+                continue;
+            }
+            record.owner_id         = owner_id.value();
+            record.meta             = row_value(row, "meta");
+            record.count            = count.value();
+            record.section          = section.value();
+            record.transaction_hash = row_value(row, "transaction_hash");
+        }
+        records.insert_or_assign(token.value(), std::move(record));
+    }
+    legacy_tokens_        = std::move(records);
+    legacy_tokens_loaded_ = true;
+    return true;
+}
+
+bool DagCache::write_legacy_tokens(const std::map<TokenId, LegacyTokenRecord>& records,
+                                   const std::set<TokenId>&                    changed) {
+    for (const auto& token_id : changed) {
+        const auto record = records.find(token_id);
+        if (record == records.end()) {
+            continue;
+        }
+        const auto& value = record->second;
+        DbRow       row { { "token_id", token_id.to_string() }, { "decimals", std::to_string(value.decimals) } };
+        if (value.owner_id.has_value()) {
+            row.insert_or_assign("owner_id", value.owner_id->to_string());
+            row.insert_or_assign("meta", value.meta.value_or(""));
+            row.insert_or_assign("count", value.count.to_string());
+            row.insert_or_assign("section", value.section.value_or(SectionId(0)).to_string());
+            row.insert_or_assign("transaction_hash", value.transaction_hash.value_or(""));
+        }
+        if (!cache_db_->replace("legacy_tokens", row)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DagCache::legacy_tokens_follow_cache() {
+    return !cache_db_->select("SELECT follows_cache FROM legacy_token_meta WHERE id = 1 AND follows_cache = 1")
+                .empty();
+}
+
+bool DagCache::mark_legacy_tokens_follow_cache() {
+    return cache_db_->replace("legacy_token_meta", { { "id", "1" }, { "follows_cache", "1" } });
+}
+
+bool DagCache::rebuild_legacy_tokens() {
+    std::lock_guard lock(mutex_);
+    if (!init_db() || dag == nullptr) {
+        return false;
+    }
+    std::map<TokenId, LegacyTokenRecord> records;
+    std::set<TokenId>                    changed;
+    const auto                           first = std::max(dag->first_saved_section(), SectionId(0));
+    std::map<SectionId, Section>         sections;
+    SectionId                            read_through = first - 1;
+    for (auto section_id = first; section_id <= cached_section_; ++section_id) {
+        if (section_id > read_through) {
+            sections.clear();
+            read_through = std::min(cached_section_, section_id + Pack::SECTIONS_PER_FRAME - 1);
+            sections     = dag->read_section_batch(section_id, read_through);
+        }
+        const auto section = sections.find(section_id);
+        if (section == sections.end()) {
+            continue;
+        }
+        for (const auto& transaction : section->second.transactions) {
+            if (const auto token = index_legacy_transaction(transaction, records)) {
+                changed.insert(token.value());
+            }
+        }
+    }
+    if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION")) {
+        return false;
+    }
+    if (!cache_db_->query("DELETE FROM legacy_tokens") || !write_legacy_tokens(records, changed)
+        || !mark_legacy_tokens_follow_cache() || !cache_db_->query("COMMIT")) {
+        static_cast<void>(cache_db_->query("ROLLBACK"));
+        return false;
+    }
+    legacy_tokens_        = std::move(records);
+    legacy_tokens_loaded_ = true;
+    return true;
+}
+
+std::optional<std::pair<std::vector<DagCache::LegacyTokenRecord>, SectionId>> DagCache::indexed_legacy_tokens() {
+    std::lock_guard lock(mutex_);
+    if (!init_db()) {
+        return std::nullopt;
+    }
+    // An index that predates the cache-pass indexing is rebuilt once from the history.
+    if (!legacy_tokens_follow_cache() && !rebuild_legacy_tokens()) {
+        return std::nullopt;
+    }
+    if (!load_legacy_tokens()) {
+        return std::nullopt;
+    }
+    if (cached_section_ < SectionId(0)) {
+        return std::pair { std::vector<LegacyTokenRecord> {}, SectionId(-1) };
+    }
+    std::vector<LegacyTokenRecord> result;
+    result.reserve(legacy_tokens_.size());
+    for (const auto& [_, record] : legacy_tokens_) {
+        result.push_back(record);
+    }
+    return std::pair { std::move(result), cached_section_ };
 }

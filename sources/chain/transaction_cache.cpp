@@ -56,7 +56,7 @@ void TransactionCache::cache() {
 }
 
 void TransactionCache::adding(const Transaction &transaction) {
-    static const auto exc_token = ActorId::create("468faf2f1be6504a9a26f7f027f7e43380b0d77d");
+    static const auto exc_token = ActorId::create(ChainConst::ROCC_TOKEN_ID);
     if (!exc_token.has_value() || transaction.token() != exc_token.value()) {
         return;
     }

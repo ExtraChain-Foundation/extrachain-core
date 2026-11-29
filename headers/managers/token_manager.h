@@ -58,6 +58,7 @@ struct LegacyTokenMigrationPlan {
     std::string   expected_supply;
     SectionId     cutoff_section;
     SectionId     expires_section;
+    std::uint32_t decimals = 0;
 };
 BOOST_DESCRIBE_STRUCT(LegacyTokenMigrationPlan,
                       (),
@@ -71,7 +72,8 @@ BOOST_DESCRIBE_STRUCT(LegacyTokenMigrationPlan,
                        module_hash,
                        expected_supply,
                        cutoff_section,
-                       expires_section))
+                       expires_section,
+                       decimals))
 
 struct TokenMigrationReadinessRequest {
     std::string plan_transaction_hash;
@@ -178,8 +180,12 @@ enum class CreateTokenError {
     InvalidName,
     ExistToken,
     InvalidTx,
-    InvalidOwnerId
+    InvalidOwnerId,
+    TooManyHolders
 };
+
+// The standard fungible ledger holds at most this many balances (MAX_LEDGER_ENTRIES).
+inline constexpr std::size_t MaximumLegacyTokenHolders = 16'384;
 
 class TokenManager {
 public:
@@ -195,7 +201,10 @@ public:
     std::vector<TokenData>                                     list_tokens() const;
     std::vector<TokenData>                                     list_nft_collections() const;
     std::optional<TokenData>                                   token(const TokenId &token_id) const;
-    bool                                                       is_contract_token(const TokenId &token_id) const;
+    // Contract tokens are found in the DAG, not in the registry, so every validator agrees.
+    // With `before`, only an import in an earlier section counts.
+    bool is_contract_token(const TokenId &token_id, std::optional<SectionId> before = std::nullopt) const;
+    std::optional<ActorId>                                     token_contract(const TokenId &token_id) const;
     std::expected<std::vector<std::uint8_t>, CreateTokenError> transfer_arguments(
         const TokenId        &token_id,
         const ActorId        &receiver,
@@ -255,6 +264,12 @@ private:
     bool                       registry_row_valid(TokenData &token_data) const;
     void                       track_token_creation(const Transaction &transaction, TokenData token_data);
     std::expected<TokenData, CreateTokenError> submit_legacy_import(const TokenId &token_id);
+    // Every legacy token of the history, migrated or not.
+    std::vector<TokenData>   legacy_token_records() const;
+    std::optional<TokenData> legacy_token(const TokenId &token_id) const;
+    bool                     shadow_finality() const;
+    // Every actor that can hold the token at section `at`.
+    std::vector<ActorId> token_holders(const TokenId &token_id, const SectionId &at) const;
     struct MigrationPlanRecord {
         LegacyTokenMigrationPlan plan;
         SectionId                section;
@@ -268,8 +283,12 @@ private:
     std::vector<MigrationPlanRecord>   migration_plans() const;
     std::optional<MigrationPlanRecord> migration_plan(const TokenId &token_id) const;
     std::optional<MigrationPlanRecord> migration_plan_by_hash(std::string_view transaction_hash) const;
-    std::expected<MigrationSnapshot, CreateTokenError> migration_snapshot(const MigrationPlanRecord &record) const;
-    bool migration_target_ready(const ActorId &target_contract_id, const TokenData &legacy_token) const;
+    // `at` is the section of the import, or the current section for a local check.
+    std::expected<MigrationSnapshot, CreateTokenError> migration_snapshot(const MigrationPlanRecord &record,
+                                                                          const SectionId           &at) const;
+    bool                                               migration_target_ready(const ActorId   &target_contract_id,
+                                                                              const TokenData &legacy_token,
+                                                                              const SectionId &at) const;
     void publish_migration_status(LegacyTokenMigrationStatus status);
     static std::string canonical_balances_hash(const TokenId   &token_id,
                                                const SectionId &cutoff_section,
@@ -284,6 +303,7 @@ private:
     mutable std::mutex                         legacy_cache_mutex_;
     mutable std::optional<SectionId>           legacy_cache_section_;
     mutable std::vector<TokenData>             legacy_cache_;
+    std::map<std::string, std::chrono::steady_clock::time_point> import_submitted_;
     mutable std::mutex                         migration_mutex_;
     mutable std::optional<SectionId>           migration_plan_cache_section_;
     mutable std::vector<MigrationPlanRecord>   migration_plan_cache_;

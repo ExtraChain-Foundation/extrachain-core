@@ -123,16 +123,6 @@ namespace ExtraChain::Consensus {
                                                        section });
         }
 
-        std::string token_registry_state_value(const TokenData& token) {
-            return token_registry_state_value(token.owner_id.to_string(),
-                                              token.smart,
-                                              token.kind,
-                                              token.language,
-                                              token.tx_hash.value_or(std::string {}),
-                                              static_cast<std::uint64_t>(
-                                                  token.section_id.value_or(SectionId(0)).to_int().value_or(0)));
-        }
-
         std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> advance_nonces(
             std::map<ActorId, std::uint64_t> nonces,
             const std::vector<Transaction>&  transactions) {
@@ -399,6 +389,7 @@ namespace ExtraChain::Consensus {
         pending_checkpoints_.clear();
         pending_batches_.clear();
         pending_proposals_.clear();
+        orphan_batches_.clear();
         ancestor_requests_.clear();
         last_sync_request_ = { };
         last_sync_peer_.clear();
@@ -914,6 +905,7 @@ namespace ExtraChain::Consensus {
                 // The branch is sound, we are simply a batch short of it. Batch
                 // replies race each other, so a payload can land before its own
                 // parent's and leave a hole no other path ever asks about again.
+                keep_orphan_batch(batch, peer_identifier);
                 request_ancestor_batch(missing_ancestor, peer_identifier);
                 return;
             }
@@ -954,6 +946,7 @@ namespace ExtraChain::Consensus {
             return;
         }
         ancestor_requests_.erase(batch.header_hash);
+        orphan_batches_.erase(batch.header_hash);
         // A child requested before this payload arrived can now be retried.
         if (!ancestor_requests_.empty()) {
             for (const auto& [header_hash, pending] : pending_proposals_) {
@@ -962,6 +955,7 @@ namespace ExtraChain::Consensus {
                 }
             }
         }
+        retry_orphan_children(batch.header_hash);
         // This payload may be exactly what an earlier certificate was waiting for.
         catch_up_deferred_finalization();
         if (already_certified) {
@@ -1474,6 +1468,7 @@ namespace ExtraChain::Consensus {
         pending_checkpoints_.clear();
         pending_batches_.clear();
         pending_proposals_.clear();
+        orphan_batches_.clear();
         voting_enabled_ = consensus_->engine().identity().has_value();
         voting_paused_  = false;
         reset_timeout();
@@ -2516,10 +2511,31 @@ namespace ExtraChain::Consensus {
         const auto last = ancestor_requests_.find(header_hash);
         if (last != ancestor_requests_.end() && now - last->second.sent < std::chrono::seconds(2))
             return;
+        // We may hold the payload already, waiting for its own parent: retry it instead. The
+        // retry validates the whole batch, so it keeps the same pace as a network request.
+        if (const auto orphan = orphan_batches_.find(header_hash);
+            orphan != orphan_batches_.end() && pending_proposals_.contains(header_hash)) {
+            auto held = std::move(orphan->second);
+            orphan_batches_.erase(orphan);
+            ancestor_requests_[header_hash] = AncestorRequest { now, held.peer };
+            receive_batch_data(held.batch, held.peer);
+            return;
+        }
         std::vector<std::string> peers;
         for (const auto& validator : consensus_->engine().validators().active())
             if (validator.node_identifier != node_.node_identifier())
                 peers.push_back(validator.node_identifier);
+        // An observer is connected to some validators only. A request to another one was
+        // dropped as "reached no connected target" and cost a whole timeout round.
+        const auto connected = node_.network() != nullptr ? node_.network()->active_connection_identifiers()
+                                                          : std::vector<std::string> {};
+        if (std::ranges::any_of(peers, [&](const auto& peer) {
+                return std::ranges::find(connected, peer) != connected.end();
+            })) {
+            std::erase_if(peers, [&](const auto& peer) {
+                return std::ranges::find(connected, peer) == connected.end();
+            });
+        }
         if (peers.empty())
             return;
         std::string selected(peer_identifier);
@@ -2553,6 +2569,43 @@ namespace ExtraChain::Consensus {
             MessageType::ConsensusBatchRequest,
             selected,
             MessageStatus::Request);
+    }
+
+    void ConsensusService::keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier) {
+        constexpr std::size_t MaximumOrphanBatches = 8;
+        const auto            now                  = std::chrono::steady_clock::now();
+        std::erase_if(orphan_batches_, [&](const auto& entry) {
+            return !pending_proposals_.contains(entry.first)
+                   || now - entry.second.received > std::chrono::minutes(5);
+        });
+        if (orphan_batches_.size() >= MaximumOrphanBatches && !orphan_batches_.contains(batch.header_hash)) {
+            const auto oldest = std::ranges::min_element(orphan_batches_, {}, [](const auto& entry) {
+                return entry.second.received;
+            });
+            orphan_batches_.erase(oldest);
+        }
+        orphan_batches_.insert_or_assign(batch.header_hash,
+                                         OrphanBatch { .batch    = batch,
+                                                       .peer     = std::string(peer_identifier),
+                                                       .received = now });
+    }
+
+    void ConsensusService::retry_orphan_children(const std::string& parent_hash) {
+        std::vector<std::string> children;
+        for (const auto& [header_hash, _] : orphan_batches_) {
+            const auto pending = pending_proposals_.find(header_hash);
+            if (pending != pending_proposals_.end()
+                && pending->second.parent_certificate.header_hash == parent_hash)
+                children.push_back(header_hash);
+        }
+        for (const auto& header_hash : children) {
+            const auto orphan = orphan_batches_.find(header_hash);
+            if (orphan == orphan_batches_.end())
+                continue;
+            auto held = std::move(orphan->second);
+            orphan_batches_.erase(orphan);
+            receive_batch_data(held.batch, held.peer);
+        }
     }
 
     void ConsensusService::request_batch(const Proposal& proposal, std::string_view peer_identifier) {
@@ -2975,8 +3028,11 @@ namespace ExtraChain::Consensus {
                 account_state.emplace("@nonce:" + actor.to_string(), std::to_string(nonce));
         }
 
+        // Tokens come from the DAG like contracts do. The registry vector is written after
+        // finality and replicated through ExDFS, so validators saw different rows of it.
         std::map<std::string, std::string>           contract_state;
         std::map<std::string, std::string>           contract_owners;
+        std::map<std::string, std::string>           token_state;
         ExtraChain::Contracts::ContractCatalogFilter filter { .limit = 100 };
         do {
             const auto page = node_.dag()->cache().list_contracts(filter);
@@ -2985,15 +3041,31 @@ namespace ExtraChain::Consensus {
                     contract_state.insert_or_assign(summary.contract_id, contract_state_value(summary));
                     contract_owners.insert_or_assign(summary.contract_id, summary.owner_id);
                 }
+                if (ExtraChain::Contracts::is_system_token_kind(summary.kind)
+                    && summary.deploy_section < batch.manifest.first_section) {
+                    token_state.insert_or_assign(summary.contract_id,
+                                                 token_registry_state_value(summary.owner_id,
+                                                                            summary.contract_id,
+                                                                            summary.kind,
+                                                                            summary.language,
+                                                                            summary.deploy_transaction_hash,
+                                                                            summary.deploy_section));
+                }
             }
             filter.cursor = page.next_cursor;
         } while (filter.cursor.has_value());
-
-        std::map<std::string, std::string> token_state;
-        for (const auto& token : node_.token_manager()->read_registry()) {
-            const auto section = token.section_id.has_value() ? token.section_id.value().to_int().value_or(0) : 0;
-            if (section < batch.manifest.first_section) {
-                token_state.insert_or_assign(token.token_id.to_string(), token_registry_state_value(token));
+        for (const auto& imported : node_.dag()->cache().token_imports()) {
+            const auto section = imported.section.to_int();
+            if (section.has_value() && section.value() >= 0
+                && static_cast<std::uint64_t>(section.value()) < batch.manifest.first_section) {
+                token_state.insert_or_assign(imported.token_id.to_string(),
+                                             token_registry_state_value(imported.owner_id.to_string(),
+                                                                        imported.contract_id.to_string(),
+                                                                        imported.kind,
+                                                                        imported.language,
+                                                                        imported.transaction_hash,
+                                                                        static_cast<std::uint64_t>(
+                                                                            section.value())));
             }
         }
 
@@ -3565,6 +3637,7 @@ namespace ExtraChain::Consensus {
         pending_checkpoints_.clear();
         pending_batches_.clear();
         pending_proposals_.clear();
+        orphan_batches_.clear();
         reset_timeout();
         eInfo("[Shadow] Activated validator epoch {} at height {}",
               consensus_->engine().validators().document().epoch,
