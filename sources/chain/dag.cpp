@@ -2928,6 +2928,15 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         }
         for (const auto &transaction : section.value().transactions) {
             cache_.index_contract_transaction(transaction);
+            // Legacy admission reaches the token registry through check_self; a finalized
+            // batch does not pass it, so a token created under Shadow never got its row.
+            if (transaction.type() == TransactionType::ContractDeploy
+                || (transaction.type() == TransactionType::ContractCall && transaction.meta().has_value()
+                    && transaction.meta()->find("\"legacy_migration\"") != std::string::npos)) {
+                boost::asio::post(node->serial_executor(), [node = node, transaction] {
+                    node->selfTxInitContractAdded(transaction);
+                });
+            }
         }
     }
     update_range(true);

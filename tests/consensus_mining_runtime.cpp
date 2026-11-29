@@ -167,6 +167,9 @@ namespace ExtraChain::Consensus {
             return request == service.ancestor_requests_.end() ? std::nullopt
                                                                : std::optional<std::string>(request->second.peer);
         }
+        static void forget_ancestor_request(ConsensusService& service, const std::string& hash) {
+            service.ancestor_requests_.erase(hash);
+        }
         static void age_ancestor_request(ConsensusService& service, const std::string& hash) {
             service.ancestor_requests_.at(hash).sent -= std::chrono::seconds(3);
         }
@@ -1186,6 +1189,9 @@ int main() {
     ConsensusStateTestFixture::authenticate(service, view, keys[0], peer);
     const auto& twelve   = batches.at(12).header_hash;
     const auto& thirteen = batches.at(13).header_hash;
+    // The activation may have asked for it already, before the socket was connected.
+    ConsensusStateTestFixture::forget_ancestor_request(service, twelve);
+    ConsensusStateTestFixture::forget_ancestor_request(service, thirteen);
     ConsensusStateTestFixture::request_ancestor(service, thirteen, other_peer);
     TEST_REQUIRE(ConsensusStateTestFixture::ancestor_peer(service, thirteen) == std::optional<std::string>(peer));
     ConsensusStateTestFixture::age_ancestor_request(service, thirteen);
