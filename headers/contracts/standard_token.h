@@ -23,6 +23,9 @@ namespace ExtraChain::Contracts {
 
     inline constexpr std::string_view FungibleTokenKind    = "fungible-token";
     inline constexpr std::string_view NonFungibleTokenKind = "non-fungible-token";
+    // The balances in one import_legacy call of a standard fungible token. A part must stay
+    // within the instruction budget and the entry write limit of one call in both languages.
+    inline constexpr std::size_t LegacyImportPartHolders = 256;
 
     [[nodiscard]] EXTRACHAIN_EXPORT bool is_system_token_kind(std::string_view kind);
 

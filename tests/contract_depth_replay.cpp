@@ -1,5 +1,6 @@
 #include "chain/dag.h"
 #include "contracts/contract_codec.h"
+#include "contracts/contract_state.h"
 #include "contracts/dfs_contract_storage.h"
 #include "core/extrachain_node.h"
 #include "managers/account_controller.h"
@@ -138,8 +139,10 @@ int main(int argc, char **argv) {
                 TEST_REQUIRE_EQ(actual.state_hash, expected.state_hash);
                 TEST_REQUIRE_EQ(actual.revision, expected.revision);
                 const auto stored_depth = index < root ? 1 : index - root + 1;
-                const auto decoded =
-                    msgpack::unpack(reinterpret_cast<const char *>(actual.state.data()), actual.state.size());
+                const auto view = ContractStateView::parse(actual.state);
+                TEST_REQUIRE(view.has_value());
+                const auto decoded = msgpack::unpack(reinterpret_cast<const char *>(view.value().root().data()),
+                                                     view.value().root().size());
                 TEST_REQUIRE_EQ(decoded.get().as<std::uint64_t>(), stored_depth);
                 std::printf("REPLAY root=%zu contract=%zu depth-plus-one=%zu revision=%llu PASS\n",
                             root,

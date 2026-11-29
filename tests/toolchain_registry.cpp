@@ -46,7 +46,7 @@ int main() {
             .components_version = "0.3.0",
             .catalog_version    = "0.3.0",
             .template_version   = "0.3.0",
-            .contract_abi       = "4",
+            .contract_abi       = std::to_string(ContractAbiVersion),
             .core_min           = "0.25.0",
             .core_max           = "0.26.0",
             .created            = 1,

@@ -20,20 +20,27 @@
 
 namespace ExtraChain::Contracts {
 
-    inline constexpr std::uint32_t ContractAbiVersion         = 4;
+    inline constexpr std::uint32_t ContractAbiVersion         = 5;
     inline constexpr std::uint64_t ContractCheckpointInterval = 256;
     inline constexpr std::uint32_t ContractMaximumCallDepth   = 8;
     inline constexpr std::uint32_t ContractMaximumCalls       = 32;
     inline constexpr std::uint32_t ContractMaximumEvents      = 64;
     inline constexpr std::uint32_t ContractMaximumEffects     = 64;
     inline constexpr std::uint32_t ContractMaximumProofs      = 64;
+    // An inline checkpoint is the base64 state in the transaction metadata, which is at most
+    // 8 MiB. A fungible balance entry uses about 40 bytes, so 4 MiB hold 100,000 holders.
+    inline constexpr std::size_t   ContractMaximumStateBytes      = 4 * 1024 * 1024;
+    inline constexpr std::size_t   ContractMaximumRootBytes       = 1024 * 1024;
+    inline constexpr std::size_t   ContractMaximumEntryKeyBytes   = 128;
+    inline constexpr std::size_t   ContractMaximumEntryValueBytes = 64 * 1024;
+    inline constexpr std::uint32_t ContractMaximumEntryReads      = 8192;
+    inline constexpr std::uint32_t ContractMaximumEntryWrites     = 4096;
 
     struct ExecutionLimits {
         std::size_t   module_bytes        = 2 * 1024 * 1024;
         std::int32_t  instructions        = 5'000'000;
         std::uint32_t linear_memory_bytes = 32 * 1024 * 1024;
         std::uint32_t stack_bytes         = 256 * 1024;
-        std::uint32_t heap_bytes          = 1024 * 1024;
         std::size_t   input_bytes         = 8 * 1024 * 1024;
         std::size_t   result_bytes        = 256 * 1024;
     };

@@ -13,6 +13,7 @@
 #include "contracts/contract_codec.h"
 #include "contracts/contract_hash.h"
 #include "contracts/contract_module.h"
+#include "contracts/contract_state.h"
 #include "contracts/standard_token.h"
 
 #include <algorithm>
@@ -209,9 +210,11 @@ namespace {
 
     Bytes legacy_import_argument() {
         Bytes result;
-        append_array(result, 3);
+        append_array(result, 5);
         append_string(result, "5555555555555555555555555555555555555555");
         append_string(result, "1000");
+        append_unsigned(result, 0);
+        append_unsigned(result, 1);
         append_array(result, 2);
         append_array(result, 2);
         append_string(result, Alice);
@@ -420,6 +423,43 @@ namespace {
         return result;
     }
 
+    // The state in a test is the complete stored state: the module gets its root and reads
+    // the entries through the host, as in ContractManager.
+    Response invoke_state(ExtraChain::Contracts::WasmRuntime    &runtime,
+                          const Bytes                           &module,
+                          std::string_view                       sender,
+                          std::string_view                       method,
+                          const Bytes                           &arguments,
+                          const Bytes                           &state,
+                          std::string_view                       module_hash,
+                          const ExtraChain::Contracts::DfsProof *proof) {
+        const auto view = ExtraChain::Contracts::ContractStateView::parse(state);
+        if (!view.has_value()) {
+            throw std::runtime_error(view.error());
+        }
+        ExtraChain::Contracts::ContractStateAccess access(view.value());
+        auto input  = request(sender, method, arguments, view.value().root(), proof);
+        auto result = runtime.invoke(module, module_hash, input, &access);
+        if (!result.has_value()) {
+            throw std::runtime_error(result.error().detail);
+        }
+        auto output = response(result->output);
+        if (!output.ok) {
+            output.state = state;
+            return output;
+        }
+        if (std::ranges::equal(output.state, view.value().root()) && !access.changed() && !state.empty()) {
+            output.state = state;
+            return output;
+        }
+        auto committed = access.commit(output.state);
+        if (!committed.has_value()) {
+            throw std::runtime_error(committed.error());
+        }
+        output.state = std::move(committed.value());
+        return output;
+    }
+
     Response invoke(ExtraChain::Contracts::WasmRuntime &runtime,
                     const Bytes                        &module,
                     std::string_view                    sender,
@@ -427,13 +467,7 @@ namespace {
                     const Bytes                        &arguments,
                     const Bytes                        &state,
                     std::string_view                    module_hash = {}) {
-        auto input = request(sender, method, arguments, state);
-        auto result =
-            module_hash.empty() ? runtime.invoke(module, input) : runtime.invoke(module, module_hash, input);
-        if (!result.has_value()) {
-            throw std::runtime_error(result.error().detail);
-        }
-        return response(result->output);
+        return invoke_state(runtime, module, sender, method, arguments, state, module_hash, nullptr);
     }
 
     Response invoke_with_dfs(ExtraChain::Contracts::WasmRuntime    &runtime,
@@ -443,12 +477,7 @@ namespace {
                              const Bytes                           &arguments,
                              const Bytes                           &state,
                              const ExtraChain::Contracts::DfsProof &proof) {
-        auto input  = request(sender, method, arguments, state, &proof);
-        auto result = runtime.invoke(module, input);
-        if (!result.has_value()) {
-            throw std::runtime_error(result.error().detail);
-        }
-        return response(result->output);
+        return invoke_state(runtime, module, sender, method, arguments, state, {}, &proof);
     }
 
     void require(bool value, std::string_view message) {
@@ -723,12 +752,12 @@ namespace {
                 "A rejected smaller limit changed a later execution with the original limit");
 
         const Bytes endless_module {
-            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0b, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01,
-            0x7f, 0x60, 0x00, 0x01, 0x7f, 0x03, 0x03, 0x02, 0x00, 0x01, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07,
-            0x28, 0x03, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x0a, 0x65, 0x78, 0x63, 0x5f,
-            0x69, 0x6e, 0x76, 0x6f, 0x6b, 0x65, 0x00, 0x00, 0x0e, 0x65, 0x78, 0x63, 0x5f, 0x72, 0x65, 0x73,
-            0x75, 0x6c, 0x74, 0x5f, 0x6c, 0x65, 0x6e, 0x00, 0x01, 0x0a, 0x10, 0x02, 0x09, 0x00, 0x03, 0x40,
-            0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b,
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60, 0x01, 0x7f, 0x01,
+            0x7f, 0x60, 0x00, 0x01, 0x7f, 0x03, 0x03, 0x02, 0x00, 0x01, 0x05, 0x03, 0x01, 0x00, 0x01,
+            0x07, 0x28, 0x03, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x0a, 0x65, 0x78,
+            0x63, 0x5f, 0x69, 0x6e, 0x76, 0x6f, 0x6b, 0x65, 0x00, 0x00, 0x0e, 0x65, 0x78, 0x63, 0x5f,
+            0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x5f, 0x6c, 0x65, 0x6e, 0x00, 0x01, 0x0a, 0x10, 0x02,
+            0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b,
         };
         auto endless_result = runtime.invoke(endless_module, {});
         require(!endless_result.has_value()
@@ -798,7 +827,7 @@ namespace {
     void test_assemblyscript(ExtraChain::Contracts::WasmRuntime &runtime, const Bytes &module) {
         const auto initialized = invoke(runtime, module, Alice, "init", empty_arguments(), {});
         require(initialized.ok && !initialized.state.empty(),
-                "AssemblyScript contract did not execute ABI 4 initialization");
+                "AssemblyScript contract did not execute ABI 5 initialization");
         const auto unknown = invoke(runtime, module, Alice, "unknown", empty_arguments(), initialized.state);
         require(!unknown.ok && unknown.state == initialized.state,
                 "AssemblyScript contract did not preserve state after an unknown method");
@@ -1042,64 +1071,177 @@ namespace {
         return record->versions.back().revisions.back().state;
     }
 
-    // Every standard token call decodes and encodes all balances, so its cost grows with the
-    // holders. Core runs the import before it freezes a legacy token; an import over the
-    // instruction budget must fail without a state change, and one within it keeps every
-    // balance and leaves the token transferable.
-    Bytes test_legacy_import_budget(const Bytes &module, std::string_view contract_id, std::size_t holders) {
-        const auto holder = [](std::size_t index) {
-            return std::format("{:040x}", index + 1);
-        };
-        const auto arguments = [&](std::size_t count) {
-            Bytes         result;
-            std::uint64_t supply = 0;
-            for (std::size_t index = 0; index < count; ++index) {
-                supply += 1'000'000 + index;
-            }
-            append_array(result, 3);
-            append_string(result, "5555555555555555555555555555555555555555");
-            append_string(result, std::to_string(supply));
-            append_array(result, count);
-            for (std::size_t index = 0; index < count; ++index) {
-                append_array(result, 2);
-                append_string(result, holder(index));
-                append_string(result, std::to_string(1'000'000 + index));
-            }
-            return result;
-        };
-        ExtraChain::Contracts::ContractManager manager;
-        require(manager
-                    .deploy(std::string(contract_id),
-                            Alice,
-                            "fungible-token",
-                            module,
-                            migration_target_argument(),
-                            1)
-                    .has_value(),
-                "Migration target deployment failed before the import budget test");
-        const auto deployed = manager.inspect(std::string(contract_id));
-        require(!manager.call(std::string(contract_id), Alice, "import_legacy", arguments(1'000), 2).has_value()
-                    && manager.inspect(std::string(contract_id))->versions.back().revisions.size()
-                           == deployed->versions.back().revisions.size(),
-                "An import over the instruction budget changed the contract");
-        const auto imported =
-            manager.call(std::string(contract_id), Alice, "import_legacy", arguments(holders), 2);
-        if (!imported.has_value()) {
-            throw std::runtime_error("Legacy import within the budget failed: " + imported.error().detail);
+    std::string holder_id(std::size_t index) {
+        return std::format("{:040x}", index + 1);
+    }
+
+    std::uint64_t holder_balance(std::size_t index) {
+        return 1'000'000 + index;
+    }
+
+    Bytes import_part_argument(std::size_t holders, std::size_t part, std::size_t parts) {
+        std::uint64_t supply = 0;
+        for (std::size_t index = 0; index < holders; ++index) {
+            supply += holder_balance(index);
         }
+        const auto first = part * ExtraChain::Contracts::LegacyImportPartHolders;
+        const auto last  = std::min(holders, first + ExtraChain::Contracts::LegacyImportPartHolders);
+        Bytes      result;
+        append_array(result, 5);
+        append_string(result, "5555555555555555555555555555555555555555");
+        append_string(result, std::to_string(supply));
+        append_unsigned(result, part);
+        append_unsigned(result, parts);
+        append_array(result, last - first);
+        for (auto index = first; index < last; ++index) {
+            append_array(result, 2);
+            append_string(result, holder_id(index));
+            append_string(result, std::to_string(holder_balance(index)));
+        }
+        return result;
+    }
+
+    // The smallest instruction limit with which the call still succeeds.
+    std::int32_t call_instructions(const Bytes     &module,
+                                   const Bytes     &state,
+                                   std::string_view sender,
+                                   std::string_view method,
+                                   const Bytes     &arguments) {
+        std::int32_t low  = 1;
+        std::int32_t high = ExtraChain::Contracts::ExecutionLimits {}.instructions;
+        const auto   fits = [&](std::int32_t limit) {
+            ExtraChain::Contracts::ExecutionLimits limits;
+            limits.instructions = limit;
+            const ExtraChain::Contracts::ContractManager
+                evaluator(std::make_unique<ExtraChain::Contracts::MemoryContractStorage>(), limits);
+            return evaluator.evaluate(module, sender, method, arguments, state, 2, "large-ledger").has_value();
+        };
+        require(fits(high), "The call does not fit the default instruction budget");
+        while (low < high) {
+            const auto middle = low + (high - low) / 2;
+            if (fits(middle))
+                high = middle;
+            else
+                low = middle + 1;
+        }
+        return low;
+    }
+
+    struct LedgerCosts {
+        std::int32_t import_part = 0;
+        std::int32_t transfer    = 0;
+    };
+
+    // Balances are host entries, so the cost of a call does not depend on the holders. The
+    // import comes in ordered parts that each fit the default budget of one call.
+    Bytes test_large_ledger(const Bytes     &module,
+                            std::string_view language,
+                            std::size_t      holders,
+                            LedgerCosts     &costs) {
+        const std::string                      contract_id = std::string("large-ledger-") + std::string(language);
+        ExtraChain::Contracts::ContractManager manager;
+        require(manager.deploy(contract_id, Alice, "fungible-token", module, migration_target_argument(), 1)
+                    .has_value(),
+                "Migration target deployment failed before the large ledger test");
+        const auto parts = (holders + ExtraChain::Contracts::LegacyImportPartHolders - 1)
+                           / ExtraChain::Contracts::LegacyImportPartHolders;
+        require(!manager.call(contract_id, Alice, "import_legacy", import_part_argument(holders, 1, parts), 2)
+                     .has_value(),
+                "An import part out of order was accepted");
+        require(!manager.call(contract_id, Bob, "import_legacy", import_part_argument(holders, 0, parts), 2)
+                     .has_value(),
+                "Another actor imported legacy balances");
+
+        const auto started = std::chrono::steady_clock::now();
+        for (std::size_t part = 0; part < parts; ++part) {
+            const auto arguments = import_part_argument(holders, part, parts);
+            if (part == parts / 2) {
+                const auto record = manager.inspect(contract_id);
+                costs.import_part = call_instructions(module,
+                                                      record->versions.back().revisions.back().state,
+                                                      Alice,
+                                                      "import_legacy",
+                                                      arguments);
+            }
+            const auto imported = manager.call(contract_id, Alice, "import_legacy", arguments, 2 + part);
+            if (!imported.has_value()) {
+                throw std::runtime_error(
+                    std::format("Import part {} of {} failed: {}", part, parts, imported.error().detail));
+            }
+            if (part + 1 < parts) {
+                const auto ready = manager.query(contract_id, Alice, "migration_ready", empty_arguments(), 2);
+                require(ready.has_value() && Reader(ready->data).boolean(),
+                        "The token became active before the last import part");
+            }
+        }
+        const auto import_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        require(!manager.call(contract_id, Alice, "import_legacy", import_part_argument(holders, 0, parts), 3)
+                     .has_value(),
+                "Legacy balances were imported twice");
+        const auto imported_parts =
+            manager.query(contract_id, Alice, "legacy_imported_parts", empty_arguments(), 3);
+        require(imported_parts.has_value() && Reader(imported_parts->data).unsigned_value() == parts,
+                "The contract did not count the imported parts");
         for (const auto index : { std::size_t(0), holders / 2, holders - 1 }) {
             const auto balance =
-                manager.query(std::string(contract_id), Alice, "balance_of", string_argument(holder(index)), 2);
-            require(balance.has_value() && Reader(balance->data).string() == std::to_string(1'000'000 + index),
+                manager.query(contract_id, Alice, "balance_of", string_argument(holder_id(index)), 3);
+            require(balance.has_value() && Reader(balance->data).string() == std::to_string(holder_balance(index)),
                     "A balance changed in the import");
         }
-        const auto record = manager.inspect(std::string(contract_id));
-        require(record.has_value(), "Imported contract record is missing");
+
+        constexpr std::size_t Transfers        = 200;
+        const auto            transfer_started = std::chrono::steady_clock::now();
+        for (std::size_t index = 0; index < Transfers; ++index) {
+            const auto receiver = index % 2 == 0 ? holder_id(holders - 1 - index) : std::format("{:040x}", ~index);
+            if (index == Transfers / 2) {
+                const auto record = manager.inspect(contract_id);
+                costs.transfer    = call_instructions(module,
+                                                   record->versions.back().revisions.back().state,
+                                                   holder_id(index),
+                                                   "transfer",
+                                                   pair_argument(receiver, index + 1));
+            }
+            const auto transferred = manager.call(contract_id,
+                                                  holder_id(index),
+                                                  "transfer",
+                                                  pair_argument(receiver, index + 1),
+                                                  10 + parts + index);
+            if (!transferred.has_value()) {
+                throw std::runtime_error("A transfer at a large ledger failed: " + transferred.error().detail);
+            }
+        }
+        const auto transfer_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - transfer_started).count()
+            / Transfers;
+        const auto receiver =
+            manager.query(contract_id, Alice, "balance_of", string_argument(holder_id(holders - 1)), 9);
+        require(receiver.has_value()
+                    && Reader(receiver->data).string() == std::to_string(holder_balance(holders - 1) + 1),
+                "A transfer at a large ledger changed the wrong balance");
+        const auto record = manager.inspect(contract_id);
+        require(record.has_value(), "Large ledger record is missing");
         const auto state = record->versions.back().revisions.back().state;
-        require(manager.call(std::string(contract_id), holder(0), "transfer", pair_argument(Bob, 1), 3)
-                    .has_value(),
-                "An imported token within the budget is not transferable");
+        std::cout << "LARGE_LEDGER {\"language\":\"" << language << "\",\"holders\":" << holders
+                  << ",\"parts\":" << parts << ",\"part_instructions\":" << costs.import_part
+                  << ",\"transfer_instructions\":" << costs.transfer << ",\"import_ms\":" << import_ms
+                  << ",\"transfer_us\":" << transfer_us << ",\"state_bytes\":" << state.size() << "}\n";
         return state;
+    }
+
+    std::int32_t small_ledger_transfer(const Bytes &module) {
+        ExtraChain::Contracts::ContractManager manager;
+        require(manager.deploy("small-ledger", Alice, "fungible-token", module, token_init_argument(), 1)
+                    .has_value(),
+                "Small ledger deployment failed");
+        require(manager.call("small-ledger", Alice, "transfer", pair_argument(holder_id(0), 10), 2).has_value(),
+                "Small ledger transfer failed");
+        const auto record = manager.inspect("small-ledger");
+        return call_instructions(module,
+                                 record->versions.back().revisions.back().state,
+                                 holder_id(0),
+                                 "transfer",
+                                 pair_argument(Bob, 1));
     }
 
     void test_language_lock(const Bytes &rust_module, const Bytes &assemblyscript_module) {
@@ -1343,13 +1485,55 @@ namespace {
         require(ExtraChain::Contracts::content_hash(value)
                     == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
                 "Contract content hash is not BLAKE3");
-        require(ExtraChain::Contracts::is_standard_token_module(ExtraChain::Contracts::FungibleTokenKind,
-                                                                "c23f13167d23eb39f0d6def51cb80f56f3ef1dc1af8fd7466"
-                                                                "9277bee48669103")
-                    && ExtraChain::Contracts::is_standard_token_module(ExtraChain::Contracts::FungibleTokenKind,
-                                                                       "afe321f3e5ff054243bbafd2215fadabb6a0668aef"
-                                                                       "0b7899ea7cd0c11561a46b"),
-                "Previous standard fungible modules are no longer recognized");
+    }
+
+    void test_contract_state_format() {
+        using ExtraChain::Contracts::ContractStateAccess;
+        using ExtraChain::Contracts::ContractStateView;
+        const Bytes                                                                        root { 1, 2, 3 };
+        const Bytes                                                                        first_key { 'a' };
+        const Bytes                                                                        second_key { 'b' };
+        const Bytes                                                                        value { 7 };
+        const std::array<std::pair<ContractStateView::Bytes, ContractStateView::Bytes>, 2> sorted {
+            std::pair { ContractStateView::Bytes(first_key), ContractStateView::Bytes(value) },
+            std::pair { ContractStateView::Bytes(second_key), ContractStateView::Bytes(value) },
+        };
+        const auto encoded = ExtraChain::Contracts::encode_contract_state(root, sorted);
+        const auto view    = ContractStateView::parse(encoded);
+        require(view.has_value() && view->size() == 2 && std::ranges::equal(view->root(), root)
+                    && view->find(second_key).has_value() && !view->find(Bytes { 'c' }).has_value(),
+                "Contract state entries did not round-trip");
+        const std::array<std::pair<ContractStateView::Bytes, ContractStateView::Bytes>, 2> unsorted {
+            sorted[1],
+            sorted[0],
+        };
+        require(!ContractStateView::parse(ExtraChain::Contracts::encode_contract_state(root, unsorted))
+                     .has_value(),
+                "Contract state accepted entries out of order");
+        auto trailing = encoded;
+        trailing.push_back(0);
+        require(!ContractStateView::parse(trailing).has_value(), "Contract state accepted trailing data");
+
+        ContractStateAccess access(view.value());
+        require(access.set(first_key, {}).has_value() && access.set(Bytes { 'c' }, value).has_value(),
+                "Contract state access rejected a valid write");
+        require(!access.get(first_key).value().has_value() && access.get(Bytes { 'c' }).value().has_value(),
+                "Contract state access did not read its own writes");
+        const auto next      = access.commit(root);
+        const auto next_view = ContractStateView::parse(next.value());
+        require(next_view.has_value() && next_view->size() == 2 && !next_view->find(first_key).has_value()
+                    && next_view->find(Bytes { 'c' }).has_value(),
+                "Contract state commit did not merge the writes");
+
+        ContractStateAccess unchanged(view.value());
+        require(unchanged.set(first_key, value).has_value() && !unchanged.changed(),
+                "Writing an equal value changed the contract state");
+        ContractStateAccess limited(view.value());
+        bool                stopped = false;
+        for (std::uint32_t index = 0; index <= ExtraChain::Contracts::ContractMaximumEntryWrites; ++index) {
+            stopped = stopped || !limited.set(first_key, value).has_value();
+        }
+        require(stopped, "Contract state access did not stop at the write limit");
     }
 
     void test_effect_codec() {
@@ -1410,6 +1594,7 @@ int main(int argc, char **argv) {
         test_worker_thread(runtime, message_module);
         test_parallel_worker_threads(runtime, message_module);
         test_contract_hash();
+        test_contract_state_format();
         test_effect_codec();
         test_json_codec();
         const auto rust_fungible_state = test_fungible(runtime, rust_fungible_module);
@@ -1432,12 +1617,21 @@ int main(int argc, char **argv) {
         const auto as_migration_state   = test_legacy_import(as_fungible_module, "as-migration-target");
         require(rust_migration_state == as_migration_state,
                 "Rust and AssemblyScript migration target states differ");
-        // Measured on storage1: with the 5,000,000 instruction budget a Rust token handles about
-        // 190 balances, an AssemblyScript token fewer than 8.
-        require(test_legacy_import_budget(rust_fungible_module, "rust-budget-target", 6)
-                    == test_legacy_import_budget(as_fungible_module, "as-budget-target", 6),
-                "Rust and AssemblyScript import states differ");
-        static_cast<void>(test_legacy_import_budget(rust_fungible_module, "rust-budget-target", 150));
+        constexpr std::size_t LargeLedgerHolders = 50'000;
+        LedgerCosts           rust_costs;
+        LedgerCosts           as_costs;
+        const auto rust_ledger = test_large_ledger(rust_fungible_module, "rust", LargeLedgerHolders, rust_costs);
+        const auto as_ledger =
+            test_large_ledger(as_fungible_module, "assemblyscript", LargeLedgerHolders, as_costs);
+        require(rust_ledger == as_ledger, "Rust and AssemblyScript large ledger states differ");
+        // A transfer reads and writes a fixed number of entries: its cost at 50,000 holders
+        // must be the cost at one holder, apart from the decimal width of the amounts.
+        const auto rust_small = small_ledger_transfer(rust_fungible_module);
+        const auto as_small   = small_ledger_transfer(as_fungible_module);
+        std::cout << "SMALL_LEDGER {\"rust_transfer_instructions\":" << rust_small
+                  << ",\"assemblyscript_transfer_instructions\":" << as_small << "}\n";
+        require(rust_costs.transfer < rust_small * 2 && as_costs.transfer < as_small * 2,
+                "The transfer cost grows with the number of holders");
         test_language_lock(rust_fungible_module, as_fungible_module);
         benchmark_token_x(runtime, rust_fungible_module, "rust");
         benchmark_token_x(runtime, as_fungible_module, "assemblyscript");

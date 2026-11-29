@@ -156,6 +156,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/chat/message.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/contracts/contract_types.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/contracts/contract_codec.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/contracts/contract_state.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/contracts/contract_manager.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/contracts/contract_module.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/contracts/dfs_contract_storage.h
@@ -277,6 +278,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/validator_set.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/wasm_policy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_codec.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_module.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/standard_token.cpp

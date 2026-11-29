@@ -11,6 +11,7 @@
 #include "contracts/wasm_runtime.h"
 
 #include "contracts/contract_hash.h"
+#include "contracts/contract_state.h"
 #include "wasm_policy.h"
 
 #include <algorithm>
@@ -27,6 +28,74 @@ namespace ExtraChain::Contracts {
 
         constexpr std::size_t ErrorBufferBytes = 256;
 
+        struct CallContext {
+            std::span<const std::uint8_t> input;
+            ContractStateAccess          *state = nullptr;
+        };
+
+        CallContext *call_context(wasm_exec_env_t environment) {
+            return static_cast<CallContext *>(wasm_runtime_get_user_data(environment));
+        }
+
+        void trap(wasm_exec_env_t environment, const std::string &message) {
+            wasm_runtime_set_exception(wasm_runtime_get_module_inst(environment), message.c_str());
+        }
+
+        // The module allocates the request buffer itself. A host allocation would need a WAMR
+        // heap in linear memory, which the AssemblyScript allocator can overwrite.
+        void request_input(wasm_exec_env_t environment, std::uint8_t *buffer, std::uint32_t length) {
+            const auto *context = call_context(environment);
+            if (context == nullptr || length != context->input.size()) {
+                trap(environment, "Contract request buffer is invalid");
+                return;
+            }
+            std::memcpy(buffer, context->input.data(), length);
+        }
+
+        std::int32_t state_get(wasm_exec_env_t     environment,
+                               const std::uint8_t *key,
+                               std::uint32_t       key_length,
+                               std::uint8_t       *value,
+                               std::uint32_t       capacity) {
+            auto *context = call_context(environment);
+            if (context == nullptr || context->state == nullptr) {
+                trap(environment, "Contract state is not available");
+                return -1;
+            }
+            const auto found = context->state->get({ key, key_length });
+            if (!found.has_value()) {
+                trap(environment, found.error());
+                return -1;
+            }
+            if (!found.value().has_value())
+                return -1;
+            const auto stored = found.value().value();
+            if (stored.size() <= capacity)
+                std::memcpy(value, stored.data(), stored.size());
+            return static_cast<std::int32_t>(stored.size());
+        }
+
+        void state_set(wasm_exec_env_t     environment,
+                       const std::uint8_t *key,
+                       std::uint32_t       key_length,
+                       const std::uint8_t *value,
+                       std::uint32_t       value_length) {
+            auto *context = call_context(environment);
+            if (context == nullptr || context->state == nullptr) {
+                trap(environment, "Contract state is not available");
+                return;
+            }
+            const auto written = context->state->set({ key, key_length }, { value, value_length });
+            if (!written.has_value())
+                trap(environment, written.error());
+        }
+
+        NativeSymbol HostFunctions[] = {
+            { "exc_request", reinterpret_cast<void *>(request_input), "(*~)", nullptr },
+            { "exc_state_get", reinterpret_cast<void *>(state_get), "(*~*~)i", nullptr },
+            { "exc_state_set", reinterpret_cast<void *>(state_set), "(*~*~)", nullptr },
+        };
+
         class RuntimeHost final {
         public:
             RuntimeHost()
@@ -34,6 +103,12 @@ namespace ExtraChain::Contracts {
                 if (ready_) {
                     wasm_runtime_set_default_running_mode(Mode_Interp);
                     wasm_runtime_set_log_level(WASM_LOG_LEVEL_ERROR);
+                    if (!wasm_runtime_register_natives("env",
+                                                       HostFunctions,
+                                                       static_cast<std::uint32_t>(std::size(HostFunctions)))) {
+                        wasm_runtime_destroy();
+                        ready_ = false;
+                    }
                 }
             }
 
@@ -223,7 +298,8 @@ namespace ExtraChain::Contracts {
     std::expected<ExecutionResult, ExecutionFailure> WasmRuntime::invoke(
         std::span<const std::uint8_t> module_bytes,
         std::string_view              module_hash,
-        std::span<const std::uint8_t> input) const {
+        std::span<const std::uint8_t> input,
+        ContractStateAccess          *state) const {
         if (!available_ || !runtime_host().ready()) {
             return std::unexpected(failure(ExecutionError::RuntimeUnavailable, "WAMR is not initialized"));
         }
@@ -278,7 +354,7 @@ namespace ExtraChain::Contracts {
 
         InstantiationArgs arguments {
             .default_stack_size     = limits_.stack_bytes,
-            .host_managed_heap_size = limits_.heap_bytes,
+            .host_managed_heap_size = 0,
             .max_memory_pages       = limits_.linear_memory_bytes / (64 * 1024),
         };
         wasm_module_inst_t instance =
@@ -295,6 +371,8 @@ namespace ExtraChain::Contracts {
                 failure(ExecutionError::InstantiateFailed, "Cannot create the contract execution environment"));
         }
         wasm_runtime_set_instruction_count_limit(environment, limits_.instructions);
+        CallContext context { .input = input, .state = state };
+        wasm_runtime_set_user_data(environment, &context);
 
         auto finish = [&]() {
             wasm_runtime_destroy_exec_env(environment);
@@ -309,7 +387,7 @@ namespace ExtraChain::Contracts {
                 failure(ExecutionError::MissingEntryPoint, "Contract must export exc_invoke and exc_result_len"));
         }
 
-        if (wasm_func_get_param_count(invoke_function, instance) != 2
+        if (wasm_func_get_param_count(invoke_function, instance) != 1
             || wasm_func_get_result_count(invoke_function, instance) != 1
             || wasm_func_get_param_count(length_function, instance) != 0
             || wasm_func_get_result_count(length_function, instance) != 1) {
@@ -317,45 +395,27 @@ namespace ExtraChain::Contracts {
             return std::unexpected(
                 failure(ExecutionError::InvalidEntryPoint, "Contract entry points have an invalid signature"));
         }
-        std::array<wasm_valkind_t, 2> invoke_parameter_types {};
+        std::array<wasm_valkind_t, 1> invoke_parameter_types {};
         std::array<wasm_valkind_t, 1> invoke_result_types {};
         std::array<wasm_valkind_t, 1> length_result_types {};
         wasm_func_get_param_types(invoke_function, instance, invoke_parameter_types.data());
         wasm_func_get_result_types(invoke_function, instance, invoke_result_types.data());
         wasm_func_get_result_types(length_function, instance, length_result_types.data());
-        if (invoke_parameter_types[0] != WASM_I32 || invoke_parameter_types[1] != WASM_I32
-            || invoke_result_types[0] != WASM_I32 || length_result_types[0] != WASM_I32) {
+        if (invoke_parameter_types[0] != WASM_I32 || invoke_result_types[0] != WASM_I32
+            || length_result_types[0] != WASM_I32) {
             finish();
             return std::unexpected(
                 failure(ExecutionError::InvalidEntryPoint, "Contract entry points must use i32 values"));
         }
 
-        void         *native_input = nullptr;
-        std::uint64_t input_offset = 0;
-        if (!input.empty()) {
-            input_offset = wasm_runtime_module_malloc(instance, input.size(), &native_input);
-            if (input_offset == 0 || native_input == nullptr
-                || input_offset > std::numeric_limits<std::int32_t>::max()) {
-                finish();
-                return std::unexpected(
-                    failure(ExecutionError::MemoryLimit, "Cannot allocate contract input memory"));
-            }
-            std::memcpy(native_input, input.data(), input.size());
-        }
-
         wasm_val_t invoke_result {};
         invoke_result.kind = WASM_I32;
-        wasm_val_t invoke_arguments[2] {};
-        invoke_arguments[0].kind   = WASM_I32;
-        invoke_arguments[0].of.i32 = static_cast<std::int32_t>(input_offset);
-        invoke_arguments[1].kind   = WASM_I32;
-        invoke_arguments[1].of.i32 = static_cast<std::int32_t>(input.size());
-        if (!wasm_runtime_call_wasm_a(environment, invoke_function, 1, &invoke_result, 2, invoke_arguments)) {
+        wasm_val_t invoke_argument {};
+        invoke_argument.kind   = WASM_I32;
+        invoke_argument.of.i32 = static_cast<std::int32_t>(input.size());
+        if (!wasm_runtime_call_wasm_a(environment, invoke_function, 1, &invoke_result, 1, &invoke_argument)) {
             const char *exception = wasm_runtime_get_exception(instance);
-            if (input_offset != 0) {
-                wasm_runtime_module_free(instance, input_offset);
-            }
-            auto error = failure(execution_error(exception), exception);
+            auto        error     = failure(execution_error(exception), exception);
             finish();
             return std::unexpected(std::move(error));
         }
@@ -364,16 +424,9 @@ namespace ExtraChain::Contracts {
         length_result.kind = WASM_I32;
         if (!wasm_runtime_call_wasm_a(environment, length_function, 1, &length_result, 0, nullptr)) {
             const char *exception = wasm_runtime_get_exception(instance);
-            if (input_offset != 0) {
-                wasm_runtime_module_free(instance, input_offset);
-            }
-            auto error = failure(execution_error(exception), exception);
+            auto        error     = failure(execution_error(exception), exception);
             finish();
             return std::unexpected(std::move(error));
-        }
-
-        if (input_offset != 0) {
-            wasm_runtime_module_free(instance, input_offset);
         }
 
         const auto output_offset = static_cast<std::uint32_t>(invoke_result.of.i32);

@@ -6,9 +6,9 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use extrachain_contract_sdk::{
-    ActorId, BoundedString, Context, ContractCodec, ContractError, ContractResult, DagProof,
-    DfsProof, ErrorCode, NonZeroAmount, OperationReceipt, StateMap, StateSet, is_content_hash,
-    is_dfs_logical_key,
+    ActorBytes, ActorId, BoundedString, Context, ContractCodec, ContractError, ContractResult,
+    DagProof, DfsProof, ErrorCode, NonZeroAmount, OperationReceipt, StateMap, StateSet,
+    is_content_hash, is_dfs_logical_key, storage,
 };
 
 pub const MAX_ROLES: usize = 64;
@@ -196,18 +196,28 @@ impl SectionTimelock {
     }
 }
 
+const BALANCE_TAG: u8 = b'b';
+const ALLOWANCE_TAG: u8 = b'a';
+const LOCKED_TAG: u8 = b'l';
+
+/// Balances, allowances and locks are host entries. The root keeps only the supply, so a
+/// call costs the same for any number of holders.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ContractCodec)]
 pub struct FungibleLedger {
-    balances: StateMap<ActorId, u128, MAX_LEDGER_ENTRIES>,
-    allowances: StateMap<(ActorId, ActorId), u128, MAX_LEDGER_ENTRIES>,
-    locked: StateMap<ActorId, u128, MAX_LEDGER_ENTRIES>,
     total_supply: u128,
 }
 
+fn read_amount(key: &[u8]) -> ContractResult<u128> {
+    storage::get_amount(key)
+}
+
+fn write_amount(key: &[u8], amount: u128) {
+    storage::set_amount(key, amount);
+}
+
 impl FungibleLedger {
-    #[must_use]
-    pub fn balance_of(&self, actor: &ActorId) -> u128 {
-        self.balances.get(actor).copied().unwrap_or_default()
+    pub fn balance_of(&self, actor: &ActorId) -> ContractResult<u128> {
+        read_amount(&storage::actor_key(BALANCE_TAG, actor))
     }
 
     #[must_use]
@@ -215,56 +225,33 @@ impl FungibleLedger {
         self.total_supply
     }
 
-    #[must_use]
-    pub fn allowance(&self, owner: &ActorId, spender: &ActorId) -> u128 {
-        self.allowances
-            .get(&(owner.clone(), spender.clone()))
-            .copied()
-            .unwrap_or_default()
+    pub fn allowance(&self, owner: &ActorId, spender: &ActorId) -> ContractResult<u128> {
+        read_amount(&storage::actor_pair_key(ALLOWANCE_TAG, owner, spender))
     }
 
-    #[must_use]
-    pub fn locked_balance(&self, actor: &ActorId) -> u128 {
-        self.locked.get(actor).copied().unwrap_or_default()
+    pub fn locked_balance(&self, actor: &ActorId) -> ContractResult<u128> {
+        read_amount(&storage::actor_key(LOCKED_TAG, actor))
     }
 
-    #[must_use]
-    pub fn spendable_balance(&self, actor: &ActorId) -> u128 {
-        self.balance_of(actor)
-            .saturating_sub(self.locked_balance(actor))
+    pub fn spendable_balance(&self, actor: &ActorId) -> ContractResult<u128> {
+        Ok(self
+            .balance_of(actor)?
+            .saturating_sub(self.locked_balance(actor)?))
     }
 
-    fn set_balance(&mut self, actor: ActorId, amount: u128) -> ContractResult<()> {
-        if amount == 0 {
-            self.balances.remove(&actor);
-        } else {
-            self.balances.insert(actor, amount)?;
-        }
-        Ok(())
+    fn set_balance(&mut self, actor: &ActorId, amount: u128) {
+        write_amount(&storage::actor_key(BALANCE_TAG, actor), amount);
     }
 
-    fn set_allowance(
-        &mut self,
-        owner: ActorId,
-        spender: ActorId,
-        amount: u128,
-    ) -> ContractResult<()> {
-        let key = (owner, spender);
-        if amount == 0 {
-            self.allowances.remove(&key);
-        } else {
-            self.allowances.insert(key, amount)?;
-        }
-        Ok(())
+    fn set_allowance(&mut self, owner: &ActorId, spender: &ActorId, amount: u128) {
+        write_amount(
+            &storage::actor_pair_key(ALLOWANCE_TAG, owner, spender),
+            amount,
+        );
     }
 
-    fn set_locked(&mut self, actor: ActorId, amount: u128) -> ContractResult<()> {
-        if amount == 0 {
-            self.locked.remove(&actor);
-        } else {
-            self.locked.insert(actor, amount)?;
-        }
-        Ok(())
+    fn set_locked(&mut self, actor: &ActorId, amount: u128) {
+        write_amount(&storage::actor_key(LOCKED_TAG, actor), amount);
     }
 
     pub fn mint(
@@ -274,7 +261,7 @@ impl FungibleLedger {
         amount: NonZeroAmount,
     ) -> ContractResult<OperationReceipt> {
         let next_balance =
-            self.balance_of(&actor)
+            self.balance_of(&actor)?
                 .checked_add(amount.get())
                 .ok_or(ContractError::with_code(
                     ErrorCode::Overflow,
@@ -287,14 +274,26 @@ impl FungibleLedger {
                     ErrorCode::Overflow,
                     "The supply is too large",
                 ))?;
-        self.set_balance(actor.clone(), next_balance)?;
+        self.set_balance(&actor, next_balance);
         self.total_supply = next_supply;
         context.fungible_mint(&actor, amount);
         Ok(OperationReceipt::new("mint", actor.as_str(), amount.get()))
     }
 
     pub fn restore_balance(&mut self, actor: ActorId, amount: NonZeroAmount) -> ContractResult<()> {
-        if self.balance_of(&actor) != 0 {
+        self.restore_entry(&storage::actor_key(BALANCE_TAG, &actor), amount)
+    }
+
+    pub fn restore_balance_bytes(
+        &mut self,
+        actor: &ActorBytes,
+        amount: NonZeroAmount,
+    ) -> ContractResult<()> {
+        self.restore_entry(&storage::actor_bytes_key(BALANCE_TAG, actor), amount)
+    }
+
+    fn restore_entry(&mut self, key: &[u8], amount: NonZeroAmount) -> ContractResult<()> {
+        if read_amount(key)? != 0 {
             return Err(ContractError::with_code(
                 ErrorCode::Conflict,
                 "The restored actor is duplicated",
@@ -307,7 +306,7 @@ impl FungibleLedger {
                     ErrorCode::Overflow,
                     "The restored supply is too large",
                 ))?;
-        self.set_balance(actor, amount.get())?;
+        write_amount(key, amount.get());
         self.total_supply = next_supply;
         Ok(())
     }
@@ -318,14 +317,14 @@ impl FungibleLedger {
         actor: &ActorId,
         amount: NonZeroAmount,
     ) -> ContractResult<OperationReceipt> {
-        let balance = self.spendable_balance(actor);
-        if balance < amount.get() {
+        if self.spendable_balance(actor)? < amount.get() {
             return Err(ContractError::with_code(
                 ErrorCode::InsufficientBalance,
                 "The balance is too low",
             ));
         }
-        self.set_balance(actor.clone(), self.balance_of(actor) - amount.get())?;
+        let balance = self.balance_of(actor)?;
+        self.set_balance(actor, balance - amount.get());
         self.total_supply -= amount.get();
         context.fungible_burn(actor, amount);
         Ok(OperationReceipt::new("burn", actor.as_str(), amount.get()))
@@ -341,7 +340,7 @@ impl FungibleLedger {
         if owner == &spender {
             return Err(ContractError::new("The spender is the owner"));
         }
-        self.set_allowance(owner.clone(), spender.clone(), amount)?;
+        self.set_allowance(owner, &spender, amount);
         context.emit(
             "approval",
             &(
@@ -356,28 +355,28 @@ impl FungibleLedger {
     fn move_balance(
         &mut self,
         from: &ActorId,
-        to: ActorId,
+        to: &ActorId,
         amount: NonZeroAmount,
     ) -> ContractResult<()> {
-        if from == &to {
+        if from == to {
             return Err(ContractError::new("The receiver is the sender"));
         }
-        let source = self.spendable_balance(from);
-        if source < amount.get() {
+        if self.spendable_balance(from)? < amount.get() {
             return Err(ContractError::with_code(
                 ErrorCode::InsufficientBalance,
                 "The balance is too low",
             ));
         }
         let target =
-            self.balance_of(&to)
+            self.balance_of(to)?
                 .checked_add(amount.get())
                 .ok_or(ContractError::with_code(
                     ErrorCode::Overflow,
                     "The balance is too large",
                 ))?;
-        self.set_balance(to, target)?;
-        self.set_balance(from.clone(), self.balance_of(from) - amount.get())?;
+        let source = self.balance_of(from)?;
+        self.set_balance(to, target);
+        self.set_balance(from, source - amount.get());
         Ok(())
     }
 
@@ -389,7 +388,7 @@ impl FungibleLedger {
         amount: NonZeroAmount,
         policy: &P,
     ) -> ContractResult<OperationReceipt> {
-        self.move_balance(from, to.clone(), amount)?;
+        self.move_balance(from, &to, amount)?;
         context.fungible_transfer(from, &to, amount);
         policy.after_transfer(self, context, from)?;
         Ok(OperationReceipt::new("transfer", to.as_str(), amount.get()))
@@ -404,15 +403,15 @@ impl FungibleLedger {
         amount: NonZeroAmount,
         policy: &P,
     ) -> ContractResult<OperationReceipt> {
-        let allowance = self.allowance(owner, spender);
+        let allowance = self.allowance(owner, spender)?;
         if allowance < amount.get() {
             return Err(ContractError::with_code(
                 ErrorCode::InsufficientBalance,
                 "The allowance is too low",
             ));
         }
-        self.move_balance(owner, to.clone(), amount)?;
-        self.set_allowance(owner.clone(), spender.clone(), allowance - amount.get())?;
+        self.move_balance(owner, &to, amount)?;
+        self.set_allowance(owner, spender, allowance - amount.get());
         context.fungible_transfer(owner, &to, amount);
         policy.after_transfer(self, context, owner)?;
         Ok(OperationReceipt::new("transfer", to.as_str(), amount.get()))
@@ -475,12 +474,12 @@ impl FungiblePolicy for FreezeLastUnit {
         sender: &ActorId,
     ) -> ContractResult<()> {
         if !self.enabled
-            || ledger.balance_of(sender) != self.unit
-            || ledger.locked_balance(sender) != 0
+            || ledger.balance_of(sender)? != self.unit
+            || ledger.locked_balance(sender)? != 0
         {
             return Ok(());
         }
-        ledger.set_locked(sender.clone(), self.unit)?;
+        ledger.set_locked(sender, self.unit);
         let amount = NonZeroAmount::new(self.unit)?;
         context.fungible_lock(sender, amount);
         Ok(())
@@ -837,8 +836,8 @@ mod tests {
                 &policy,
             )
             .unwrap();
-        assert_eq!(fungible.balance_of(&alice), 6);
-        assert_eq!(fungible.balance_of(&bob), 4);
+        assert_eq!(fungible.balance_of(&alice).unwrap(), 6);
+        assert_eq!(fungible.balance_of(&bob).unwrap(), 4);
         assert!(
             fungible
                 .transfer(

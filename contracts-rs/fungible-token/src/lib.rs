@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 
 use extrachain_contract_components::{FreezeLastUnit, FungibleLedger};
 use extrachain_contract_sdk::{
-    ActorId, BoundedString, Context, ContractCodec, ContractResult, NonZeroAmount,
+    ActorBytes, ActorId, BoundedString, Context, ContractCodec, ContractResult, NonZeroAmount,
     OperationReceipt, contract, require,
 };
 
@@ -14,9 +14,11 @@ use extrachain_contract_sdk::{
 struct LegacyMigration {
     ready: bool,
     source: String,
+    imported_parts: u64,
+    parts: u64,
 }
 
-#[contract(version = 3, owner = "owner", upgrade = "owner")]
+#[contract(version = 4, owner = "owner", upgrade = "owner")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FungibleToken {
     owner: String,
@@ -86,30 +88,50 @@ impl FungibleToken {
         ))
     }
 
+    /// The balances come in ordered parts so that each call stays within the budget. The
+    /// last part checks the total supply and activates the token.
     #[call(access = "owner")]
     fn import_legacy(
         &mut self,
         context: &mut Context<'_>,
         legacy_source: ActorId,
         supply: NonZeroAmount,
-        balances: alloc::vec::Vec<(ActorId, NonZeroAmount)>,
+        part: u64,
+        parts: u64,
+        balances: alloc::vec::Vec<(ActorBytes, NonZeroAmount)>,
     ) -> ContractResult<OperationReceipt> {
         require!(
             self.migration.ready
                 && self.migration.source.is_empty()
-                && self.ledger.total_supply() == 0,
+                && (part != 0 || self.ledger.total_supply() == 0),
             "Legacy import is not allowed"
         );
+        require!(
+            part < parts
+                && part == self.migration.imported_parts
+                && (part == 0 || parts == self.migration.parts),
+            "Legacy import part is out of order"
+        );
         require!(!balances.is_empty(), "Legacy balances are empty");
-        let mut distributed = 0_u128;
-        for (actor, amount) in balances {
-            distributed = distributed
-                .checked_add(amount.get())
-                .ok_or("Migration supply overflow")?;
-            self.ledger.restore_balance(actor, amount)?;
+        for (actor, amount) in &balances {
+            self.ledger.restore_balance_bytes(actor, *amount)?;
+        }
+        self.migration.imported_parts = part + 1;
+        self.migration.parts = parts;
+        if part + 1 < parts {
+            require!(
+                self.ledger.total_supply() < supply.get(),
+                "Migration supply does not match balances"
+            );
+            context.emit("migration_part", &part);
+            return Ok(OperationReceipt::new(
+                "migration_part",
+                legacy_source.as_str(),
+                self.ledger.total_supply(),
+            ));
         }
         require!(
-            distributed == supply.get(),
+            self.ledger.total_supply() == supply.get(),
             "Migration supply does not match balances"
         );
         self.migration.ready = false;
@@ -119,13 +141,18 @@ impl FungibleToken {
         Ok(OperationReceipt::new(
             "migrated",
             self.migration.source.as_str(),
-            distributed,
+            supply.get(),
         ))
     }
 
     #[query]
     fn migration_ready(&self) -> ContractResult<bool> {
         Ok(self.migration.ready)
+    }
+
+    #[query]
+    fn legacy_imported_parts(&self) -> ContractResult<u64> {
+        Ok(self.migration.imported_parts)
     }
 
     #[query]
@@ -221,17 +248,17 @@ impl FungibleToken {
 
     #[query]
     fn balance_of(&self, owner: ActorId) -> ContractResult<u128> {
-        Ok(self.ledger.balance_of(&owner))
+        self.ledger.balance_of(&owner)
     }
 
     #[query]
     fn allowance(&self, owner: ActorId, spender: ActorId) -> ContractResult<u128> {
-        Ok(self.ledger.allowance(&owner, &spender))
+        self.ledger.allowance(&owner, &spender)
     }
 
     #[query]
     fn locked_balance_of(&self, owner: ActorId) -> ContractResult<u128> {
-        Ok(self.ledger.locked_balance(&owner))
+        self.ledger.locked_balance(&owner)
     }
 
     #[migrate(from = 1, to = 2, access = "owner")]
