@@ -113,7 +113,21 @@ public:
     static std::set<ActorId> profiles_list();
     void                     insert_to_profile_set(const ActorId &actorId);
 
+    // Re-encrypts the current profile under a new login/password pair. The seed and
+    // the profile data do not change, only the key that protects them. The old pair
+    // is the proof that the caller may do this.
+    bool change_credentials(const std::string &old_login,
+                            const std::string &old_password,
+                            const std::string &new_login,
+                            const std::string &new_password);
+
+    // Removes the file and the list entry of the current profile. Other profiles,
+    // the DAG, the DFS and the actors do not change.
+    bool delete_current_profile();
+
 private:
+    static bool write_profile_list(const std::set<ActorId> &profiles);
+
     ExtraChain::Core::ExtraChainNode *node;
     AutologinHash   autologin_hash; // for debug builds
 

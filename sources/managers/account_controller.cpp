@@ -476,9 +476,7 @@ std::set<ActorId> AccountController::profiles_list() {
     return profiles;
 }
 
-void AccountController::insert_to_profile_set(const ActorId &actorId) {
-    auto profiles = profiles_list();
-    profiles.insert(actorId);
+bool AccountController::write_profile_list(const std::set<ActorId> &profiles) {
     boost::json::array array;
     array.reserve(profiles.size());
     for (const auto &profile_id : profiles) {
@@ -489,11 +487,82 @@ void AccountController::insert_to_profile_set(const ActorId &actorId) {
     std::filesystem::create_directories(folder, directory_error);
     if (directory_error) {
         eWarning("Failed to create profile folder: {}", directory_error.message());
-        return;
+        return false;
     }
     if (!FileIo::write_atomic(folder / Profiles::profiles, boost::json::serialize(array)).has_value()) {
         eWarning("Failed to write profile index");
+        return false;
     }
+    return true;
+}
+
+void AccountController::insert_to_profile_set(const ActorId &actorId) {
+    auto profiles = profiles_list();
+    profiles.insert(actorId);
+    write_profile_list(profiles);
+}
+
+bool AccountController::change_credentials(const std::string &old_login,
+                                           const std::string &old_password,
+                                           const std::string &new_login,
+                                           const std::string &new_password) {
+    if (!has_current_profile()) {
+        eWarning("[Account] No profile to change credentials for");
+        return false;
+    }
+
+    const auto old_hash = Utils::calculate_hash(old_login + old_password);
+    if (old_hash != current_profile().hash()) {
+        eWarning("[Account] Current credentials do not match");
+        return false;
+    }
+
+    const auto new_hash = Utils::calculate_hash(new_login + new_password);
+    if (new_hash == old_hash) {
+        return true;
+    }
+
+    // The seed profile holds the master seed; saving it under the new hash makes the
+    // next sign-in work. Old profiles have no seed: their data is in the private profile.
+    if (profile_type_ == ProfileType::New) {
+        if (!profile_seed.save(new_hash).has_value()) {
+            eWarning("[Account] Could not save the seed under the new credentials");
+            return false;
+        }
+        profile(current_profile_).set_hash(new_hash);
+    } else {
+        profile(current_profile_).reencrypt(new_hash);
+    }
+
+    eLog("[Account] Credentials changed");
+    return true;
+}
+
+bool AccountController::delete_current_profile() {
+    if (!has_current_profile()) {
+        eWarning("[Account] No profile to delete");
+        return false;
+    }
+
+    const auto victim = current_profile_;
+
+    // File first: a stale list entry is recoverable, a file off the list is not.
+    std::error_code error;
+    std::filesystem::remove(std::filesystem::path(Profiles::folder) / (victim.to_string() + Profiles::format),
+                            error);
+    if (error) {
+        eWarning("[Account] Could not remove the profile file: {}", error.message());
+        return false;
+    }
+
+    auto profiles = profiles_list();
+    profiles.erase(victim);
+    if (!write_profile_list(profiles)) {
+        return false;
+    }
+
+    eLog("[Account] Deleted profile {}", victim.to_string());
+    return true;
 }
 
 std::vector<std::string> AccountController::seed_mnemonic() {

@@ -62,6 +62,7 @@ class NetworkService;
 class LuminanceManager;
 class AccountController;
 class Transaction;
+struct TransferSubmission;
 class ActorId;
 class BigNumber;
 class DataMiningManager;
@@ -325,6 +326,13 @@ namespace ExtraChain::Core {
 
         std::expected<Transaction, TransactionError> send_transaction(const Transaction&       transaction,
                                                                       const Actor<KeyPrivate>& signer);
+
+        /**
+         * @brief Send a transfer and report how it was submitted.
+         * @return the transaction, and under Shadow finality the hash of its intent
+         */
+        std::expected<TransferSubmission, TransactionError> submit_transfer(const Transaction&       transaction,
+                                                                            const Actor<KeyPrivate>& signer);
 
         std::string transaction_error_description(const TransactionError& error);
 

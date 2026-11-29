@@ -2583,6 +2583,16 @@ namespace ExtraChain::Core {
     std::expected<Transaction, TransactionError> ExtraChainNode::send_transaction(
         const Transaction&       transaction,
         const Actor<KeyPrivate>& signer) {
+        auto submitted = submit_transfer(transaction, signer);
+        if (!submitted.has_value()) {
+            return std::unexpected(submitted.error());
+        }
+        return std::move(submitted->transaction);
+    }
+
+    std::expected<TransferSubmission, TransactionError> ExtraChainNode::submit_transfer(
+        const Transaction&       transaction,
+        const Actor<KeyPrivate>& signer) {
         if (transaction.type() == TransactionType::Regular
             && token_manager_->is_contract_token(transaction.token())) {
             auto arguments = token_manager_->transfer_arguments(transaction.token(),
@@ -2603,7 +2613,7 @@ namespace ExtraChain::Core {
             if (!result.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }
-            return result.value();
+            return TransferSubmission { .transaction = std::move(result.value()), .intent_hash = std::nullopt };
         }
         // Under Shadow finality a transfer is a signed intent: the committee orders it and writes the
         // transaction itself. Callers keep this one entry point for both modes.
@@ -2628,10 +2638,14 @@ namespace ExtraChain::Core {
                   transaction.amount().to_string(),
                   transaction.receiver(),
                   submitted.value());
-            return transaction;
+            return TransferSubmission { .transaction = transaction, .intent_hash = submitted.value() };
         }
         auto transaction_result = dag_->send_transaction(transaction, signer);
-        return transaction_result;
+        if (!transaction_result.has_value()) {
+            return std::unexpected(transaction_result.error());
+        }
+        return TransferSubmission { .transaction = std::move(transaction_result.value()),
+                                    .intent_hash = std::nullopt };
     }
 
     std::string ExtraChainNode::transaction_error_description(const TransactionError& error) {
