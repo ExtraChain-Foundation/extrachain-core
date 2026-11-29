@@ -321,6 +321,13 @@ namespace ExtraChain::Consensus {
         reset_timeout();
         schedule_recovery_activation();
         queue_next_checkpoint();
+        // The socket subscription above sees only later connections. A node that activates
+        // after it connected (a delayed activation) must challenge its current peers, or it
+        // drops their batches and certificates as unauthenticated and stops following.
+        for (const auto& identifier :
+             node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY)) {
+            challenge_peer(identifier, true);
+        }
         return true;
     }
 
