@@ -207,6 +207,8 @@ namespace ExtraChain::Consensus {
         void catch_up_deferred_finalization();
         /// Request a missing ancestor from one validator, rotating peers on retry.
         void request_ancestor_batch(const std::string& header_hash, std::string_view peer_identifier);
+        void keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier);
+        void retry_orphan_children(const std::string& parent_hash);
         void request_sync_from(std::string_view             peer_identifier,
                                bool                         page_progress = false,
                                std::optional<std::uint64_t> after_height  = std::nullopt);
@@ -351,6 +353,14 @@ namespace ExtraChain::Consensus {
             std::string                           peer;
         };
         std::map<std::string, AncestorRequest>                        ancestor_requests_;
+        /// Batches that arrived before their parent, by header hash. Dropping them left one
+        /// level of a missing chain per timeout round: an observer took minutes to catch up.
+        struct OrphanBatch {
+            SectionBatchData                      batch;
+            std::string                           peer;
+            std::chrono::steady_clock::time_point received;
+        };
+        std::map<std::string, OrphanBatch>                            orphan_batches_;
         std::chrono::steady_clock::time_point                         last_sync_request_ {};
         std::string                                                   last_sync_peer_;
         std::chrono::steady_clock::time_point                         last_light_history_request_ { };

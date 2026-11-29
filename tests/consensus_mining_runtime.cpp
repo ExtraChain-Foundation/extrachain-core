@@ -153,6 +153,23 @@ namespace ExtraChain::Consensus {
             service.queue_next_checkpoint();
             TEST_REQUIRE(service.ancestor_requests_.at(hash).peer != first.peer);
         }
+        static void request_ancestor(ConsensusService& service, const std::string& hash, const std::string& peer) {
+            service.request_ancestor_batch(hash, peer);
+        }
+        static bool holds_batch(ConsensusService& service, const std::string& hash) {
+            return service.consensus_->engine().has_batch(hash);
+        }
+        static bool holds_orphan(ConsensusService& service, const std::string& hash) {
+            return service.orphan_batches_.contains(hash);
+        }
+        static std::optional<std::string> ancestor_peer(ConsensusService& service, const std::string& hash) {
+            const auto request = service.ancestor_requests_.find(hash);
+            return request == service.ancestor_requests_.end() ? std::nullopt
+                                                               : std::optional<std::string>(request->second.peer);
+        }
+        static void age_ancestor_request(ConsensusService& service, const std::string& hash) {
+            service.ancestor_requests_.at(hash).sent -= std::chrono::seconds(3);
+        }
         static auto highest(ConsensusService& service) {
             return service.consensus_->engine().safety_state().highest_certificate.value();
         }
@@ -1151,6 +1168,40 @@ int main() {
         TEST_REQUIRE(database.open());
         TEST_REQUIRE_EQ(database.select("SELECT hash FROM consensus_batches WHERE height = 12").size(),
                         std::size_t(1));
+    }
+    // A batch that arrives before its parent is kept and staged right after the parent. It was
+    // dropped, so an observer behind by a few heights caught up one height per timeout round.
+    // The request for a missing batch goes to a validator this node is connected to.
+    service.deactivate();
+    {
+        DbConnector database("consensus/safety.sqlite");
+        TEST_REQUIRE(database.open());
+        TEST_REQUIRE(database.query("DELETE FROM consensus_batches WHERE height > 11"));
+    }
+    TEST_REQUIRE(service.activate(network.id()).value());
+    {
+        auto connections = *node->network()->connections();
+        connections->insert(socket);
+    }
+    ConsensusStateTestFixture::authenticate(service, view, keys[0], peer);
+    const auto& twelve   = batches.at(12).header_hash;
+    const auto& thirteen = batches.at(13).header_hash;
+    ConsensusStateTestFixture::request_ancestor(service, thirteen, other_peer);
+    TEST_REQUIRE(ConsensusStateTestFixture::ancestor_peer(service, thirteen) == std::optional<std::string>(peer));
+    ConsensusStateTestFixture::age_ancestor_request(service, thirteen);
+    ConsensusStateTestFixture::request_ancestor(service, thirteen, other_peer);
+    TEST_REQUIRE(ConsensusStateTestFixture::ancestor_peer(service, thirteen) == std::optional<std::string>(peer));
+    ConsensusStateTestFixture::receive_voting_batch(service, batches.at(13), peer);
+    TEST_REQUIRE(!ConsensusStateTestFixture::holds_batch(service, thirteen));
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_orphan(service, thirteen));
+    TEST_REQUIRE(ConsensusStateTestFixture::ancestor_peer(service, twelve) == std::optional<std::string>(peer));
+    ConsensusStateTestFixture::receive_voting_batch(service, batches.at(12), peer);
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_batch(service, twelve));
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_batch(service, thirteen));
+    TEST_REQUIRE(!ConsensusStateTestFixture::holds_orphan(service, thirteen));
+    {
+        auto connections = *node->network()->connections();
+        connections->erase(socket);
     }
     for (const auto& envelope : service.ready_intents(64, 8 * 1024 * 1024))
         ConsensusStateTestFixture::expire(service, hash_intent(envelope.intent));
