@@ -33,6 +33,10 @@ struct LegacyTokenMigrationData {
     std::string   supply;
     // Contract effects count base units; the legacy balances of the token count whole tokens.
     std::uint32_t decimals = 0;
+    // The balances come in ordered parts of Contracts::LegacyImportPartHolders. The token
+    // moves to the contract with the last part.
+    std::uint32_t part  = 0;
+    std::uint32_t parts = 1;
 };
 BOOST_DESCRIBE_STRUCT(LegacyTokenMigrationData,
                       (),
@@ -47,7 +51,13 @@ BOOST_DESCRIBE_STRUCT(LegacyTokenMigrationData,
                        cutoff_control_hash,
                        balances_hash,
                        supply,
-                       decimals))
+                       decimals,
+                       part,
+                       parts))
+
+inline bool completes_legacy_import(const LegacyTokenMigrationData &migration) {
+    return migration.parts != 0 && migration.part + 1 == migration.parts;
+}
 
 struct ContractTransitionData {
     std::string   contract_id;

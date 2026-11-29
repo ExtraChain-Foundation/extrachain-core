@@ -197,13 +197,13 @@ namespace ExtraChain::Contracts {
             if (!encoded.has_value())
                 return std::optional<std::vector<std::uint8_t>> {};
             if (!checkpoint || !transaction.consensus_intent().has_value()
-                || encoded.value().size() > 2 * 1024 * 1024)
+                || encoded.value().size() > (ContractMaximumStateBytes + 2) / 3 * 4)
                 return std::unexpected(failure(ContractError::StorageError, "Inline checkpoint is invalid"));
             auto verified = transaction;
             verified.update_hash();
             const auto bytes = Utils::from_base64<std::vector<std::uint8_t>>(encoded.value());
-            if (verified.hash() != transaction.hash() || !bytes.has_value() || bytes.value().size() > 1024 * 1024
-                || content_hash(bytes.value()) != hash)
+            if (verified.hash() != transaction.hash() || !bytes.has_value()
+                || bytes.value().size() > ContractMaximumStateBytes || content_hash(bytes.value()) != hash)
                 return std::unexpected(
                     failure(ContractError::StorageError, "Inline checkpoint content is invalid"));
             return std::optional<std::vector<std::uint8_t>> { bytes.value() };

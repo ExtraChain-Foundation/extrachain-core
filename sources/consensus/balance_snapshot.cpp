@@ -97,7 +97,7 @@ namespace ExtraChain::Consensus {
             || snapshot.kind.empty() || snapshot.kind.size() > 64 || snapshot.version == 0
             || snapshot.version > MaximumLightContractVersions || snapshot.revision < snapshot.version
             || snapshot.section == 0 || snapshot.module.empty() || snapshot.module.size() > 2 * 1024 * 1024
-            || snapshot.state.size() > 1024 * 1024
+            || snapshot.state.size() > Contracts::ContractMaximumStateBytes
             || Contracts::content_hash(snapshot.module) != snapshot.module_hash
             || Contracts::content_hash(snapshot.state) != snapshot.state_hash
             || !verify_state_entry_proof("contracts",

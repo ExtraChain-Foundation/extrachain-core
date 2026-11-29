@@ -184,6 +184,7 @@ namespace ExtraChain::Core {
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                reward_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                info_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                luminance_timer_;
+        std::shared_ptr<ExtraChain::Core::PeriodicTask>                                migration_timer_;
         std::vector<boost::signals2::scoped_connection>                                core_connections_;
         Event<>                                                                        initialized_event_;
         Event<>                                                                        ready_event_;
@@ -438,6 +439,7 @@ namespace ExtraChain::Core {
         void timer_reward_request();
         void timer_luminance_autoremove();
         void timer_info_print();
+        void timer_legacy_migrations();
 
     public:
         void selfTxInitContractAdded(const Transaction& transaction);

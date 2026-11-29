@@ -657,7 +657,7 @@ pub fn fungible_token(attribute: TokenStream, input: TokenStream) -> TokenStream
                 &self,
                 owner: extrachain_contract_sdk::ActorId,
             ) -> extrachain_contract_sdk::ContractResult<u128> {
-                Ok(self.ledger.balance_of(&owner))
+                self.ledger.balance_of(&owner)
             }
 
             #[query]
@@ -666,7 +666,7 @@ pub fn fungible_token(attribute: TokenStream, input: TokenStream) -> TokenStream
                 owner: extrachain_contract_sdk::ActorId,
                 spender: extrachain_contract_sdk::ActorId,
             ) -> extrachain_contract_sdk::ContractResult<u128> {
-                Ok(self.ledger.allowance(&owner, &spender))
+                self.ledger.allowance(&owner, &spender)
             }
 
             #[query]
@@ -674,7 +674,7 @@ pub fn fungible_token(attribute: TokenStream, input: TokenStream) -> TokenStream
                 &self,
                 owner: extrachain_contract_sdk::ActorId,
             ) -> extrachain_contract_sdk::ContractResult<u128> {
-                Ok(self.ledger.locked_balance(&owner))
+                self.ledger.locked_balance(&owner)
             }
         }
     }

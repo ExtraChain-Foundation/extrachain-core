@@ -19,6 +19,7 @@ add_executable(extrachain-contract-tests
     contract_runtime_test.cpp
     ../../sources/contracts/contract_codec.cpp
     ../../sources/contracts/contract_manager.cpp
+    ../../sources/contracts/contract_state.cpp
     ../../sources/contracts/contract_module.cpp
     ../../sources/contracts/standard_token.cpp
     ../../sources/contracts/wasm_policy.cpp

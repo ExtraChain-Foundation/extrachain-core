@@ -80,6 +80,13 @@ Use `Context` to emit events, declare a typed child call, declare fungible or NF
 verified DFS data, or read verified DAG and DFS proofs. Use the component library for ownership,
 roles, pause, replay protection, ledgers, escrow, multisig, DAG checks, and DFS binding state.
 
+A contract state is a root and sorted entries. The macros decode and encode the root on every
+call, so keep it small. Put a collection that grows with its users in entries: `storage::get`,
+`set`, `remove`, `get_amount` and `set_amount` read and write one entry through the host, and
+a call costs the same for any number of entries. A call reads at most 8,192 and writes at most
+4,096 entries; a key has at most 128 bytes and a value at most 64 KiB. `FungibleLedger` keeps
+balances, allowances and locks as entries keyed by a tag byte and the 20 bytes of the actor ID.
+
 ExtraChain stores one current local state and periodic approved checkpoints in ExDFS. The DAG
 stores ordered calls and the previous and result state hashes. Keep all operations deterministic.
 Check integer operations for overflow. An invalid operation must return an error without a state

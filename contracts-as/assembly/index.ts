@@ -7,8 +7,8 @@ export function contractAbort(message: usize, fileName: usize, line: u32, column
   unreachable();
 }
 
-export function exc_invoke(pointer: i32, length: i32): i32 {
-  return runContract(CONTRACT, pointer, length);
+export function exc_invoke(length: i32): i32 {
+  return runContract(CONTRACT, length);
 }
 
 export function exc_result_len(): i32 {

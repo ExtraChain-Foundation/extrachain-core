@@ -19,13 +19,195 @@ pub use extrachain_contract_macros::{
     ContractCodec, ContractState, contract, fungible_token, nft_collection,
 };
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 pub const MAX_PROOFS: u32 = 64;
 pub const MAX_COLLECTION_ENTRIES: u32 = 16_384;
 
 #[cfg(target_family = "wasm")]
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
+#[cfg(not(target_family = "wasm"))]
+extern crate std;
+
+/// Contract entries that the host keeps outside the state root. A call reads and writes
+/// only the entries it uses, so its cost does not depend on the number of entries.
+pub mod storage {
+    use alloc::vec::Vec;
+
+    use crate::{ActorId, ContractError, ContractResult, ContractValue, Decoder, encode_result};
+
+    pub const MAX_KEY_BYTES: usize = 128;
+    pub const MAX_VALUE_BYTES: usize = 64 * 1024;
+
+    #[cfg(target_family = "wasm")]
+    #[link(wasm_import_module = "env")]
+    unsafe extern "C" {
+        fn exc_state_get(key: *const u8, key_length: u32, value: *mut u8, capacity: u32) -> i32;
+        fn exc_state_set(key: *const u8, key_length: u32, value: *const u8, value_length: u32);
+    }
+
+    /// Copies the value when it fits the buffer and returns its full length.
+    #[cfg(target_family = "wasm")]
+    fn read_into(key: &[u8], buffer: &mut [u8]) -> Option<usize> {
+        let length = unsafe {
+            exc_state_get(
+                key.as_ptr(),
+                key.len() as u32,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        };
+        usize::try_from(length).ok()
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn write(key: &[u8], value: &[u8]) {
+        unsafe {
+            exc_state_set(
+                key.as_ptr(),
+                key.len() as u32,
+                value.as_ptr(),
+                value.len() as u32,
+            );
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    std::thread_local! {
+        static ENTRIES: core::cell::RefCell<alloc::collections::BTreeMap<Vec<u8>, Vec<u8>>> =
+            const { core::cell::RefCell::new(alloc::collections::BTreeMap::new()) };
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn read_into(key: &[u8], buffer: &mut [u8]) -> Option<usize> {
+        ENTRIES.with(|entries| {
+            let entries = entries.borrow();
+            let value = entries.get(key)?;
+            if value.len() <= buffer.len() {
+                buffer[..value.len()].copy_from_slice(value);
+            }
+            Some(value.len())
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn write(key: &[u8], value: &[u8]) {
+        ENTRIES.with(|entries| {
+            let mut entries = entries.borrow_mut();
+            if value.is_empty() {
+                entries.remove(key);
+            } else {
+                entries.insert(key.to_vec(), value.to_vec());
+            }
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn clear() {
+        ENTRIES.with(|entries| entries.borrow_mut().clear());
+    }
+
+    #[must_use]
+    pub fn get(key: &[u8]) -> Option<Vec<u8>> {
+        let mut buffer = [0_u8; 64];
+        let length = read_into(key, &mut buffer)?;
+        if length <= buffer.len() {
+            return Some(buffer[..length].to_vec());
+        }
+        let mut value = alloc::vec![0_u8; length];
+        read_into(key, &mut value)?;
+        Some(value)
+    }
+
+    /// An empty value is not stored: use `remove`.
+    pub fn set(key: &[u8], value: &[u8]) {
+        if !value.is_empty() {
+            write(key, value);
+        }
+    }
+
+    pub fn remove(key: &[u8]) {
+        write(key, &[]);
+    }
+
+    pub fn get_value<T: ContractValue>(key: &[u8]) -> ContractResult<Option<T>> {
+        let Some(bytes) = get(key) else {
+            return Ok(None);
+        };
+        let mut decoder = Decoder::new(&bytes);
+        let value = T::decode_value(&mut decoder)?;
+        if !decoder.is_empty() {
+            return Err(ContractError::state("Contract entry has trailing data"));
+        }
+        Ok(Some(value))
+    }
+
+    pub fn set_value<T: ContractValue>(key: &[u8], value: &T) {
+        set(key, &encode_result(value));
+    }
+
+    /// An amount entry is its big-endian value without leading zero bytes. Decimal text
+    /// would need a software u128 division for every write.
+    pub fn get_amount(key: &[u8]) -> ContractResult<u128> {
+        let mut buffer = [0_u8; 16];
+        let Some(length) = read_into(key, &mut buffer) else {
+            return Ok(0);
+        };
+        if length == 0 || length > buffer.len() || buffer[0] == 0 {
+            return Err(ContractError::state("Contract amount entry is invalid"));
+        }
+        Ok(buffer[..length]
+            .iter()
+            .fold(0_u128, |value, byte| (value << 8) | u128::from(*byte)))
+    }
+
+    /// A zero amount removes the entry.
+    pub fn set_amount(key: &[u8], amount: u128) {
+        let bytes = amount.to_be_bytes();
+        write(key, &bytes[(amount.leading_zeros() / 8) as usize..]);
+    }
+
+    fn hex_value(digit: u8) -> u8 {
+        match digit {
+            b'0'..=b'9' => digit - b'0',
+            _ => digit - b'a' + 10,
+        }
+    }
+
+    #[must_use]
+    pub fn actor_bytes_key(tag: u8, actor: &crate::ActorBytes) -> [u8; 21] {
+        let mut key = [0_u8; 21];
+        key[0] = tag;
+        key[1..].copy_from_slice(&actor.0);
+        key
+    }
+
+    fn put_actor(key: &mut [u8], actor: &ActorId) {
+        let digits = actor.as_str().as_bytes();
+        for (index, pair) in digits.chunks_exact(2).enumerate() {
+            key[index] = (hex_value(pair[0]) << 4) | hex_value(pair[1]);
+        }
+    }
+
+    /// A tag byte and the 20 bytes of a normalized actor ID.
+    #[must_use]
+    pub fn actor_key(tag: u8, actor: &ActorId) -> [u8; 21] {
+        let mut key = [0_u8; 21];
+        key[0] = tag;
+        put_actor(&mut key[1..], actor);
+        key
+    }
+
+    #[must_use]
+    pub fn actor_pair_key(tag: u8, first: &ActorId, second: &ActorId) -> [u8; 41] {
+        let mut key = [0_u8; 41];
+        key[0] = tag;
+        put_actor(&mut key[1..21], first);
+        put_actor(&mut key[21..], second);
+        key
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {
@@ -89,14 +271,28 @@ impl<'a> Decoder<'a> {
             .copied()
             .ok_or(CodecError::InvalidData)?;
         if marker & 0xe0 == 0xa0 || matches!(marker, 0xd9..=0xdb) {
-            let value = self.string()?;
-            if value.is_empty()
-                || (value.len() > 1 && value.starts_with('0'))
-                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            let length =
+                read_str_len(&mut self.source).map_err(|_| CodecError::InvalidData)? as usize;
+            if length > self.source.len() {
+                return Err(CodecError::LimitExceeded);
+            }
+            let (digits, rest) = self.source.split_at(length);
+            self.source = rest;
+            if digits.is_empty()
+                || (digits.len() > 1 && digits[0] == b'0')
+                || !digits.iter().all(u8::is_ascii_digit)
             {
                 return Err(CodecError::InvalidData);
             }
-            return value.parse::<u128>().map_err(|_| CodecError::InvalidData);
+            // A u128 multiplication is a software routine in WebAssembly; 19 digits fit u64.
+            if digits.len() <= 19 {
+                let value = digits
+                    .iter()
+                    .fold(0_u64, |value, digit| value * 10 + u64::from(digit - b'0'));
+                return Ok(u128::from(value));
+            }
+            let text = core::str::from_utf8(digits).map_err(|_| CodecError::InvalidUtf8)?;
+            return text.parse::<u128>().map_err(|_| CodecError::InvalidData);
         }
         self.u64().map(u128::from)
     }
@@ -148,7 +344,10 @@ impl Encoder {
 
     pub fn amount(&mut self, value: u128) {
         let mut buffer = itoa::Buffer::new();
-        self.string(buffer.format(value));
+        match u64::try_from(value) {
+            Ok(small) => self.string(buffer.format(small)),
+            Err(_) => self.string(buffer.format(value)),
+        }
     }
 
     pub fn boolean(&mut self, value: bool) {
@@ -417,6 +616,49 @@ tuple_value!(3, 0 => A, 1 => B, 2 => C);
 tuple_value!(4, 0 => A, 1 => B, 2 => C, 3 => D);
 tuple_value!(5, 0 => A, 1 => B, 2 => C, 3 => D, 4 => E);
 
+/// The 20 bytes of a normalized actor ID, read straight from its hex text. It costs far
+/// less than an `ActorId` when a call only needs the entry key, as in a bulk import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ActorBytes(pub [u8; 20]);
+
+impl ContractValue for ActorBytes {
+    fn decode_value(decoder: &mut Decoder<'_>) -> ContractResult<Self> {
+        let length = read_str_len(&mut decoder.source)
+            .map_err(|_| ContractError::new("Actor ID is invalid"))? as usize;
+        if length == 0 || length > 40 || length > decoder.source.len() {
+            return Err(ContractError::new("Actor ID is invalid"));
+        }
+        let (digits, rest) = decoder.source.split_at(length);
+        decoder.source = rest;
+        let mut bytes = [0_u8; 20];
+        let padding = 40 - length;
+        for (index, digit) in digits.iter().enumerate() {
+            let nibble = match digit {
+                b'0'..=b'9' => digit - b'0',
+                b'a'..=b'f' => digit - b'a' + 10,
+                _ => return Err(ContractError::new("Actor ID is invalid")),
+            };
+            let position = padding + index;
+            if position % 2 == 0 {
+                bytes[position / 2] = nibble << 4;
+            } else {
+                bytes[position / 2] |= nibble;
+            }
+        }
+        Ok(Self(bytes))
+    }
+
+    fn encode_value(&self, encoder: &mut Encoder) {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut text = [0_u8; 40];
+        for (index, byte) in self.0.iter().enumerate() {
+            text[index * 2] = DIGITS[usize::from(byte >> 4)];
+            text[index * 2 + 1] = DIGITS[usize::from(byte & 0x0f)];
+        }
+        encoder.string(core::str::from_utf8(&text).unwrap_or_default());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ActorId(String);
 
@@ -429,6 +671,9 @@ impl ActorId {
                 .all(|value| value.is_ascii_hexdigit() && !value.is_ascii_uppercase())
         {
             return Err(ContractError::new("Actor ID is invalid"));
+        }
+        if value.len() == 40 {
+            return Ok(Self(value));
         }
         let mut normalized = String::with_capacity(40);
         normalized.extend(core::iter::repeat_n('0', 40 - value.len()));
@@ -1374,11 +1619,16 @@ macro_rules! export_contract {
             #[unsafe(link_section = "extrachain.language")]
             static CONTRACT_LANGUAGE: [u8; 4] = *b"rust";
 
+            #[link(wasm_import_module = "env")]
+            unsafe extern "C" {
+                fn exc_request(buffer: *mut u8, length: u32);
+            }
+
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn exc_invoke(pointer: u32, length: u32) -> u32 {
-                let input =
-                    unsafe { core::slice::from_raw_parts(pointer as *const u8, length as usize) };
-                let response = match InvokeRequest::decode(input) {
+            pub extern "C" fn exc_invoke(length: u32) -> u32 {
+                let mut input = alloc::vec![0_u8; length as usize];
+                unsafe { exc_request(input.as_mut_ptr(), length) };
+                let response = match InvokeRequest::decode(&input) {
                     Ok(request) => <$contract as Contract>::invoke(request),
                     Err(_) => InvokeResponse::failure(Vec::new(), "Invalid contract request"),
                 };

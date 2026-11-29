@@ -1,6 +1,6 @@
 import { u128 } from "as-bignum/assembly/integer/u128";
 
-export const ABI_VERSION: u64 = 4;
+export const ABI_VERSION: u64 = 5;
 export const MAX_PROOFS: i32 = 64;
 export const MAX_U128_DECIMAL = "340282366920938463463374607431768211455";
 
@@ -10,6 +10,7 @@ export class Amount {
   static zero(): Amount { return new Amount(u128.Zero); }
   static one(): Amount { return new Amount(u128.One); }
   static fromU64(value: u64): Amount { return new Amount(u128.fromU64(value)); }
+  static fromWords(low: u64, high: u64): Amount { return new Amount(new u128(low, high)); }
 
   static parse(value: string): Amount | null {
     if (value.length == 0 || value.length > MAX_U128_DECIMAL.length) return null;
@@ -19,6 +20,14 @@ export class Amount {
       if (digit < 48 || digit > 57) return null;
     }
     if (value.length == MAX_U128_DECIMAL.length && value > MAX_U128_DECIMAL) return null;
+    // The u128 text routines are slow in WebAssembly; 19 digits fit u64.
+    if (value.length <= 19) {
+      let small: u64 = 0;
+      for (let index = 0; index < value.length; ++index) {
+        small = small * 10 + <u64>(value.charCodeAt(index) - 48);
+      }
+      return Amount.fromU64(small);
+    }
     return new Amount(u128.fromString(value));
   }
 
@@ -37,7 +46,7 @@ export class Amount {
     return this.value < other.value ? null : new Amount(this.value - other.value);
   }
 
-  toString(): string { return this.value.toString(); }
+  toString(): string { return this.value.hi == 0 ? this.value.lo.toString() : this.value.toString(); }
 }
 
 export class Decoder {
@@ -137,11 +146,52 @@ export class Decoder {
     const marker = this.peek();
     if (!this.valid) return null;
     if ((marker & 0xe0) == 0xa0 || marker == 0xd9 || marker == 0xda || marker == 0xdb) {
-      const value = this.string();
-      return this.valid ? Amount.parse(value) : null;
+      const start = this.offset;
+      const length = this.length(this.byte(), 0xe0, 0xa0);
+      if (!this.valid || length <= 0 || this.offset + length > this.source.length) {
+        this.valid = false;
+        return null;
+      }
+      if (length > 19) {
+        this.offset = start;
+        const text = this.string();
+        return this.valid ? Amount.parse(text) : null;
+      }
+      if (length > 1 && this.source[this.offset] == 48) return null;
+      let small: u64 = 0;
+      for (let index = 0; index < length; ++index) {
+        const digit = this.byte();
+        if (digit < 48 || digit > 57) return null;
+        small = small * 10 + <u64>(digit - 48);
+      }
+      return Amount.fromU64(small);
     }
     const value = this.u64();
     return this.valid ? Amount.fromU64(value) : null;
+  }
+
+  // Reads an actor ID string straight into an entry key: a tag byte and the 20 bytes of the
+  // normalized ID. It costs far less than a string, a parsed ActorId and a key.
+  actorKey(tag: u8): Uint8Array | null {
+    const length = this.length(this.byte(), 0xe0, 0xa0);
+    if (!this.valid || length <= 0 || length > 40 || this.offset + length > this.source.length) {
+      this.valid = false;
+      return null;
+    }
+    const key = new Uint8Array(21);
+    key[0] = tag;
+    const padding = 40 - length;
+    for (let index = 0; index < length; ++index) {
+      const digit = <i32>this.source[this.offset++];
+      let nibble: i32 = 0;
+      if (digit >= 48 && digit <= 57) nibble = digit - 48;
+      else if (digit >= 97 && digit <= 102) nibble = digit - 87;
+      else return null;
+      const position = padding + index;
+      const slot = 1 + (position >> 1);
+      key[slot] = <u8>((position & 1) == 0 ? nibble << 4 : <i32>key[slot] | nibble);
+    }
+    return key;
   }
 
   private length(marker: u8, fixedMask: u8, fixedValue: u8): i32 {
@@ -1488,15 +1538,98 @@ export interface Contract {
   invoke(request: InvokeRequest): InvokeResponse;
 }
 
+@external("env", "exc_request")
+declare function exc_request(buffer: usize, length: i32): void;
+
+@external("env", "exc_state_get")
+declare function exc_state_get(key: usize, keyLength: i32, value: usize, capacity: i32): i32;
+
+@external("env", "exc_state_set")
+declare function exc_state_set(key: usize, keyLength: i32, value: usize, valueLength: i32): void;
+
+// Contract entries that the host keeps outside the state root. A call reads and writes only
+// the entries it uses, so its cost does not depend on the number of entries.
+export function stateGet(key: Uint8Array): Uint8Array | null {
+  const buffer = new Uint8Array(64);
+  const length = exc_state_get(key.dataStart, key.length, buffer.dataStart, buffer.length);
+  if (length < 0) return null;
+  if (length <= buffer.length) return buffer.slice(0, length);
+  const value = new Uint8Array(length);
+  exc_state_get(key.dataStart, key.length, value.dataStart, length);
+  return value;
+}
+
+// An empty value is not stored: use stateRemove.
+export function stateSet(key: Uint8Array, value: Uint8Array): void {
+  if (value.length == 0) return;
+  exc_state_set(key.dataStart, key.length, value.dataStart, value.length);
+}
+
+export function stateRemove(key: Uint8Array): void {
+  exc_state_set(key.dataStart, key.length, 0, 0);
+}
+
+const AMOUNT_BYTES = new Uint8Array(16);
+
+// An amount entry is its big-endian value without leading zero bytes, as in the Rust SDK.
+// A null result means that the stored entry is invalid.
+export function stateGetAmount(key: Uint8Array): Amount | null {
+  const length = exc_state_get(key.dataStart, key.length, AMOUNT_BYTES.dataStart, AMOUNT_BYTES.length);
+  if (length < 0) return Amount.zero();
+  if (length == 0 || length > AMOUNT_BYTES.length || AMOUNT_BYTES[0] == 0) return null;
+  let high: u64 = 0;
+  let low: u64 = 0;
+  for (let index = 0; index < length; ++index) {
+    high = (high << 8) | (low >> 56);
+    low = (low << 8) | <u64>AMOUNT_BYTES[index];
+  }
+  return Amount.fromWords(low, high);
+}
+
+// A zero amount removes the entry.
+export function stateSetAmount(key: Uint8Array, amount: Amount): void {
+  const high = amount.value.hi;
+  const low = amount.value.lo;
+  for (let index = 0; index < 8; ++index) {
+    const shift = <u64>((7 - index) * 8);
+    AMOUNT_BYTES[index] = <u8>(high >> shift);
+    AMOUNT_BYTES[8 + index] = <u8>(low >> shift);
+  }
+  let first = 0;
+  while (first < AMOUNT_BYTES.length && AMOUNT_BYTES[first] == 0) ++first;
+  exc_state_set(key.dataStart, key.length, AMOUNT_BYTES.dataStart + first, AMOUNT_BYTES.length - first);
+}
+
+function hexValue(digit: i32): u8 {
+  return <u8>(digit <= 57 ? digit - 48 : digit - 87);
+}
+
+// A tag byte and the 20 bytes of each normalized actor ID.
+export function actorKey(tag: u8, first: ActorId, second: ActorId | null = null): Uint8Array {
+  const key = new Uint8Array(second === null ? 21 : 41);
+  key[0] = tag;
+  for (let index = 0; index < 20; ++index) {
+    key[1 + index] = (hexValue(first.value.charCodeAt(index * 2)) << 4)
+      | hexValue(first.value.charCodeAt(index * 2 + 1));
+  }
+  if (second !== null) {
+    for (let index = 0; index < 20; ++index) {
+      key[21 + index] = (hexValue(second.value.charCodeAt(index * 2)) << 4)
+        | hexValue(second.value.charCodeAt(index * 2 + 1));
+    }
+  }
+  return key;
+}
+
 let result = new Uint8Array(0);
 
-export function runContract(contract: Contract, pointer: i32, length: i32): i32 {
-  if (pointer < 0 || length < 0) {
+export function runContract(contract: Contract, length: i32): i32 {
+  if (length < 0) {
     result = InvokeResponse.failure(new Uint8Array(0), "Invalid contract request").encode();
     return <i32>result.dataStart;
   }
   const input = new Uint8Array(length);
-  for (let index = 0; index < length; ++index) input[index] = load<u8>(pointer + index);
+  exc_request(input.dataStart, length);
   const request = InvokeRequest.decode(input);
   result = request === null
     ? InvokeResponse.failure(new Uint8Array(0), "Invalid contract request").encode()

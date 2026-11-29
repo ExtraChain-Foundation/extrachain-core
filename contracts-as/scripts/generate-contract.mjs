@@ -216,8 +216,8 @@ export function contractAbort(_message: usize, _fileName: usize, _line: u32, _co
   unreachable();
 }
 
-export function exc_invoke(pointer: i32, length: i32): i32 {
-  return runContract(CONTRACT, pointer, length);
+export function exc_invoke(length: i32): i32 {
+  return runContract(CONTRACT, length);
 }
 
 export function exc_result_len(): i32 {
@@ -236,8 +236,8 @@ export function contractAbort(_message: usize, _fileName: usize, _line: u32, _co
   unreachable();
 }
 
-export function exc_invoke(pointer: i32, length: i32): i32 {
-  return runContract(CONTRACT, pointer, length);
+export function exc_invoke(length: i32): i32 {
+  return runContract(CONTRACT, length);
 }
 
 export function exc_result_len(): i32 {

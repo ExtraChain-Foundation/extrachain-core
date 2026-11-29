@@ -20,6 +20,8 @@
 
 namespace ExtraChain::Contracts {
 
+    class ContractStateAccess;
+
     struct RuntimeTuning {
         std::size_t max_concurrent_executions = 4;
         std::size_t module_cache_entries      = 8;
@@ -45,7 +47,8 @@ namespace ExtraChain::Contracts {
         [[nodiscard]] std::expected<ExecutionResult, ExecutionFailure> invoke(
             std::span<const std::uint8_t> module,
             std::string_view              module_hash,
-            std::span<const std::uint8_t> input) const;
+            std::span<const std::uint8_t> input,
+            ContractStateAccess          *state = nullptr) const;
 
     private:
         ExecutionLimits                     limits_;

@@ -161,7 +161,7 @@ namespace {
     }
 
     std::optional<DagCache::TokenImport> legacy_import(const Transaction& transaction) {
-        // The metadata of an import holds every balance; skip the parse for other calls.
+        // The metadata of an import part holds its balances; skip the parse for other calls.
         if (transaction.type() != TransactionType::ContractCall || !transaction.meta().has_value()
             || transaction.meta()->find("\"legacy_migration\"") == std::string::npos) {
             return std::nullopt;
@@ -169,7 +169,7 @@ namespace {
         const auto metadata = Json::deserialize<ContractTransactionData>(*transaction.meta());
         if (!metadata.has_value() || metadata->schema != 4 || metadata->method != "import_legacy"
             || metadata->kind != ExtraChain::Contracts::FungibleTokenKind
-            || !metadata->legacy_migration.has_value()
+            || !metadata->legacy_migration.has_value() || !completes_legacy_import(*metadata->legacy_migration)
             || metadata->legacy_migration->target_contract_id != transaction.receiver().to_string()) {
             return std::nullopt;
         }

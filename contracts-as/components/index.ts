@@ -12,10 +12,13 @@ import {
   OperationReceipt,
   StateMap,
   StateSet,
+  actorKey,
   compareString,
   compareU64,
   isContentHash,
   isDfsLogicalKey,
+  stateGetAmount,
+  stateSetAmount,
 } from "../sdk/index";
 
 export class Ownership {
@@ -86,25 +89,36 @@ export class SectionTimelock {
   unlocked(section: u64): bool { return section >= this.unlockSection; }
 }
 
+const BALANCE_TAG: u8 = 0x62;
+const ALLOWANCE_TAG: u8 = 0x61;
+const LOCKED_TAG: u8 = 0x6c;
+
+function readAmount(key: Uint8Array): Amount {
+  const stored = stateGetAmount(key);
+  if (stored === null) unreachable();
+  return stored!;
+}
+
+function writeAmount(key: Uint8Array, amount: Amount): bool {
+  stateSetAmount(key, amount);
+  return true;
+}
+
+// Balances, allowances and locks are host entries with the same keys as the Rust ledger.
+// The root keeps only the supply, so a call costs the same for any number of holders.
 export class FungibleLedger {
-  private balances: StateMap<string, Amount> = new StateMap<string, Amount>(compareString);
-  private allowances: StateMap<string, Amount> = new StateMap<string, Amount>(compareString);
-  private locked: StateMap<string, Amount> = new StateMap<string, Amount>(compareString);
   totalSupply: Amount = Amount.zero();
 
   balanceOf(actor: ActorId): Amount {
-    const balance = this.balances.get(actor.value);
-    return balance === null ? Amount.zero() : balance.clone();
+    return readAmount(actorKey(BALANCE_TAG, actor));
   }
 
   allowance(owner: ActorId, spender: ActorId): Amount {
-    const value = this.allowances.get(owner.value + ":" + spender.value);
-    return value === null ? Amount.zero() : value.clone();
+    return readAmount(actorKey(ALLOWANCE_TAG, owner, spender));
   }
 
   lockedBalance(actor: ActorId): Amount {
-    const value = this.locked.get(actor.value);
-    return value === null ? Amount.zero() : value.clone();
+    return readAmount(actorKey(LOCKED_TAG, actor));
   }
 
   spendableBalance(actor: ActorId): Amount | null {
@@ -112,19 +126,15 @@ export class FungibleLedger {
   }
 
   private setBalance(actor: ActorId, amount: Amount): bool {
-    if (amount.isZero()) return this.balances.delete(actor.value) || true;
-    return this.balances.set(actor.value, amount) >= 0;
+    return writeAmount(actorKey(BALANCE_TAG, actor), amount);
   }
 
   private setAllowance(owner: ActorId, spender: ActorId, amount: Amount): bool {
-    const key = owner.value + ":" + spender.value;
-    if (amount.isZero()) return this.allowances.delete(key) || true;
-    return this.allowances.set(key, amount) >= 0;
+    return writeAmount(actorKey(ALLOWANCE_TAG, owner, spender), amount);
   }
 
   setLocked(actor: ActorId, amount: Amount): bool {
-    if (amount.isZero()) return this.locked.delete(actor.value) || true;
-    return this.locked.set(actor.value, amount) >= 0;
+    return writeAmount(actorKey(LOCKED_TAG, actor), amount);
   }
 
   mint(context: Context, actor: ActorId, amount: NonZeroAmount): OperationReceipt | null {

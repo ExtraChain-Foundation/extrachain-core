@@ -170,7 +170,7 @@ class Stand:
                             version='0.3.0', compiler_version='0.28.20' if language == 'assemblyscript' else '1.97.0',
                             runtime_version='24.10.0' if language == 'assemblyscript' else '1.97.0',
                             rust_version='1.97.0', sdk_version='0.3.0', components_version='0.3.0',
-                            catalog_version='0.3.0', template_version='0.3.0', contract_abi='4',
+                            catalog_version='0.3.0', template_version='0.3.0', contract_abi='5',
                             core_min='0.25.0', core_max='0.26.0', created=int(time.time()),
                             packages=[package['package']], revoked_versions=[])
             published = self.node(0, 'publish-manifest', manifest=json.dumps(manifest))

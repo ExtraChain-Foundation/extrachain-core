@@ -3097,7 +3097,8 @@ namespace ExtraChain::Consensus {
                 && (transaction.type() == TransactionType::ContractDeploy
                     || (transaction.type() == TransactionType::ContractCall
                         && metadata.value().method == "import_legacy"
-                        && metadata.value().legacy_migration.has_value()))) {
+                        && metadata.value().legacy_migration.has_value()
+                        && completes_legacy_import(metadata.value().legacy_migration.value())))) {
                 const auto token_id = metadata.value().legacy_migration.has_value()
                                           ? metadata.value().legacy_migration.value().legacy_token_id
                                           : contract_id;

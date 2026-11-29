@@ -18,6 +18,7 @@
 #include "contracts/contract_codec.h"
 #include "contracts/contract_hash.h"
 #include "contracts/contract_module.h"
+#include "contracts/contract_state.h"
 #include "contracts/standard_token.h"
 #include "utils/msgpack_limits.h"
 
@@ -298,14 +299,31 @@ namespace ExtraChain::Contracts {
             .block       = block,
             .depth       = depth,
         };
-        auto input     = Codec::encode_request(context, method, arguments, state, verified);
-        auto execution = runtime_.invoke(module, module_hash, input);
+        const auto stored = ContractStateView::parse(state);
+        if (!stored.has_value()) {
+            return std::unexpected(failure(ContractError::StorageError, stored.error()));
+        }
+        ContractStateAccess access(stored.value());
+        auto input     = Codec::encode_request(context, method, arguments, stored.value().root(), verified);
+        auto execution = runtime_.invoke(module, module_hash, input, &access);
         if (!execution.has_value()) {
             return std::unexpected(failure(ContractError::ExecutionFailed, execution.error().detail));
         }
         auto output = Codec::decode_response(execution->output);
         if (!output.has_value()) {
             return std::unexpected(output.error());
+        }
+        if (output->ok) {
+            const auto root_changed = !std::ranges::equal(output->state, stored.value().root());
+            if (!root_changed && !access.changed() && !state.empty()) {
+                output->state.assign(state.begin(), state.end());
+            } else {
+                auto next = access.commit(output->state);
+                if (!next.has_value()) {
+                    return std::unexpected(failure(ContractError::StateTooLarge, next.error()));
+                }
+                output->state = std::move(next.value());
+            }
         }
         if (output->events.size() > ContractMaximumEvents) {
             return std::unexpected(failure(ContractError::TooManyEvents, "Contract emitted too many events"));
@@ -324,7 +342,7 @@ namespace ExtraChain::Contracts {
                     failure(ContractError::InvalidResponse, "Contract call effect has no target"));
             }
         }
-        if (output->state.size() > 1024 * 1024) {
+        if (output->state.size() > ContractMaximumStateBytes) {
             return std::unexpected(failure(ContractError::StateTooLarge, "Contract state exceeds the limit"));
         }
         if (!output->ok) {
