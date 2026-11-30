@@ -53,12 +53,20 @@ std::int64_t steady_now_ms() {
         .count();
 }
 
-// Files in the DFS are encrypted as a stream (Cryptography::asymmetric_encrypt_file), so an invite is
-// read back with decrypt_file into a scratch file in the node's tmp folder, not with a one-shot decrypt.
+// Files in the DFS are encrypted as a stream (Cryptography::asymmetric_encrypt_file, "EXCSTRM2"), so an
+// invite is read back with decrypt_file into a scratch file in the node's tmp folder. A client on an older
+// core stored it as plain crypto_box blocks, one block for an invite this small: that one takes a
+// one-shot decrypt.
 std::optional<Bytes> decrypt_actor_file(const ActorId&           owner_id,
                                         const std::string&       file_id,
+                                        const Bytes&             stored,
                                         const Actor<KeyPrivate>& recipient,
                                         const Actor<KeyPublic>&  sender) {
+    static constexpr std::string_view StreamMagic = "EXCSTRM2";
+    if (stored.size() < StreamMagic.size() || !std::equal(StreamMagic.begin(), StreamMagic.end(), stored.begin())) {
+        auto legacy = recipient.key().decrypt(stored, sender.key().public_key());
+        return legacy.has_value() ? std::optional<Bytes>(std::move(legacy).value()) : std::nullopt;
+    }
     std::error_code error;
     std::filesystem::create_directories("tmp", error);
     const auto source = Dfs::Path::file_path(owner_id, file_id);
@@ -1749,7 +1757,7 @@ bool ChatManager::parse_invite(const ActorId& owner_id, const Dfs::DirRow& dir_r
     }
     auto from_actor = from_actor_result.value();
 
-    auto content = decrypt_actor_file(owner_id, dir_row.file_id, recipient, from_actor);
+    auto content = decrypt_actor_file(owner_id, dir_row.file_id, encrypted.value(), recipient, from_actor);
     if (!content.has_value()) {
         eWarning("[Chat] parse_invite {}: decrypt failed (from {})", dir_row.file_id, from_id);
         return false;

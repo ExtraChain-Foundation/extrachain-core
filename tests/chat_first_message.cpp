@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <thread>
 
@@ -155,6 +156,44 @@ int main() {
         TEST_REQUIRE(stored.has_value());
         manager.on_file_added(my_chat_main, stored.value());
         TEST_REQUIRE(manager.get_chat(vector->owner_id, vector->file_id).has_value());
+
+        // A client on an older core stored the invite as one plain crypto_box: it is read too
+        auto legacy_vector = manager.create_chat();
+        TEST_REQUIRE(legacy_vector.has_value() && legacy_vector->my_per_chat_id.has_value());
+        auto legacy_sender = node->account_controller()->current_profile().get_actor(legacy_vector->my_per_chat_id.value());
+        TEST_REQUIRE(legacy_sender.has_value());
+        const auto legacy_bind = peer_main.key().sign(ByteArray(legacy_sender->get().key().public_key()).toBytes());
+        const Chat::ChatInvite legacy_invite {
+            .owner_id            = legacy_vector->owner_id,
+            .file_id             = legacy_vector->file_id,
+            .chat_type           = Chat::ChatType::Dialogue,
+            .chat_key            = legacy_vector->chat_key.value(),
+            .sender_chat_main_id = peer_main.id(),
+            .sender_per_chat     = legacy_sender->get().to_public(),
+            .bind_signature      = legacy_bind.value(),
+        };
+        const auto legacy_json   = ByteArray(Json::serialize(legacy_invite)).toBytes();
+        const auto legacy_stored = node->dfs()->store_data_as_file(
+            my_chat_main,
+            legacy_sender->get().id(),
+            legacy_json,
+            CHAT_DAPP_INVITE_FOLDER,
+            "Invite_legacy",
+            Dfs::DataSecurity::Actor,
+            Dfs::DataSecurityActor { .sender_id = legacy_sender->get().id(), .receiver_id = my_chat_main });
+        TEST_REQUIRE(legacy_stored.has_value());
+        const auto my_main_public = node->actor_index()->read_actor(my_chat_main);
+        TEST_REQUIRE(my_main_public.has_value());
+        const auto one_shot = legacy_sender->get().key().encrypt(legacy_json, my_main_public->key().public_key());
+        TEST_REQUIRE(one_shot.has_value());
+        const auto legacy_path = Dfs::Path::file_path(my_chat_main, legacy_stored->file_id);
+        TEST_REQUIRE(legacy_path.has_value());
+        {
+            std::ofstream file(legacy_path->native(), std::ios::binary | std::ios::trunc);
+            file.write(reinterpret_cast<const char *>(one_shot->data()), static_cast<std::streamsize>(one_shot->size()));
+        }
+        manager.on_file_added(my_chat_main, legacy_stored.value());
+        TEST_REQUIRE(manager.get_chat(legacy_vector->owner_id, legacy_vector->file_id).has_value());
 
         node->cleanUp();
         node.reset();
