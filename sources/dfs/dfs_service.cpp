@@ -304,7 +304,8 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_file(const ActorId  
                                                                  const std::string           &visual_folder,
                                                                  const std::string           &visual_name,
                                                                  Dfs::DataSecurity            data_security,
-                                                                 const Dfs::DataSecurityData &security_data) {
+                                                                 const Dfs::DataSecurityData &security_data,
+                                                                 bool                         actor_box) {
     const auto author_actor = node->account_controller()->current_profile().get_actor(author_id);
     const auto owner_actor  = node->account_controller()->current_profile().get_actor(owner_id);
     if (!author_actor.has_value())
@@ -471,9 +472,25 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_file(const ActorId  
             if (!sender.has_value() || receiver.empty()) {
                 return std::unexpected(Dfs::DfsError::IncorrectSecurityData);
             }
-            auto res = sender->get().key().encrypt_file(new_file_path, dfs_path, receiver.key().public_key());
-            if (!res.has_value()) {
-                return std::unexpected(Dfs::DfsError::IncorrectEncryption);
+            if (actor_box) {
+                auto content = Utils::read_file_content(new_file_path);
+                if (!content.has_value() || content->size() > MaxActorBoxBytes) {
+                    return std::unexpected(Dfs::DfsError::IncorrectEncryption);
+                }
+                auto sealed = sender->get().key().encrypt(content.value(), receiver.key().public_key());
+                if (!sealed.has_value()) {
+                    return std::unexpected(Dfs::DfsError::IncorrectEncryption);
+                }
+                std::ofstream out(dfs_path.native(), std::ios::binary | std::ios::trunc);
+                if (!out.write(reinterpret_cast<const char *>(sealed->data()),
+                               static_cast<std::streamsize>(sealed->size()))) {
+                    return std::unexpected(Dfs::DfsError::NotWritable);
+                }
+            } else {
+                auto res = sender->get().key().encrypt_file(new_file_path, dfs_path, receiver.key().public_key());
+                if (!res.has_value()) {
+                    return std::unexpected(Dfs::DfsError::IncorrectEncryption);
+                }
             }
         } else {
             return std::unexpected(Dfs::DfsError::IncorrectSecurityData);
@@ -630,6 +647,38 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_data_as_file(
 
     std::filesystem::remove(temp_path);
 
+    return result;
+}
+
+std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_data_as_actor_box(
+    const ActorId                   &owner_id,
+    const ActorId                   &author_id,
+    const std::vector<std::uint8_t> &data,
+    const std::string               &visual_folder,
+    const std::string               &visual_name,
+    const Dfs::DataSecurityActor    &security_data) {
+    if (data.size() > MaxActorBoxBytes) {
+        return std::unexpected(Dfs::DfsError::MaxFileSize);
+    }
+    const std::string temp_path = fmt::format("tmp/{}", create_file_id("data"));
+    {
+        std::ofstream temp_file(temp_path, std::ios::binary);
+        if (!temp_file
+            || !temp_file.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()))) {
+            eWarning("[Dfs] Can't create temp file {}", temp_path);
+            return std::unexpected(Dfs::DfsError::NotWritable);
+        }
+    }
+    auto result = store_file(owner_id,
+                             author_id,
+                             temp_path,
+                             visual_folder,
+                             visual_name,
+                             Dfs::DataSecurity::Actor,
+                             security_data,
+                             true);
+    std::error_code error;
+    std::filesystem::remove(temp_path, error);
     return result;
 }
 

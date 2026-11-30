@@ -62,6 +62,23 @@ int main() {
         TEST_REQUIRE(dialogue->invite_pending);
         TEST_REQUIRE(dialogue->invite_file_id.has_value());
         TEST_REQUIRE_EQ(invite_files(*node, peer_main.id()), std::size_t(1));
+        // The invite file is one crypto_box over the JSON, opened the way a core from before the stream file
+        // cipher opens it: a peer that has not updated still gets the invite
+        {
+            const auto invite_path = Dfs::Path::file_path(peer_main.id(), dialogue->invite_file_id.value());
+            TEST_REQUIRE(invite_path.has_value());
+            const auto sealed = Utils::read_file_content(invite_path.value());
+            TEST_REQUIRE(sealed.has_value());
+            const auto sender =
+                node->account_controller()->current_profile().get_actor(dialogue->my_per_chat_id.value());
+            TEST_REQUIRE(sender.has_value());
+            const auto opened = peer_main.key().decrypt(sealed.value(), sender->get().key().public_key());
+            TEST_REQUIRE(opened.has_value());
+            const auto read = Json::deserialize<Chat::ChatInvite>(opened.value());
+            TEST_REQUIRE(read.has_value());
+            TEST_REQUIRE(read->owner_id == dialogue->owner_id && read->file_id == dialogue->file_id);
+            TEST_REQUIRE(read->sender_per_chat.id() == sender->get().id());
+        }
         // The sender's own chat is usable at once
         TEST_REQUIRE(manager.chat_sync_state(dialogue->owner_id, dialogue->file_id) == Chat::SyncState::Ready);
         const auto sent = manager.send_text_message(dialogue->owner_id, dialogue->file_id, { .text = "hello" });
@@ -126,8 +143,8 @@ int main() {
         auto still = manager.get_chat(other->owner_id, other->file_id);
         TEST_REQUIRE(still.has_value() && still->invite_pending);
 
-        // An invite stored for this profile's chat_main the way a sender stores it is read back:
-        // DFS files are encrypted as a stream, so the invite must be decrypted as a file
+        // An invite stored for this profile's chat_main with the stream file cipher, as any other actor
+        // file is, is read back too: it is decrypted as a file
         auto vector = manager.create_chat();
         TEST_REQUIRE(vector.has_value() && vector->my_per_chat_id.has_value() && vector->chat_key.has_value());
         TEST_REQUIRE(!manager.get_chat(vector->owner_id, vector->file_id).has_value());

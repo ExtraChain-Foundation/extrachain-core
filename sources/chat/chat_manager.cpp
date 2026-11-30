@@ -591,15 +591,14 @@ std::expected<Chat::Chat, ChatError> ChatManager::invite(const Chat::Chat& chat)
     // Privacy: sign/encrypt with per-chat actor so the replicated DirRow author is
     // anonymous, not chat_main. Sender chat_main stays inside the payload. TODO
     // (todo.md): use a throwaway invite-actor distinct from the chat vector owner.
-    auto res =
-        node->dfs()->store_data_as_file(chat.peer_chat_main_id.value(),
-                                        per_chat.id(),
-                                        ByteArray(json).toBytes(),
-                                        CHAT_DAPP_INVITE_FOLDER,
-                                        fmt::format("Invite_{}", Utils::generate_random_hex(8)),
-                                        Dfs::DataSecurity::Actor,
-                                        Dfs::DataSecurityActor { .sender_id   = per_chat.id(),
-                                                                 .receiver_id = chat.peer_chat_main_id.value() });
+    // Sealed as one crypto_box, not the stream file cipher: a peer on an older core opens only that.
+    auto res = node->dfs()->store_data_as_actor_box(
+        chat.peer_chat_main_id.value(),
+        per_chat.id(),
+        ByteArray(json).toBytes(),
+        CHAT_DAPP_INVITE_FOLDER,
+        fmt::format("Invite_{}", Utils::generate_random_hex(8)),
+        Dfs::DataSecurityActor { .sender_id = per_chat.id(), .receiver_id = chat.peer_chat_main_id.value() });
 
     if (!res.has_value()) {
         eCritical("[ChatManager] Invite error: {}", res.error());

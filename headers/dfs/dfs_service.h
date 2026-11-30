@@ -382,7 +382,8 @@ public:
         const std::string           &visual_folder,
         const std::string           &visual_name,
         Dfs::DataSecurity            data_security = Dfs::DataSecurity::Public,
-        const Dfs::DataSecurityData &security_data = Dfs::DataSecurityData());
+        const Dfs::DataSecurityData &security_data = Dfs::DataSecurityData(),
+        bool                         actor_box     = false);
 
     std::expected<Dfs::DirRow, Dfs::DfsError> store_file(
         const ActorId               &owner_id,
@@ -401,6 +402,17 @@ public:
         const std::string              &visual_name,
         Dfs::DataSecurity               data_security = Dfs::DataSecurity::Public,
         const Dfs::DataSecurityData    &security_data = Dfs::DataSecurityData());
+
+    // Data for another actor sealed as one crypto_box over the whole content: the format a core from before
+    // the stream file cipher reads, so a client that has not updated still opens it. Small data only; a single
+    // box cannot be cut or reordered, so for it this is as strong as the stream.
+    static constexpr std::size_t              MaxActorBoxBytes = 64 * 1024;
+    std::expected<Dfs::DirRow, Dfs::DfsError> store_data_as_actor_box(const ActorId                   &owner_id,
+                                                                       const ActorId                   &author_id,
+                                                                       const std::vector<std::uint8_t> &data,
+                                                                       const std::string               &visual_folder,
+                                                                       const std::string               &visual_name,
+                                                                       const Dfs::DataSecurityActor &security_data);
 
     std::expected<Dfs::DirRow, Dfs::DfsError> store_folder(
         const ActorId                    &owner_id,
