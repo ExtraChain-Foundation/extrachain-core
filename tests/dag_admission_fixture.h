@@ -125,6 +125,10 @@ public:
         return dag.hot_section_store_->erase_range(section, section);
     }
 
+    static ControlIndex& control_index(Dag& dag) {
+        return *dag.control_index_;
+    }
+
     static bool pack_history_dirty(Dag& dag) {
         std::lock_guard lock(dag.pack_sync_mutex_);
         return dag.pack_history_dirty_;

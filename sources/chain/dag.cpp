@@ -326,8 +326,12 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     }
     std::error_code replay_error;
     pack_history_dirty_ = std::filesystem::exists(ChainConst::PACK_REPLAY_REQUIRED, replay_error);
-    if (pack_history_dirty_ && cache_.reset_db()) {
-        clear_pack_history_dirty();
+    if (pack_history_dirty_) {
+        // The stop came before the sync removed the rows of the old history.
+        control_index_->clear();
+        if (cache_.reset_db()) {
+            clear_pack_history_dirty();
+        }
     }
     update_range(true);
     eLog("[Dag] Loaded: {}, first: {}, last cached: {}", current_section_, first_saved_section_, cache_.section());
@@ -1489,6 +1493,36 @@ bool Dag::has_pack(const SectionId &section) const {
     return pack_registry_ && pack_registry_->find_pack_for_section(section).has_value();
 }
 
+SectionId Dag::packed_through() const {
+    SectionId through(-1);
+    if (!pack_registry_)
+        return through;
+    for (const auto &span : pack_registry_->spans()) {
+        if (span.first > through + 1)
+            break;
+        through = std::max(through, span.last);
+    }
+    return through;
+}
+
+std::optional<std::string> Dag::sealed_control(const SectionId &section_id) const {
+    if (!pack_registry_)
+        return std::nullopt;
+    const auto payload = pack_registry_->read_section(section_id);
+    if (!payload.has_value())
+        return std::nullopt;
+    WireFormat::Scope disk_scope(WireFormat::Mode::Canonical);
+    auto              packed = Json::deserialize<Section>(payload.value());
+    if (!packed.has_value() || !packed.value().control.has_value())
+        return std::nullopt;
+    if (exists_section_file(section_id)) {
+        const auto current = read_section(section_id);
+        if (!current.has_value() || current.value().control != packed.value().control)
+            return std::nullopt;
+    }
+    return std::move(packed.value().control);
+}
+
 bool Dag::exists_section_file(const SectionId &section_id) const {
     if (hot_section_store_ && hot_section_store_->contains(section_id)) {
         return true;
@@ -1520,9 +1554,13 @@ std::optional<bool> Dag::write_section(const Section &section) {
     // lock; see save_transaction.
     try {
         // Index recovery finds a changed sealed section only in the hot database. An index
-        // rebuild reads sections with the index lock held, so do not call this with section_mutex_.
-        if (chain_index_ && (!hot_section_store_ || !hot_section_store_->is_open()))
-            static_cast<void>(chain_index_->invalidate_derived_index());
+        // rebuild reads sections with the index lock held, so do not call these with section_mutex_.
+        if (!hot_section_store_ || !hot_section_store_->is_open()) {
+            if (chain_index_)
+                static_cast<void>(chain_index_->invalidate_derived_index());
+            if (control_index_)
+                control_index_->unseal(section.id);
+        }
         {
             std::unique_lock<std::shared_mutex> lock(section_mutex_);
 
@@ -6216,6 +6254,8 @@ void Dag::try_pack_hot() {
                 pack_hot_sections(max_pack_idx, first_saved, generation);
                 if (chain_index_ && mode_ == DagMode::Full)
                     chain_index_->index_sealed(stop);
+                if (control_index_)
+                    control_index_->index_sealed(*this, stop);
             } catch (const std::exception &error) {
                 eWarning("[Dag] Pack worker failed: {}", error.what());
             } catch (...) {
