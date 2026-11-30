@@ -185,7 +185,7 @@ private:
 
     std::string              public_ip_;
     std::vector<std::string> first_nodes_ =
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
         {
             "57.128.191.73", // test node 1
             "57.128.191.74", // test node 2

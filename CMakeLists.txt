@@ -304,6 +304,12 @@ else()
 endif()
 add_library(extrachain-runtime ALIAS extrachain-core)
 
+# A Release build for the test network must not fall back to the production addresses
+option(EXTRACHAIN_TEST_NETWORK "Target the test network whatever the build type" OFF)
+if(EXTRACHAIN_TEST_NETWORK)
+  target_compile_definitions(extrachain-core PUBLIC EXTRACHAIN_TEST_NETWORK)
+endif()
+
 # link time optimization
 if(EXTRACHAIN_ENABLE_LTO)
   set_property(TARGET extrachain-core PROPERTY POSITION_INDEPENDENT_CODE ON)

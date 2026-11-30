@@ -152,6 +152,10 @@ void NetworkService::probe_first_node_candidate(std::size_t index) {
     }
 
     const auto address = first_nodes_[index];
+    if (failed_ips_.contains(address)) {
+        probe_first_node_candidate(index + 1);
+        return;
+    }
     network_runtime_->async_probe(address,
                                   ws_port_,
                                   std::chrono::milliseconds(1600),
@@ -3193,7 +3197,12 @@ void NetworkService::socket_error(Network::SocketServiceError error,
         std::erase_if(reconn_, [&](const auto &entry) {
             return entry.first.ip == ip;
         });
-        if (!Utils::vector_contains(first_nodes_, ip) && ip != first_node_) {
+        // A version mismatch can pass with an update, another network never becomes ours
+        if (error == Network::SocketServiceError::IncompatibleNetwork) {
+            if (failed_ips_.insert(ip).second) {
+                eWarning("[Network] {} belongs to another network, it is not dialed again", ip);
+            }
+        } else if (!Utils::vector_contains(first_nodes_, ip) && ip != first_node_) {
             failed_ips_.insert(ip);
         }
         connection_error_event_.publish(error, ip, identifier, error_data);
