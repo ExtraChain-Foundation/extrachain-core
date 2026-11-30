@@ -1697,6 +1697,18 @@ void DfsService::request_vector_content(const ActorId &owner_id, const std::stri
     vector_sync_->request(file_link);
 }
 
+bool DfsService::vector_on_device(const ActorId &owner_id, const std::string &file_id) {
+    auto path = Dfs::Path::file_path(owner_id, file_id);
+    if (!path.has_value() || !path->exists()) {
+        return false;
+    }
+    DbConnector db(path.value());
+    if (!db.open(/*create_if_missing*/ false) || !db.is_open()) {
+        return false;
+    }
+    return db.table_exists("Vector");
+}
+
 void DfsService::request_file(const ActorId &owner_id, const std::string &file_id) {
     auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = file_id };
 
