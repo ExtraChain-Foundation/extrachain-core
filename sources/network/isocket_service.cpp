@@ -116,12 +116,11 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
                         && handshake.node_nonce.empty() && handshake.session_key == PublicKey { }
                         && handshake.peer_session_key == PublicKey { } && handshake.signature == Signature { };
     if (!legacy) {
-        if (handshake.system_actor.empty()
-            || (!handshake.system_actor.has_valid_id() && !context_.is_registered_actor(handshake.system_actor))) {
+        if (handshake.system_actor.empty() || !handshake.system_actor.has_valid_id()) {
             eWarning("[Socket] First message from {} refused: system actor {} is {}",
                      ip_,
                      handshake.system_actor.id(),
-                     handshake.system_actor.empty() ? "empty" : "neither key-derived nor in the actor index");
+                     handshake.system_actor.empty() ? "empty" : "not derived from its key");
             return false;
         }
         if (handshake.session_key != public_key_.public_key()

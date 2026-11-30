@@ -138,10 +138,15 @@ public:
         return key_;
     }
 
+    // An actor made before 2025-01-06 keeps the SHA3-512 id it was created with
     bool has_valid_id() const {
-        const auto hash =
-            Utils::calculate_hash(ByteArray(key_.public_key()).toString(), Utils::HashAlgorithm::Blake3);
-        return !id_.is_zero() && id_.to_string() == hash.substr(0, ActorId::SIZE);
+        if (id_.is_zero()) {
+            return false;
+        }
+        const auto key = ByteArray(key_.public_key()).toString();
+        const auto id  = id_.to_string();
+        return id == Utils::calculate_hash(key, Utils::HashAlgorithm::Blake3).substr(0, ActorId::SIZE)
+               || id == Utils::calculate_hash(key, Utils::HashAlgorithm::Sha3_512).substr(0, ActorId::SIZE);
     }
 
     ActorType type() const {

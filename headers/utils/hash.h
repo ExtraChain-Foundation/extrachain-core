@@ -18,7 +18,9 @@
 
 namespace Utils {
     enum class HashAlgorithm {
-        Blake3
+        Blake3,
+        // Actor ids were SHA3-512 of the key until the switch to BLAKE3 on 2025-01-06
+        Sha3_512
     };
 
     EXTRACHAIN_EXPORT std::string calculate_hash(

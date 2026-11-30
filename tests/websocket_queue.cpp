@@ -70,9 +70,6 @@ namespace {
         bool peer_processing_enabled() const override {
             return true;
         }
-        bool is_registered_actor(const Actor<KeyPublic>&) const override {
-            return false;
-        }
     };
 
     void check_queue(bool byte_limit, bool drain = false, bool incompressible = false) {

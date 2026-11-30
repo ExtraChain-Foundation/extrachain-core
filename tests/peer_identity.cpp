@@ -74,9 +74,6 @@ namespace {
         bool peer_processing_enabled() const override {
             return true;
         }
-        bool is_registered_actor(const Actor<KeyPublic>&) const override {
-            return false;
-        }
     };
     class Socket final : public SocketService {
     public:
@@ -137,6 +134,16 @@ namespace {
 
 int main() {
     TEST_REQUIRE(sodium_init() >= 0);
+    // Actors created before 2025-01-06 keep their SHA3-512 ids
+    const auto legacy = Actor<KeyPublic>::fromJson(
+        R"(["46710a2d823c23db9fc2ac01e0f84212a8128373",1,"lwiqDsEnbrfmYWDqshZDVCGpHs6ahbEHYykzCkrSutE"])");
+    TEST_REQUIRE(!legacy.empty() && legacy.has_valid_id());
+    const auto legacy_token = Actor<KeyPublic>::fromJson(
+        R"(["468faf2f1be6504a9a26f7f027f7e43380b0d77d",2,"YSa4cmnQ8NsaZTOe3n3LzBo9LXHVB4PIz2iHcsyH3cI"])");
+    TEST_REQUIRE(!legacy_token.empty() && legacy_token.has_valid_id());
+    const auto foreign_key = Actor<KeyPublic>::fromJson(
+        R"(["46710a2d823c23db9fc2ac01e0f84212a8128373",1,"YSa4cmnQ8NsaZTOe3n3LzBo9LXHVB4PIz2iHcsyH3cI"])");
+    TEST_REQUIRE(foreign_key.empty());
     Context alice, bob, impostor;
     auto    incoming = std::make_shared<Socket>(alice);
     auto    outgoing = std::make_shared<Socket>(bob);

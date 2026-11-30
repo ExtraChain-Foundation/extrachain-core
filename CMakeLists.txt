@@ -415,6 +415,7 @@ target_link_libraries(
   msgpack-cxx
   fmt::fmt-header-only
   BLAKE3::blake3
+  unofficial::hash-library
   magic_enum::magic_enum
   Boost::boost
   Boost::system

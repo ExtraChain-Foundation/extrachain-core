@@ -248,22 +248,6 @@ std::string NetworkService::local_node_identifier() const {
     return node->node_identifier();
 }
 
-bool NetworkService::is_registered_actor(const Actor<KeyPublic> &actor) const {
-    if (actor.id().is_zero() || node->actor_index() == nullptr) {
-        return false;
-    }
-    const auto serialized = node->actor_index()->read_by_id(actor.id());
-    if (serialized.empty()) {
-        return false;
-    }
-    const auto stored = Actor<KeyPublic>::fromJson(serialized);
-    if (stored.empty() || stored.id() != actor.id() || stored.key().public_key() != actor.key().public_key()) {
-        eWarning("[Network] Actor {} is in the index with another key", actor.id());
-        return false;
-    }
-    return true;
-}
-
 std::optional<Actor<KeyPublic>> NetworkService::local_system_actor() const {
     if (node->account_controller()->empty()) {
         return std::nullopt;
