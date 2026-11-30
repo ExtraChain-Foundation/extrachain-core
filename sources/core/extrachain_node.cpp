@@ -2806,7 +2806,12 @@ namespace ExtraChain::Core {
             if (!result.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }
-            return TransferSubmission { .transaction = std::move(result.value()), .intent_hash = std::nullopt };
+            // The committee gives the transaction of a request another hash.
+            std::optional<std::string> intent_hash;
+            if (result->consensus_intent().has_value())
+                intent_hash = result->request_hash();
+            return TransferSubmission { .transaction = std::move(result.value()),
+                                        .intent_hash = std::move(intent_hash) };
         }
         // Under Shadow finality a transfer is a signed intent: the committee orders it and writes the
         // transaction itself. Callers keep this one entry point for both modes.
