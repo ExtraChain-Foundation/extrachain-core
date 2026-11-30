@@ -125,6 +125,37 @@ int main() {
         auto still = manager.get_chat(other->owner_id, other->file_id);
         TEST_REQUIRE(still.has_value() && still->invite_pending);
 
+        // An invite stored for this profile's chat_main the way a sender stores it is read back:
+        // DFS files are encrypted as a stream, so the invite must be decrypted as a file
+        auto vector = manager.create_chat();
+        TEST_REQUIRE(vector.has_value() && vector->my_per_chat_id.has_value() && vector->chat_key.has_value());
+        TEST_REQUIRE(!manager.get_chat(vector->owner_id, vector->file_id).has_value());
+        auto sender_per_chat = node->account_controller()->current_profile().get_actor(vector->my_per_chat_id.value());
+        TEST_REQUIRE(sender_per_chat.has_value());
+        const auto sender_bind = peer_main.key().sign(ByteArray(sender_per_chat->get().key().public_key()).toBytes());
+        TEST_REQUIRE(sender_bind.has_value());
+        const Chat::ChatInvite invite {
+            .owner_id            = vector->owner_id,
+            .file_id             = vector->file_id,
+            .chat_type           = Chat::ChatType::Dialogue,
+            .chat_key            = vector->chat_key.value(),
+            .sender_chat_main_id = peer_main.id(),
+            .sender_per_chat     = sender_per_chat->get().to_public(),
+            .bind_signature      = sender_bind.value(),
+        };
+        const auto my_chat_main = manager.my_chat_main_id();
+        const auto stored       = node->dfs()->store_data_as_file(
+            my_chat_main,
+            sender_per_chat->get().id(),
+            ByteArray(Json::serialize(invite)).toBytes(),
+            CHAT_DAPP_INVITE_FOLDER,
+            "Invite_first_message",
+            Dfs::DataSecurity::Actor,
+            Dfs::DataSecurityActor { .sender_id = sender_per_chat->get().id(), .receiver_id = my_chat_main });
+        TEST_REQUIRE(stored.has_value());
+        manager.on_file_added(my_chat_main, stored.value());
+        TEST_REQUIRE(manager.get_chat(vector->owner_id, vector->file_id).has_value());
+
         node->cleanUp();
         node.reset();
     }

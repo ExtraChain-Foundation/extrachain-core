@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <set>
 
 #include <sodium.h>
@@ -50,6 +51,31 @@ constexpr std::int64_t PendingInviteRetryIntervalMs = 30'000;
 std::int64_t steady_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// Files in the DFS are encrypted as a stream (Cryptography::asymmetric_encrypt_file), so an invite is
+// read back with decrypt_file into a scratch file in the node's tmp folder, not with a one-shot decrypt.
+std::optional<Bytes> decrypt_actor_file(const ActorId&           owner_id,
+                                        const std::string&       file_id,
+                                        const Actor<KeyPrivate>& recipient,
+                                        const Actor<KeyPublic>&  sender) {
+    std::error_code error;
+    std::filesystem::create_directories("tmp", error);
+    const auto source = Dfs::Path::file_path(owner_id, file_id);
+    const auto target = FsPath::create(std::filesystem::path("tmp") / ("invite-" + Utils::generate_random_hex(8)));
+    if (!source.has_value() || !target.has_value()) {
+        return std::nullopt;
+    }
+    std::optional<Bytes> content;
+    const auto           decrypted = recipient.key().decrypt_file(source.value(), target.value(), sender.key().public_key());
+    if (decrypted.has_value() && decrypted.value()) {
+        auto bytes = Utils::read_file_content(target.value());
+        if (bytes.has_value()) {
+            content = std::move(bytes).value();
+        }
+    }
+    std::filesystem::remove(target->native(), error);
+    return content;
 }
 
 bool is_recipient(const Chat::Chat& chat) {
@@ -1723,7 +1749,7 @@ bool ChatManager::parse_invite(const ActorId& owner_id, const Dfs::DirRow& dir_r
     }
     auto from_actor = from_actor_result.value();
 
-    auto content = recipient.key().decrypt(encrypted.value(), from_actor.key().public_key());
+    auto content = decrypt_actor_file(owner_id, dir_row.file_id, recipient, from_actor);
     if (!content.has_value()) {
         eWarning("[Chat] parse_invite {}: decrypt failed (from {})", dir_row.file_id, from_id);
         return false;
