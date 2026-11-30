@@ -182,6 +182,10 @@ private:
     ConnectionStateEvent                                                        connection_state_event_;
     ConnectionErrorEvent                                                        connection_error_event_;
     CustomMessageEvent                                                          custom_message_event_;
+    mutable std::mutex                                                          custom_apps_mutex_;
+    std::map<std::string, bool>                                                 custom_apps_;
+    // Empty when the tag is not claimed here, otherwise whether the node relays it as well
+    std::optional<bool> custom_app_claim(const std::string& app) const;
 
     std::string              public_ip_;
     std::vector<std::string> first_nodes_ =
@@ -439,6 +443,18 @@ public:
         auto message_id = send_message(data, type, SendMode::Broadcast, status);
         return message_id;
     }
+
+    // An application claims a tag of Custom messages. A message with a claimed tag reaches
+    // custom_message_event, and when `relay` is set the node also passes it on. A message with a
+    // tag nobody here claimed is passed on untouched and never reaches another application's
+    // handler, so two applications on one network cannot swallow each other's traffic.
+    void register_custom_app(const std::string& app, bool relay);
+
+    // Broadcasts a tagged Custom message without naming this device or its profile: the envelope
+    // is signed by a key made for this one message, carried in the message itself, and the sender
+    // id is derived from that key. Only for traffic that authenticates itself inside, such as
+    // secret chats; the first node still sees the connection it came on.
+    std::string send_anonymous_broadcast(CustomMessage message);
 
     SafePtr<std::map<NetworkReconnect, std::string>> reconnections();
 

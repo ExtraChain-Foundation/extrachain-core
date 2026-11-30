@@ -232,9 +232,21 @@ struct SocketIdentifier {
 struct CustomMessage {
     ActorId     owner;
     std::string data;
+    // The application the payload belongs to. Empty is the untagged form every older sender
+    // produces and it is handled exactly as before. Older nodes read only owner and data and
+    // ignore the fields after them, so a tagged message still travels through them.
+    std::string app;
+    // Raw Ed25519 public key of a throwaway sender. When it is set, the envelope's sender id is
+    // derived from this key, so relays verify the signature without knowing any actor.
+    std::string sender_key;
 
-    MSGPACK_DEFINE(owner, data)
+    MSGPACK_DEFINE(owner, data, app, sender_key)
 };
+
+// Tag of the Custom messages that carry secret chat envelopes
+inline constexpr std::string_view CustomAppSecretChat = "secret-chat/1";
+// Largest payload of a tagged Custom message; a bigger one is dropped, not delivered or relayed
+inline constexpr std::size_t MaxTaggedCustomBytes = 16 * 1024;
 
 inline std::string generate_message_id(const std::string& body = std::string()) {
     // Seconds + bounded(100000) gave only 100k distinct ids per second NETWORK-WIDE;

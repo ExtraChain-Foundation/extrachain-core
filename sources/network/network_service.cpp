@@ -1750,6 +1750,79 @@ void NetworkService::send_broadcast_message_further(const NetworkPackageStorage 
     schedule_cache_cleanup();
 }
 
+void NetworkService::register_custom_app(const std::string &app, bool relay) {
+    std::scoped_lock lock(custom_apps_mutex_);
+    custom_apps_[app] = relay;
+}
+
+std::optional<bool> NetworkService::custom_app_claim(const std::string &app) const {
+    std::scoped_lock lock(custom_apps_mutex_);
+    const auto       it = custom_apps_.find(app);
+    if (it == custom_apps_.end())
+        return std::nullopt;
+    return it->second;
+}
+
+std::string NetworkService::send_anonymous_broadcast(CustomMessage message) {
+    if (message.app.empty() || message.data.size() > MaxTaggedCustomBytes
+        || !send_message_checker(MessageType::Custom, SendMode::Broadcast, MessageStatus::NoStatus, Responder(nullptr)))
+        return "";
+
+    // A throwaway identity for this one message: the sender id is derived from a key that is
+    // forgotten once the envelope is signed, and the node identifier is random.
+    PublicKey  public_key {};
+    PrivateKey secret_key {};
+    crypto_sign_keypair(public_key.data(), secret_key.data());
+    message.sender_key.assign(reinterpret_cast<const char *>(public_key.data()), public_key.size());
+    const auto sender =
+        ActorId::create(Utils::calculate_hash(ByteArray(public_key).toString(), Utils::HashAlgorithm::Blake3)
+                            .substr(0, ActorId::SIZE));
+    if (!sender.has_value()) {
+        sodium_memzero(secret_key.data(), secret_key.size());
+        return "";
+    }
+    const auto identifier = Utils::generate_random_hex(32);
+
+    std::string data_serialized;
+    {
+        WireFormat::Scope scope(WireFormat::wire());
+        data_serialized = MessagePack::serialize(message);
+    }
+    MessageBody body = make_init_message(data_serialized,
+                                         SendMode::Broadcast,
+                                         MessageType::Custom,
+                                         MessageStatus::NoStatus,
+                                         sender.value(),
+                                         "",
+                                         identifier);
+    // Like add_all_services_identifiers_to_message, but under the throwaway identifier: the nodes
+    // this device is connected to already have it, nobody needs to learn which device sent it.
+    body.nodes_identifiers_to_ignore_later.emplace(identifier);
+    for (const auto &service : connection_snapshot()) {
+        if (service->is_active() && !service->identifier().empty())
+            body.nodes_identifiers_to_ignore_later.emplace(service->identifier());
+    }
+
+    const auto hash = body.calculate_hash();
+    Signature  signature {};
+    crypto_sign_detached(signature.data(),
+                         nullptr,
+                         reinterpret_cast<const unsigned char *>(hash.data()),
+                         hash.size(),
+                         secret_key.data());
+    sodium_memzero(secret_key.data(), secret_key.size());
+
+    // Its echo from the network is not taken for a new message
+    {
+        auto messages_locked = *messages_;
+        messages_locked->emplace(body.message_id, std::make_pair(std::string(), std::chrono::steady_clock::now()));
+    }
+    const auto blob = body.serialize() + std::string(reinterpret_cast<const char *>(signature.data()), signature.size());
+    send_message_connections(
+        blob, blob, body, SendMode::Broadcast, "", MessageType::Custom, MessageStatus::NoStatus);
+    return body.message_id;
+}
+
 void NetworkService::save_to_cache(const std::string &serialized_message,
                                    SendMode           send_mode,
                                    const std::string &receiver_identifier) {
@@ -1968,6 +2041,31 @@ bool NetworkService::verify_envelope(const MessageBody &message_body,
         if (carried.has_value() && carried.value().has_valid_id()
             && carried.value().id() == message_body.init_sender_id) {
             origin = carried.value();
+        }
+    } else if (message_body.message_type == MessageType::Custom) {
+        std::optional<CustomMessage> custom;
+        {
+            WireFormat::Scope scope(WireFormat::wire());
+            auto              parsed = MessagePack::deserialize<CustomMessage>(message_body.data);
+            if (parsed.has_value())
+                custom = std::move(parsed).value();
+        }
+        if (custom.has_value() && !custom->sender_key.empty()) {
+            // A throwaway sender carries its own key and its id is derived from it, like an actor
+            // announcing itself. Only small tagged traffic may travel this way.
+            Actor<KeyPublic> carried;
+            if (custom->app.empty() || custom->data.size() > MaxTaggedCustomBytes
+                || custom->sender_key.size() != crypto_sign_PUBLICKEYBYTES) {
+                return false;
+            }
+            PublicKey key {};
+            std::ranges::copy(custom->sender_key, key.begin());
+            carried.set_id(message_body.init_sender_id);
+            carried.set_public_key(key);
+            if (!carried.has_valid_id()) {
+                return false;
+            }
+            origin = carried;
         }
     }
     if (!origin.has_value()) {
@@ -2259,8 +2357,22 @@ void NetworkService::message_received(const std::string &message,
             return;
         }
 
-        if (node->is_custom_app_) {
-            custom_message_event_.publish(package_data, custom_deserialize_result.value());
+        const auto &custom = custom_deserialize_result.value();
+        if (!custom.app.empty() && custom.data.size() > MaxTaggedCustomBytes) {
+            // Tagged traffic has no business being large: neither delivered nor passed on
+            eWarning("[NetworkService] Tagged custom message of {} bytes dropped", custom.data.size());
+            return;
+        }
+        if (custom.app.empty()) {
+            if (node->is_custom_app_) {
+                custom_message_event_.publish(package_data, custom);
+            } else {
+                send_broadcast_message_further(package_data);
+            }
+        } else if (const auto relay = custom_app_claim(custom.app); relay.has_value()) {
+            if (relay.value())
+                send_broadcast_message_further(package_data);
+            custom_message_event_.publish(package_data, custom);
         } else {
             send_broadcast_message_further(package_data);
         }
