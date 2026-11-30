@@ -1089,6 +1089,8 @@ bool DagCache::init_db() {
     if (cache_db_ && cache_db_->is_open()) {
         db_initialized_ = ensure_balance_cache_schema() && ensure_contract_catalog_schema()
                           && ensure_token_migration_schema() && ensure_token_index_schema();
+        if (db_initialized_)
+            load_token_imports();
         return db_initialized_;
     }
 
@@ -1132,6 +1134,8 @@ bool DagCache::init_db() {
 
     eLog("[DagCache] Cache database initialized");
     db_initialized_ = true;
+    // The stored balances can be past an import. The calls after it need its token at once.
+    load_token_imports();
 
     return true;
 }
