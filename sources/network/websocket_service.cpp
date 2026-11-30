@@ -88,7 +88,7 @@ WebSocketService::Service WebSocketService::from_accepted(ExtraChain::Core::Netw
     boost::system::error_code error;
     const auto                endpoint = socket.remote_endpoint(error);
     if (!error) {
-        service->ip_   = endpoint.address().to_string();
+        service->ip_   = ExtraChain::Core::peer_address(endpoint.address());
         service->port_ = endpoint.port();
     }
     service->websocket_ = std::make_unique<WebSocket>(std::move(socket));

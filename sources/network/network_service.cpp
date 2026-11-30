@@ -219,10 +219,11 @@ std::string NetworkService::public_ip() const {
     return public_ip_;
 }
 
-void NetworkService::set_public_ip(const std::string &new_public_ip) {
-    if (new_public_ip.empty()) {
+void NetworkService::set_public_ip(const std::string &reported_ip) {
+    if (reported_ip.empty()) {
         return;
     }
+    const auto new_public_ip = ExtraChain::Core::peer_address(reported_ip);
 
     if (!is_public_address(new_public_ip)) {
         return;
@@ -694,7 +695,8 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
                 }
             }
 
-            for (const auto &[ip, identifier] : connections) {
+            for (const auto &[listed_ip, identifier] : connections) {
+                const auto ip = ExtraChain::Core::peer_address(listed_ip);
                 if (failed_ips_.contains(ip) || ip == "127.0.0.1") {
                     continue;
                 }
@@ -744,7 +746,12 @@ void NetworkService::request_connection(std::string       ip,
                                         bool              request,
                                         bool              is_constant,
                                         bool              is_light) {
-    dispatch_serial([this, ip = Utils::trim(ip), protocol, request, is_constant, is_light]() mutable {
+    dispatch_serial([this,
+                     ip = ExtraChain::Core::peer_address(Utils::trim(ip)),
+                     protocol,
+                     request,
+                     is_constant,
+                     is_light]() mutable {
         check_port(std::move(ip), protocol, request, is_constant, is_light);
     });
 }
@@ -901,8 +908,8 @@ void NetworkService::start_network() {
                                          socket.close(error);
                                          return;
                                      }
-                                     const auto  ip              = endpoint.address().to_string();
-                                     std::size_t pending         = 0;
+                                     const auto  ip      = ExtraChain::Core::peer_address(endpoint.address());
+                                     std::size_t pending = 0;
                                      std::size_t pending_from_ip = 0;
                                      std::size_t active          = 0;
                                      for (const auto &connection : connection_snapshot()) {
@@ -1004,7 +1011,12 @@ void NetworkService::request_endpoint(std::string   ip,
                                       bool          request_list_nodes,
                                       bool          is_constant,
                                       bool          is_light) {
-    dispatch_serial([this, ip = Utils::trim(ip), port, request_list_nodes, is_constant, is_light]() mutable {
+    dispatch_serial([this,
+                     ip = ExtraChain::Core::peer_address(Utils::trim(ip)),
+                     port,
+                     request_list_nodes,
+                     is_constant,
+                     is_light]() mutable {
         if (ip.empty() || port == 0) {
             eWarning("[NetworkService] Invalid endpoint {}:{}", ip, port);
             return;
@@ -2332,9 +2344,10 @@ void NetworkService::message_received(const std::string &message,
                 return;
             }
 
-            for (const auto &ip_address : deserialized_ips_result.value()) {
-                bool can_connect        = true;
-                auto locked_connections = *connections_;
+            for (const auto &listed_ip : deserialized_ips_result.value()) {
+                const auto ip_address         = ExtraChain::Core::peer_address(listed_ip);
+                bool       can_connect        = true;
+                auto       locked_connections = *connections_;
                 for (const auto &existing_connection : *locked_connections) {
                     if (ip_address == existing_connection->ip()) {
                         can_connect = false;
