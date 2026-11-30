@@ -1442,6 +1442,8 @@ std::optional<std::set<SectionId>> Dag::hot_section_ids(const SectionId &from, c
 }
 
 SectionId Dag::last_packed_section() const {
+    if (!hot_section_store_ || !hot_section_store_->is_open())
+        return SectionId(-1);
     return SectionId(next_pack_index_.load()) * Config::DataStorage::SECTION_SIZE - 1;
 }
 
@@ -1479,6 +1481,10 @@ std::optional<bool> Dag::write_section(const Section &section) {
     // Callers that need the pipeline quiet before writing must flush before taking the
     // lock; see save_transaction.
     try {
+        // Index recovery finds a changed sealed section only in the hot database. An index
+        // rebuild reads sections with the index lock held, so do not call this with section_mutex_.
+        if (chain_index_ && (!hot_section_store_ || !hot_section_store_->is_open()))
+            static_cast<void>(chain_index_->invalidate_derived_index());
         {
             std::unique_lock<std::shared_mutex> lock(section_mutex_);
 
@@ -1497,10 +1503,7 @@ std::optional<bool> Dag::write_section(const Section &section) {
                     return std::nullopt;
                 }
             } else {
-                // Keep a safe fallback for an unavailable SQLite database. Index
-                // recovery finds a changed sealed section only in that database.
-                if (chain_index_)
-                    static_cast<void>(chain_index_->invalidate_derived_index());
+                // Keep a safe fallback for an unavailable SQLite database.
                 auto path = FsPath::create(this->file_path(section.id));
                 if (!path.has_value() || !Utils::write_file_content(path.value(), serialized).has_value()) {
                     return std::nullopt;

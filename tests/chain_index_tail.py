@@ -108,6 +108,7 @@ with tempfile.TemporaryDirectory(prefix="extrachain-index-tail-") as temporary:
     full = root / "full"
     shutil.copytree(history, full)
     run("full", full)
+    check(full, BASE[:3] + [(MARKER[0], "9")], -1)
 
     # The packer writes the sealed rows again, also when the live rows are wrong.
     reseal = root / "reseal"

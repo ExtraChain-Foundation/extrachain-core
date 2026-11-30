@@ -601,6 +601,7 @@ public:
     std::optional<std::set<SectionId>> hot_section_ids(const SectionId &from, const SectionId &to) const;
     // Last section of the ranges that the packer has passed, or -1. The packer also
     // passes a range below the first saved section, and such a range has no pack.
+    // Always -1 without the hot database, because a write then changes other files.
     [[nodiscard]] SectionId last_packed_section() const;
     [[nodiscard]] bool      has_pack(const SectionId &section) const;
     // Changes when stored history changes, including repair and backfill.

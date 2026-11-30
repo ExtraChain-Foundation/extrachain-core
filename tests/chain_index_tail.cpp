@@ -5,6 +5,7 @@
 #include "network/wire_format.h"
 #include "test_support.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <thread>
 
@@ -185,8 +186,23 @@ int main(int argc, char* argv[]) {
 
         index->rebuild_from_disk();
         TEST_REQUIRE(index->derived_index_ready());
-        TEST_REQUIRE(DagAdmissionTestFixture::write_without_hot_store(dag, transfers(8, { 9 })));
+        const auto changed = transfers(8, { 9 });
+        TEST_REQUIRE(DagAdmissionTestFixture::write_without_hot_store(dag, changed));
         TEST_REQUIRE(!index->derived_index_ready());
+
+        // The rebuild reads sections during these writes. The wrong lock order stops both threads.
+        std::atomic<bool> rebuilt = false;
+        std::thread       writer([&] {
+            while (!rebuilt)
+                TEST_REQUIRE(DagAdmissionTestFixture::write_without_hot_store(dag, changed));
+        });
+        for (int attempt = 0; attempt < 5; ++attempt)
+            index->rebuild_from_disk();
+        rebuilt = true;
+        writer.join();
+        // A write can come between its invalidation and its file, so no section can be sealed.
+        index->rebuild_from_disk();
+        TEST_REQUIRE(index->derived_index_ready());
     } else if (phase == "reseal") {
         // The hot copy is older than the rows of its last writer.
         TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(dag, transfers(5, { 2 })));

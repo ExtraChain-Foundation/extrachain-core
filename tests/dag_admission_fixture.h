@@ -89,7 +89,8 @@ public:
     }
 
     static bool write_without_hot_store(Dag& dag, const Section& section) {
-        dag.hot_section_store_.reset();
+        if (dag.hot_section_store_)
+            dag.hot_section_store_.reset();
         return dag.write_section(section).has_value();
     }
 
