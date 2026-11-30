@@ -74,6 +74,9 @@ namespace {
         bool peer_processing_enabled() const override {
             return true;
         }
+        bool is_registered_actor(const Actor<KeyPublic>&) const override {
+            return false;
+        }
     };
     class Socket final : public SocketService {
     public:

@@ -453,6 +453,7 @@ public:
     [[nodiscard]] std::optional<Actor<KeyPublic>>       local_system_actor() const override;
     [[nodiscard]] std::string                           local_node_nonce() const override;
     std::expected<Signature, Cryptography::CryptoError> sign_handshake(const Bytes& transcript) const override;
+    [[nodiscard]] bool is_registered_actor(const Actor<KeyPublic>& actor) const override;
     [[nodiscard]] bool has_active_duplicate(std::string_view identifier, const SocketService* candidate) override;
     [[nodiscard]] int  active_peer_count() const override;
     [[nodiscard]] int  peer_limit() const override;

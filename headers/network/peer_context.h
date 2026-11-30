@@ -52,4 +52,6 @@ public:
     virtual void peer_authenticated(std::string_view identifier, std::string_view public_ip)            = 0;
     [[nodiscard]] virtual std::uint16_t local_server_port() const                                       = 0;
     [[nodiscard]] virtual bool          peer_processing_enabled() const                                 = 0;
+    // An actor older than key-derived ids keeps its fixed id; the local actor index binds that id to its key
+    [[nodiscard]] virtual bool is_registered_actor(const Actor<KeyPublic>& actor) const = 0;
 };
