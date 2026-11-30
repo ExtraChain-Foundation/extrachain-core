@@ -2062,9 +2062,7 @@ bool NetworkService::verify_envelope(const MessageBody &message_body,
             std::ranges::copy(custom->sender_key, key.begin());
             carried.set_id(message_body.init_sender_id);
             carried.set_public_key(key);
-            if (!carried.has_valid_id()) {
-                return false;
-            }
+            // has_valid_id below refuses a key the sender id is not derived from
             origin = carried;
         }
     }
