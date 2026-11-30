@@ -2216,6 +2216,12 @@ namespace ExtraChain::Consensus {
             // A request takes the time of the block it was collected after: the batch is built before
             // the proposal and may be proposed again in a later round.
             const auto parent_time = highest.phase == Phase::Genesis ? 0 : highest_proposal.value().header.logical_time;
+            const auto ancestors   = unapplied_ancestor_transactions(highest, target - ShadowSectionInterval + 1);
+            if (!ancestors.has_value()) {
+                eWarning("[Shadow] Certified ancestor transactions are unavailable: {}",
+                         std::to_underlying(ancestors.error()));
+                return;
+            }
             std::vector<std::string> rejected_contracts;
             std::vector<std::string> deferred_contracts;
             auto                     batch = node_.dag()->build_shadow_intent_batch(first,
@@ -2228,7 +2234,8 @@ namespace ExtraChain::Consensus {
                                                                 std::move(previous_section_root),
                                                                 settlement.value(),
                                                                 &rejected_contracts,
-                                                                &deferred_contracts);
+                                                                &deferred_contracts,
+                                                                ancestors.value());
             if (!rejected_contracts.empty()) {
                 if (!intent_store_
                     || !intent_store_->reject(rejected_contracts, ConsensusError::InvalidIntent).has_value()) {
@@ -3219,16 +3226,23 @@ namespace ExtraChain::Consensus {
         return consensus_->engine().stage_batch(std::move(local.value()));
     }
 
+    std::expected<std::vector<Transaction>, ConsensusError> ConsensusService::unapplied_ancestor_transactions(
+        const QuorumCertificate& parent,
+        std::uint64_t            first_section,
+        std::string*             missing_ancestor) const {
+        const auto applied = consensus_->configuration().mode == ShadowMode::Finality
+                                 ? std::optional<std::uint64_t> { applied_checkpoint_.has_value()
+                                                                      ? applied_checkpoint_.value().height
+                                                                      : 0 }
+                                 : std::nullopt;
+        return staged_ancestor_transactions(parent, first_section, missing_ancestor, applied);
+    }
+
     std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> ConsensusService::staged_nonces_for(
         const QuorumCertificate& parent,
         std::uint64_t            first_section,
         std::string*             missing_ancestor) const {
-        const auto applied   = consensus_->configuration().mode == ShadowMode::Finality
-                                   ? std::optional<std::uint64_t> { applied_checkpoint_.has_value()
-                                                                        ? applied_checkpoint_.value().height
-                                                                        : 0 }
-                                   : std::nullopt;
-        const auto ancestors = staged_ancestor_transactions(parent, first_section, missing_ancestor, applied);
+        const auto ancestors = unapplied_ancestor_transactions(parent, first_section, missing_ancestor);
         if (!ancestors.has_value())
             return std::unexpected(ancestors.error());
         return advance_nonces(committed_nonces_, ancestors.value());

@@ -8,6 +8,14 @@ what we deliberately postponed.
 
 ## Open
 
+### 0.-3 Concurrent calls of one contract are refused
+
+A contract request names the revision and the state hash of its contract. When two holders
+send a transfer at the same time, the first is applied and the second is rejected as stale.
+`IntentPool::ready` also takes one contract change per batch for the whole network, while
+native transfers share a batch (up to 5,120). Change this before a token with many active
+holders moves into a contract.
+
 ### 0.-2 A standard token call costs work for every balance it holds — done 2026-11-29
 
 ABI 5 stores a contract state as a root and sorted entries. A module receives only the

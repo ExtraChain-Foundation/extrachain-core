@@ -764,6 +764,23 @@ namespace {
                     && endless_result.error().error == ExtraChain::Contracts::ExecutionError::InstructionLimit,
                 "Runtime did not stop an endless contract");
 
+        // loop { exc_request(0, length) }: the budget does not count the copy, so a module
+        // takes the request only once.
+        const Bytes repeated_request_module {
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x03, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+            0x60, 0x00, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x02, 0x13, 0x01, 0x03, 0x65, 0x6e, 0x76,
+            0x0b, 0x65, 0x78, 0x63, 0x5f, 0x72, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x00, 0x02, 0x03, 0x03,
+            0x02, 0x00, 0x01, 0x05, 0x03, 0x01, 0x00, 0x01, 0x07, 0x28, 0x03, 0x06, 0x6d, 0x65, 0x6d, 0x6f,
+            0x72, 0x79, 0x02, 0x00, 0x0a, 0x65, 0x78, 0x63, 0x5f, 0x69, 0x6e, 0x76, 0x6f, 0x6b, 0x65, 0x00,
+            0x01, 0x0e, 0x65, 0x78, 0x63, 0x5f, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x5f, 0x6c, 0x65, 0x6e,
+            0x00, 0x02, 0x0a, 0x16, 0x02, 0x0f, 0x00, 0x03, 0x40, 0x41, 0x00, 0x20, 0x00, 0x10, 0x00, 0x0c,
+            0x00, 0x0b, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b,
+        };
+        const auto repeated_request = runtime.invoke(repeated_request_module, Bytes(1024, 1));
+        require(!repeated_request.has_value()
+                    && repeated_request.error().detail.find("already taken") != std::string::npos,
+                "Runtime copied the contract request more than once");
+
         const Bytes floating_point_module {
             0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x03, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
             0x60, 0x00, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x03, 0x04, 0x03, 0x00, 0x01, 0x02, 0x05, 0x03, 0x01, 0x00,
@@ -1534,6 +1551,26 @@ namespace {
             stopped = stopped || !limited.set(first_key, value).has_value();
         }
         require(stopped, "Contract state access did not stop at the write limit");
+
+        // The byte limit stops a call long before its writes use the memory of the host, and
+        // the overwrites and the reads of one entry count each time.
+        using namespace ExtraChain::Contracts;
+        const Bytes             large(ContractMaximumEntryValueBytes, 1);
+        const auto              maximum = ContractMaximumEntryBytes / large.size();
+        const ContractStateView empty;
+        ContractStateAccess     writer(empty);
+        std::size_t             writes = 0;
+        while (writes <= maximum && writer.set(Bytes { 'w' }, large).has_value()) {
+            ++writes;
+        }
+        require(writes == maximum - 1, "Contract state access did not stop at the byte limit of writes");
+        ContractStateAccess reader(empty);
+        require(reader.set(Bytes { 'r' }, large).has_value(), "Contract state access rejected a large value");
+        std::size_t reads = 0;
+        while (reads <= maximum && reader.get(Bytes { 'r' }).has_value()) {
+            ++reads;
+        }
+        require(reads == maximum - 2, "Contract state access did not stop at the byte limit of reads");
     }
 
     void test_effect_codec() {

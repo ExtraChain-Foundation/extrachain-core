@@ -30,7 +30,8 @@ namespace ExtraChain::Contracts {
 
         struct CallContext {
             std::span<const std::uint8_t> input;
-            ContractStateAccess          *state = nullptr;
+            ContractStateAccess          *state         = nullptr;
+            bool                          request_taken = false;
         };
 
         CallContext *call_context(wasm_exec_env_t environment) {
@@ -42,13 +43,19 @@ namespace ExtraChain::Contracts {
         }
 
         // The module allocates the request buffer itself. A host allocation would need a WAMR
-        // heap in linear memory, which the AssemblyScript allocator can overwrite.
+        // heap in linear memory, which the AssemblyScript allocator can overwrite. A module
+        // takes the request once: the instruction budget does not count the copy.
         void request_input(wasm_exec_env_t environment, std::uint8_t *buffer, std::uint32_t length) {
-            const auto *context = call_context(environment);
+            auto *context = call_context(environment);
             if (context == nullptr || length != context->input.size()) {
                 trap(environment, "Contract request buffer is invalid");
                 return;
             }
+            if (context->request_taken) {
+                trap(environment, "Contract request was already taken");
+                return;
+            }
+            context->request_taken = true;
             std::memcpy(buffer, context->input.data(), length);
         }
 

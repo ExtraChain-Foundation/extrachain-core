@@ -84,7 +84,9 @@ A contract state is a root and sorted entries. The macros decode and encode the 
 call, so keep it small. Put a collection that grows with its users in entries: `storage::get`,
 `set`, `remove`, `get_amount` and `set_amount` read and write one entry through the host, and
 a call costs the same for any number of entries. A call reads at most 8,192 and writes at most
-4,096 entries; a key has at most 128 bytes and a value at most 64 KiB. `FungibleLedger` keeps
+4,096 entries; a key has at most 128 bytes and a value at most 64 KiB. All keys and values that
+a call reads and writes use at most 16 MiB, and each repeated read or write counts again. A
+module takes its request with `exc_request` only once. `FungibleLedger` keeps
 balances, allowances and locks as entries keyed by a tag byte and the 20 bytes of the actor ID.
 
 ExtraChain stores one current local state and periodic approved checkpoints in ExDFS. The DAG

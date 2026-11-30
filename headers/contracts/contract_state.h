@@ -58,10 +58,13 @@ namespace ExtraChain::Contracts {
             ContractStateView::Bytes root) const;
 
     private:
+        [[nodiscard]] bool use_bytes(std::size_t bytes);
+
         const ContractStateView                                                      &base_;
         std::map<std::vector<std::uint8_t>, std::optional<std::vector<std::uint8_t>>> writes_;
         std::uint32_t                                                                 reads_       = 0;
         std::uint32_t                                                                 write_count_ = 0;
+        std::size_t                                                                   bytes_       = 0;
     };
 
     [[nodiscard]] EXTRACHAIN_EXPORT std::vector<std::uint8_t> encode_contract_state(

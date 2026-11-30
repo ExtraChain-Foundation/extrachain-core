@@ -35,6 +35,9 @@ namespace ExtraChain::Contracts {
     inline constexpr std::size_t   ContractMaximumEntryValueBytes = 64 * 1024;
     inline constexpr std::uint32_t ContractMaximumEntryReads      = 8192;
     inline constexpr std::uint32_t ContractMaximumEntryWrites     = 4096;
+    // Keys and values that one call reads and writes. The instruction budget does not count
+    // host copies, and the writes stay in host memory until the end of the call.
+    inline constexpr std::size_t ContractMaximumEntryBytes = 16 * 1024 * 1024;
 
     struct ExecutionLimits {
         std::size_t   module_bytes        = 2 * 1024 * 1024;

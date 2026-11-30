@@ -1,5 +1,8 @@
+#include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <set>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -428,6 +431,144 @@ int main() {
         TEST_REQUIRE_EQ(checkpoint.checkpoint_author_id, other.id().to_string());
         TEST_REQUIRE(checkpoint.checkpoint_storage_id.empty());
         TEST_REQUIRE_EQ(checkpoint.state, checkpoint_state);
+
+        // Two callers prepare a call from the same committed state. The second call must
+        // not enter a batch on top of the first: after the first is applied, the second names
+        // an old state, its certified batch cannot be installed and every node stops voting.
+        const auto base_record = node->contract_manager()->inspect(deployed_actor.id().to_string());
+        TEST_REQUIRE(base_record.has_value());
+        const auto    base          = base_record.value().versions.back();
+        std::uint64_t first_section = boundary_revision + 2;
+        const auto    contract_call =
+            [&](const Actor<KeyPrivate>& caller, const char* method, const ActorId& target, std::uint64_t nonce) {
+                const auto arguments = Codec::encode_json("[\"" + target.to_string() + "\",1]");
+                TEST_REQUIRE(arguments.has_value());
+                const auto metadata    = Json::serialize(ContractTransactionData {
+                       .kind                = std::string(FungibleTokenKind),
+                       .language            = "rust",
+                       .method              = method,
+                       .arguments_base64    = Utils::to_base64(arguments.value()),
+                       .module_hash         = base.module_hash,
+                       .previous_state_hash = base.revisions.back().state_hash,
+                       .revision            = boundary_revision + 1,
+                });
+                const auto signed_call = make_intent(
+                    TransactionIntentV2 {
+                        .network_id           = owner.id(),
+                        .sender               = caller.id(),
+                        .receiver             = deployed_actor.id(),
+                        .amount               = "0",
+                        .operation            = IntentOperation::ContractCall,
+                        .account_nonce        = nonce,
+                        .valid_after_height   = 1,
+                        .expires_after_height = 1000,
+                    },
+                    metadata,
+                    caller);
+                TEST_REQUIRE(signed_call.has_value());
+                return IntentEnvelope { .intent = signed_call.value(), .metadata = metadata };
+            };
+        const auto complete = [&](const IntentEnvelope& contract_request, std::uint64_t section) {
+            auto result = materialize_intent(contract_request, section, 1, {});
+            TEST_REQUIRE(result.has_value());
+            TEST_REQUIRE_EQ(node->complete_contract_intent(result.value()), TransactionProveError::NoError);
+            return result.value();
+        };
+        const auto batch_of = [&](std::uint64_t section, const std::set<Transaction>& transactions) {
+            SectionBatchData batch;
+            const auto bytes = Json::serialize(Section { .id = SectionId(section), .transactions = transactions });
+            batch.sections.emplace_back(section, bytes);
+            batch.manifest.first_section = section;
+            batch.manifest.last_section  = section;
+            for (const auto& item : transactions)
+                batch.manifest.transaction_hashes.push_back(consensus_transaction_hash(item));
+            batch.manifest.transaction_root      = calculate_transaction_root(batch.manifest.transaction_hashes);
+            batch.manifest.data_root             = calculate_data_root(batch.sections);
+            batch.manifest.previous_section_root = std::string(64, 'a');
+            batch.manifest.payload_bytes         = bytes.size();
+            Proposal proposal;
+            proposal.header.dag_section      = section;
+            proposal.header.section_root     = node->dag()->shadow_batch_section_root(batch).value();
+            proposal.header.transaction_root = batch.manifest.transaction_root;
+            proposal.header.batch_root       = hash_batch_manifest(batch.manifest);
+            proposal.batch                   = batch.manifest;
+            batch.header_hash                = hash_header(proposal.header);
+            return std::pair { proposal, batch };
+        };
+        const auto accepts = [&](const std::pair<Proposal, SectionBatchData>& candidate,
+                                 std::set<Transaction>                        ancestors = {}) {
+            return node->dag()
+                ->validate_shadow_batch(candidate.first, candidate.second, 16 * 1024 * 1024, std::move(ancestors))
+                .has_value();
+        };
+        const auto first_request  = contract_call(owner, "transfer", other.id(), owner_nonce + 1);
+        const auto second_request = contract_call(other, "approve", owner.id(), other_nonce + 1);
+        const auto first_call     = complete(first_request, first_section);
+        const auto second_call    = complete(second_request, first_section + 1);
+        const auto first_batch    = batch_of(first_section, { first_call });
+        const auto second_batch   = batch_of(first_section + 1, { second_call });
+        TEST_REQUIRE(accepts(first_batch) && accepts(second_batch));
+        const bool stacked = accepts(second_batch, { first_call });
+        const bool paired =
+            accepts(batch_of(first_section, { first_call, complete(second_request, first_section) }));
+        // The leader keeps the second request for later and still takes other requests.
+        const auto build = [&](const std::vector<IntentEnvelope>& requests,
+                               const std::vector<Transaction>&    ancestors,
+                               std::vector<std::string>&          waiting) {
+            std::vector<std::string> refused;
+            auto                     built =
+                node->dag()->build_shadow_intent_batch(SectionId(first_section + 1),
+                                                       SectionId(first_section + 1),
+                                                       1,
+                                                       requests,
+                                                       16 * 1024 * 1024,
+                                                       {},
+                                                       Json::serialize(Section { .id = SectionId(first_section) }),
+                                                       std::string(64, 'a'),
+                                                       std::nullopt,
+                                                       &refused,
+                                                       &waiting,
+                                                       ancestors);
+            TEST_REQUIRE(built.has_value() && refused.empty());
+            return built.value().manifest.transaction_hashes;
+        };
+        const std::vector<std::string> second_hash { hash_intent(second_request.intent) };
+        std::vector<std::string>       alone, on_first, together;
+        TEST_REQUIRE(build({ second_request }, {}, alone) == second_hash && alone.empty());
+        TEST_REQUIRE(build({ second_request, transfer(owner, owner_nonce + 2) }, { first_call }, on_first).size()
+                     == 1);
+        TEST_REQUIRE_EQ(on_first, second_hash);
+        TEST_REQUIRE_EQ(build({ first_request, second_request }, {}, together).size(), 1U);
+        TEST_REQUIRE_EQ(together, second_hash);
+
+        // A nested call names the state of its contract too.
+        auto nested          = first_call;
+        auto nested_metadata = Json::deserialize<ContractTransactionData>(nested.meta().value());
+        TEST_REQUIRE(nested_metadata.has_value());
+        nested_metadata.value().transitions = { { .contract_id = deployed_actor.id().to_string() } };
+        nested.set_receiver(contract.value());
+        nested.set_meta(Json::serialize(nested_metadata.value()));
+        nested.update_hash();
+        TEST_REQUIRE(!accepts(second_batch, { nested }));
+        nested_metadata.value().transitions.clear();
+        nested.set_meta(Json::serialize(nested_metadata.value()));
+        nested.update_hash();
+        TEST_REQUIRE(accepts(second_batch, { nested }));
+
+        TEST_REQUIRE(
+            node->dag()
+                ->install_shadow_batch(first_batch.first, first_batch.second, 16 * 1024 * 1024, "first-proof")
+                .has_value());
+        const bool installed =
+            node->dag()
+                ->install_shadow_batch(second_batch.first, second_batch.second, 16 * 1024 * 1024, "second-proof")
+                .has_value();
+        std::printf("second call: accepted on the first %d, accepted in one batch %d, installed %d\n",
+                    stacked,
+                    paired,
+                    installed);
+        std::fflush(stdout);
+        TEST_REQUIRE(!installed && !stacked && !paired);
     }
     node->cleanUp();
     node.reset();

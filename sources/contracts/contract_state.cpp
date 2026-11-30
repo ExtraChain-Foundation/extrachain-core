@@ -152,18 +152,27 @@ namespace ExtraChain::Contracts {
         : base_(base) {
     }
 
+    bool ContractStateAccess::use_bytes(std::size_t bytes) {
+        if (bytes > ContractMaximumEntryBytes - bytes_)
+            return false;
+        bytes_ += bytes;
+        return true;
+    }
+
     std::expected<std::optional<Bytes>, std::string> ContractStateAccess::get(Bytes key) {
         if (!valid_key(key))
             return std::unexpected("Contract state key is invalid");
         if (++reads_ > ContractMaximumEntryReads)
             return std::unexpected("Contract call reads too many state entries");
-        const auto written = writes_.find(std::vector<std::uint8_t>(key.begin(), key.end()));
-        if (written != writes_.end()) {
-            if (!written->second.has_value())
-                return std::optional<Bytes> {};
-            return std::optional<Bytes> { Bytes(written->second.value()) };
-        }
-        return base_.find(key);
+        std::optional<Bytes> value;
+        const auto           written = writes_.find(std::vector<std::uint8_t>(key.begin(), key.end()));
+        if (written == writes_.end())
+            value = base_.find(key);
+        else if (written->second.has_value())
+            value = Bytes(written->second.value());
+        if (!use_bytes(key.size() + (value.has_value() ? value->size() : 0)))
+            return std::unexpected("Contract call uses too many state bytes");
+        return value;
     }
 
     std::expected<void, std::string> ContractStateAccess::set(Bytes key, Bytes value) {
@@ -171,6 +180,8 @@ namespace ExtraChain::Contracts {
             return std::unexpected("Contract state entry is invalid");
         if (++write_count_ > ContractMaximumEntryWrites)
             return std::unexpected("Contract call writes too many state entries");
+        if (!use_bytes(key.size() + value.size()))
+            return std::unexpected("Contract call uses too many state bytes");
         auto &slot = writes_[std::vector<std::uint8_t>(key.begin(), key.end())];
         if (value.empty())
             slot.reset();
