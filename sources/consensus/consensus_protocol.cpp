@@ -223,6 +223,10 @@ namespace ExtraChain::Consensus {
         if (!parsed.has_value() || parsed.value().schema != 4)
             return std::unexpected(ConsensusError::InvalidIntent);
         auto& input = parsed.value();
+        // The committee orders the calls: it writes the state that a call continues.
+        input.previous_state_hash.clear();
+        input.revision = 1;
+        input.sequence = 0;
         input.state_hash.clear();
         input.effects_hash.clear();
         input.effects_base64.clear();

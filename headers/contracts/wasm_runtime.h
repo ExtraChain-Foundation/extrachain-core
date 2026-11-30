@@ -48,7 +48,8 @@ namespace ExtraChain::Contracts {
             std::span<const std::uint8_t> module,
             std::string_view              module_hash,
             std::span<const std::uint8_t> input,
-            ContractStateAccess          *state = nullptr) const;
+            ContractStateAccess          *state        = nullptr,
+            std::int32_t                  instructions = 0) const;
 
     private:
         ExecutionLimits                     limits_;

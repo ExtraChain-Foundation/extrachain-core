@@ -1459,6 +1459,103 @@ namespace {
         }
     }
 
+    // Calls that are ordered but not applied continue from each other on an overlay. The
+    // storage gets only the last state, and it is the state of the same calls one by one.
+    void test_ordered_calls(const Bytes &fungible_module) {
+        using namespace ExtraChain::Contracts;
+        constexpr std::uint64_t Calls = ContractCheckpointInterval + 10;
+        ContractManager         ordered;
+        ContractManager         reference;
+        for (auto *manager : { &ordered, &reference }) {
+            auto deploy = manager->prepare_deploy("ordered-contract",
+                                                  Alice,
+                                                  "fungible-token",
+                                                  fungible_module,
+                                                  token_init_argument(),
+                                                  1);
+            require(deploy.has_value() && manager->commit(std::move(*deploy), "deploy").has_value(),
+                    "Ordered call deployment failed");
+        }
+        ContractOverlay      overlay;
+        const ExecutionScope scope { .overlay = &overlay, .instructions = 500'000 };
+        for (std::uint64_t index = 1; index <= Calls; ++index) {
+            const auto arguments = pair_argument(Bob, index);
+            auto       next      = ordered.prepare_call("ordered-contract", Alice, "approve", arguments, 2, {}, scope);
+            require(next.has_value(), "An ordered call failed");
+            overlay.apply(*next, "call-" + std::to_string(index));
+            if (index == Calls / 2) {
+                require(!ordered
+                             .prepare_call("ordered-contract", Bob, "transfer", pair_argument(Alice, 1), 2, {}, scope)
+                             .has_value(),
+                        "A call without a balance succeeded");
+            }
+            auto single = reference.prepare_call("ordered-contract", Alice, "approve", arguments, 2);
+            require(single.has_value()
+                        && reference.commit(std::move(*single), "call-" + std::to_string(index)).has_value(),
+                    "A reference call failed");
+        }
+        // A copy does not change with the original, and a smaller copy keeps the named contracts.
+        auto copy = overlay;
+        copy.retain({ "another-contract" });
+        require(copy.records().empty() && overlay.find("ordered-contract") != nullptr,
+                "An overlay copy changed the original");
+        require(ordered.inspect("ordered-contract")->versions.back().revisions.back().revision == 1,
+                "An ordered call changed the applied state");
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            require(ordered.commit(overlay).has_value(), "The ordered calls were not applied");
+            const auto  applied  = ordered.inspect("ordered-contract")->versions.back().revisions.back();
+            const auto  expected = reference.inspect("ordered-contract")->versions.back().revisions.back();
+            require(applied.revision == Calls + 1 && applied.state == expected.state
+                        && applied.previous_hash == expected.previous_hash
+                        && applied.transaction_hash == expected.transaction_hash
+                        && applied.checkpoint_revision == expected.checkpoint_revision
+                        && applied.checkpoint_hash == expected.checkpoint_hash
+                        && applied.checkpoint_transaction_hash == expected.checkpoint_transaction_hash,
+                    "The applied state of ordered calls differs from the state of single calls");
+        }
+
+        // A contract can be deployed, upgraded and called before it is applied.
+        ContractOverlay      created;
+        const ExecutionScope new_scope { .overlay = &created, .instructions = 2'000'000 };
+        auto                 deploy = ordered.prepare_deploy("new-contract",
+                                             Alice,
+                                             "fungible-token",
+                                             fungible_module,
+                                             token_init_argument(),
+                                             3,
+                                             new_scope);
+        require(deploy.has_value(), "An ordered deployment failed");
+        created.apply(*deploy, "new-deploy");
+        auto upgrade =
+            ordered.prepare_upgrade("new-contract", Alice, fungible_module, empty_arguments(), 3, new_scope);
+        require(upgrade.has_value(), "An ordered upgrade failed");
+        created.apply(*upgrade, "new-upgrade");
+        auto call =
+            ordered.prepare_call("new-contract", Alice, "approve", pair_argument(Bob, 5), 3, {}, new_scope);
+        require(call.has_value(), "A call of an ordered deployment failed");
+        created.apply(*call, "new-call");
+        require(!ordered.inspect("new-contract").has_value() && ordered.commit(created).has_value(),
+                "An ordered deployment was not applied");
+        const auto record = ordered.inspect("new-contract");
+        require(record.has_value() && record->active_version == 2 && record->versions.size() == 2
+                    && record->versions.back().revisions.back().revision == 3,
+                "An ordered deployment has an invalid record");
+
+        // The signed limit stops the execution. The batch counts the limits and the record bytes.
+        const ExecutionScope small { .overlay = nullptr, .instructions = 10'000 };
+        const auto           stopped =
+            ordered.prepare_call("new-contract", Alice, "approve", pair_argument(Bob, 6), 4, {}, small);
+        require(!stopped.has_value() && stopped.error().detail.find("instruction limit") != std::string::npos,
+                "A call used more than its signed instruction limit");
+        ContractBatchUsage usage;
+        require(!usage.full(), "An empty batch is full");
+        usage.add(*upgrade, 1'000);
+        require(usage.transactions == 1 && usage.instructions == 2'000 && usage.bytes > fungible_module.size(),
+                "A batch does not count both executions of an upgrade");
+        usage.add(*call, static_cast<std::int32_t>(ContractBatchUsage::MaximumInstructions));
+        require(usage.transactions == 2 && usage.full(), "A batch does not stop at its instruction budget");
+    }
+
     void test_prepare_and_artifact_stage_are_separate(const Bytes &message_module) {
         auto                                   storage = std::make_unique<StageTrackingStorage>();
         auto                                  *tracker = storage.get();
@@ -1677,6 +1774,8 @@ int main(int argc, char **argv) {
         test_parallel_contract_conflict(rust_fungible_module);
         test_checkpoint_schedule(rust_fungible_module);
         test_checkpoint_schedule(as_fungible_module);
+        test_ordered_calls(rust_fungible_module);
+        test_ordered_calls(as_fungible_module);
         test_prepare_and_artifact_stage_are_separate(message_module);
         const auto assemblyscript_basic = read_file(argv[6]);
         test_assemblyscript(runtime, assemblyscript_basic);

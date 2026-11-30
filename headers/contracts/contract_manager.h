@@ -72,7 +72,8 @@ namespace ExtraChain::Contracts {
             std::string                   kind,
             std::span<const std::uint8_t> module,
             std::span<const std::uint8_t> init_arguments,
-            std::uint64_t                 block);
+            std::uint64_t                 block,
+            const ExecutionScope         &scope = {});
 
         [[nodiscard]] std::expected<PreparedContractChange, ContractFailure> prepare_call(
             std::string_view              contract_id,
@@ -80,20 +81,25 @@ namespace ExtraChain::Contracts {
             std::string_view              method,
             std::span<const std::uint8_t> arguments,
             std::uint64_t                 block,
-            const VerifiedInputs         &verified = {});
+            const VerifiedInputs         &verified = {},
+            const ExecutionScope         &scope    = {});
 
         [[nodiscard]] std::expected<PreparedContractChange, ContractFailure> prepare_upgrade(
             std::string_view              contract_id,
             std::string_view              sender_id,
             std::span<const std::uint8_t> module,
             std::span<const std::uint8_t> migration_arguments,
-            std::uint64_t                 block);
+            std::uint64_t                 block,
+            const ExecutionScope         &scope = {});
 
         [[nodiscard]] std::expected<void, ContractFailure> stage(const PreparedContractChange &change,
                                                                  bool include_checkpoints = true);
 
         [[nodiscard]] std::expected<ContractReceipt, ContractFailure> commit(PreparedContractChange change,
                                                                              std::string transaction_hash = {});
+
+        // Writes the last state of each changed contract. A record that is already stored stays.
+        [[nodiscard]] std::expected<void, ContractFailure> commit(const ContractOverlay &overlay);
 
         [[nodiscard]] std::expected<ContractReceipt, ContractFailure> deploy(
             std::string                   contract_id,
@@ -123,7 +129,9 @@ namespace ExtraChain::Contracts {
             std::span<const std::uint8_t> migration_arguments,
             std::uint64_t                 block);
 
-        [[nodiscard]] std::expected<ContractRecord, ContractFailure> inspect(std::string_view contract_id) const;
+        [[nodiscard]] std::expected<ContractRecord, ContractFailure> inspect(
+            std::string_view       contract_id,
+            const ContractOverlay *overlay = nullptr) const;
 
         [[nodiscard]] std::expected<ContractOutput, ContractFailure> evaluate(
             std::span<const std::uint8_t> module,
@@ -136,7 +144,8 @@ namespace ExtraChain::Contracts {
             std::string_view              caller      = {},
             const VerifiedInputs         &verified    = {},
             std::uint32_t                 depth       = 0,
-            std::string_view              module_hash = {}) const;
+            std::string_view              module_hash  = {},
+            std::int32_t                  instructions = 0) const;
 
     private:
         [[nodiscard]] std::expected<PreparedContractChange, ContractFailure> prepare_call_unlocked(
@@ -150,7 +159,11 @@ namespace ExtraChain::Contracts {
             std::vector<std::string>        &stack,
             std::unordered_set<std::string> &touched,
             std::uint32_t                   &call_count,
-            const VerifiedInputs            &verified);
+            const VerifiedInputs            &verified,
+            const ExecutionScope            &scope);
+
+        [[nodiscard]] std::expected<ContractRecord, ContractFailure> load(std::string_view       contract_id,
+                                                                          const ContractOverlay *overlay) const;
 
         [[nodiscard]] std::expected<StateRevision, ContractFailure> revision(const ContractOutput &output,
                                                                              const StateRevision  *previous,

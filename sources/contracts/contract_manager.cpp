@@ -222,6 +222,58 @@ namespace ExtraChain::Contracts {
         }
     }
 
+    std::shared_ptr<const ContractRecord> ContractOverlay::find(std::string_view contract_id) const {
+        const auto found = records_.find(contract_id);
+        return found == records_.end() ? nullptr : found->second;
+    }
+
+    void ContractOverlay::apply(const PreparedContractChange &change, std::string_view transaction_hash) {
+        if (change.kind != ContractChangeKind::ReadOnly) {
+            auto  record  = change.record;
+            auto &version = record.versions.at(record.active_version - 1);
+            if (version.revisions.size() > 1)
+                version.revisions.erase(version.revisions.begin(), version.revisions.end() - 1);
+            auto &revision            = version.revisions.back();
+            revision.transaction_hash = transaction_hash;
+            if (change.checkpoint)
+                revision.checkpoint_transaction_hash = transaction_hash;
+            auto id = record.contract_id;
+            records_.insert_or_assign(std::move(id), std::make_shared<const ContractRecord>(std::move(record)));
+        }
+        for (const auto &child : change.children)
+            apply(child, transaction_hash);
+    }
+
+    void ContractOverlay::retain(const std::set<std::string> &contract_ids) {
+        std::erase_if(records_, [&](const auto &entry) {
+            return !contract_ids.contains(entry.first);
+        });
+    }
+
+    const std::map<std::string, std::shared_ptr<const ContractRecord>, std::less<>> &ContractOverlay::records()
+        const {
+        return records_;
+    }
+
+    bool ContractBatchUsage::full() const {
+        return instructions >= MaximumInstructions || bytes >= MaximumBytes;
+    }
+
+    void ContractBatchUsage::add(const PreparedContractChange &change, std::int32_t instruction_limit) {
+        ++transactions;
+        const auto charge = [&](const auto &self, const PreparedContractChange &current) -> void {
+            // An upgrade runs the authorization and the migration.
+            const auto &version = current.record.versions.at(current.record.active_version - 1);
+            const bool  upgrade =
+                current.kind == ContractChangeKind::Replace && current.expected_version != version.version;
+            instructions += static_cast<std::uint64_t>(instruction_limit) * (upgrade ? 2 : 1);
+            bytes += version.module.size() + version.revisions.back().state.size();
+            for (const auto &child : current.children)
+                self(self, child);
+        };
+        charge(charge, change);
+    }
+
     std::expected<ContractRecord, ContractFailure> MemoryContractStorage::load(
         std::string_view contract_id) const {
         std::shared_lock lock(mutex_);
@@ -285,7 +337,8 @@ namespace ExtraChain::Contracts {
         std::string_view              caller,
         const VerifiedInputs         &verified,
         std::uint32_t                 depth,
-        std::string_view              module_hash) const {
+        std::string_view              module_hash,
+        std::int32_t                  instructions) const {
         if (depth > ContractMaximumCallDepth) {
             return std::unexpected(failure(ContractError::CallDepthExceeded, "Contract call depth is too large"));
         }
@@ -305,7 +358,7 @@ namespace ExtraChain::Contracts {
         }
         ContractStateAccess access(stored.value());
         auto input     = Codec::encode_request(context, method, arguments, stored.value().root(), verified);
-        auto execution = runtime_.invoke(module, module_hash, input, &access);
+        auto execution = runtime_.invoke(module, module_hash, input, &access, instructions);
         if (!execution.has_value()) {
             return std::unexpected(failure(ContractError::ExecutionFailed, execution.error().detail));
         }
@@ -419,7 +472,8 @@ namespace ExtraChain::Contracts {
         std::string                   kind,
         std::span<const std::uint8_t> module,
         std::span<const std::uint8_t> init_arguments,
-        std::uint64_t                 block) {
+        std::uint64_t                 block,
+        const ExecutionScope         &scope) {
         std::shared_lock lock(mutex_);
         if (contract_id.empty() || owner_id.empty() || kind.empty() || kind.size() > 64
             || init_arguments.size() > 512 * 1024) {
@@ -431,7 +485,18 @@ namespace ExtraChain::Contracts {
         }
         const auto module_hash = content_hash(module);
         auto       output =
-            evaluate(module, owner_id, "init", init_arguments, {}, block, contract_id, {}, {}, 0, module_hash);
+            evaluate(module,
+                     owner_id,
+                     "init",
+                     init_arguments,
+                     {},
+                     block,
+                     contract_id,
+                     {},
+                     {},
+                     0,
+                     module_hash,
+                     scope.instructions);
         if (!output.has_value()) {
             return std::unexpected(output.error());
         }
@@ -492,7 +557,8 @@ namespace ExtraChain::Contracts {
         std::string_view              method,
         std::span<const std::uint8_t> arguments,
         std::uint64_t                 block,
-        const VerifiedInputs         &verified) {
+        const VerifiedInputs         &verified,
+        const ExecutionScope         &scope) {
         std::shared_lock                lock(mutex_);
         std::vector<std::string>        stack { std::string(contract_id) };
         std::unordered_set<std::string> touched { std::string(contract_id) };
@@ -507,7 +573,8 @@ namespace ExtraChain::Contracts {
                                      stack,
                                      touched,
                                      call_count,
-                                     verified);
+                                     verified,
+                                     scope);
     }
 
     std::expected<PreparedContractChange, ContractFailure> ContractManager::prepare_call_unlocked(
@@ -521,12 +588,13 @@ namespace ExtraChain::Contracts {
         std::vector<std::string>        &stack,
         std::unordered_set<std::string> &touched,
         std::uint32_t                   &call_count,
-        const VerifiedInputs            &verified) {
+        const VerifiedInputs            &verified,
+        const ExecutionScope            &scope) {
         if (sender_id.empty() || method.empty() || method.size() > 64 || arguments.size() > 512 * 1024
             || method == "init" || method == "migrate" || method == "authorize_upgrade") {
             return std::unexpected(failure(ContractError::InvalidArguments, "Invalid contract call"));
         }
-        auto loaded = storage_->load(contract_id);
+        auto loaded = load(contract_id, scope.overlay);
         if (!loaded.has_value()) {
             return std::unexpected(loaded.error());
         }
@@ -543,7 +611,8 @@ namespace ExtraChain::Contracts {
                                caller_id,
                                verified,
                                depth,
-                               version.module_hash);
+                               version.module_hash,
+                               scope.instructions);
         if (!output.has_value()) {
             return std::unexpected(output.error());
         }
@@ -600,7 +669,8 @@ namespace ExtraChain::Contracts {
                                                stack,
                                                touched,
                                                call_count,
-                                               verified);
+                                               verified,
+                                               scope);
             stack.pop_back();
             if (!child.has_value()) {
                 return std::unexpected(child.error());
@@ -674,13 +744,14 @@ namespace ExtraChain::Contracts {
         std::string_view              sender_id,
         std::span<const std::uint8_t> module,
         std::span<const std::uint8_t> migration_arguments,
-        std::uint64_t                 block) {
+        std::uint64_t                 block,
+        const ExecutionScope         &scope) {
         std::shared_lock lock(mutex_);
         if (contract_id.empty() || sender_id.empty() || module.empty() || module.size() > limits_.module_bytes
             || migration_arguments.size() > 512 * 1024) {
             return std::unexpected(failure(ContractError::InvalidArguments, "Invalid contract upgrade"));
         }
-        auto loaded = storage_->load(contract_id);
+        auto loaded = load(contract_id, scope.overlay);
         if (!loaded.has_value()) {
             return std::unexpected(loaded.error());
         }
@@ -710,7 +781,8 @@ namespace ExtraChain::Contracts {
                                       std::string_view {},
                                       VerifiedInputs {},
                                       0,
-                                      current.module_hash);
+                                      current.module_hash,
+                                      scope.instructions);
         if (!authorization.has_value()) {
             return std::unexpected(failure(ContractError::UpgradeDenied, authorization.error().detail));
         }
@@ -728,7 +800,8 @@ namespace ExtraChain::Contracts {
                                   {},
                                   {},
                                   0,
-                                  new_module_hash);
+                                  new_module_hash,
+                                  scope.instructions);
         if (!migration.has_value()) {
             return std::unexpected(migration.error());
         }
@@ -851,9 +924,43 @@ namespace ExtraChain::Contracts {
         return receipt(change.record, change.output);
     }
 
-    std::expected<ContractRecord, ContractFailure> ContractManager::inspect(std::string_view contract_id) const {
-        std::shared_lock lock(mutex_);
+    std::expected<void, ContractFailure> ContractManager::commit(const ContractOverlay &overlay) {
+        std::unique_lock lock(mutex_);
+        for (const auto &[contract_id, record] : overlay.records()) {
+            const auto &next   = latest_revision(active_version(*record));
+            const auto  stored = storage_->load(contract_id);
+            if (!stored.has_value() && stored.error().error != ContractError::NotFound)
+                return std::unexpected(stored.error());
+            std::expected<void, ContractFailure> saved;
+            if (!stored.has_value()) {
+                saved = storage_->create(*record);
+            } else {
+                const auto &current = latest_revision(active_version(*stored));
+                // Another copy of this batch, or a replay after a restart, wrote the state.
+                if (current.revision >= next.revision)
+                    continue;
+                saved = storage_->replace(*record, stored->active_version, current.state_hash);
+            }
+            if (!saved.has_value())
+                return saved;
+        }
+        return {};
+    }
+
+    std::expected<ContractRecord, ContractFailure> ContractManager::load(std::string_view       contract_id,
+                                                                         const ContractOverlay *overlay) const {
+        if (overlay != nullptr) {
+            if (const auto record = overlay->find(contract_id))
+                return *record;
+        }
         return storage_->load(contract_id);
+    }
+
+    std::expected<ContractRecord, ContractFailure> ContractManager::inspect(
+        std::string_view       contract_id,
+        const ContractOverlay *overlay) const {
+        std::shared_lock lock(mutex_);
+        return load(contract_id, overlay);
     }
 
 } // namespace ExtraChain::Contracts

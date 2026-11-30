@@ -348,9 +348,26 @@ int main() {
           !verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
     computed_call.arguments_base64    = call_input.arguments_base64;
     computed_call.previous_state_hash = std::string(64, 'e');
+    computed_call.revision            = 7;
+    computed_call.sequence            = 3;
     changed_call.metadata             = Json::serialize(computed_call);
-    check("a committee cannot change the signed contract parent",
-          !verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
+    check("a committee orders the call on the latest contract state",
+          verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
+    const auto refuses = [&](const char* name, auto change) {
+        auto changed = computed_call;
+        change(changed);
+        changed_call.metadata = Json::serialize(changed);
+        check(name, !verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
+    };
+    refuses("a committee cannot change the signed contract module", [](auto& changed) {
+        changed.module_hash = std::string(64, 'f');
+    });
+    refuses("a committee cannot change the signed contract version", [](auto& changed) {
+        ++changed.version;
+    });
+    refuses("a committee cannot change the signed instruction limit", [](auto& changed) {
+        ++changed.instructions;
+    });
     const auto pending_call_tx =
         materialize_intent(IntentEnvelope { .intent = signed_contract_call.value(), .metadata = call_a },
                            220,

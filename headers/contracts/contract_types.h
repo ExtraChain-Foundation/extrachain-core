@@ -10,13 +10,19 @@
 
 #pragma once
 
+#include <boost/describe/class.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#include <boost/describe/class.hpp>
+#include "extrachain_global.h"
 
 namespace ExtraChain::Contracts {
 
@@ -263,6 +269,52 @@ namespace ExtraChain::Contracts {
         std::string                         expected_state_hash;
         bool                                checkpoint = false;
         std::vector<PreparedContractChange> children;
+    };
+
+    // The records that earlier, not yet applied calls changed. A copy shares the records.
+    class EXTRACHAIN_EXPORT ContractOverlay {
+    public:
+        [[nodiscard]] std::shared_ptr<const ContractRecord> find(std::string_view contract_id) const;
+
+        void apply(const PreparedContractChange &change, std::string_view transaction_hash);
+
+        // Keeps only the named contracts.
+        void retain(const std::set<std::string> &contract_ids);
+
+        [[nodiscard]] const std::map<std::string, std::shared_ptr<const ContractRecord>, std::less<>> &records()
+            const;
+
+    private:
+        std::map<std::string, std::shared_ptr<const ContractRecord>, std::less<>> records_;
+    };
+
+    // Where a call reads its contracts and how much it can execute. The defaults are the
+    // applied state and the runtime limit.
+    struct ExecutionScope {
+        const ContractOverlay *overlay      = nullptr;
+        std::int32_t           instructions = 0;
+    };
+
+    // The contract transactions of one batch. The signed instruction limits bound the time,
+    // and the record bytes bound the memory and the host copies. A batch takes its first
+    // transaction in any case.
+    struct EXTRACHAIN_EXPORT ContractBatchUsage {
+        static constexpr std::uint64_t MaximumInstructions = 50'000'000;
+        static constexpr std::uint64_t MaximumBytes        = 64 * 1024 * 1024;
+
+        std::uint32_t transactions = 0;
+        std::uint64_t instructions = 0;
+        std::uint64_t bytes        = 0;
+
+        [[nodiscard]] bool full() const;
+        void               add(const PreparedContractChange &change, std::int32_t instruction_limit);
+    };
+
+    // The execution of ordered contract intents. A replay of certified ancestors has no usage.
+    struct ContractExecution {
+        ContractOverlay                      *overlay = nullptr;
+        ContractBatchUsage                   *usage   = nullptr;
+        std::optional<PreparedContractChange> change;
     };
 
 } // namespace ExtraChain::Contracts

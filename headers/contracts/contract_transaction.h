@@ -116,6 +116,13 @@ struct ContractTransactionData {
     ExtraChain::Contracts::VerifiedInputs verified_inputs;
     std::optional<ExtraChain::Contracts::VerifiedInputs> requested_inputs;
     std::optional<LegacyTokenMigrationData> legacy_migration;
+    // The signed limit of each execution of an intent. The interpreter does not report the
+    // instructions that it used, so a batch budget counts the limits. A transaction without
+    // an intent has no limit here and uses the runtime limit.
+    std::int32_t instructions = 0;
+    // The position of a contract intent in its batch. The leader writes it. A section keeps
+    // its transactions in hash order, so each reader sorts by this field.
+    std::uint32_t sequence = 0;
 };
 BOOST_DESCRIBE_STRUCT(ContractTransactionData,
                       (),
@@ -137,4 +144,6 @@ BOOST_DESCRIBE_STRUCT(ContractTransactionData,
                        transitions,
                        verified_inputs,
                        requested_inputs,
-                       legacy_migration))
+                       legacy_migration,
+                       instructions,
+                       sequence))
