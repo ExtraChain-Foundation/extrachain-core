@@ -193,6 +193,8 @@ add_core_test_executable(extrachain-chat-authorization chat_authorization.cpp)
 add_test(NAME chat-authorization COMMAND extrachain-chat-authorization)
 set_tests_properties(chat-authorization PROPERTIES TIMEOUT 60)
 add_core_test_executable(extrachain-chat-first-message chat_first_message.cpp)
+# Not a test: a full node for live messenger runs on a stand
+add_core_test_executable(extrachain-chat-stand chat_stand.cpp)
 add_test(NAME chat-first-message COMMAND extrachain-chat-first-message)
 set_tests_properties(chat-first-message PROPERTIES TIMEOUT 120)
 add_core_test_executable(extrachain-dfs-vector-tests dfs_vector_test.cpp)
