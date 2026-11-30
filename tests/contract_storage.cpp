@@ -629,6 +629,33 @@ int main() {
         TEST_REQUIRE(!accepts(rejected_as(rejection, failed_request.value(), [](auto& metadata) {
             metadata.effects_base64 = "AA";
         })));
+        // No later call shows the wrong position of the last rejection.
+        const auto short_batch  = transactions_of(build(first_section, { funding, spending, failing }, refused));
+        const auto short_order  = execution_order(short_batch);
+        auto       last_refusal = *short_order.back();
+        TEST_REQUIRE_EQ(last_refusal.type(), TransactionType::ContractRejected);
+        TEST_REQUIRE(accepts(propose(batch_of(first_section, short_batch))));
+        auto moved = short_batch;
+        moved.erase(last_refusal);
+        auto last_metadata = Json::deserialize<ContractTransactionData>(last_refusal.meta().value());
+        TEST_REQUIRE(last_metadata.has_value());
+        last_metadata->sequence = 7;
+        last_refusal.set_meta(Json::serialize(last_metadata.value()));
+        last_refusal.update_hash();
+        moved.insert(last_refusal);
+        TEST_REQUIRE(!accepts(propose(batch_of(first_section, moved))));
+        // Only the first wrong call is the cause: the later calls continue a state that it names.
+        auto blamed         = first_transactions;
+        auto wrong          = *order[0].transaction;
+        auto wrong_metadata = order[0].metadata;
+        blamed.erase(wrong);
+        wrong_metadata.state_hash = std::string(64, '0');
+        wrong.set_meta(Json::serialize(wrong_metadata));
+        wrong.update_hash();
+        blamed.insert(wrong);
+        const auto unprovable = node->dag()->unprovable_batch_transactions(batch_of(first_section, blamed), {});
+        TEST_REQUIRE_EQ(unprovable.size(), 1U);
+        TEST_REQUIRE_EQ(unprovable.front().request_hash(), wrong.request_hash());
         for (const std::int32_t limit : { -1, 0, 5'000'001 }) {
             const auto unlimited    = contract_call(other, "approve", owner.id(), 1, other_nonce + 1, limit);
             auto       pending_call = materialize_intent(unlimited, first_section, 1, {});
