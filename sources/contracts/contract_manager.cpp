@@ -274,6 +274,15 @@ namespace ExtraChain::Contracts {
         charge(charge, change);
     }
 
+    void ContractExecution::accept(std::string_view transaction_hash) {
+        if (!change.has_value())
+            return;
+        if (usage != nullptr)
+            usage->add(change.value(), instructions);
+        overlay->apply(change.value(), transaction_hash);
+        change.reset();
+    }
+
     std::expected<ContractRecord, ContractFailure> MemoryContractStorage::load(
         std::string_view contract_id) const {
         std::shared_lock lock(mutex_);
@@ -945,6 +954,11 @@ namespace ExtraChain::Contracts {
                 return saved;
         }
         return {};
+    }
+
+    std::expected<void, ContractFailure> ContractManager::refresh(std::string_view contract_id) {
+        std::unique_lock lock(mutex_);
+        return storage_->refresh(contract_id);
     }
 
     std::expected<ContractRecord, ContractFailure> ContractManager::load(std::string_view       contract_id,

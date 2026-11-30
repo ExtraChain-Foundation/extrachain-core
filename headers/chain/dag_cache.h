@@ -214,6 +214,8 @@ public:
     // compound indexes. Nothing here now — callers should use ChainIndex.
 
     void                                       index_contract_transaction(const Transaction& transaction);
+    /// Indexes the contract transactions of a section in execution order.
+    void index_contract_transactions(const std::set<Transaction>& transactions);
     ExtraChain::Contracts::ContractCatalogPage list_contracts(
         const ExtraChain::Contracts::ContractCatalogFilter& filter = {});
 

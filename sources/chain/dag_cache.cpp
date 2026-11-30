@@ -20,6 +20,7 @@
 #include "chain/dag_cache.h"
 #include "chain/dag.h"
 #include "contracts/contract_codec.h"
+#include "contracts/contract_order.h"
 #include "contracts/contract_transaction.h"
 #include "contracts/standard_token.h"
 #include "core/extrachain_node.h"
@@ -541,7 +542,8 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
         }
 
         // Process each transaction in the section
-        for (const auto& tx : section->transactions) {
+        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto& tx = *ordered;
             if (affects_actors(tx)) {
                 process_transaction(tx, balances);
             }
@@ -898,7 +900,8 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
         }
 
         // Process each transaction
-        for (const auto& tx : section->transactions) {
+        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto& tx = *ordered;
             process_transaction(tx, balances);
 
             if (invalid_spending_balance(tx, balances)) {
@@ -973,7 +976,8 @@ std::optional<StateTransitionViolation> DagCache::validate_state_to(const Sectio
         if (!section.has_value()) {
             continue;
         }
-        for (const auto& transaction : section->transactions) {
+        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto& transaction = *ordered;
             process_transaction(transaction, balances);
             if (invalid_spending_balance(transaction, balances)) {
                 return StateTransitionViolation {
@@ -1312,6 +1316,11 @@ DagCache::indexed_token_migrations() {
     return std::pair { std::move(rows), cached_section_ };
 }
 
+void DagCache::index_contract_transactions(const std::set<Transaction>& transactions) {
+    for (const auto& ordered : ExtraChain::Contracts::contract_execution_order(transactions))
+        index_contract_transaction(*ordered.transaction);
+}
+
 void DagCache::index_contract_transaction(const Transaction& transaction) {
     std::lock_guard lock(mutex_);
     if (!is_contract_transaction(transaction.type()) || !transaction.meta().has_value() || !init_db()) {
@@ -1423,8 +1432,7 @@ ExtraChain::Contracts::ContractCatalogPage DagCache::list_contracts(
             const auto section = dag->read_section(id);
             if (!section.has_value())
                 continue;
-            for (const auto& transaction : section.value().transactions)
-                index_contract_transaction(transaction);
+            index_contract_transactions(section.value().transactions);
         }
     }
 
@@ -1488,9 +1496,7 @@ bool DagCache::rebuild_contract_catalog() {
         if (!section.has_value()) {
             continue;
         }
-        for (const auto& transaction : section->transactions) {
-            index_contract_transaction(transaction);
-        }
+        index_contract_transactions(section->transactions);
     }
     return mark_contract_catalog_follows_cache();
 }

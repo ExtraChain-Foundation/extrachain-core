@@ -16,6 +16,7 @@
 
 #include "contracts/contract_manager.h"
 
+class ActorId;
 class DfsService;
 class Dag;
 namespace ExtraChain::Consensus {
@@ -40,7 +41,11 @@ namespace ExtraChain::Contracts {
                                                                    std::uint32_t         expected_version,
                                                                    std::string_view expected_state_hash) override;
 
+        [[nodiscard]] std::expected<void, ContractFailure> refresh(std::string_view contract_id) override;
+
     private:
+        [[nodiscard]] std::expected<ContractRecord, ContractFailure> load_from_dag(
+            const ActorId &contract_id) const;
         [[nodiscard]] std::expected<void, ContractFailure> stage_artifacts(const ContractRecord &record,
                                                                            bool include_checkpoints = true) const;
 

@@ -366,9 +366,15 @@ namespace ExtraChain::Core {
             Transaction                                   transaction,
             const Actor<KeyPrivate>&                      signer,
             ExtraChain::Contracts::PreparedContractChange change);
-        TransactionProveError validate_contract_transaction(const Transaction& transaction,
-                                                            bool               stage_change = true);
-        TransactionProveError complete_contract_intent(Transaction& transaction);
+        /// \p execution runs an ordered contract intent on its overlay. Without it the
+        /// transaction runs on the applied state.
+        TransactionProveError validate_contract_transaction(
+            const Transaction&                        transaction,
+            bool                                      stage_change = true,
+            ExtraChain::Contracts::ContractExecution* execution    = nullptr);
+        TransactionProveError complete_contract_intent(
+            Transaction&                              transaction,
+            ExtraChain::Contracts::ContractExecution* execution = nullptr);
         std::expected<Transaction, ExtraChain::Contracts::ContractFailure> submit_contract_deploy(
             std::string                   kind,
             std::span<const std::uint8_t> module,
@@ -418,9 +424,15 @@ namespace ExtraChain::Core {
         [[nodiscard]] std::uint16_t configured_port() const noexcept;
 
     private:
-        TransactionProveError validate_contract_transaction_impl(const Transaction&       transaction,
-                                                                 bool                     stage_change,
-                                                                 ContractTransactionData* computed);
+        TransactionProveError validate_contract_transaction_impl(
+            const Transaction&                        transaction,
+            bool                                      stage_change,
+            ContractTransactionData*                  computed,
+            ExtraChain::Contracts::ContractExecution* execution);
+        /// The smallest signed limit that leaves room for another contract state.
+        std::int32_t          contract_instruction_limit(const Transaction&                                   transaction,
+                                                         const ContractTransactionData&                       metadata,
+                                                         const ExtraChain::Contracts::PreparedContractChange& change);
         std::uint64_t         contract_section() const;
         /**
          * @brief Connect signals between NetworkManager and

@@ -26,6 +26,7 @@
 #include <stop_token>
 #include <map>
 #include <memory>
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -35,6 +36,7 @@
 #include <boost/describe.hpp>
 
 #include "utils/bignumber.h"
+#include "contracts/contract_types.h"
 #include "chain/transaction.h"
 #include "chain/transaction_cache.h"
 #include "chain/dag_cache.h"
@@ -619,7 +621,8 @@ public:
                               std::optional<Transaction>      settlement             = std::nullopt,
                               std::vector<std::string>       *rejected_contracts     = nullptr,
                               std::vector<std::string>       *deferred_contracts     = nullptr,
-                              const std::vector<Transaction> &staged_ancestors       = {});
+                              const std::vector<Transaction> &staged_ancestors       = {},
+                              const std::string              &parent_hash            = {});
     std::expected<std::string, ExtraChain::Consensus::ConsensusError> shadow_batch_section_root(
         const ExtraChain::Consensus::SectionBatchData &batch) const;
     std::vector<Transaction> unprovable_batch_transactions(const ExtraChain::Consensus::SectionBatchData &batch,
@@ -806,6 +809,9 @@ private:
         std::optional<bool> receiver_exists;
         std::optional<bool> signature_valid;
         std::optional<BigNumberFloat> sender_balance;
+        // Runs a contract intent on the overlay of its batch, unless this node did it before.
+        ExtraChain::Contracts::ContractExecution *contract_execution = nullptr;
+        bool                                      contract_executed  = false;
     };
     struct DeferredContractTransaction {
         Transaction                transaction;
@@ -813,6 +819,9 @@ private:
     };
     using DeferredContractMap = std::unordered_map<std::string, DeferredContractTransaction>;
     std::shared_ptr<AdmissionState> admission_state_;
+    // The contract records after each checked batch, by header hash, oldest first.
+    std::mutex                                                                 contract_overlays_mutex_;
+    std::deque<std::pair<std::string, ExtraChain::Contracts::ContractOverlay>> contract_overlays_;
 
     static std::shared_ptr<AdmissionState> create_admission_state(Dag *owner);
     static bool                            is_admission_worker();
@@ -1074,12 +1083,20 @@ private:
     std::optional<std::map<SectionId, std::string>> validated_repair_candidate(
         const std::map<SectionId, std::string> &peer_sections,
         const std::set<Transaction>            &prior = {});
-    bool validate_repair_transaction(const Transaction           &transaction,
-                                     const std::set<Transaction> &pending,
-                                     bool                         report_failure     = true,
-                                     const Balances              *balances_before    = nullptr,
-                                     bool                         historical         = false,
-                                     bool                        *dependency_missing = nullptr);
+    bool validate_repair_transaction(const Transaction                        &transaction,
+                                     const std::set<Transaction>              &pending,
+                                     bool                                      report_failure     = true,
+                                     const Balances                           *balances_before    = nullptr,
+                                     bool                                      historical         = false,
+                                     bool                                     *dependency_missing = nullptr,
+                                     ExtraChain::Contracts::ContractExecution *contract_execution = nullptr,
+                                     bool                                      contract_executed  = false);
+
+    // The contract records after the certified but unapplied ancestors.
+    std::expected<ExtraChain::Contracts::ContractOverlay, ExtraChain::Consensus::ConsensusError>
+    contract_overlay_after(const std::string &parent_hash, const std::vector<const Transaction *> &ancestors);
+    std::optional<ExtraChain::Contracts::ContractOverlay> contract_overlay_of(const std::string &header_hash);
+    void keep_contract_overlay(const std::string &header_hash, ExtraChain::Contracts::ContractOverlay overlay);
 
     std::optional<Section> read_section_unlocked(const SectionId &section_id, bool include_packs) const;
 

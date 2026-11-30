@@ -289,13 +289,12 @@ int main() {
     contract_call.operation          = IntentOperation::ContractCall;
     contract_call.account_nonce      = 1;
     ContractTransactionData call_input {
-        .kind                = "counter",
-        .language            = "rust",
-        .method              = "add",
-        .arguments_base64    = "AQ",
-        .module_hash         = std::string(64, 'a'),
-        .previous_state_hash = std::string(64, 'b'),
-        .revision            = 2,
+        .kind             = "counter",
+        .language         = "rust",
+        .method           = "add",
+        .arguments_base64 = "AQ",
+        .module_hash      = std::string(64, 'a'),
+        .instructions     = 250'000,
     };
     const auto call_a                = Json::serialize(call_input);
     auto       competing_input       = call_input;
@@ -320,8 +319,24 @@ int main() {
                              0,
                              10)
                      .has_value());
-    check("one batch selects at most one contract mutation",
-          contract_pool.ready({}, 10, 10, 1024 * 1024).size() == 1);
+    check("one batch selects the contract requests of several senders",
+          contract_pool.ready({}, 10, 10, 1024 * 1024).size() == 2);
+    IntentPool busy_pool;
+    bool       busy_accepted = true;
+    for (std::uint64_t nonce = 1; nonce <= MaximumSenderContractRequests + 4; ++nonce) {
+        auto next          = contract_call;
+        next.account_nonce = nonce;
+        const auto request = make_intent(next, call_a, contract_sender);
+        busy_accepted      = busy_accepted && request.has_value()
+                        && busy_pool
+                               .submit(IntentEnvelope { .intent = request.value(), .metadata = call_a },
+                                       Utils::to_base64(contract_sender.key().public_key()),
+                                       0,
+                                       10)
+                               .has_value();
+    }
+    check("one sender has a bounded share of the contract requests",
+          busy_accepted && busy_pool.ready({}, 10, 100, 1024 * 1024).size() == MaximumSenderContractRequests);
 
     const auto first_contract = contract_pool.ready({}, 10, 10, 1024 * 1024);
     const auto deferred_hash  = hash_intent(first_contract.front().intent);
@@ -403,8 +418,33 @@ int main() {
                              10)
                      .has_value());
     const auto barrier_selected = sender_barrier_pool.ready({}, 10, 10, 1024 * 1024);
-    check("a non-transfer intent is a sender batch barrier",
-          barrier_selected.size() == 1 && barrier_selected.front().intent.account_nonce == 1);
+    check("a contract request follows an earlier transfer of its sender",
+          barrier_selected.size() == 2 && barrier_selected.front().intent.account_nonce == 1
+              && barrier_selected.back().intent.account_nonce == 2);
+    auto migration_after_transfer          = transfer_before_call;
+    migration_after_transfer.amount        = "0";
+    migration_after_transfer.operation     = IntentOperation::TokenMigration;
+    migration_after_transfer.account_nonce = 2;
+    const auto signed_migration            = make_intent(migration_after_transfer, "plan", contract_sender);
+    IntentPool migration_pool;
+    check("sender transfer and later token migration enter the pool",
+          signed_migration.has_value()
+              && migration_pool
+                     .submit(IntentEnvelope { .intent   = signed_transfer_before_call.value(),
+                                              .metadata = "transfer-first" },
+                             Utils::to_base64(contract_sender.key().public_key()),
+                             0,
+                             10)
+                     .has_value()
+              && migration_pool
+                     .submit(IntentEnvelope { .intent = signed_migration.value(), .metadata = "plan" },
+                             Utils::to_base64(contract_sender.key().public_key()),
+                             0,
+                             10)
+                     .has_value());
+    const auto migration_barrier = migration_pool.ready({}, 10, 10, 1024 * 1024);
+    check("a token migration is a sender batch barrier",
+          migration_barrier.size() == 1 && migration_barrier.front().intent.account_nonce == 1);
 
     auto large              = first;
     large.sender            = other_sender.id();

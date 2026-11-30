@@ -38,6 +38,11 @@ namespace ExtraChain::Contracts {
             const ContractRecord &record,
             std::uint32_t         expected_version,
             std::string_view      expected_state_hash) = 0;
+
+        // Reads the contract from its approved history again.
+        [[nodiscard]] virtual std::expected<void, ContractFailure> refresh(std::string_view) {
+            return {};
+        }
     };
 
     class EXTRACHAIN_EXPORT MemoryContractStorage final : public ContractStorage {
@@ -100,6 +105,8 @@ namespace ExtraChain::Contracts {
 
         // Writes the last state of each changed contract. A record that is already stored stays.
         [[nodiscard]] std::expected<void, ContractFailure> commit(const ContractOverlay &overlay);
+
+        [[nodiscard]] std::expected<void, ContractFailure> refresh(std::string_view contract_id);
 
         [[nodiscard]] std::expected<ContractReceipt, ContractFailure> deploy(
             std::string                   contract_id,

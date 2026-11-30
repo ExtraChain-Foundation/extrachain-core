@@ -311,10 +311,14 @@ namespace ExtraChain::Contracts {
     };
 
     // The execution of ordered contract intents. A replay of certified ancestors has no usage.
-    struct ContractExecution {
-        ContractOverlay                      *overlay = nullptr;
-        ContractBatchUsage                   *usage   = nullptr;
+    struct EXTRACHAIN_EXPORT ContractExecution {
+        ContractOverlay                      *overlay      = nullptr;
+        ContractBatchUsage                   *usage        = nullptr;
+        std::int32_t                          instructions = 0;
         std::optional<PreparedContractChange> change;
+
+        // Adds the checked change to the overlay and to the usage.
+        void accept(std::string_view transaction_hash);
     };
 
 } // namespace ExtraChain::Contracts

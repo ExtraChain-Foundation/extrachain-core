@@ -11,6 +11,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -25,8 +28,35 @@ namespace ExtraChain::Contracts {
         ContractTransactionData metadata;
     };
 
-    // The contract transactions of one section in execution order. Transactions without an
-    // intent have sequence 0 and keep the order of the section.
+    // All transactions in execution order. In a section the contract intents run last, by
+    // their sequence. The other transactions keep the order of the section.
+    template <typename Transactions>
+    [[nodiscard]] std::vector<const Transaction *> execution_order(const Transactions &transactions) {
+        std::vector<std::pair<std::tuple<SectionId, bool, std::uint32_t>, const Transaction *>> keyed;
+        for (const Transaction &transaction : transactions) {
+            const bool ordered =
+                transaction.consensus_intent().has_value() && is_contract_transaction(transaction.type());
+            std::uint32_t sequence = 0;
+            if (ordered) {
+                const auto metadata =
+                    Json::deserialize<ContractTransactionData>(transaction.meta().value_or(std::string {}));
+                if (metadata.has_value())
+                    sequence = metadata.value().sequence;
+            }
+            keyed.push_back({ { transaction.section(), ordered, sequence }, &transaction });
+        }
+        std::ranges::stable_sort(keyed, [](const auto &left, const auto &right) {
+            return left.first < right.first;
+        });
+        std::vector<const Transaction *> result;
+        result.reserve(keyed.size());
+        for (const auto &[_, transaction] : keyed)
+            result.push_back(transaction);
+        return result;
+    }
+
+    // The contract transactions in execution order with their metadata. Transactions without
+    // an intent have sequence 0 and keep the order of the section.
     template <typename Transactions>
     [[nodiscard]] std::vector<OrderedContractTransaction> contract_execution_order(
         const Transactions &transactions) {
