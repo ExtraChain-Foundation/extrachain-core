@@ -280,7 +280,8 @@ std::expected<Dfs::VectorIndexSummary, std::string> Dfs::VectorIndex::summarize_
             if (leaves[i - 1].prefix == leaves[i].prefix)
                 throw std::runtime_error("Duplicate vector proof primary value");
         }
-        const auto tree = [&](this auto&& self, std::size_t begin, std::size_t end) -> Summary {
+        // An explicit self instead of deducing this: NDK 27's clang crashes generating the latter
+        const auto tree = [&](const auto& self, std::size_t begin, std::size_t end) -> Summary {
             if (end - begin == 1)
                 return leaves[begin];
             const auto& first  = leaves[begin].prefix;
@@ -291,12 +292,12 @@ std::expected<Dfs::VectorIndexSummary, std::string> Dfs::VectorIndex::summarize_
                 auto next = i + 1;
                 while (next < end && leaves[next].prefix[common] == leaves[i].prefix[common])
                     ++next;
-                branch.children.push_back(self(i, next));
+                branch.children.push_back(self(self, i, next));
                 i = next;
             }
             return summarize(branch);
         };
-        return tree(0, leaves.size());
+        return tree(tree, 0, leaves.size());
     } catch (const std::exception& error) {
         return std::unexpected(error.what());
     }

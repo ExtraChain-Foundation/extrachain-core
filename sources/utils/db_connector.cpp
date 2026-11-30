@@ -656,10 +656,18 @@ bool DbConnector::implementation_prepare(const std::string &tableName, const DbR
                 }
                 rc = sqlite3_bind_int64(stmt, fieldNum, number);
             } else if (column == "REAL" || column == "NUMERIC") {
-                double     number = 0;
+                double number = 0;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
                 const auto parsed = std::from_chars(el.second.data(), el.second.data() + el.second.size(), number);
-                if (parsed.ec != std::errc { } || parsed.ptr != el.second.data() + el.second.size()
-                    || !std::isfinite(number)) {
+                const bool whole  = parsed.ec == std::errc { } && parsed.ptr == el.second.data() + el.second.size();
+#else
+                // libc++ before 20 (the Android NDK, Apple) has no floating-point from_chars
+                std::istringstream stream { std::string(el.second.data(), el.second.size()) };
+                stream.imbue(std::locale::classic());
+                stream >> std::noskipws >> number;
+                const bool whole = !stream.fail() && stream.peek() == std::char_traits<char>::eof();
+#endif
+                if (!whole || !std::isfinite(number)) {
                     return false;
                 }
                 rc = sqlite3_bind_double(stmt, fieldNum, number);
