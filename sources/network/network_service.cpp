@@ -494,6 +494,33 @@ bool NetworkService::is_own_address(const std::string &ip) const {
     return !local_ip_.empty() && address == local_ip_;
 }
 
+void NetworkService::set_avoided_peers(const std::set<std::string> &ips) {
+    {
+        std::lock_guard lock(avoided_peers_mutex_);
+        avoided_peers_ = ips;
+    }
+    if (ips.empty()) {
+        return;
+    }
+    dispatch_serial([this] {
+        for (const auto &connection : connection_snapshot()) {
+            if (!connection->is_closed() && is_avoided_peer(connection->ip())) {
+                eLog("[Network] Dropping the link to {}: it is kept away", connection->ip());
+                connection->close_connection();
+            }
+        }
+    });
+}
+
+bool NetworkService::is_avoided_peer(const std::string &ip) const {
+    // The first nodes are the way back into the network, whoever asked to keep away from them
+    if (Utils::vector_contains(first_nodes_, ip) || ip == first_node_) {
+        return false;
+    }
+    std::lock_guard lock(avoided_peers_mutex_);
+    return avoided_peers_.contains(ip);
+}
+
 void NetworkService::reconnection() {
     if (offline_) {
         return;
@@ -534,7 +561,7 @@ void NetworkService::reconnection() {
     }
 
     for (auto &[endpoint, entry] : reconn_) {
-        if (!need_reconnect.contains(endpoint) || failed_ips_.contains(endpoint.ip)
+        if (!need_reconnect.contains(endpoint) || failed_ips_.contains(endpoint.ip) || is_avoided_peer(endpoint.ip)
             || now < entry.next_attempt_ms) {
             continue;
         }
@@ -556,7 +583,8 @@ void NetworkService::reconnection() {
     }
     int next_delay_ms = node->runtime_activity() == RuntimeActivity::Background ? 60000 : 30000;
     for (const auto &[endpoint, entry] : reconn_) {
-        if (need_reconnect.contains(endpoint) && !failed_ips_.contains(endpoint.ip)) {
+        if (need_reconnect.contains(endpoint) && !failed_ips_.contains(endpoint.ip)
+            && !is_avoided_peer(endpoint.ip)) {
             next_delay_ms = std::min(next_delay_ms,
                                      static_cast<int>(std::max<std::int64_t>(1000, entry.next_attempt_ms - now)));
         }
@@ -590,6 +618,11 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
         dispatch_serial([this, weak] {
             const auto activated = weak.lock();
             if (!activated) {
+                return;
+            }
+            if (is_avoided_peer(activated->ip())) {
+                eLog("[Network] Dropping the link to {}: it is kept away", activated->ip());
+                activated->close_connection();
                 return;
             }
             check_connections_status();
@@ -721,7 +754,7 @@ void NetworkService::check_port(std::string       ip,
                                 bool              request,
                                 bool              is_constant,
                                 bool              is_light) {
-    if (offline_) {
+    if (offline_ || is_avoided_peer(ip)) {
         return;
     }
     // Limit already reached — no need for new probes (the app used to handshake the entire
@@ -991,6 +1024,10 @@ void NetworkService::connect_to_websocket(std::string   ip,
                                           bool          is_constant,
                                           bool          is_light) {
     if (ip.empty()) {
+        return;
+    }
+    if (is_avoided_peer(ip)) {
+        eLog("[NetworkService] Skip {}: it is kept away", ip);
         return;
     }
 

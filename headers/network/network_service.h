@@ -142,6 +142,8 @@ private:
 
     bool                                                       active_ = false;
     std::set<std::string>                                      failed_ips_;
+    mutable std::mutex                                         avoided_peers_mutex_;
+    std::set<std::string>                                      avoided_peers_;
     std::atomic_bool                                           first_node_self_detected_ { false };
     std::unordered_map<std::string, std::pair<int, CacheTime>> msg_hash_list_;
 
@@ -326,6 +328,10 @@ public:
     void go_offline();
     void process();
     void reconnection();
+    // Addresses this node keeps away from: no dial or reconnection goes there and a link to one is dropped;
+    // the first nodes never are
+    void set_avoided_peers(const std::set<std::string>& ips);
+    bool is_avoided_peer(const std::string& ip) const;
 
 private:
     void check_port(std::string ip, Network::Protocol protocol, bool request, bool is_constant, bool is_light);

@@ -10,7 +10,11 @@
 
 #include "network/network_manager.h"
 
+#include <boost/asio/post.hpp>
+
 #include "adapters/qt/network_manager_adapter.h"
+#include "adapters/qt/network_status_adapter.h"
+#include "core/extrachain_node.h"
 
 NetworkManager::NetworkManager(ExtraChain::Core::ExtraChainNode* node,
                                ExtraChain::Core::NetworkRuntime& runtime,
@@ -19,6 +23,16 @@ NetworkManager::NetworkManager(ExtraChain::Core::ExtraChainNode* node,
     : QObject(parent)
     , NetworkService(node, runtime, port)
     , adapter_(std::make_unique<QtNetworkManagerAdapter>(*this)) {
+    // The status and the redial belong to the network's executor; back online redials at once, not on the timer
+    new QtNetworkStatusAdapter(
+        [this, node](QtNetworkStatusAdapter::Status status) {
+            boost::asio::post(node->serial_executor(), [this, status] {
+                if (network_status().update(status) && status == QtNetworkStatusAdapter::Status::Online) {
+                    reconnection();
+                }
+            });
+        },
+        this);
 }
 
 NetworkManager::~NetworkManager() = default;
