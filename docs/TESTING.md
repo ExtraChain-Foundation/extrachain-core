@@ -322,6 +322,12 @@ be attributed.
     marker. A second restart must retain the rebuilt balance snapshot. A failed cache
     reset must keep the replay marker. Check both restart paths and reopen the index
     database to verify that pending reconstruction survives a process stop.
+16. **Index recovery after a hard stop must not grow with the history.** Finality
+    application waits for the index lock. After a hard stop, the index replaces only the
+    rows above its sealed position and the rows of the hot sections at or below it. The
+    position can move only over rows that come from packed sections. A change of packed
+    history must invalidate the index before the change becomes visible. `chain-index-tail`
+    checks these rules. Check a new storage path for stored sections against them.
 
 ---
 

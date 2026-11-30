@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <unordered_map>
@@ -78,6 +80,7 @@ namespace {
 )";
 
     constexpr const char *DERIVED_INDEX_VERSION = "2";
+    constexpr long long   NO_SEALED_POSITION    = -2;
     constexpr std::size_t LIVE_WRITE_BATCH_SIZE = 128;
     constexpr auto        LIVE_WRITE_BATCH_AGE  = std::chrono::milliseconds(250);
 
@@ -172,6 +175,7 @@ struct ChainIndex::Impl {
 
     mutable std::mutex                    write_mutex;
     bool                                  derived_index_ready  = false;
+    std::atomic<long long>                sealed_through       = NO_SEALED_POSITION;
     bool                                  write_batch_open     = false;
     std::size_t                           write_batch_sections = 0;
     std::chrono::steady_clock::time_point write_batch_started;
@@ -271,6 +275,7 @@ struct ChainIndex::Impl {
 
     bool invalidate_derived_index() {
         derived_index_ready = false;
+        sealed_through      = NO_SEALED_POSITION;
         return flush_write_batch()
                && exec(
                    "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('derived_index_version', 'rebuilding')");
@@ -283,6 +288,21 @@ struct ChainIndex::Impl {
             return nullptr;
         }
         return s;
+    }
+
+    std::string read_meta(const char *key) {
+        std::string value;
+        auto       *statement = prepare("SELECT value FROM index_meta WHERE key = ?");
+        if (statement == nullptr)
+            return value;
+        sqlite3_bind_text(statement, 1, key, -1, SQLITE_STATIC);
+        if (sqlite3_step(statement) == SQLITE_ROW) {
+            const auto *text = reinterpret_cast<const char *>(sqlite3_column_text(statement, 0));
+            if (text != nullptr)
+                value = text;
+        }
+        sqlite3_finalize(statement);
+        return value;
     }
 
     bool open() {
@@ -341,36 +361,15 @@ struct ChainIndex::Impl {
             }
         }
 
-        sqlite3_stmt *version = nullptr;
-        std::string   stored_version;
-        if (sqlite3_prepare_v2(db,
-                               "SELECT value FROM index_meta WHERE key = 'derived_index_version'",
-                               -1,
-                               &version,
-                               nullptr)
-                == SQLITE_OK
-            && sqlite3_step(version) == SQLITE_ROW) {
-            const auto *value = reinterpret_cast<const char *>(sqlite3_column_text(version, 0));
-            if (value != nullptr)
-                stored_version = value;
+        const bool current  = read_meta("derived_index_version") == DERIVED_INDEX_VERSION;
+        derived_index_ready = current && read_meta("clean_shutdown") == "1";
+        if (current) {
+            const auto position = read_meta("sealed_through");
+            long long  value    = NO_SEALED_POSITION;
+            const auto parsed   = std::from_chars(position.data(), position.data() + position.size(), value);
+            if (parsed.ec == std::errc {} && parsed.ptr == position.data() + position.size() && value >= -1)
+                sealed_through = value;
         }
-        if (version != nullptr)
-            sqlite3_finalize(version);
-        sqlite3_stmt *clean          = nullptr;
-        bool          clean_shutdown = false;
-        if (sqlite3_prepare_v2(db,
-                               "SELECT value FROM index_meta WHERE key = 'clean_shutdown'",
-                               -1,
-                               &clean,
-                               nullptr)
-                == SQLITE_OK
-            && sqlite3_step(clean) == SQLITE_ROW) {
-            const auto *value = reinterpret_cast<const char *>(sqlite3_column_text(clean, 0));
-            clean_shutdown    = value != nullptr && std::string_view(value) == "1";
-        }
-        if (clean != nullptr)
-            sqlite3_finalize(clean);
-        derived_index_ready = stored_version == DERIVED_INDEX_VERSION && clean_shutdown;
 
         // Canonical sections and this derived database have separate commits.
         // A process exit between them requires replay, even when the index schema is current.
@@ -549,6 +548,119 @@ struct ChainIndex::Impl {
         return true;
     }
 
+    bool replace_section(const Section &section) {
+        for (auto *statement : { stmt_delete_section, stmt_delete_contract_section }) {
+            sqlite3_reset(statement);
+            sqlite3_bind_int64(statement, 1, static_cast<sqlite3_int64>(section_to_u64(section.id)));
+            if (sqlite3_step(statement) != SQLITE_DONE) {
+                eWarning("[ChainIndex] section cleanup failed: {}", sqlite3_errmsg(db));
+                return false;
+            }
+        }
+        return std::ranges::all_of(section.transactions, [&](const Transaction &transaction) {
+            return insert_tx(transaction, section.id);
+        });
+    }
+
+    // Adds the rows of all sections from `first`. The caller removed the old rows.
+    // Returns the new sealed position. It moves only through complete packed frames,
+    // because a section that cannot be read looks like a missing section.
+    std::optional<long long> append_sections(Dag                   &dag,
+                                             long long              first,
+                                             const std::stop_token &stop,
+                                             std::uint64_t         &count) {
+        const auto cancel = [this]() -> std::optional<long long> {
+            exec("ROLLBACK");
+            actor_cache.map.clear();
+            token_cache.map.clear();
+            return std::nullopt;
+        };
+        // Read the packed limit first: a section that changes later stays hot or above it.
+        const SectionId packed = dag.last_packed_section();
+        const SectionId last   = dag.current_section();
+        long long       sealed = first - 1;
+        if (!exec("BEGIN IMMEDIATE"))
+            return std::nullopt;
+        SectionId through;
+        for (SectionId from(first); from <= last; from = through + 1) {
+            if (stop.stop_requested())
+                return cancel();
+            through =
+                std::min(from <= packed ? std::min(packed, last) : last, from + Pack::SECTIONS_PER_FRAME - 1);
+            const auto sections = dag.read_section_batch(from, through);
+            for (const auto &[_, section] : sections) {
+                for (const auto &tx : section.transactions) {
+                    if (stop.stop_requested() || !insert_tx(tx, section.id))
+                        return cancel();
+                    count++;
+                    if (count % 10000 == 0) {
+                        if (!exec("COMMIT") || !exec("BEGIN IMMEDIATE"))
+                            return cancel();
+                        eLog("[ChainIndex] Rebuild progress: {} tx", count);
+                    }
+                }
+            }
+            if (from == SectionId(sealed + 1) && through <= packed && dag.has_pack(from)
+                && SectionId(sections.size()) == through - from + 1)
+                sealed += static_cast<long long>(sections.size());
+        }
+        if (!exec("COMMIT"))
+            return cancel();
+        return sealed;
+    }
+
+    // Replaces the rows that a process stop can leave stale: the hot sections at or
+    // below the sealed position and all sections above it.
+    bool recover_tail(Dag &dag, const std::stop_token &stop) {
+        const long long sealed = sealed_through;
+        if (stop.stop_requested() || !flush_write_batch())
+            return false;
+        std::size_t hot_count = 0;
+        if (sealed >= 0) {
+            const auto hot = dag.hot_section_ids(SectionId(0), SectionId(sealed));
+            if (!hot.has_value() || !begin_write_batch())
+                return false;
+            for (const auto &id : hot.value()) {
+                const auto found   = dag.read_section_batch(id, id);
+                const auto section = found.find(id);
+                if (!replace_section(section == found.end() ? Section { .id = id } : section->second)) {
+                    rollback_write_batch();
+                    return false;
+                }
+            }
+            if (!flush_write_batch())
+                return false;
+            hot_count = hot.value().size();
+        }
+        const auto remove_tail = fmt::format(
+            "DELETE FROM tx_index WHERE section > {0};"
+            "DELETE FROM contract_tx_index WHERE section > {0}",
+            sealed);
+        if (!exec(remove_tail.c_str()))
+            return false;
+        std::uint64_t count    = 0;
+        const auto    position = append_sections(dag, sealed + 1, stop, count);
+        if (!position.has_value() || !complete_rebuild(position.value()))
+            return false;
+        eLog("[ChainIndex] Tail rebuild done, {} tx above section {}, {} hot sections below it",
+             count,
+             sealed,
+             hot_count);
+        return true;
+    }
+
+    bool complete_rebuild(long long sealed) {
+        // One statement, so the version is never current with an older position.
+        derived_index_ready = exec(fmt::format("INSERT OR REPLACE INTO index_meta(key, value)"
+                                               " VALUES ('derived_index_version', '{}'), ('sealed_through', '{}')",
+                                               DERIVED_INDEX_VERSION,
+                                               sealed)
+                                       .c_str());
+        if (derived_index_ready)
+            sealed_through = sealed;
+        return derived_index_ready;
+    }
+
     static ChainIndexEntry row_to_entry(sqlite3_stmt *s) {
         // Column order: section, sender_blob, receiver_blob, token_blob, type,
         // timestamp, amount. Hash isn't stored — callers fetch it via Dag if needed.
@@ -645,26 +757,9 @@ void ChainIndex::on_section_written(const Section &s) {
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
     if (!impl_->begin_write_batch())
         return;
-    auto section = static_cast<sqlite3_int64>(section_to_u64(s.id));
-    sqlite3_reset(impl_->stmt_delete_section);
-    sqlite3_bind_int64(impl_->stmt_delete_section, 1, section);
-    if (sqlite3_step(impl_->stmt_delete_section) != SQLITE_DONE) {
-        eWarning("[ChainIndex] section cleanup failed: {}", sqlite3_errmsg(impl_->db));
+    if (!impl_->replace_section(s)) {
         impl_->rollback_write_batch();
         return;
-    }
-    sqlite3_reset(impl_->stmt_delete_contract_section);
-    sqlite3_bind_int64(impl_->stmt_delete_contract_section, 1, section);
-    if (sqlite3_step(impl_->stmt_delete_contract_section) != SQLITE_DONE) {
-        eWarning("[ChainIndex] contract section cleanup failed: {}", sqlite3_errmsg(impl_->db));
-        impl_->rollback_write_batch();
-        return;
-    }
-    for (const auto &tx : s.transactions) {
-        if (!impl_->insert_tx(tx, s.id)) {
-            impl_->rollback_write_batch();
-            return;
-        }
     }
     impl_->finish_section_write();
 }
@@ -824,89 +919,112 @@ void ChainIndex::rebuild_from_disk(std::stop_token stop) {
     if (!dag)
         return;
 
-    eLog("[ChainIndex] Rebuild started");
-
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
+
+    if (!impl_->derived_index_ready && impl_->sealed_through != NO_SEALED_POSITION
+        && (impl_->recover_tail(*dag, stop) || stop.stop_requested()))
+        return;
+
+    eLog("[ChainIndex] Rebuild started");
 
     if (!impl_->invalidate_derived_index() || stop.stop_requested())
         return;
 
-    impl_->exec("PRAGMA journal_mode = MEMORY");
-    impl_->exec("PRAGMA synchronous = OFF");
-    struct Restore {
-        Impl *i;
-        ~Restore() {
-            i->actor_cache.map.clear();
-            i->token_cache.map.clear();
-            i->exec("PRAGMA synchronous = NORMAL");
-            i->exec("PRAGMA journal_mode = WAL");
-        }
-    } restore_on_exit { impl_.get() };
+    std::uint64_t            count = 0;
+    std::optional<long long> sealed;
+    {
+        impl_->exec("PRAGMA journal_mode = MEMORY");
+        impl_->exec("PRAGMA synchronous = OFF");
+        struct Restore {
+            Impl *i;
+            ~Restore() {
+                i->exec("PRAGMA synchronous = NORMAL");
+                i->exec("PRAGMA journal_mode = WAL");
+            }
+        } restore_on_exit { impl_.get() };
 
-    if (!impl_->exec("DELETE FROM tx_index") || !impl_->exec("DELETE FROM contract_tx_index")
-        || !impl_->exec("DELETE FROM actors") || !impl_->exec("DELETE FROM tokens"))
-        return;
-    impl_->actor_cache.map.clear();
-    impl_->token_cache.map.clear();
-
-    if (!impl_->exec("BEGIN IMMEDIATE"))
-        return;
-
-    const SectionId first = dag->first_saved_section();
-    const SectionId last  = dag->current_section();
-    std::uint64_t   count = 0;
-
-    std::map<SectionId, Section> sections;
-    SectionId                    read_through = first - 1;
-    for (SectionId i = first; i <= last; i = i + 1) {
-        if (stop.stop_requested()) {
-            impl_->exec("ROLLBACK");
+        if (!impl_->exec("DELETE FROM tx_index") || !impl_->exec("DELETE FROM contract_tx_index")
+            || !impl_->exec("DELETE FROM actors") || !impl_->exec("DELETE FROM tokens"))
             return;
-        }
-        if (i > read_through) {
-            sections.clear();
-            read_through = std::min(last, i + Pack::SECTIONS_PER_FRAME - 1);
-            sections     = dag->read_section_batch(i, read_through);
-        }
-        const auto section = sections.find(i);
-        if (section == sections.end())
-            continue;
-        for (const auto &tx : section->second.transactions) {
-            if (stop.stop_requested() || !impl_->insert_tx(tx, section->second.id)) {
-                impl_->exec("ROLLBACK");
-                return;
-            }
-            count++;
-            if (count % 10000 == 0) {
-                if (!impl_->exec("COMMIT") || !impl_->exec("BEGIN IMMEDIATE")) {
-                    impl_->exec("ROLLBACK");
-                    return;
-                }
-                eLog("[ChainIndex] Rebuild progress: {} tx", count);
-            }
-        }
+        impl_->actor_cache.map.clear();
+        impl_->token_cache.map.clear();
+
+        const auto first = std::max(dag->first_saved_section(), SectionId(0));
+        sealed = impl_->append_sections(*dag, static_cast<long long>(section_to_u64(first)), stop, count);
     }
-    if (!impl_->exec("COMMIT")) {
-        impl_->exec("ROLLBACK");
-        return;
-    }
-    if (stop.stop_requested())
+    if (!sealed.has_value() || stop.stop_requested())
         return;
     impl_->exec("ANALYZE");
-    impl_->derived_index_ready =
-        impl_->exec("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('derived_index_version', '2')");
+    // The bulk load is not synced. The checkpoint syncs the database file before the
+    // sealed position becomes valid, so a power loss cannot keep only the position.
+    if (sqlite3_wal_checkpoint_v2(impl_->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr) != SQLITE_OK) {
+        eWarning("[ChainIndex] Rebuild checkpoint failed: {}", sqlite3_errmsg(impl_->db));
+        return;
+    }
+    if (!impl_->complete_rebuild(sealed.value()))
+        return;
 
     eLog("[ChainIndex] Rebuild done, {} tx, {} actors, {} tokens",
          count,
          impl_->actor_cache.map.size(),
          impl_->token_cache.map.size());
+    impl_->actor_cache.map.clear();
+    impl_->token_cache.map.clear();
+}
+
+void ChainIndex::index_sealed(std::stop_token stop) {
+    if (!impl_->db || !impl_->node)
+        return;
+
+    auto *dag = impl_->node->dag();
+    if (!dag)
+        return;
+
+    const SectionId packed = dag->last_packed_section();
+    while (!stop.stop_requested()) {
+        const long long position = impl_->sealed_through;
+        const SectionId first(position + 1);
+        if (position == NO_SEALED_POSITION || first > packed || !dag->has_pack(first))
+            return;
+        const SectionId last     = std::min(packed, first + Pack::SECTIONS_PER_FRAME - 1);
+        const auto      sections = dag->read_section_batch(first, last);
+        if (SectionId(sections.size()) != last - first + 1)
+            return;
+
+        std::lock_guard<std::mutex> lock(impl_->write_mutex);
+        if (impl_->sealed_through != position)
+            continue;
+        // A hot copy can be newer than the copy that was read without the lock.
+        // Its writer adds its rows, and recovery replaces them.
+        const auto hot = dag->hot_section_ids(first, last);
+        if (!hot.has_value() || !impl_->flush_write_batch() || !impl_->begin_write_batch())
+            return;
+        for (const auto &[id, section] : sections) {
+            if (!hot.value().contains(id) && !impl_->replace_section(section)) {
+                impl_->rollback_write_batch();
+                return;
+            }
+        }
+        const auto sealed = position + static_cast<long long>(sections.size());
+        const auto update =
+            fmt::format("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('sealed_through', '{}')", sealed);
+        if (!impl_->exec(update.c_str())) {
+            impl_->rollback_write_batch();
+            return;
+        }
+        if (!impl_->flush_write_batch())
+            return;
+        impl_->sealed_through = sealed;
+    }
 }
 
 void ChainIndex::clear() {
     if (!impl_->db)
         return;
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
-    if (!impl_->flush_write_batch())
+    // Remove the position first. It must not cover rows that are already deleted.
+    impl_->sealed_through = NO_SEALED_POSITION;
+    if (!impl_->flush_write_batch() || !impl_->exec("DELETE FROM index_meta WHERE key = 'sealed_through'"))
         return;
     if (!impl_->exec("DELETE FROM tx_index") || !impl_->exec("DELETE FROM contract_tx_index")
         || !impl_->exec("DELETE FROM actors") || !impl_->exec("DELETE FROM tokens"))

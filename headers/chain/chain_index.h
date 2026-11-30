@@ -64,6 +64,11 @@ struct ChainIndexEntry {
  * The database (dag/cache/ChainIndex.db) is rebuildable from packs+hot; if the
  * file is missing or truncated, rebuild_from_disk() walks the on-disk chain and
  * repopulates from scratch with sync-off + journal-in-memory for speed.
+ *
+ * The durable sealed position limits the work after an unclean stop. The rows of
+ * each section at or below it agree with the stored section, unless the section
+ * has a hot copy. The position moves in the transaction that writes these rows
+ * from sealed sections, so it does not depend on the live writers.
  */
 class EXTRACHAIN_EXPORT ChainIndex {
 public:
@@ -114,11 +119,16 @@ public:
     // Persist pending reconstruction before a separate recovery marker is removed.
     bool invalidate_derived_index();
 
-    // Rebuild index from pack registry + hot sections. Blocking; safe to call
-    // on startup if we suspect the index is stale (missing file, row-count
-    // mismatch, etc.). Uses bulk-load pragmas (sync=off, journal=memory) and
-    // restores safe settings afterwards.
+    // Rebuild index from pack registry + hot sections. Blocking. An incomplete
+    // index with a sealed position gets new rows only for the sections above the
+    // position and for the hot sections. Any other index gets a full rebuild.
+    // It uses bulk-load pragmas (sync=off, journal=memory) and restores safe
+    // settings afterwards.
     void rebuild_from_disk(std::stop_token stop = { });
+
+    // Write the rows of newly packed sections again and move the sealed position.
+    // Sections are read without the index lock, so live writers do not wait.
+    void index_sealed(std::stop_token stop = {});
 
     // Drop all rows. Used by wipe flows.
     void clear();

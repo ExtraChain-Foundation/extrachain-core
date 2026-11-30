@@ -79,6 +79,7 @@ struct HotSectionStore::Impl {
     sqlite3_stmt      *get_stmt         = nullptr;
     sqlite3_stmt      *contains_stmt    = nullptr;
     sqlite3_stmt      *range_stmt       = nullptr;
+    sqlite3_stmt      *ids_stmt         = nullptr;
     sqlite3_stmt      *bounds_stmt      = nullptr;
     sqlite3_stmt      *meta_put_stmt    = nullptr;
     sqlite3_stmt      *meta_get_stmt    = nullptr;
@@ -91,6 +92,7 @@ struct HotSectionStore::Impl {
         sqlite3_finalize(get_stmt);
         sqlite3_finalize(contains_stmt);
         sqlite3_finalize(range_stmt);
+        sqlite3_finalize(ids_stmt);
         sqlite3_finalize(bounds_stmt);
         sqlite3_finalize(meta_put_stmt);
         sqlite3_finalize(meta_get_stmt);
@@ -196,6 +198,7 @@ struct HotSectionStore::Impl {
         range_stmt = prepare(
             "SELECT section,payload FROM sections "
             "WHERE section>=?1 AND section<=?2 ORDER BY section");
+        ids_stmt      = prepare("SELECT section FROM sections WHERE section>=?1 AND section<=?2");
         bounds_stmt   = prepare("SELECT MIN(section),MAX(section) FROM sections");
         meta_put_stmt = prepare(
             "INSERT INTO chain_meta(key,value) VALUES(?1,?2)"
@@ -203,7 +206,7 @@ struct HotSectionStore::Impl {
         meta_get_stmt    = prepare("SELECT value FROM chain_meta WHERE key=?1");
         erase_range_stmt = prepare("DELETE FROM sections WHERE section>=?1 AND section<=?2");
         erase_from_stmt  = prepare("DELETE FROM sections WHERE section>=?1");
-        return put_stmt && get_stmt && contains_stmt && range_stmt && bounds_stmt && meta_put_stmt
+        return put_stmt && get_stmt && contains_stmt && range_stmt && ids_stmt && bounds_stmt && meta_put_stmt
                && meta_get_stmt && erase_range_stmt && erase_from_stmt;
     }
 };
@@ -218,8 +221,8 @@ HotSectionStore::~HotSectionStore() = default;
 
 bool HotSectionStore::is_open() const {
     return impl_->db && impl_->put_stmt && impl_->get_stmt && impl_->contains_stmt && impl_->range_stmt
-           && impl_->bounds_stmt && impl_->meta_put_stmt && impl_->meta_get_stmt && impl_->erase_range_stmt
-           && impl_->erase_from_stmt;
+           && impl_->ids_stmt && impl_->bounds_stmt && impl_->meta_put_stmt && impl_->meta_get_stmt
+           && impl_->erase_range_stmt && impl_->erase_from_stmt;
 }
 
 bool HotSectionStore::put(const SectionId &section, const std::string &payload) {
@@ -376,6 +379,25 @@ std::map<SectionId, std::string> HotSectionStore::read_range(const SectionId &fr
             result.emplace(SectionId(static_cast<long long>(section)), std::move(payload.value()));
     }
     sqlite3_reset(impl_->range_stmt);
+    return result;
+}
+
+std::optional<std::set<SectionId>> HotSectionStore::section_ids(const SectionId &from, const SectionId &to) const {
+    const auto first = section_to_i64(from);
+    const auto last  = section_to_i64(to);
+    if (!is_open() || !first.has_value() || !last.has_value())
+        return std::nullopt;
+    std::set<SectionId> result;
+    std::lock_guard     lock(impl_->mutex);
+    sqlite3_reset(impl_->ids_stmt);
+    sqlite3_bind_int64(impl_->ids_stmt, 1, *first);
+    sqlite3_bind_int64(impl_->ids_stmt, 2, *last);
+    int status = sqlite3_step(impl_->ids_stmt);
+    for (; status == SQLITE_ROW; status = sqlite3_step(impl_->ids_stmt))
+        result.emplace(static_cast<long long>(sqlite3_column_int64(impl_->ids_stmt, 0)));
+    sqlite3_reset(impl_->ids_stmt);
+    if (status != SQLITE_DONE)
+        return std::nullopt;
     return result;
 }
 

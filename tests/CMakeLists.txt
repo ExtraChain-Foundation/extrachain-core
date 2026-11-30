@@ -69,6 +69,10 @@ add_core_test_executable(extrachain-chain-index-restart chain_index_restart.cpp)
 add_test(NAME chain-index-restart COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/chain_index_restart.py $<TARGET_FILE:extrachain-chain-index-restart>)
 set_tests_properties(chain-index-restart PROPERTIES TIMEOUT 90)
+add_core_test_executable(extrachain-chain-index-tail chain_index_tail.cpp)
+add_test(NAME chain-index-tail COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/chain_index_tail.py $<TARGET_FILE:extrachain-chain-index-tail>)
+set_tests_properties(chain-index-tail PROPERTIES TIMEOUT 300)
 add_test(NAME history-sync COMMAND extrachain-history-sync)
 add_test(NAME control-only-repair COMMAND extrachain-history-sync controls)
 add_test(NAME sync-one-section-behind COMMAND extrachain-history-sync tip)

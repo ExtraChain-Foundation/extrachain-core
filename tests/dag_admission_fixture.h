@@ -79,6 +79,20 @@ public:
         dag.pack_hot_sections(SectionId(0), dag.first_saved_section_, dag.pack_hot_generation_.load());
     }
 
+    // What a live write does after it stores a section.
+    static void schedule_packing(Dag& dag) {
+        dag.try_pack_hot();
+    }
+
+    static bool packing_scheduled(Dag& dag) {
+        return dag.pack_hot_completion_->scheduled.load();
+    }
+
+    static bool write_without_hot_store(Dag& dag, const Section& section) {
+        dag.hot_section_store_.reset();
+        return dag.write_section(section).has_value();
+    }
+
     static bool packing(Dag& dag) {
         if (!dag.pack_mutex_.try_lock())
             return true;
