@@ -140,7 +140,7 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         TEST_REQUIRE(!flood.empty());
-        TEST_REQUIRE_EQ(flood.front().app, std::string(CustomAppSecretFlood));
+        TEST_REQUIRE_EQ(flood.front().app, std::string(SecretChat::CustomAppSecretFlood));
         TEST_REQUIRE_EQ(flood.front().sender_key.size(), std::size_t(crypto_sign_PUBLICKEYBYTES));
         TEST_REQUIRE(flood.front().data.size() <= MaxTaggedCustomBytes);
 
