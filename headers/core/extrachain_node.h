@@ -76,6 +76,7 @@ enum class MessageType;
 enum class MessageStatus;
 class WebSocketService;
 class ChatManager;
+class SecretChatService;
 class ThothManager;
 class JanusManager;
 namespace ExtraChain::Contracts {
@@ -165,6 +166,7 @@ namespace ExtraChain::Core {
         std::unique_ptr<DataMiningManager>                                             dmm_;
         std::unique_ptr<TokenManager>                                                  token_manager_;
         std::unique_ptr<ChatManager>                                                   chat_manager_;
+        std::unique_ptr<SecretChatService>                                             secret_chats_;
         std::unique_ptr<ThothManager>                                                  thoth_manager_;
         std::unique_ptr<JanusManager>                                                  janus_manager_;
         std::unique_ptr<ExtraChain::Contracts::ContractManager>   contract_manager_;
@@ -414,6 +416,8 @@ namespace ExtraChain::Core {
         bool is_custom_app_;
 
         ChatManager*  chat_manager();
+        // Secret chats of the signed-in profile; null before the core starts and after it is released
+        SecretChatService* secret_chats();
         ThothManager* thoth_manager();
         JanusManager* janus_manager();
 

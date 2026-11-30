@@ -82,6 +82,7 @@ namespace {
 #include "runtime/deadline_task.h"
 #include "runtime/periodic_task.h"
 #include "chat/chat_manager.h"
+#include "chat/secret_chat_service.h"
 #include "contracts/contract_manager.h"
 #include "contracts/contract_codec.h"
 #include "contracts/contract_hash.h"
@@ -391,6 +392,7 @@ namespace ExtraChain::Core {
         dmm_           = std::make_unique<DataMiningManager>(this);
         token_manager_ = std::make_unique<TokenManager>(this);
         chat_manager_  = std::make_unique<ChatManager>(this);
+        secret_chats_  = std::make_unique<SecretChatService>(this);
         core_connections_.emplace_back(
             dfs_->downloaded_event().subscribe([this](const ActorId& owner_id, const Dfs::DirRow& row) {
                 boost::asio::post(serial_executor(), [this, owner_id, row] {
@@ -495,6 +497,8 @@ namespace ExtraChain::Core {
         }
         node_enabled.store(false, std::memory_order_release);
         core_connections_.clear();
+        // Before the runtime stops: the service's timer runs on it, and its work uses the managers below
+        secret_chats_.reset();
         dag_sync_timer_.reset();
         dag_peer_info_timer_.reset();
         backfill_timer_.reset();
@@ -2484,6 +2488,10 @@ namespace ExtraChain::Core {
 
     ChatManager* ExtraChainNode::chat_manager() {
         return chat_manager_.get();
+    }
+
+    SecretChatService* ExtraChainNode::secret_chats() {
+        return secret_chats_.get();
     }
 
     ThothManager* ExtraChainNode::thoth_manager() {

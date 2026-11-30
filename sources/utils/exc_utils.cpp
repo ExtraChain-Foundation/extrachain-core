@@ -334,7 +334,9 @@ void Utils::wipeDataFiles() {
                               Profiles::folder,
                               std::string("tmp"),
                               std::string("encrypt"),
-                              std::string("tokens") }) {
+                              std::string("tokens"),
+                              // Secret chats of every profile on this device: sessions, queues, histories
+                              std::string("secret-chats") }) {
         std::error_code error;
         std::filesystem::remove_all(path, error);
     }
