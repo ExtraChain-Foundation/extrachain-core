@@ -97,11 +97,16 @@ std::optional<ExtraChain::Contracts::ContractOverlay> Dag::contract_overlay_of(c
     return found == contract_overlays_.end() ? std::nullopt : std::optional(found->second);
 }
 
-void Dag::keep_contract_overlay(const std::string &header_hash, ExtraChain::Contracts::ContractOverlay overlay) {
+void Dag::drop_contract_overlay(const std::string &header_hash) {
     std::lock_guard lock(contract_overlays_mutex_);
     std::erase_if(contract_overlays_, [&](const auto &entry) {
         return entry.first == header_hash;
     });
+}
+
+void Dag::keep_contract_overlay(const std::string &header_hash, ExtraChain::Contracts::ContractOverlay overlay) {
+    drop_contract_overlay(header_hash);
+    std::lock_guard lock(contract_overlays_mutex_);
     if (contract_overlays_.size() >= CONTRACT_OVERLAYS_LIMIT)
         contract_overlays_.pop_front();
     contract_overlays_.emplace_back(header_hash, std::move(overlay));
@@ -2620,7 +2625,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         return std::unexpected(overlay.error());
     ExtraChain::Contracts::ContractBatchUsage usage;
     ExtraChain::Contracts::ContractExecution  execution { .overlay = &overlay.value(), .usage = &usage };
-    const auto contracts_deadline = std::chrono::steady_clock::now() + CONTRACT_BUILD_TIME;
+    std::optional<std::chrono::steady_clock::time_point> contracts_deadline;
     for (std::size_t index = 0; index < intents.size(); ++index) {
         if (blocked_senders.contains(intents[index].intent.sender))
             continue;
@@ -2636,10 +2641,13 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         }
         if (is_contract_operation(intents[index].intent.operation)) {
             // The next batch takes the requests that do not fit in the contract budget.
-            if (usage.full() || std::chrono::steady_clock::now() >= contracts_deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (usage.full() || (contracts_deadline.has_value() && now >= contracts_deadline.value())) {
                 blocked_senders.insert(intents[index].intent.sender);
                 continue;
             }
+            if (!contracts_deadline.has_value())
+                contracts_deadline = now + CONTRACT_BUILD_TIME;
             const auto result = node->complete_contract_intent(materialized.value(), &execution);
             if (result != TransactionProveError::NoError) {
                 auto *requests = result == TransactionProveError::ContractDependencyMissing ? deferred_contracts
@@ -2928,6 +2936,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
                 return std::unexpected(ConsensusError::StorageFailure);
             }
         }
+        drop_contract_overlay(batch.header_hash);
         return {};
     };
 
@@ -3061,23 +3070,28 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
     }
     // Validation of the next batch reads the token imports of this one; the cache pass
     // reaches these sections only CACHE_LAG_SECTIONS later.
+    std::vector<Transaction> installed;
     for (const auto &[_, bytes] : sections) {
         const auto section = Json::deserialize<Section>(bytes);
         if (!section.has_value()) {
             return std::unexpected(ConsensusError::StorageFailure);
         }
-        for (const auto *ordered : ExtraChain::Contracts::execution_order(section.value().transactions)) {
-            const auto &transaction = *ordered;
-            cache_.index_contract_transaction(transaction);
-            // Legacy admission reaches the token registry through check_self; a finalized
-            // batch does not pass it, so a token created under Shadow never got its row.
-            if (transaction.type() == TransactionType::ContractDeploy
-                || (transaction.type() == TransactionType::ContractCall && transaction.meta().has_value()
-                    && transaction.meta()->find("\"legacy_migration\"") != std::string::npos)) {
-                boost::asio::post(node->serial_executor(), [node = node, transaction] {
-                    node->selfTxInitContractAdded(transaction);
-                });
-            }
+        installed.insert(installed.end(),
+                         section.value().transactions.begin(),
+                         section.value().transactions.end());
+    }
+    const auto ordered = ExtraChain::Contracts::execution_order(installed);
+    cache_.index_contract_transactions(ordered);
+    for (const auto *entry : ordered) {
+        const auto &transaction = *entry;
+        // Legacy admission reaches the token registry through check_self; a finalized
+        // batch does not pass it, so a token created under Shadow never got its row.
+        if (transaction.type() == TransactionType::ContractDeploy
+            || (transaction.type() == TransactionType::ContractCall && transaction.meta().has_value()
+                && transaction.meta()->find("\"legacy_migration\"") != std::string::npos)) {
+            boost::asio::post(node->serial_executor(), [node = node, transaction] {
+                node->selfTxInitContractAdded(transaction);
+            });
         }
     }
     update_range(true);

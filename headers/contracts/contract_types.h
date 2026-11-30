@@ -296,8 +296,9 @@ namespace ExtraChain::Contracts {
     };
 
     // The contract transactions of one batch. The signed instruction limits bound the time,
-    // and the record bytes bound the memory and the host copies. A batch takes its first
-    // transaction in any case.
+    // and the record bytes bound the memory and the host copies. One transaction can use the
+    // complete budget, and a batch takes transactions until the budget is used, so a batch
+    // uses less than two budgets.
     struct EXTRACHAIN_EXPORT ContractBatchUsage {
         static constexpr std::uint64_t MaximumInstructions = 50'000'000;
         static constexpr std::uint64_t MaximumBytes        = 64 * 1024 * 1024;
@@ -306,8 +307,12 @@ namespace ExtraChain::Contracts {
         std::uint64_t instructions = 0;
         std::uint64_t bytes        = 0;
 
+        // The use of one transaction.
+        [[nodiscard]] static ContractBatchUsage of(const PreparedContractChange &change,
+                                                   std::int32_t                  instruction_limit);
+
         [[nodiscard]] bool full() const;
-        void               add(const PreparedContractChange &change, std::int32_t instruction_limit);
+        void               add(const ContractBatchUsage &other);
     };
 
     // The execution of ordered contract intents. A replay of certified ancestors has no usage.

@@ -1821,6 +1821,9 @@ namespace ExtraChain::Core {
             if (result != TransactionProveError::NoError)
                 return result;
             if (execution != nullptr) {
+                if (ExtraChain::Contracts::ContractBatchUsage::of(change, instructions).bytes
+                    > ExtraChain::Contracts::ContractBatchUsage::MaximumBytes)
+                    return TransactionProveError::InvalidContractPayload;
                 execution->instructions = instructions;
                 execution->change       = std::move(change);
             } else if (stage_change && !stage_contract_change(transaction.hash(), std::move(change))) {

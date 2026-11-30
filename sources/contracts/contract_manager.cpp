@@ -259,26 +259,34 @@ namespace ExtraChain::Contracts {
         return instructions >= MaximumInstructions || bytes >= MaximumBytes;
     }
 
-    void ContractBatchUsage::add(const PreparedContractChange &change, std::int32_t instruction_limit) {
-        ++transactions;
+    void ContractBatchUsage::add(const ContractBatchUsage &other) {
+        transactions += other.transactions;
+        instructions += other.instructions;
+        bytes += other.bytes;
+    }
+
+    ContractBatchUsage ContractBatchUsage::of(const PreparedContractChange &change,
+                                              std::int32_t                  instruction_limit) {
+        ContractBatchUsage result { .transactions = 1 };
         const auto charge = [&](const auto &self, const PreparedContractChange &current) -> void {
             // An upgrade runs the authorization and the migration.
             const auto &version = current.record.versions.at(current.record.active_version - 1);
             const bool  upgrade =
                 current.kind == ContractChangeKind::Replace && current.expected_version != version.version;
-            instructions += static_cast<std::uint64_t>(instruction_limit) * (upgrade ? 2 : 1);
-            bytes += version.module.size() + version.revisions.back().state.size();
+            result.instructions += static_cast<std::uint64_t>(instruction_limit) * (upgrade ? 2 : 1);
+            result.bytes += version.module.size() + version.revisions.back().state.size();
             for (const auto &child : current.children)
                 self(self, child);
         };
         charge(charge, change);
+        return result;
     }
 
     void ContractExecution::accept(std::string_view transaction_hash) {
         if (!change.has_value())
             return;
         if (usage != nullptr)
-            usage->add(change.value(), instructions);
+            usage->add(ContractBatchUsage::of(change.value(), instructions));
         overlay->apply(change.value(), transaction_hash);
         change.reset();
     }
@@ -660,6 +668,12 @@ namespace ExtraChain::Contracts {
             if (call_count >= ContractMaximumCalls || depth >= ContractMaximumCallDepth) {
                 return std::unexpected(
                     failure(ContractError::CallDepthExceeded, "Contract call graph exceeds its limit"));
+            }
+            // A signed limit applies to each execution; stop before the next one exceeds the budget.
+            if (static_cast<std::uint64_t>(scope.instructions) * (call_count + 1)
+                > ContractBatchUsage::MaximumInstructions) {
+                return std::unexpected(failure(ContractError::CallDepthExceeded,
+                                               "Contract call graph exceeds its instruction budget"));
             }
             if (std::ranges::find(stack, effect.target) != stack.end() || touched.contains(effect.target)) {
                 return std::unexpected(

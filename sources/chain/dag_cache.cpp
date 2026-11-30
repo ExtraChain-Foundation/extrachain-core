@@ -1316,9 +1316,30 @@ DagCache::indexed_token_migrations() {
     return std::pair { std::move(rows), cached_section_ };
 }
 
-void DagCache::index_contract_transactions(const std::set<Transaction>& transactions) {
-    for (const auto& ordered : ExtraChain::Contracts::contract_execution_order(transactions))
-        index_contract_transaction(*ordered.transaction);
+void DagCache::index_contract_transactions(const std::vector<const Transaction*>& ordered) {
+    std::lock_guard lock(mutex_);
+    if (std::ranges::none_of(ordered,
+                             [](const auto* transaction) {
+                                 return is_contract_transaction(transaction->type());
+                             })
+        || !init_db()) {
+        return;
+    }
+    const auto index = [&] {
+        for (const auto* transaction : ordered)
+            index_contract_transaction(*transaction);
+    };
+    // A write of its own waits for the disk, about 16 ms for each call on storage1.
+    if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION")) {
+        index();
+        return;
+    }
+    index();
+    if (!cache_db_->query("COMMIT")) {
+        eWarning("[DagCache] The contract catalog of a batch was not written at once");
+        static_cast<void>(cache_db_->query("ROLLBACK"));
+        index();
+    }
 }
 
 void DagCache::index_contract_transaction(const Transaction& transaction) {
@@ -1432,7 +1453,7 @@ ExtraChain::Contracts::ContractCatalogPage DagCache::list_contracts(
             const auto section = dag->read_section(id);
             if (!section.has_value())
                 continue;
-            index_contract_transactions(section.value().transactions);
+            index_contract_transactions(ExtraChain::Contracts::execution_order(section.value().transactions));
         }
     }
 
@@ -1496,7 +1517,7 @@ bool DagCache::rebuild_contract_catalog() {
         if (!section.has_value()) {
             continue;
         }
-        index_contract_transactions(section->transactions);
+        index_contract_transactions(ExtraChain::Contracts::execution_order(section->transactions));
     }
     return mark_contract_catalog_follows_cache();
 }

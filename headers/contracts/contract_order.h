@@ -61,16 +61,13 @@ namespace ExtraChain::Contracts {
     [[nodiscard]] std::vector<OrderedContractTransaction> contract_execution_order(
         const Transactions &transactions) {
         std::vector<OrderedContractTransaction> result;
-        for (const Transaction &transaction : transactions) {
-            if (!is_contract_transaction(transaction.type()) || !transaction.meta().has_value())
+        for (const auto *transaction : execution_order(transactions)) {
+            if (!is_contract_transaction(transaction->type()) || !transaction->meta().has_value())
                 continue;
-            auto metadata = Json::deserialize<ContractTransactionData>(transaction.meta().value());
+            auto metadata = Json::deserialize<ContractTransactionData>(transaction->meta().value());
             if (metadata.has_value())
-                result.push_back({ &transaction, std::move(metadata.value()) });
+                result.push_back({ transaction, std::move(metadata.value()) });
         }
-        std::ranges::stable_sort(result, {}, [](const OrderedContractTransaction &entry) {
-            return std::pair { entry.transaction->section(), entry.metadata.sequence };
-        });
         return result;
     }
 

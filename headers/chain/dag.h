@@ -1096,6 +1096,7 @@ private:
     std::expected<ExtraChain::Contracts::ContractOverlay, ExtraChain::Consensus::ConsensusError>
     contract_overlay_after(const std::string &parent_hash, const std::vector<const Transaction *> &ancestors);
     std::optional<ExtraChain::Contracts::ContractOverlay> contract_overlay_of(const std::string &header_hash);
+    void                                                  drop_contract_overlay(const std::string &header_hash);
     void keep_contract_overlay(const std::string &header_hash, ExtraChain::Contracts::ContractOverlay overlay);
 
     std::optional<Section> read_section_unlocked(const SectionId &section_id, bool include_packs) const;

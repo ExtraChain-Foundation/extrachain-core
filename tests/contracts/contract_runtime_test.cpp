@@ -1549,10 +1549,11 @@ namespace {
                 "A call used more than its signed instruction limit");
         ContractBatchUsage usage;
         require(!usage.full(), "An empty batch is full");
-        usage.add(*upgrade, 1'000);
+        usage.add(ContractBatchUsage::of(*upgrade, 1'000));
         require(usage.transactions == 1 && usage.instructions == 2'000 && usage.bytes > fungible_module.size(),
                 "A batch does not count both executions of an upgrade");
-        usage.add(*call, static_cast<std::int32_t>(ContractBatchUsage::MaximumInstructions));
+        usage.add(
+            ContractBatchUsage::of(*call, static_cast<std::int32_t>(ContractBatchUsage::MaximumInstructions)));
         require(usage.transactions == 2 && usage.full(), "A batch does not stop at its instruction budget");
     }
 
