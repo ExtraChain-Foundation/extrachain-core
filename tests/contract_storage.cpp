@@ -10,6 +10,7 @@
 #include "chain/actor_index.h"
 #include "contracts/dfs_contract_storage.h"
 #include "contracts/contract_codec.h"
+#include "contracts/contract_order.h"
 #include "contracts/standard_token.h"
 #include "contracts/contract_hash.h"
 #include "consensus/consensus_protocol.h"
@@ -225,6 +226,7 @@ int main() {
             .method           = "init",
             .arguments_base64 = Utils::to_base64(token_arguments.value()),
             .module_hash      = version.module_hash,
+            .instructions     = 1'000'000,
         };
         const auto request_metadata = Json::serialize(input);
         const auto intent           = make_intent(
@@ -343,14 +345,14 @@ int main() {
             TEST_REQUIRE(prior.has_value());
             const auto&                   prior_version  = prior.value().versions.back();
             const auto&                   prior_revision = prior_version.revisions.back();
+            TEST_REQUIRE_EQ(prior_revision.revision + 1, next_revision);
             const ContractTransactionData call_input {
-                .kind                = std::string(FungibleTokenKind),
-                .language            = "rust",
-                .method              = "transfer",
-                .arguments_base64    = Utils::to_base64(arguments.value()),
-                .module_hash         = prior_version.module_hash,
-                .previous_state_hash = prior_revision.state_hash,
-                .revision            = next_revision,
+                .kind             = std::string(FungibleTokenKind),
+                .language         = "rust",
+                .method           = "transfer",
+                .arguments_base64 = Utils::to_base64(arguments.value()),
+                .module_hash      = prior_version.module_hash,
+                .instructions     = 500'000,
             };
             const auto metadata    = Json::serialize(call_input);
             const auto signed_call = make_intent(
@@ -373,7 +375,9 @@ int main() {
                                            {});
             TEST_REQUIRE(call.has_value());
             TEST_REQUIRE_EQ(node->complete_contract_intent(call.value()), TransactionProveError::NoError);
-            TEST_REQUIRE_EQ(node->validate_contract_transaction(call.value()), TransactionProveError::NoError);
+            // A batch install does not use the changes that the legacy admission stages.
+            TEST_REQUIRE_EQ(node->validate_contract_transaction(call.value(), next_revision != 9),
+                            TransactionProveError::NoError);
             const auto result = Json::deserialize<ContractTransactionData>(call.value().meta().value());
             TEST_REQUIRE(result.has_value());
             TEST_REQUIRE_EQ(result.value().checkpoint, next_revision == boundary_revision);
@@ -432,47 +436,55 @@ int main() {
         TEST_REQUIRE(checkpoint.checkpoint_storage_id.empty());
         TEST_REQUIRE_EQ(checkpoint.state, checkpoint_state);
 
-        // Two callers prepare a call from the same committed state. The second call must
-        // not enter a batch on top of the first: after the first is applied, the second names
-        // an old state, its certified batch cannot be installed and every node stops voting.
-        const auto base_record = node->contract_manager()->inspect(deployed_actor.id().to_string());
-        TEST_REQUIRE(base_record.has_value());
-        const auto    base          = base_record.value().versions.back();
+        // Many callers sign calls without a state. The leader orders them, each call continues
+        // the previous one, and a batch can continue a certified batch that is not applied.
+        const auto    contract_id   = deployed_actor.id().to_string();
+        const auto    base          = node->contract_manager()->inspect(contract_id)->versions.back();
         std::uint64_t first_section = boundary_revision + 2;
-        const auto    contract_call =
-            [&](const Actor<KeyPrivate>& caller, const char* method, const ActorId& target, std::uint64_t nonce) {
-                const auto arguments = Codec::encode_json("[\"" + target.to_string() + "\",1]");
-                TEST_REQUIRE(arguments.has_value());
-                const auto metadata    = Json::serialize(ContractTransactionData {
-                       .kind                = std::string(FungibleTokenKind),
-                       .language            = "rust",
-                       .method              = method,
-                       .arguments_base64    = Utils::to_base64(arguments.value()),
-                       .module_hash         = base.module_hash,
-                       .previous_state_hash = base.revisions.back().state_hash,
-                       .revision            = boundary_revision + 1,
-                });
-                const auto signed_call = make_intent(
-                    TransactionIntentV2 {
-                        .network_id           = owner.id(),
-                        .sender               = caller.id(),
-                        .receiver             = deployed_actor.id(),
-                        .amount               = "0",
-                        .operation            = IntentOperation::ContractCall,
-                        .account_nonce        = nonce,
-                        .valid_after_height   = 1,
-                        .expires_after_height = 1000,
-                    },
-                    metadata,
-                    caller);
-                TEST_REQUIRE(signed_call.has_value());
-                return IntentEnvelope { .intent = signed_call.value(), .metadata = metadata };
-            };
-        const auto complete = [&](const IntentEnvelope& contract_request, std::uint64_t section) {
-            auto result = materialize_intent(contract_request, section, 1, {});
-            TEST_REQUIRE(result.has_value());
-            TEST_REQUIRE_EQ(node->complete_contract_intent(result.value()), TransactionProveError::NoError);
-            return result.value();
+        const auto    contract_call = [&](const Actor<KeyPrivate>& caller,
+                                       const char*              method,
+                                       const ActorId&           target,
+                                       std::uint64_t            amount,
+                                       std::uint64_t            nonce,
+                                       std::int32_t             instructions = 500'000) {
+            const auto arguments =
+                Codec::encode_json("[\"" + target.to_string() + "\"," + std::to_string(amount) + "]");
+            TEST_REQUIRE(arguments.has_value());
+            const auto metadata    = Json::serialize(ContractTransactionData {
+                      .kind             = std::string(FungibleTokenKind),
+                      .language         = "rust",
+                      .method           = method,
+                      .arguments_base64 = Utils::to_base64(arguments.value()),
+                      .module_hash      = base.module_hash,
+                      .instructions     = instructions,
+            });
+            const auto signed_call = make_intent(
+                TransactionIntentV2 {
+                       .network_id           = owner.id(),
+                       .sender               = caller.id(),
+                       .receiver             = deployed_actor.id(),
+                       .amount               = "0",
+                       .operation            = IntentOperation::ContractCall,
+                       .account_nonce        = nonce,
+                       .valid_after_height   = 1,
+                       .expires_after_height = 1000,
+                },
+                metadata,
+                caller);
+            TEST_REQUIRE(signed_call.has_value());
+            return IntentEnvelope { .intent = signed_call.value(), .metadata = metadata };
+        };
+        const auto propose = [&](SectionBatchData batch, const std::string& parent = {}) {
+            Proposal proposal;
+            proposal.header.dag_section             = batch.manifest.last_section;
+            proposal.header.section_root            = node->dag()->shadow_batch_section_root(batch).value();
+            proposal.header.transaction_root        = batch.manifest.transaction_root;
+            proposal.header.batch_root              = hash_batch_manifest(batch.manifest);
+            proposal.header.parent_certificate_hash = parent;
+            proposal.batch                          = batch.manifest;
+            proposal.parent_certificate.header_hash = parent;
+            batch.header_hash                       = hash_header(proposal.header);
+            return std::pair { proposal, batch };
         };
         const auto batch_of = [&](std::uint64_t section, const std::set<Transaction>& transactions) {
             SectionBatchData batch;
@@ -486,14 +498,33 @@ int main() {
             batch.manifest.data_root             = calculate_data_root(batch.sections);
             batch.manifest.previous_section_root = std::string(64, 'a');
             batch.manifest.payload_bytes         = bytes.size();
-            Proposal proposal;
-            proposal.header.dag_section      = section;
-            proposal.header.section_root     = node->dag()->shadow_batch_section_root(batch).value();
-            proposal.header.transaction_root = batch.manifest.transaction_root;
-            proposal.header.batch_root       = hash_batch_manifest(batch.manifest);
-            proposal.batch                   = batch.manifest;
-            batch.header_hash                = hash_header(proposal.header);
-            return std::pair { proposal, batch };
+            return batch;
+        };
+        const auto build = [&](std::uint64_t                      section,
+                               const std::vector<IntentEnvelope>& requests,
+                               std::vector<std::string>&          refused,
+                               const std::vector<Transaction>&    ancestors = {},
+                               const std::string&                 parent    = {}) {
+            std::vector<std::string> waiting;
+            auto                     built =
+                node->dag()->build_shadow_intent_batch(SectionId(section),
+                                                       SectionId(section),
+                                                       1,
+                                                       requests,
+                                                       16 * 1024 * 1024,
+                                                       {},
+                                                       Json::serialize(Section { .id = SectionId(section - 1) }),
+                                                       std::string(64, 'a'),
+                                                       std::nullopt,
+                                                       &refused,
+                                                       &waiting,
+                                                       ancestors,
+                                                       parent);
+            TEST_REQUIRE(built.has_value() && waiting.empty());
+            return built.value();
+        };
+        const auto transactions_of = [](const SectionBatchData& batch) {
+            return Json::deserialize<Section>(batch.sections.front().second).value().transactions;
         };
         const auto accepts = [&](const std::pair<Proposal, SectionBatchData>& candidate,
                                  std::set<Transaction>                        ancestors = {}) {
@@ -501,74 +532,222 @@ int main() {
                 ->validate_shadow_batch(candidate.first, candidate.second, 16 * 1024 * 1024, std::move(ancestors))
                 .has_value();
         };
-        const auto first_request  = contract_call(owner, "transfer", other.id(), owner_nonce + 1);
-        const auto second_request = contract_call(other, "approve", owner.id(), other_nonce + 1);
-        const auto first_call     = complete(first_request, first_section);
-        const auto second_call    = complete(second_request, first_section + 1);
-        const auto first_batch    = batch_of(first_section, { first_call });
-        const auto second_batch   = batch_of(first_section + 1, { second_call });
-        TEST_REQUIRE(accepts(first_batch) && accepts(second_batch));
-        const bool stacked = accepts(second_batch, { first_call });
-        const bool paired =
-            accepts(batch_of(first_section, { first_call, complete(second_request, first_section) }));
-        // The leader keeps the second request for later and still takes other requests.
-        const auto build = [&](const std::vector<IntentEnvelope>& requests,
-                               const std::vector<Transaction>&    ancestors,
-                               std::vector<std::string>&          waiting) {
-            std::vector<std::string> refused;
-            auto                     built =
-                node->dag()->build_shadow_intent_batch(SectionId(first_section + 1),
-                                                       SectionId(first_section + 1),
-                                                       1,
-                                                       requests,
-                                                       16 * 1024 * 1024,
-                                                       {},
-                                                       Json::serialize(Section { .id = SectionId(first_section) }),
-                                                       std::string(64, 'a'),
-                                                       std::nullopt,
-                                                       &refused,
-                                                       &waiting,
-                                                       ancestors);
-            TEST_REQUIRE(built.has_value() && refused.empty());
-            return built.value().manifest.transaction_hashes;
-        };
-        const std::vector<std::string> second_hash { hash_intent(second_request.intent) };
-        std::vector<std::string>       alone, on_first, together;
-        TEST_REQUIRE(build({ second_request }, {}, alone) == second_hash && alone.empty());
-        TEST_REQUIRE(build({ second_request, transfer(owner, owner_nonce + 2) }, { first_call }, on_first).size()
-                     == 1);
-        TEST_REQUIRE_EQ(on_first, second_hash);
-        TEST_REQUIRE_EQ(build({ first_request, second_request }, {}, together).size(), 1U);
-        TEST_REQUIRE_EQ(together, second_hash);
-
-        // A nested call names the state of its contract too.
-        auto nested          = first_call;
-        auto nested_metadata = Json::deserialize<ContractTransactionData>(nested.meta().value());
-        TEST_REQUIRE(nested_metadata.has_value());
-        nested_metadata.value().transitions = { { .contract_id = deployed_actor.id().to_string() } };
-        nested.set_receiver(contract.value());
-        nested.set_meta(Json::serialize(nested_metadata.value()));
-        nested.update_hash();
-        TEST_REQUIRE(!accepts(second_batch, { nested }));
-        nested_metadata.value().transitions.clear();
-        nested.set_meta(Json::serialize(nested_metadata.value()));
-        nested.update_hash();
-        TEST_REQUIRE(accepts(second_batch, { nested }));
-
-        TEST_REQUIRE(
-            node->dag()
-                ->install_shadow_batch(first_batch.first, first_batch.second, 16 * 1024 * 1024, "first-proof")
-                .has_value());
-        const bool installed =
-            node->dag()
-                ->install_shadow_batch(second_batch.first, second_batch.second, 16 * 1024 * 1024, "second-proof")
+        const auto installs = [&](const std::pair<Proposal, SectionBatchData>& candidate, const char* proof) {
+            return node->dag()
+                ->install_shadow_batch(candidate.first, candidate.second, 16 * 1024 * 1024, proof)
                 .has_value();
-        std::printf("second call: accepted on the first %d, accepted in one batch %d, installed %d\n",
-                    stacked,
-                    paired,
-                    installed);
+        };
+        const auto head = [&] {
+            return node->contract_manager()->inspect(contract_id)->versions.back().revisions.back();
+        };
+
+        // The owner has 1,000 tokens and the other caller has none. The second call needs the
+        // result of the first; the third cannot run and leaves no trace.
+        const auto               funding  = contract_call(owner, "transfer", other.id(), 10, owner_nonce + 1);
+        const auto               spending = contract_call(other, "transfer", owner.id(), 4, other_nonce + 1);
+        const auto               failing  = contract_call(other, "transfer", owner.id(), 400, other_nonce + 2);
+        const auto               approval = contract_call(owner, "approve", other.id(), 7, owner_nonce + 2);
+        std::vector<std::string> refused;
+        const auto first_batch = build(first_section, { funding, spending, failing, approval }, refused);
+        TEST_REQUIRE(refused.empty());
+        const auto first_transactions = transactions_of(first_batch);
+        TEST_REQUIRE_EQ(first_transactions.size(), 4U);
+        const auto all = execution_order(first_transactions);
+        TEST_REQUIRE_EQ(all.size(), 4U);
+        const auto& rejection = *all[2];
+        TEST_REQUIRE_EQ(rejection.type(), TransactionType::ContractRejected);
+        TEST_REQUIRE_EQ(rejection.request_hash(), hash_intent(failing.intent));
+        TEST_REQUIRE(rejection.verify(other.to_public()));
+        const auto order = contract_execution_order(first_transactions);
+        TEST_REQUIRE_EQ(order.size(), 3U);
+        auto state = base.revisions.back();
+        for (std::size_t index = 0; index < order.size(); ++index) {
+            TEST_REQUIRE_EQ(order[index].metadata.sequence, index == 2 ? 3U : index);
+            TEST_REQUIRE_EQ(order[index].metadata.revision, state.revision + 1);
+            TEST_REQUIRE_EQ(order[index].metadata.previous_state_hash, state.state_hash);
+            state.revision   = order[index].metadata.revision;
+            state.state_hash = order[index].metadata.state_hash;
+        }
+        TEST_REQUIRE_EQ(order[1].transaction->sender(), other.id());
+
+        // A batch with another numbering, order, set or result is refused.
+        const auto changed = [&](std::size_t index, auto change) {
+            auto transactions = first_transactions;
+            auto transaction  = *order[index].transaction;
+            transactions.erase(transaction);
+            auto metadata = order[index].metadata;
+            change(metadata);
+            transaction.set_meta(Json::serialize(metadata));
+            transaction.update_hash();
+            transactions.insert(transaction);
+            return propose(batch_of(first_section, transactions));
+        };
+        TEST_REQUIRE(!accepts(changed(2, [](auto& metadata) {
+            metadata.sequence = 5;
+        })));
+        TEST_REQUIRE(!accepts(changed(1, [](auto& metadata) {
+            metadata.sequence = 0;
+        })));
+        TEST_REQUIRE(!accepts(changed(1, [](auto& metadata) {
+            metadata.state_hash = std::string(64, '0');
+        })));
+        TEST_REQUIRE(!accepts(changed(0, [](auto& metadata) {
+            metadata.instructions = 0;
+        })));
+        for (std::size_t skipped = 0; skipped + 1 < all.size(); ++skipped) {
+            auto transactions = first_transactions;
+            transactions.erase(*all[skipped]);
+            TEST_REQUIRE(!accepts(propose(batch_of(first_section, transactions))));
+        }
+        // A leader cannot refuse a request that succeeds, move a rejection or add data to it.
+        const auto rejected_as = [&](const Transaction& source, const std::string& request, auto change) {
+            auto transactions = first_transactions;
+            transactions.erase(source);
+            auto metadata     = Json::deserialize<ContractTransactionData>(request).value();
+            metadata.sequence = Json::deserialize<ContractTransactionData>(source.meta().value()).value().sequence;
+            change(metadata);
+            auto transaction = source;
+            transaction.set_type(TransactionType::ContractRejected);
+            transaction.set_meta(Json::serialize(metadata));
+            transaction.update_hash();
+            TEST_REQUIRE(
+                transaction.verify(source.sender() == owner.id() ? owner.to_public() : other.to_public()));
+            transactions.insert(transaction);
+            return propose(batch_of(first_section, transactions));
+        };
+        const auto last_request = contract_intent_request_metadata(order.back().transaction->meta().value());
+        TEST_REQUIRE(last_request.has_value());
+        TEST_REQUIRE(!accepts(rejected_as(*order.back().transaction, last_request.value(), [](auto&) {
+        })));
+        const auto failed_request = contract_intent_request_metadata(rejection.meta().value());
+        TEST_REQUIRE(failed_request.has_value());
+        TEST_REQUIRE(accepts(rejected_as(rejection, failed_request.value(), [](auto&) {
+        })));
+        TEST_REQUIRE(!accepts(rejected_as(rejection, failed_request.value(), [](auto& metadata) {
+            metadata.sequence = 9;
+        })));
+        TEST_REQUIRE(!accepts(rejected_as(rejection, failed_request.value(), [](auto& metadata) {
+            metadata.effects_base64 = "AA";
+        })));
+        // No later call shows the wrong position of the last rejection.
+        const auto short_batch  = transactions_of(build(first_section, { funding, spending, failing }, refused));
+        const auto short_order  = execution_order(short_batch);
+        auto       last_refusal = *short_order.back();
+        TEST_REQUIRE_EQ(last_refusal.type(), TransactionType::ContractRejected);
+        TEST_REQUIRE(accepts(propose(batch_of(first_section, short_batch))));
+        auto moved = short_batch;
+        moved.erase(last_refusal);
+        auto last_metadata = Json::deserialize<ContractTransactionData>(last_refusal.meta().value());
+        TEST_REQUIRE(last_metadata.has_value());
+        last_metadata->sequence = 7;
+        last_refusal.set_meta(Json::serialize(last_metadata.value()));
+        last_refusal.update_hash();
+        moved.insert(last_refusal);
+        TEST_REQUIRE(!accepts(propose(batch_of(first_section, moved))));
+        // Only the first wrong call is the cause: the later calls continue a state that it names.
+        auto blamed         = first_transactions;
+        auto wrong          = *order[0].transaction;
+        auto wrong_metadata = order[0].metadata;
+        blamed.erase(wrong);
+        wrong_metadata.state_hash = std::string(64, '0');
+        wrong.set_meta(Json::serialize(wrong_metadata));
+        wrong.update_hash();
+        blamed.insert(wrong);
+        const auto unprovable = node->dag()->unprovable_batch_transactions(batch_of(first_section, blamed), {});
+        TEST_REQUIRE_EQ(unprovable.size(), 1U);
+        TEST_REQUIRE_EQ(unprovable.front().request_hash(), wrong.request_hash());
+        for (const std::int32_t limit : { -1, 0, 5'000'001 }) {
+            const auto unlimited    = contract_call(other, "approve", owner.id(), 1, other_nonce + 1, limit);
+            auto       pending_call = materialize_intent(unlimited, first_section, 1, {});
+            TEST_REQUIRE(pending_call.has_value());
+            TEST_REQUIRE_EQ(node->complete_contract_intent(pending_call.value()),
+                            TransactionProveError::InvalidContractPayload);
+        }
+        auto alone = materialize_intent(failing, first_section, 1, {});
+        TEST_REQUIRE(alone.has_value());
+        TEST_REQUIRE_EQ(node->complete_contract_intent(alone.value()),
+                        TransactionProveError::InvalidContractPayload);
+        const auto first = propose(first_batch, "first-parent");
+        TEST_REQUIRE(accepts(first));
+        TEST_REQUIRE_EQ(head().revision, base.revisions.back().revision);
+
+        // The next batch continues the certified batch, from the kept records or from a replay.
+        std::vector<Transaction> ancestors(first_transactions.begin(), first_transactions.end());
+        const auto second_spending = contract_call(other, "transfer", owner.id(), 5, other_nonce + 3);
+        const auto second_batch =
+            build(first_section + 1, { second_spending }, refused, ancestors, first.second.header_hash);
+        TEST_REQUIRE(refused.empty());
+        TEST_REQUIRE_EQ(transactions_of(second_batch).size(), 1U);
+        TEST_REQUIRE_EQ(transactions_of(second_batch).begin()->type(), TransactionType::ContractCall);
+        const auto rerun = build(first_section + 1, { second_spending }, refused, ancestors, "unknown-parent");
+        TEST_REQUIRE_EQ(rerun.sections.front().second, second_batch.sections.front().second);
+        // A validator did not build the batch, so its identity is not known here.
+        auto received = second_batch;
+        ++received.manifest.parent_time;
+        const auto second = propose(received, first.second.header_hash);
+        TEST_REQUIRE(!accepts(second));
+        TEST_REQUIRE(node->dag()->unprovable_batch_transactions(second_batch, first_transactions).empty());
+        TEST_REQUIRE_EQ(node->dag()->unprovable_batch_transactions(second_batch, {}).size(), 1U);
+        TEST_REQUIRE(accepts(second, first_transactions));
+        // The leader uses the result of its build for the same batch on the same parent only.
+        TEST_REQUIRE(!accepts(propose(second_batch, "another-parent")));
+        TEST_REQUIRE(accepts(propose(second_batch, first.second.header_hash)));
+
+        // The install writes the last state only, and a second install changes nothing.
+        TEST_REQUIRE(installs(first, "first-proof") && installs(first, "first-proof"));
+        TEST_REQUIRE_EQ(head().revision, state.revision);
+        TEST_REQUIRE_EQ(head().state_hash, state.state_hash);
+        TEST_REQUIRE_EQ(head().transaction_hash, order.back().transaction->hash());
+
+        // A node can stop after it stored the sections and before it wrote the states. The
+        // next install of the same batch replays the stored calls in their order.
+        const auto head_path = std::filesystem::path("contract-heads") / (contract_id + ".msgpack");
+        std::filesystem::copy_file(head_path, "stale-head.msgpack");
+        TEST_REQUIRE(installs(second, "second-proof"));
+        const auto applied = head();
+        TEST_REQUIRE_EQ(applied.revision, state.revision + 1);
+        std::filesystem::copy_file("stale-head.msgpack",
+                                   head_path,
+                                   std::filesystem::copy_options::overwrite_existing);
+        ContractManager restarted(std::make_unique<DfsContractStorage>(node->dfs(), node->dag()));
+        TEST_REQUIRE_EQ(restarted.inspect(contract_id)->versions.back().revisions.back().revision, state.revision);
+        TEST_REQUIRE(restarted.refresh(contract_id).has_value());
+        const auto recovered_head = restarted.inspect(contract_id)->versions.back().revisions.back();
+        TEST_REQUIRE_EQ(recovered_head.revision, applied.revision);
+        TEST_REQUIRE_EQ(recovered_head.state, applied.state);
+        std::filesystem::remove(head_path);
+        DfsContractStorage from_history(node->dfs(), node->dag());
+        const auto         rebuilt = from_history.load(contract_id);
+        TEST_REQUIRE_MESSAGE(rebuilt.has_value(), rebuilt.has_value() ? "" : rebuilt.error().detail);
+        TEST_REQUIRE_EQ(rebuilt->versions.back().revisions.back().state, applied.state);
+
+        // Ten calls with the largest limit use the budget of a batch. The leader stops there. A
+        // validator refuses one more call, also when its position and its result are correct.
+        std::vector<IntentEnvelope> large;
+        for (std::uint64_t index = 0; index < 11; ++index)
+            large.push_back(
+                contract_call(owner, "approve", other.id(), index + 20, owner_nonce + 3 + index, 5'000'000));
+        const auto budget_section = first_section + 2;
+        const auto full_batch     = build(budget_section, large, refused);
+        auto       full           = transactions_of(full_batch);
+        TEST_REQUIRE(refused.empty());
+        TEST_REQUIRE_EQ(full.size(), 10U);
+        ContractOverlay   after;
+        ContractExecution replay { .overlay = &after };
+        for (const auto* transaction : execution_order(full))
+            TEST_REQUIRE_EQ(node->validate_contract_transaction(*transaction, false, &replay),
+                            TransactionProveError::NoError);
+        ContractBatchUsage open { .transactions = 10 };
+        ContractExecution  next { .overlay = &after, .usage = &open };
+        auto               extra = materialize_intent(large.back(), budget_section, 1, {});
+        TEST_REQUIRE(extra.has_value());
+        TEST_REQUIRE_EQ(node->complete_contract_intent(extra.value(), &next), TransactionProveError::NoError);
+        TEST_REQUIRE_EQ(extra->type(), TransactionType::ContractCall);
+        TEST_REQUIRE(accepts(propose(batch_of(budget_section, full))));
+        full.insert(extra.value());
+        TEST_REQUIRE(!accepts(propose(batch_of(budget_section, full))));
+        std::printf("ordered contract calls: pass\n");
         std::fflush(stdout);
-        TEST_REQUIRE(!installed && !stacked && !paired);
     }
     node->cleanUp();
     node.reset();

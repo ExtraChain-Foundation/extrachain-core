@@ -1597,6 +1597,49 @@ namespace ExtraChain::Core {
         return static_cast<std::uint64_t>(dag_->current_section().to_int().value_or(0));
     }
 
+    std::int32_t ExtraChainNode::contract_instruction_limit(
+        const Transaction&                                   transaction,
+        const ContractTransactionData&                       metadata,
+        const ExtraChain::Contracts::PreparedContractChange& change) {
+        // The contract can have another state when the committee runs the call, so the local
+        // run must fit in half of the limit.
+        const auto arguments = Utils::from_base64<std::vector<std::uint8_t>>(metadata.arguments_base64);
+        const auto contract  = transaction.receiver().to_string();
+        const auto sender    = transaction.sender().to_string();
+        const auto block     = contract_section() + 1;
+        const auto fits      = [&](std::int32_t instructions) {
+            const ExtraChain::Contracts::ExecutionScope scope { .overlay = nullptr, .instructions = instructions };
+            const auto&                                 module = change.record.versions.back().module;
+            switch (transaction.type()) {
+            case TransactionType::ContractDeploy:
+                return contract_manager_
+                    ->prepare_deploy(contract, sender, change.record.kind, module, arguments.value(), block, scope)
+                    .has_value();
+            case TransactionType::ContractUpgrade:
+                return contract_manager_
+                    ->prepare_upgrade(contract, sender, module, arguments.value(), block, scope)
+                    .has_value();
+            default:
+                return contract_manager_
+                    ->prepare_call(contract,
+                                   sender,
+                                   metadata.method,
+                                   arguments.value(),
+                                   block,
+                                   metadata.verified_inputs,
+                                   scope)
+                    .has_value();
+            }
+        };
+        if (arguments.has_value()) {
+            for (const std::int32_t limit : { 250'000, 500'000, 1'000'000, 2'000'000 }) {
+                if (fits(limit / 2))
+                    return limit;
+            }
+        }
+        return ExtraChain::Contracts::ExecutionLimits {}.instructions;
+    }
+
     std::expected<Transaction, TransactionError> ExtraChainNode::send_contract_transaction(
         Transaction                                   transaction,
         const Actor<KeyPrivate>&                      signer,
@@ -1620,8 +1663,12 @@ namespace ExtraChain::Core {
             }
             if (!contract_manager_->stage(change, false).has_value())
                 return std::unexpected(TransactionError::Unknown);
+            auto metadata = Json::deserialize<ContractTransactionData>(transaction.meta().value_or(""));
+            if (!metadata.has_value())
+                return std::unexpected(TransactionError::Unknown);
+            metadata.value().instructions = contract_instruction_limit(transaction, metadata.value(), change);
             const auto request_metadata =
-                Consensus::contract_intent_request_metadata(transaction.meta().value_or(""));
+                Consensus::contract_intent_request_metadata(Json::serialize(metadata.value()));
             if (!request_metadata.has_value())
                 return std::unexpected(TransactionError::Unknown);
             if (dag_->mode() == DagMode::Light)
@@ -1697,12 +1744,19 @@ namespace ExtraChain::Core {
         }
     }
 
-    TransactionProveError ExtraChainNode::validate_contract_transaction(const Transaction& transaction,
-                                                                        bool               stage_change) {
-        return validate_contract_transaction_impl(transaction, stage_change, nullptr);
+    TransactionProveError ExtraChainNode::validate_contract_transaction(
+        const Transaction&                        transaction,
+        bool                                      stage_change,
+        ExtraChain::Contracts::ContractExecution* execution) {
+        const auto result = validate_contract_transaction_impl(transaction, stage_change, nullptr, execution);
+        if (result == TransactionProveError::NoError && execution != nullptr)
+            execution->accept(transaction.hash());
+        return result;
     }
 
-    TransactionProveError ExtraChainNode::complete_contract_intent(Transaction& transaction) {
+    TransactionProveError ExtraChainNode::complete_contract_intent(
+        Transaction&                              transaction,
+        ExtraChain::Contracts::ContractExecution* execution) {
         if (!transaction.consensus_intent().has_value() || !is_contract_transaction(transaction.type())
             || transaction.amount() != 0 || !transaction.token().is_zero() || transaction.receiver().is_zero()
             || transaction.sender() == transaction.receiver())
@@ -1712,23 +1766,96 @@ namespace ExtraChain::Core {
             return TransactionProveError::ContractDependencyMissing;
         if (!transaction.verify(sender.value()))
             return TransactionProveError::InvalidSignature;
-        ContractTransactionData metadata;
-        auto                    completed = transaction;
-        const auto              result    = validate_contract_transaction_impl(completed, false, &metadata);
-        if (result != TransactionProveError::NoError)
+        auto       completed = transaction;
+        const auto result    = run_contract_request(completed, execution);
+        if (result == TransactionProveError::ContractCallFailed) {
+            const auto request  = Consensus::contract_intent_request_metadata(transaction.meta().value_or(""));
+            auto       metadata = Json::deserialize<ContractTransactionData>(request.value_or(std::string {}));
+            if (!metadata.has_value())
+                return TransactionProveError::InvalidContractPayload;
+            metadata->sequence = execution->usage == nullptr ? 0 : execution->usage->transactions;
+            completed          = transaction;
+            completed.set_type(TransactionType::ContractRejected);
+            completed.set_meta(Json::serialize(metadata.value()));
+        } else if (result != TransactionProveError::NoError) {
             return result;
-        completed.set_meta(Json::serialize(metadata));
-        if (completed.meta().value().size() > Consensus::MaximumContractMetadataBytes
-            || !completed.verify(sender.value()))
+        }
+        if (!completed.verify(sender.value()))
             return TransactionProveError::InvalidContractPayload;
         completed.update_hash();
         transaction = std::move(completed);
+        if (execution != nullptr && transaction.type() == TransactionType::ContractRejected)
+            execution->refuse();
+        else if (execution != nullptr)
+            execution->accept(transaction.hash());
         return TransactionProveError::NoError;
     }
 
-    TransactionProveError ExtraChainNode::validate_contract_transaction_impl(const Transaction&       transaction,
-                                                                             bool                     stage_change,
-                                                                             ContractTransactionData* computed) {
+    TransactionProveError ExtraChainNode::run_contract_request(
+        Transaction&                              transaction,
+        ExtraChain::Contracts::ContractExecution* execution) {
+        ContractTransactionData metadata;
+        const auto result = validate_contract_transaction_impl(transaction, false, &metadata, execution);
+        if (result != TransactionProveError::NoError)
+            return result;
+        transaction.set_meta(Json::serialize(metadata));
+        if (transaction.meta().value().size() > Consensus::MaximumContractMetadataBytes)
+            return execution != nullptr ? TransactionProveError::ContractCallFailed
+                                        : TransactionProveError::InvalidContractPayload;
+        return TransactionProveError::NoError;
+    }
+
+    TransactionProveError ExtraChainNode::verify_contract_rejection(
+        const Transaction&                        transaction,
+        ExtraChain::Contracts::ContractExecution* execution) {
+        const auto envelope = Consensus::intent_from_transaction(transaction);
+        const auto stored   = transaction.meta().value_or("");
+        const auto request  = Consensus::contract_intent_request_metadata(stored);
+        auto       metadata = Json::deserialize<ContractTransactionData>(stored);
+        if (execution == nullptr || execution->usage == nullptr || !envelope.has_value() || !request.has_value()
+            || !metadata.has_value() || execution->usage->full()
+            || metadata->sequence != execution->usage->transactions || transaction.amount() != 0
+            || !transaction.token().is_zero() || transaction.receiver().is_zero()
+            || transaction.sender() == transaction.receiver())
+            return TransactionProveError::InvalidContractPayload;
+        // The transaction has only the signed request and its position.
+        const auto sequence = std::exchange(metadata->sequence, 0);
+        if (Json::serialize(metadata.value()) != request.value())
+            return TransactionProveError::InvalidContractPayload;
+        metadata->sequence = sequence;
+        if (Json::serialize(metadata.value()) != stored)
+            return TransactionProveError::InvalidContractPayload;
+        auto candidate = transaction;
+        candidate.set_meta(request.value());
+        switch (envelope->intent.operation) {
+        case Consensus::IntentOperation::ContractDeploy:
+            candidate.set_type(TransactionType::ContractDeploy);
+            break;
+        case Consensus::IntentOperation::ContractCall:
+            candidate.set_type(TransactionType::ContractCall);
+            break;
+        case Consensus::IntentOperation::ContractUpgrade:
+            candidate.set_type(TransactionType::ContractUpgrade);
+            break;
+        default:
+            return TransactionProveError::InvalidContractPayload;
+        }
+        const auto result = run_contract_request(candidate, execution);
+        if (result == TransactionProveError::ContractCallFailed) {
+            execution->refuse();
+            return TransactionProveError::NoError;
+        }
+        execution->change.reset();
+        return result == TransactionProveError::ContractDependencyMissing
+                   ? result
+                   : TransactionProveError::InvalidContractPayload;
+    }
+
+    TransactionProveError ExtraChainNode::validate_contract_transaction_impl(
+        const Transaction&                        transaction,
+        bool                                      stage_change,
+        ContractTransactionData*                  computed,
+        ExtraChain::Contracts::ContractExecution* execution) {
         const bool rebuilding     = computed != nullptr;
         const bool signed_request = transaction.consensus_intent().has_value();
         if (!transaction.meta().has_value())
@@ -1740,6 +1867,45 @@ namespace ExtraChain::Core {
             || metadata.value().version == 0 || metadata.value().revision == 0
             || (!signed_request && metadata.value().requested_inputs.has_value()))
             return TransactionProveError::InvalidContractPayload;
+        const auto instructions = metadata.value().instructions;
+        if (signed_request
+                ? instructions <= 0 || instructions > ExtraChain::Contracts::ExecutionLimits {}.instructions
+                : instructions != 0 || metadata.value().sequence != 0 || execution != nullptr)
+            return TransactionProveError::InvalidContractPayload;
+        auto* usage = execution == nullptr ? nullptr : execution->usage;
+        if (usage != nullptr) {
+            if (usage->full())
+                return TransactionProveError::InvalidContractPayload;
+            if (rebuilding)
+                metadata.value().sequence = usage->transactions;
+            else if (metadata.value().sequence != usage->transactions)
+                return TransactionProveError::InvalidContractPayload;
+        }
+        if (execution != nullptr) {
+            execution->spent = {};
+            execution->change.reset();
+        }
+        const ExtraChain::Contracts::ExecutionScope scope {
+            .overlay      = execution == nullptr ? nullptr : execution->overlay,
+            .instructions = instructions,
+            .spent        = execution == nullptr ? nullptr : &execution->spent,
+        };
+        // Each node gets this result from the signed request and the ordered state.
+        const auto refused = rebuilding && execution != nullptr ? TransactionProveError::ContractCallFailed
+                                                                : TransactionProveError::InvalidContractPayload;
+        const auto finish = [&](TransactionProveError                           result,
+                                ExtraChain::Contracts::PreparedContractChange&& change) {
+            if (result != TransactionProveError::NoError)
+                return result;
+            if (execution != nullptr) {
+                if (execution->spent.bytes > ExtraChain::Contracts::ContractBatchUsage::MaximumBytes)
+                    return refused;
+                execution->change = std::move(change);
+            } else if (stage_change && !stage_contract_change(transaction.hash(), std::move(change))) {
+                return TransactionProveError::InvalidContractPayload;
+            }
+            return result;
+        };
         if (!rebuilding
             && (metadata.value().state_hash.size() != 64 || metadata.value().effects_hash.size() != 64
                 || metadata.value().transitions.size() >= ExtraChain::Contracts::ContractMaximumCalls
@@ -1787,11 +1953,11 @@ namespace ExtraChain::Core {
             || (!rebuilding
                 && Json::serialize(verified_inputs.value()) != Json::serialize(metadata.value().verified_inputs)))
             return TransactionProveError::InvalidContractPayload;
-        const auto preparation_error = [](const ExtraChain::Contracts::ContractFailure& failure) {
+        const auto preparation_error = [&](const ExtraChain::Contracts::ContractFailure& failure) {
             return failure.error == ExtraChain::Contracts::ContractError::StorageError
                            || failure.error == ExtraChain::Contracts::ContractError::NotFound
                        ? TransactionProveError::ContractDependencyMissing
-                       : TransactionProveError::InvalidContractPayload;
+                       : refused;
         };
         auto read_artifact = [this, &contract_id](const std::string& name, const ActorId& expected_author)
             -> std::expected<std::vector<std::uint8_t>, TransactionProveError> {
@@ -1871,8 +2037,8 @@ namespace ExtraChain::Core {
                         || !metadata->transitions.empty()))) {
                 return TransactionProveError::InvalidContractPayload;
             }
-            if (contract_manager_->inspect(contract_id.to_string()).has_value()) {
-                return TransactionProveError::InvalidContractPayload;
+            if (contract_manager_->inspect(contract_id.to_string(), scope.overlay).has_value()) {
+                return refused;
             }
             auto module_name = fmt::format("contract-module-v{:06}-{}.wasm",
                                            metadata->version,
@@ -1899,7 +2065,8 @@ namespace ExtraChain::Core {
                                                             metadata->kind,
                                                             *module,
                                                             *arguments,
-                                                            block);
+                                                            block,
+                                                            scope);
             if (!change.has_value())
                 return preparation_error(change.error());
             if (!change->checkpoint || !metadata->verified_inputs.dag.empty()
@@ -1907,21 +2074,21 @@ namespace ExtraChain::Core {
                 return TransactionProveError::InvalidContractPayload;
             }
             const auto verified = verify_output(change.value());
-            if (verified == TransactionProveError::NoError && stage_change) {
-                if (!stage_contract_change(transaction.hash(), std::move(change.value()))) {
-                    return TransactionProveError::InvalidContractPayload;
-                }
-            }
-            return verified;
+            return finish(verified, std::move(change.value()));
         }
 
-        auto record = contract_manager_->inspect(contract_id.to_string());
+        auto record = contract_manager_->inspect(contract_id.to_string(), scope.overlay);
         if (!record.has_value())
             return TransactionProveError::ContractDependencyMissing;
         if (record->kind != metadata->kind || record->language != metadata->language || record->versions.empty())
-            return TransactionProveError::InvalidContractPayload;
+            return refused;
         const auto& current  = record->versions.at(record->active_version - 1);
         const auto& previous = current.revisions.back();
+        if (rebuilding) {
+            // The request does not name a state: the call continues the latest one.
+            metadata->previous_state_hash = previous.state_hash;
+            metadata->revision            = previous.revision + 1;
+        }
 
         if (transaction.type() == TransactionType::ContractCall) {
             const bool is_legacy_import = metadata->method == "import_legacy";
@@ -1945,18 +2112,20 @@ namespace ExtraChain::Core {
                     && (metadata->checkpoint != checkpoint_due
                         || metadata->checkpoint_revision
                                != (checkpoint_due ? metadata->revision : previous.checkpoint_revision)))) {
-                return TransactionProveError::InvalidContractPayload;
+                return refused;
             }
             auto change = contract_manager_->prepare_call(contract_id.to_string(),
                                                           transaction.sender().to_string(),
                                                           metadata->method,
                                                           *arguments,
                                                           block,
-                                                          *verified_inputs);
+                                                          *verified_inputs,
+                                                          scope);
             if (!change.has_value())
                 return preparation_error(change.error());
-            if (change->kind == ExtraChain::Contracts::ContractChangeKind::ReadOnly
-                || !verify_dfs_effect_authors(dfs_.get(), *change, transaction.sender())
+            if (change->kind == ExtraChain::Contracts::ContractChangeKind::ReadOnly)
+                return refused;
+            if (!verify_dfs_effect_authors(dfs_.get(), *change, transaction.sender())
                 || (!rebuilding
                     && (change->checkpoint != metadata->checkpoint
                         || Json::serialize(contract_transitions(change.value(), signed_request))
@@ -1964,12 +2133,7 @@ namespace ExtraChain::Core {
                 return TransactionProveError::InvalidContractPayload;
             }
             const auto verified = verify_output(change.value());
-            if (verified == TransactionProveError::NoError && stage_change) {
-                if (!stage_contract_change(transaction.hash(), std::move(change.value()))) {
-                    return TransactionProveError::InvalidContractPayload;
-                }
-            }
-            return verified;
+            return finish(verified, std::move(change.value()));
         }
 
         if (metadata->legacy_migration.has_value() || transaction.type() != TransactionType::ContractUpgrade
@@ -1980,7 +2144,7 @@ namespace ExtraChain::Core {
                 && (!metadata->checkpoint || metadata->checkpoint_revision != metadata->revision
                     || !metadata->transitions.empty()))
             || !metadata->verified_inputs.dag.empty() || !metadata->verified_inputs.dfs.empty()) {
-            return TransactionProveError::InvalidContractPayload;
+            return refused;
         }
         auto module_name = fmt::format("contract-module-v{:06}-{}.wasm",
                                        metadata->version,
@@ -1996,19 +2160,15 @@ namespace ExtraChain::Core {
                                                          transaction.sender().to_string(),
                                                          *module,
                                                          *arguments,
-                                                         block);
+                                                         block,
+                                                         scope);
         if (!change.has_value())
             return preparation_error(change.error());
         if (!change->checkpoint) {
             return TransactionProveError::InvalidContractPayload;
         }
         const auto verified = verify_output(change.value());
-        if (verified == TransactionProveError::NoError && stage_change) {
-            if (!stage_contract_change(transaction.hash(), std::move(change.value()))) {
-                return TransactionProveError::InvalidContractPayload;
-            }
-        }
-        return verified;
+        return finish(verified, std::move(change.value()));
     }
 
     std::expected<Transaction, ExtraChain::Contracts::ContractFailure> ExtraChainNode::submit_contract_deploy(
@@ -2646,7 +2806,12 @@ namespace ExtraChain::Core {
             if (!result.has_value()) {
                 return std::unexpected(TransactionError::Unknown);
             }
-            return TransferSubmission { .transaction = std::move(result.value()), .intent_hash = std::nullopt };
+            // The committee gives the transaction of a request another hash.
+            std::optional<std::string> intent_hash;
+            if (result->consensus_intent().has_value())
+                intent_hash = result->request_hash();
+            return TransferSubmission { .transaction = std::move(result.value()),
+                                        .intent_hash = std::move(intent_hash) };
         }
         // Under Shadow finality a transfer is a signed intent: the committee orders it and writes the
         // transaction itself. Callers keep this one entry point for both modes.

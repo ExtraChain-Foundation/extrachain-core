@@ -270,17 +270,35 @@ int main() {
     TEST_REQUIRE_EQ(tokens->token_contract(Rocc), std::optional<ActorId>(target.id()));
     TEST_REQUIRE(dag->cache().contract_import(target.id()).has_value());
 
-    // After a restart the imports come from the cache database, and the cache pass books
-    // the same balances.
-    TEST_REQUIRE(dag->cache().check_and_update_cache(SectionId(240)).result);
+    // After a restart the imports come from the cache database. The cache is past the
+    // import, so the cache pass does not read it again, but it books the same balances.
+    store_tip(280);
+    TEST_REQUIRE(dag->cache().check_and_update_cache(SectionId(280)).result);
+    TEST_REQUIRE(dag->cache().section() > SectionId(230));
     node->cleanUp();
     node.reset();
     node   = start();
     dag    = node->dag();
     tokens = node->token_manager();
+    // A transfer is booked correctly before another request reads the imports.
+    store(281,
+          { contract_transaction(TransactionType::ContractCall,
+                                 owner.id(),
+                                 target.id(),
+                                 "transfer",
+                                 5,
+                                 { transfer_effect(target.id(), holders[0], holders[1], "5") },
+                                 {},
+                                 281) });
+    store_tip(320);
+    TEST_REQUIRE(dag->cache().check_and_update_cache(SectionId(320)).result);
+    TEST_REQUIRE_EQ(dag->cache().read_cached_balance(holders[0], Rocc),
+                    BigNumberFloat::create("14.9685").value());
+    TEST_REQUIRE_EQ(dag->cache().read_cached_balance(holders[1], Rocc), BigNumberFloat::create("16.171").value());
+    TEST_REQUIRE_EQ(dag->cache().read_cached_balance(holders[0], target.id()), BigNumberFloat(0));
     TEST_REQUIRE(tokens->is_contract_token(Rocc));
-    TEST_REQUIRE_EQ(balance(*dag, holders[0], Rocc), BigNumberFloat::create("14.969").value());
-    TEST_REQUIRE_EQ(balance(*dag, holders[1], Rocc), BigNumberFloat::create("16.1705").value());
+    TEST_REQUIRE_EQ(balance(*dag, holders[0], Rocc), BigNumberFloat::create("14.9685").value());
+    TEST_REQUIRE_EQ(balance(*dag, holders[1], Rocc), BigNumberFloat::create("16.171").value());
 
     // A legacy import request may carry every balance of the ledger limit; other requests
     // keep the pool limit.

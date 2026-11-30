@@ -38,6 +38,8 @@ namespace ExtraChain::Consensus {
     inline constexpr std::size_t   MaximumBootstrapEntries    = 64;
     inline constexpr std::size_t   MaximumBootstrapBytes      = 4ULL * 1024ULL * 1024ULL;
     inline constexpr std::size_t   MaximumContractMetadataBytes = 8ULL * 1024ULL * 1024ULL;
+    // The contract requests of one sender in one batch.
+    inline constexpr std::size_t MaximumSenderContractRequests = 16;
     // A legacy token import carries every balance of the snapshot: 16,384 holders take about
     // 1.9 MB of base64 arguments. Other requests keep the pool limit.
     inline constexpr std::size_t MaximumLegacyImportRequestBytes = 4ULL * 1024ULL * 1024ULL;

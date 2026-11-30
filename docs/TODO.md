@@ -8,13 +8,11 @@ what we deliberately postponed.
 
 ## Open
 
-### 0.-3 Concurrent calls of one contract are refused
+### 0.-3 Concurrent calls of one contract are refused — done 2026-11-30
 
-A contract request names the revision and the state hash of its contract. When two holders
-send a transfer at the same time, the first is applied and the second is rejected as stale.
-`IntentPool::ready` also takes one contract change per batch for the whole network, while
-native transfers share a batch (up to 5,120). Change this before a token with many active
-holders moves into a contract.
+The committee orders the calls and each call continues the previous one
+(`CONTRACT_QUEUE.md`). The open items are the result proof for a Light client and the
+wait of a request for a contract that does not exist.
 
 ### 0.-2 A standard token call costs work for every balance it holds — done 2026-11-29
 

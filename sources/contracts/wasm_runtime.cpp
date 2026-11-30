@@ -306,7 +306,8 @@ namespace ExtraChain::Contracts {
         std::span<const std::uint8_t> module_bytes,
         std::string_view              module_hash,
         std::span<const std::uint8_t> input,
-        ContractStateAccess          *state) const {
+        ContractStateAccess          *state,
+        std::int32_t                  instructions) const {
         if (!available_ || !runtime_host().ready()) {
             return std::unexpected(failure(ExecutionError::RuntimeUnavailable, "WAMR is not initialized"));
         }
@@ -377,7 +378,9 @@ namespace ExtraChain::Contracts {
             return std::unexpected(
                 failure(ExecutionError::InstantiateFailed, "Cannot create the contract execution environment"));
         }
-        wasm_runtime_set_instruction_count_limit(environment, limits_.instructions);
+        wasm_runtime_set_instruction_count_limit(environment,
+                                                 instructions > 0 ? std::min(instructions, limits_.instructions)
+                                                                  : limits_.instructions);
         CallContext context { .input = input, .state = state };
         wasm_runtime_set_user_data(environment, &context);
 

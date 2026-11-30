@@ -22,6 +22,7 @@
 #include "consensus/consensus_service.h"
 #include "consensus/consensus_protocol.h"
 #include "contracts/contract_manager.h"
+#include "contracts/contract_order.h"
 #include "contracts/contract_transaction.h"
 
 #include <boost/asio/post.hpp>
@@ -62,27 +63,99 @@ static constexpr std::uint64_t PACK_SYNC_MAX_ID =
 // crash. The range file is a compact startup hint, so do not replace it for
 // every accepted section.
 static constexpr long long RANGE_PERSIST_INTERVAL = 256;
+// Finality follows the highest certificate by a few heights; forks need some more.
+static constexpr std::size_t CONTRACT_OVERLAYS_LIMIT = 8;
+// The leader stops to run new contract requests after this time and proposes the batch.
+// The first round of the activation documents is 2 s for the leader and the validators.
+static constexpr auto CONTRACT_BUILD_TIME = std::chrono::milliseconds(500);
 
-// Contract intents execute against the applied state only. When two of them touch the same
-// contract and the first is not applied yet, the second names a state that will be gone: its
-// certified batch could not be installed. The nested calls also name the state of their contract.
-static std::set<std::string> touched_contracts(const Transaction &transaction) {
-    std::set<std::string> result;
-    if (!transaction.consensus_intent().has_value() || !is_contract_transaction(transaction.type()))
-        return result;
-    result.insert(transaction.receiver().to_string());
-    const auto metadata = Json::deserialize<ContractTransactionData>(transaction.meta().value_or(""));
-    if (metadata.has_value()) {
-        for (const auto &transition : metadata.value().transitions)
-            result.insert(transition.contract_id);
+static bool is_contract_intent(const Transaction &transaction) {
+    return transaction.consensus_intent().has_value()
+           && (is_contract_transaction(transaction.type())
+               || transaction.type() == TransactionType::ContractRejected);
+}
+
+// The leader ran the calls of a batch before the batch had a header. The parent and the
+// manifest bind the same calls on the same state.
+static std::string built_batch_key(const std::string                                 &parent_hash,
+                                   const ExtraChain::Consensus::SectionBatchManifest &manifest) {
+    return "built:" + parent_hash + ":" + ExtraChain::Consensus::hash_batch_manifest(manifest);
+}
+
+static bool changes_contracts(const Transaction &transaction) {
+    return transaction.consensus_intent().has_value() && is_contract_transaction(transaction.type());
+}
+
+// The last revision and state hash that the contract intents give to each contract.
+static std::map<std::string, std::pair<std::uint64_t, std::string>> contract_results(
+    const std::vector<const Transaction *> &transactions) {
+    std::map<std::string, std::pair<std::uint64_t, std::string>> result;
+    for (const auto *transaction : transactions) {
+        if (!changes_contracts(*transaction))
+            continue;
+        const auto metadata = Json::deserialize<ContractTransactionData>(transaction->meta().value_or(""));
+        if (!metadata.has_value())
+            continue;
+        result[transaction->receiver().to_string()] = { metadata->revision, metadata->state_hash };
+        for (const auto &transition : metadata->transitions)
+            result[transition.contract_id] = { transition.revision, transition.state_hash };
     }
     return result;
 }
 
-static bool intersects(const std::set<std::string> &left, const std::set<std::string> &right) {
-    return std::ranges::any_of(left, [&](const auto &value) {
-        return right.contains(value);
+std::optional<ExtraChain::Contracts::ContractOverlay> Dag::contract_overlay_of(const std::string &header_hash) {
+    std::lock_guard lock(contract_overlays_mutex_);
+    const auto      found = std::ranges::find(contract_overlays_, header_hash, [](const auto &entry) {
+        return entry.first;
     });
+    return found == contract_overlays_.end() ? std::nullopt : std::optional(found->second);
+}
+
+void Dag::drop_contract_overlay(const std::string &header_hash) {
+    std::lock_guard lock(contract_overlays_mutex_);
+    std::erase_if(contract_overlays_, [&](const auto &entry) {
+        return entry.first == header_hash;
+    });
+}
+
+void Dag::keep_contract_overlay(const std::string &header_hash, ExtraChain::Contracts::ContractOverlay overlay) {
+    drop_contract_overlay(header_hash);
+    std::lock_guard lock(contract_overlays_mutex_);
+    if (contract_overlays_.size() >= CONTRACT_OVERLAYS_LIMIT)
+        contract_overlays_.pop_front();
+    contract_overlays_.emplace_back(header_hash, std::move(overlay));
+}
+
+std::expected<ExtraChain::Contracts::ContractOverlay, ExtraChain::Consensus::ConsensusError> Dag::
+    contract_overlay_after(const std::string &parent_hash, const std::vector<const Transaction *> &ancestors) {
+    using ExtraChain::Consensus::ConsensusError;
+    const auto results = contract_results(ancestors);
+    if (results.empty())
+        return ExtraChain::Contracts::ContractOverlay {};
+    // The header hash of the parent binds its batch and all its ancestors. The applied
+    // contracts leave the overlay, so it does not grow.
+    if (auto kept = contract_overlay_of(parent_hash); kept.has_value()) {
+        std::set<std::string> unapplied;
+        for (const auto &[contract_id, _] : results)
+            unapplied.insert(contract_id);
+        kept->retain(unapplied);
+        if (kept->records().size() == unapplied.size())
+            return std::move(kept.value());
+    }
+    ExtraChain::Contracts::ContractOverlay   overlay;
+    ExtraChain::Contracts::ContractExecution execution { .overlay = &overlay };
+    for (const auto *transaction : ancestors) {
+        if (!changes_contracts(*transaction))
+            continue;
+        const auto result = node->validate_contract_transaction(*transaction, false, &execution);
+        if (result != TransactionProveError::NoError) {
+            eWarning("[Dag] Contract call {} of a certified ancestor cannot run: {}", transaction->hash(), result);
+            return std::unexpected(result == TransactionProveError::ContractDependencyMissing
+                                       ? ConsensusError::DataUnavailable
+                                       : ConsensusError::InvalidParent);
+        }
+    }
+    return overlay;
 }
 
 Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
@@ -2147,12 +2220,14 @@ std::optional<std::map<SectionId, std::string>> Dag::collect_repair_vote(
     return result;
 }
 
-bool Dag::validate_repair_transaction(const Transaction           &transaction,
-                                      const std::set<Transaction> &pending,
-                                      bool                         report_failure,
-                                      const Balances              *balances_before,
-                                      bool                         historical,
-                                      bool                        *dependency_missing) {
+bool Dag::validate_repair_transaction(const Transaction                        &transaction,
+                                      const std::set<Transaction>              &pending,
+                                      bool                                      report_failure,
+                                      const Balances                           *balances_before,
+                                      bool                                      historical,
+                                      bool                                     *dependency_missing,
+                                      ExtraChain::Contracts::ContractExecution *contract_execution,
+                                      bool                                      contract_executed) {
     if (dependency_missing != nullptr)
         *dependency_missing = false;
     const auto hash = transaction.hash();
@@ -2224,10 +2299,12 @@ bool Dag::validate_repair_transaction(const Transaction           &transaction,
     const std::set<Transaction> empty;
     const auto                  frontier = transaction.section();
     TransactionValidationFacts  facts {
-        .hash            = hash,
-        .hash_valid      = true,
-        .sender_exists   = true,
-        .signature_valid = true,
+         .hash               = hash,
+         .hash_valid         = true,
+         .sender_exists      = true,
+         .signature_valid    = true,
+         .contract_execution = contract_execution,
+         .contract_executed  = contract_executed,
     };
     if (balances_before != nullptr) {
         auto token = transaction.token();
@@ -2348,8 +2425,8 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_sync_candidate(
         }
         auto local = read_section(section_id);
         if (local.has_value() && local.value().transactions == candidate.value().transactions) {
-            for (const auto &transaction : candidate.value().transactions)
-                cache_.process_transaction(transaction, balances);
+            for (const auto *transaction : ExtraChain::Contracts::execution_order(candidate.value().transactions))
+                cache_.process_transaction(*transaction, balances);
             continue;
         }
         if (local.has_value()
@@ -2359,7 +2436,8 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_sync_candidate(
                                           std::less<Transaction> { }))) {
             return std::nullopt;
         }
-        for (const auto &transaction : candidate.value().transactions) {
+        for (const auto *ordered : ExtraChain::Contracts::execution_order(candidate.value().transactions)) {
+            const auto &transaction = *ordered;
             if (transaction.section() != section_id) {
                 return std::nullopt;
             }
@@ -2383,6 +2461,13 @@ std::vector<Transaction> Dag::unprovable_batch_transactions(const ExtraChain::Co
                                                             const std::set<Transaction> &staged_ancestors) {
     std::set<Transaction>    accepted_transactions = staged_ancestors;
     std::vector<Transaction> unprovable;
+    auto overlay = contract_overlay_after({}, ExtraChain::Contracts::execution_order(staged_ancestors));
+    if (!overlay.has_value())
+        return {};
+    ExtraChain::Contracts::ContractBatchUsage usage;
+    ExtraChain::Contracts::ContractExecution  execution { .overlay = &overlay.value(), .usage = &usage };
+    // The calls after a failed one name a state that does not exist; they are not the cause.
+    bool contract_failed = false;
     for (const auto &section_data : batch.sections) {
         WireFormat::Scope canonical_scope(WireFormat::Mode::Canonical);
         auto              candidate = Json::deserialize<Section>(section_data.second);
@@ -2390,18 +2475,24 @@ std::vector<Transaction> Dag::unprovable_batch_transactions(const ExtraChain::Co
             // An undecodable section is a batch problem, not an intent problem.
             return {};
         }
-        for (const auto &transaction : candidate->transactions) {
+        for (const auto *ordered : ExtraChain::Contracts::execution_order(candidate->transactions)) {
+            const auto &transaction     = *ordered;
+            const bool  contract_intent = is_contract_intent(transaction);
+            if (contract_intent && contract_failed)
+                continue;
             bool dependency_missing = false;
             if (validate_repair_transaction(transaction,
                                             accepted_transactions,
                                             false,
                                             nullptr,
                                             false,
-                                            &dependency_missing)) {
+                                            &dependency_missing,
+                                            contract_intent ? &execution : nullptr)) {
                 accepted_transactions.insert(transaction);
             } else {
                 if (dependency_missing)
                     return {};
+                contract_failed = contract_failed || contract_intent;
                 unprovable.push_back(transaction);
             }
         }
@@ -2484,7 +2575,8 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
                               std::optional<Transaction>                                settlement,
                               std::vector<std::string>                                 *rejected_contracts,
                               std::vector<std::string>                                 *deferred_contracts,
-                              const std::vector<Transaction>                           &staged_ancestors) {
+                              const std::vector<Transaction>                           &staged_ancestors,
+                              const std::string                                        &parent_hash) {
     using namespace ExtraChain::Consensus;
     constexpr std::size_t MaximumTransactionsPerSection = 256;
     if (first_section < SectionId(0) || last_section < first_section
@@ -2542,9 +2634,12 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     }
     std::size_t       included = 0;
     std::set<ActorId> blocked_senders;
-    std::set<std::string> busy_contracts;
-    for (const auto &transaction : staged_ancestors)
-        busy_contracts.merge(touched_contracts(transaction));
+    auto overlay = contract_overlay_after(parent_hash, ExtraChain::Contracts::execution_order(staged_ancestors));
+    if (!overlay.has_value())
+        return std::unexpected(overlay.error());
+    ExtraChain::Contracts::ContractBatchUsage usage;
+    ExtraChain::Contracts::ContractExecution  execution { .overlay = &overlay.value(), .usage = &usage };
+    std::optional<std::chrono::steady_clock::time_point> contracts_deadline;
     for (std::size_t index = 0; index < intents.size(); ++index) {
         if (blocked_senders.contains(intents[index].intent.sender))
             continue;
@@ -2558,16 +2653,16 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         if (!materialized.has_value()) {
             return std::unexpected(materialized.error());
         }
-        std::set<std::string> contracts;
         if (is_contract_operation(intents[index].intent.operation)) {
-            // A request for a busy contract waits: it is valid or stale only after the apply.
-            auto result = TransactionProveError::ContractDependencyMissing;
-            if (!busy_contracts.contains(materialized.value().receiver().to_string())) {
-                result    = node->complete_contract_intent(materialized.value());
-                contracts = touched_contracts(materialized.value());
-                if (result == TransactionProveError::NoError && intersects(contracts, busy_contracts))
-                    result = TransactionProveError::ContractDependencyMissing;
+            // The next batch takes the requests that do not fit in the contract budget.
+            const auto now = std::chrono::steady_clock::now();
+            if (usage.full() || (contracts_deadline.has_value() && now >= contracts_deadline.value())) {
+                blocked_senders.insert(intents[index].intent.sender);
+                continue;
             }
+            if (!contracts_deadline.has_value())
+                contracts_deadline = now + CONTRACT_BUILD_TIME;
+            const auto result = node->complete_contract_intent(materialized.value(), &execution);
             if (result != TransactionProveError::NoError) {
                 auto *requests = result == TransactionProveError::ContractDependencyMissing ? deferred_contracts
                                                                                             : rejected_contracts;
@@ -2592,7 +2687,6 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         if (!transactions.insert(materialized.value()).second)
             return std::unexpected(ConsensusError::InvalidIntent);
         encoded_payload_bytes += added_bytes;
-        busy_contracts.merge(contracts);
         ++included;
         if ((position + 1) % MaximumTransactionsPerSection == 0 && section_index + 1 < sections.size()) {
             previous_hashes = sections[section_index].hashs();
@@ -2641,6 +2735,8 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     }
     batch.manifest.payload_bytes = payload_bytes;
     batch.manifest.parent_time   = logical_time;
+    if (usage.transactions != 0)
+        keep_contract_overlay(built_batch_key(parent_hash, batch.manifest), std::move(overlay.value()));
     return batch;
 }
 
@@ -2762,38 +2858,52 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::validate_shadow_
         actors.erase(std::unique(actors.begin(), actors.end()), actors.end());
         // Exclude stored batch effects, then apply each accepted transaction once.
         balances = calculate_actors_balance(actors, balance_frontier - 1);
-        for (const auto &transaction : staged_ancestors)
-            cache_.process_transaction(transaction, balances);
+        for (const auto *transaction : ExtraChain::Contracts::execution_order(staged_ancestors))
+            cache_.process_transaction(*transaction, balances);
     }
-    std::set<std::string> busy_contracts;
-    for (const auto &transaction : staged_ancestors)
-        busy_contracts.merge(touched_contracts(transaction));
+    // The header hash binds the batch and its ancestors, so one check of the calls is enough.
+    bool contracts_executed = contract_overlay_of(batch.header_hash).has_value();
+    if (!contracts_executed) {
+        const auto key = built_batch_key(proposal.parent_certificate.header_hash, batch.manifest);
+        if (auto built = contract_overlay_of(key); built.has_value()) {
+            drop_contract_overlay(key);
+            keep_contract_overlay(batch.header_hash, std::move(built.value()));
+            contracts_executed = true;
+        }
+    }
+    ExtraChain::Contracts::ContractOverlay    overlay;
+    ExtraChain::Contracts::ContractBatchUsage usage;
+    ExtraChain::Contracts::ContractExecution  execution { .overlay = &overlay, .usage = &usage };
+    if (!contracts_executed) {
+        auto after_parent = contract_overlay_after(proposal.parent_certificate.header_hash,
+                                                   ExtraChain::Contracts::execution_order(staged_ancestors));
+        if (!after_parent.has_value())
+            return std::unexpected(after_parent.error());
+        overlay = std::move(after_parent.value());
+    }
     std::set<Transaction> accepted_transactions = std::move(staged_ancestors);
-    for (auto &section : sections) {
-        while (!section.transactions.empty()) {
-            const auto transaction = section.transactions.begin();
-            auto       contracts   = touched_contracts(*transaction);
-            if (intersects(contracts, busy_contracts)) {
-                eWarning("[Dag] Batch transaction {} uses a contract that an unapplied transaction changes",
-                         transaction->hash());
-                return std::unexpected(ConsensusError::InvalidRoot);
-            }
-            busy_contracts.merge(contracts);
-            bool dependency_missing = false;
+    for (const auto &section : sections) {
+        for (const auto *transaction : ExtraChain::Contracts::execution_order(section.transactions)) {
+            const bool contract_intent    = is_contract_intent(*transaction);
+            bool       dependency_missing = false;
             if (!validate_repair_transaction(*transaction,
                                              accepted_transactions,
                                              true,
                                              needs_balances ? &balances : nullptr,
                                              false,
-                                             &dependency_missing)) {
+                                             &dependency_missing,
+                                             contract_intent && !contracts_executed ? &execution : nullptr,
+                                             contract_intent && contracts_executed)) {
                 return std::unexpected(dependency_missing ? ConsensusError::DataUnavailable
                                                           : ConsensusError::InvalidRoot);
             }
             if (needs_balances)
                 cache_.process_transaction(*transaction, balances);
-            accepted_transactions.insert(section.transactions.extract(transaction));
+            accepted_transactions.insert(*transaction);
         }
     }
+    if (!contracts_executed && !overlay.records().empty())
+        keep_contract_overlay(batch.header_hash, std::move(overlay));
     return {};
 }
 
@@ -2804,35 +2914,53 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
     const std::string                             &proof_hash) {
     WireFormat::Scope canonical_scope(WireFormat::Mode::Canonical);
     using ExtraChain::Consensus::ConsensusError;
-    const auto contract_committed = [this](const Transaction &transaction) {
-        const auto record = node->contract_manager()->inspect(transaction.receiver().to_string());
-        return record.has_value() && std::ranges::any_of(record.value().versions, [&](const auto &version) {
-                   return std::ranges::any_of(version.revisions, [&](const auto &revision) {
-                       return revision.transaction_hash == transaction.hash();
-                   });
-               });
-    };
+    // Writes the last state of each contract that the batch changed. After a stop between the
+    // section write and these writes some contracts are behind: they replay the stored calls.
     const auto commit_contract_intents =
         [&](const std::map<SectionId, std::string> &sections) -> std::expected<void, ConsensusError> {
+        std::vector<Transaction> transactions;
         for (const auto &[_, bytes] : sections) {
             const auto section = Json::deserialize<Section>(bytes);
             if (!section.has_value()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
-            for (const auto &transaction : section.value().transactions) {
-                if (!transaction.consensus_intent().has_value() || !is_contract_transaction(transaction.type())
-                    || contract_committed(transaction)) {
-                    continue;
-                }
-                if (node->validate_contract_transaction(transaction) != TransactionProveError::NoError) {
-                    return std::unexpected(ConsensusError::InvalidIntent);
-                }
-                node->finalize_contract_change(transaction.hash(), true);
-                if (!contract_committed(transaction)) {
-                    return std::unexpected(ConsensusError::StorageFailure);
-                }
+            transactions.insert(transactions.end(),
+                                section.value().transactions.begin(),
+                                section.value().transactions.end());
+        }
+        const auto results = contract_results(ExtraChain::Contracts::execution_order(transactions));
+        if (results.empty())
+            return {};
+        auto &contracts = *node->contract_manager();
+        if (auto overlay = contract_overlay_of(batch.header_hash); overlay.has_value()) {
+            std::set<std::string> changed;
+            for (const auto &[contract_id, _] : results)
+                changed.insert(contract_id);
+            overlay->retain(changed);
+            const auto committed = contracts.commit(overlay.value());
+            if (!committed.has_value())
+                eWarning("[Dag] Contract states of a batch were not written: {}", committed.error().detail);
+        }
+        for (const auto &[contract_id, expected] : results) {
+            const auto stored = [&]() -> std::optional<ExtraChain::Contracts::StateRevision> {
+                const auto record = contracts.inspect(contract_id);
+                if (!record.has_value())
+                    return std::nullopt;
+                return record->versions.at(record->active_version - 1).revisions.back();
+            };
+            auto current = stored();
+            if (!current.has_value() || current->revision < expected.first) {
+                const auto refreshed = contracts.refresh(contract_id);
+                if (!refreshed.has_value())
+                    eWarning("[Dag] Contract {} cannot be replayed: {}", contract_id, refreshed.error().detail);
+                current = stored();
+            }
+            if (!current.has_value() || current->revision < expected.first
+                || (current->revision == expected.first && current->state_hash != expected.second)) {
+                return std::unexpected(ConsensusError::StorageFailure);
             }
         }
+        drop_contract_overlay(batch.header_hash);
         return {};
     };
 
@@ -2966,22 +3094,28 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
     }
     // Validation of the next batch reads the token imports of this one; the cache pass
     // reaches these sections only CACHE_LAG_SECTIONS later.
+    std::vector<Transaction> installed;
     for (const auto &[_, bytes] : sections) {
         const auto section = Json::deserialize<Section>(bytes);
         if (!section.has_value()) {
             return std::unexpected(ConsensusError::StorageFailure);
         }
-        for (const auto &transaction : section.value().transactions) {
-            cache_.index_contract_transaction(transaction);
-            // Legacy admission reaches the token registry through check_self; a finalized
-            // batch does not pass it, so a token created under Shadow never got its row.
-            if (transaction.type() == TransactionType::ContractDeploy
-                || (transaction.type() == TransactionType::ContractCall && transaction.meta().has_value()
-                    && transaction.meta()->find("\"legacy_migration\"") != std::string::npos)) {
-                boost::asio::post(node->serial_executor(), [node = node, transaction] {
-                    node->selfTxInitContractAdded(transaction);
-                });
-            }
+        installed.insert(installed.end(),
+                         section.value().transactions.begin(),
+                         section.value().transactions.end());
+    }
+    const auto ordered = ExtraChain::Contracts::execution_order(installed);
+    cache_.index_contract_transactions(ordered);
+    for (const auto *entry : ordered) {
+        const auto &transaction = *entry;
+        // Legacy admission reaches the token registry through check_self; a finalized
+        // batch does not pass it, so a token created under Shadow never got its row.
+        if (transaction.type() == TransactionType::ContractDeploy
+            || (transaction.type() == TransactionType::ContractCall && transaction.meta().has_value()
+                && transaction.meta()->find("\"legacy_migration\"") != std::string::npos)) {
+            boost::asio::post(node->serial_executor(), [node = node, transaction] {
+                node->selfTxInitContractAdded(transaction);
+            });
         }
     }
     update_range(true);
@@ -3141,7 +3275,7 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     if (tx.amount() == BigNumberFloat(0) && !is_contract_transaction(tx.type())
         && !is_token_migration_transaction(tx.type()) && !is_epoch_change_transaction(tx.type())
         && !is_mining_request(tx.type()) && tx.type() != TransactionType::MiningSettlement
-        && tx.type() != TransactionType::IntentCancel) {
+        && tx.type() != TransactionType::IntentCancel && tx.type() != TransactionType::ContractRejected) {
         return TransactionProveError::AmountZero;
     }
 
@@ -3229,6 +3363,14 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
                                                                          : TransactionProveError::InvalidSignature;
     }
 
+    if (tx.type() == TransactionType::ContractRejected) {
+        if (!tx.consensus_intent().has_value() || !verify_stored_hash())
+            return TransactionProveError::InvalidSignature;
+        if (facts != nullptr && facts->contract_executed)
+            return TransactionProveError::NoError;
+        return node->verify_contract_rejection(tx, facts == nullptr ? nullptr : facts->contract_execution);
+    }
+
     if (is_mining_request(tx.type())) {
         if (node->consensus() == nullptr || !node->consensus()->verify_mining_transaction(tx))
             return TransactionProveError::MiningProofRequired;
@@ -3280,7 +3422,11 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
         if (!verify_stored_hash()) {
             return TransactionProveError::InvalidSignature;
         }
-        return node->validate_contract_transaction(tx, stage_contract_change);
+        if (facts != nullptr && facts->contract_executed)
+            return TransactionProveError::NoError;
+        return node->validate_contract_transaction(tx,
+                                                   stage_contract_change,
+                                                   facts == nullptr ? nullptr : facts->contract_execution);
     }
 
     if (tx.type() == TransactionType::Regular && !tx.token().is_zero()) {
@@ -5671,8 +5817,9 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                         return reject("invalid mining settlement proof");
                     continue;
                 }
-                if (tx.type() == TransactionType::IntentCancel && !tx.consensus_intent().has_value())
-                    return reject("missing cancellation intent");
+                if ((tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected)
+                    && !tx.consensus_intent().has_value())
+                    return reject("missing cancellation or rejection intent");
                 if (Utils::is_container_empty(tx.signature()))
                     return reject("missing transaction signature");
 
@@ -6093,7 +6240,8 @@ void Dag::tx_list_log(const ActorId &actor_id, bool ignore_reward) {
         }
 
         // Process each transaction
-        for (const auto &tx : section->transactions) {
+        for (const auto *ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto &tx = *ordered;
             if (ignore_reward && tx.type() == TransactionType::Reward) {
                 continue;
             }

@@ -289,13 +289,12 @@ int main() {
     contract_call.operation          = IntentOperation::ContractCall;
     contract_call.account_nonce      = 1;
     ContractTransactionData call_input {
-        .kind                = "counter",
-        .language            = "rust",
-        .method              = "add",
-        .arguments_base64    = "AQ",
-        .module_hash         = std::string(64, 'a'),
-        .previous_state_hash = std::string(64, 'b'),
-        .revision            = 2,
+        .kind             = "counter",
+        .language         = "rust",
+        .method           = "add",
+        .arguments_base64 = "AQ",
+        .module_hash      = std::string(64, 'a'),
+        .instructions     = 250'000,
     };
     const auto call_a                = Json::serialize(call_input);
     auto       competing_input       = call_input;
@@ -320,8 +319,24 @@ int main() {
                              0,
                              10)
                      .has_value());
-    check("one batch selects at most one contract mutation",
-          contract_pool.ready({}, 10, 10, 1024 * 1024).size() == 1);
+    check("one batch selects the contract requests of several senders",
+          contract_pool.ready({}, 10, 10, 1024 * 1024).size() == 2);
+    IntentPool busy_pool;
+    bool       busy_accepted = true;
+    for (std::uint64_t nonce = 1; nonce <= MaximumSenderContractRequests + 4; ++nonce) {
+        auto next          = contract_call;
+        next.account_nonce = nonce;
+        const auto request = make_intent(next, call_a, contract_sender);
+        busy_accepted      = busy_accepted && request.has_value()
+                        && busy_pool
+                               .submit(IntentEnvelope { .intent = request.value(), .metadata = call_a },
+                                       Utils::to_base64(contract_sender.key().public_key()),
+                                       0,
+                                       10)
+                               .has_value();
+    }
+    check("one sender has a bounded share of the contract requests",
+          busy_accepted && busy_pool.ready({}, 10, 100, 1024 * 1024).size() == MaximumSenderContractRequests);
 
     const auto first_contract = contract_pool.ready({}, 10, 10, 1024 * 1024);
     const auto deferred_hash  = hash_intent(first_contract.front().intent);
@@ -348,15 +363,39 @@ int main() {
           !verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
     computed_call.arguments_base64    = call_input.arguments_base64;
     computed_call.previous_state_hash = std::string(64, 'e');
+    computed_call.revision            = 7;
+    computed_call.sequence            = 3;
     changed_call.metadata             = Json::serialize(computed_call);
-    check("a committee cannot change the signed contract parent",
-          !verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
+    check("a committee orders the call on the latest contract state",
+          verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
+    const auto refuses = [&](const char* name, auto change) {
+        auto changed = computed_call;
+        change(changed);
+        changed_call.metadata = Json::serialize(changed);
+        check(name, !verify_intent(changed_call, Utils::to_base64(contract_sender.key().public_key())));
+    };
+    refuses("a committee cannot change the signed contract module", [](auto& changed) {
+        changed.module_hash = std::string(64, 'f');
+    });
+    refuses("a committee cannot change the signed contract version", [](auto& changed) {
+        ++changed.version;
+    });
+    refuses("a committee cannot change the signed instruction limit", [](auto& changed) {
+        ++changed.instructions;
+    });
     const auto pending_call_tx =
         materialize_intent(IntentEnvelope { .intent = signed_contract_call.value(), .metadata = call_a },
                            220,
                            14,
                            {});
     const auto completed_call_tx = materialize_intent(completed_call, 220, 14, {});
+    auto       rejected_call_tx  = pending_call_tx.value();
+    rejected_call_tx.set_type(TransactionType::ContractRejected);
+    auto rejected_transfer_tx = materialize_intent(first_envelope, 220, 14, {}).value();
+    rejected_transfer_tx.set_type(TransactionType::ContractRejected);
+    check("only a contract request can become a rejection",
+          verify_materialized_intent(rejected_call_tx, Utils::to_base64(contract_sender.key().public_key()))
+              && !verify_materialized_intent(rejected_transfer_tx, sender_public_key));
     check("the DAG transaction hash binds the computed result",
           pending_call_tx.has_value() && completed_call_tx.has_value()
               && pending_call_tx.value().hash() != completed_call_tx.value().hash()
@@ -386,8 +425,33 @@ int main() {
                              10)
                      .has_value());
     const auto barrier_selected = sender_barrier_pool.ready({}, 10, 10, 1024 * 1024);
-    check("a non-transfer intent is a sender batch barrier",
-          barrier_selected.size() == 1 && barrier_selected.front().intent.account_nonce == 1);
+    check("a contract request follows an earlier transfer of its sender",
+          barrier_selected.size() == 2 && barrier_selected.front().intent.account_nonce == 1
+              && barrier_selected.back().intent.account_nonce == 2);
+    auto migration_after_transfer          = transfer_before_call;
+    migration_after_transfer.amount        = "0";
+    migration_after_transfer.operation     = IntentOperation::TokenMigration;
+    migration_after_transfer.account_nonce = 2;
+    const auto signed_migration            = make_intent(migration_after_transfer, "plan", contract_sender);
+    IntentPool migration_pool;
+    check("sender transfer and later token migration enter the pool",
+          signed_migration.has_value()
+              && migration_pool
+                     .submit(IntentEnvelope { .intent   = signed_transfer_before_call.value(),
+                                              .metadata = "transfer-first" },
+                             Utils::to_base64(contract_sender.key().public_key()),
+                             0,
+                             10)
+                     .has_value()
+              && migration_pool
+                     .submit(IntentEnvelope { .intent = signed_migration.value(), .metadata = "plan" },
+                             Utils::to_base64(contract_sender.key().public_key()),
+                             0,
+                             10)
+                     .has_value());
+    const auto migration_barrier = migration_pool.ready({}, 10, 10, 1024 * 1024);
+    check("a token migration is a sender batch barrier",
+          migration_barrier.size() == 1 && migration_barrier.front().intent.account_nonce == 1);
 
     auto large              = first;
     large.sender            = other_sender.id();

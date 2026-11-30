@@ -20,6 +20,7 @@
 #include "chain/dag_cache.h"
 #include "chain/dag.h"
 #include "contracts/contract_codec.h"
+#include "contracts/contract_order.h"
 #include "contracts/contract_transaction.h"
 #include "contracts/standard_token.h"
 #include "core/extrachain_node.h"
@@ -541,7 +542,8 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
         }
 
         // Process each transaction in the section
-        for (const auto& tx : section->transactions) {
+        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto& tx = *ordered;
             if (affects_actors(tx)) {
                 process_transaction(tx, balances);
             }
@@ -898,7 +900,8 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
         }
 
         // Process each transaction
-        for (const auto& tx : section->transactions) {
+        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto& tx = *ordered;
             process_transaction(tx, balances);
 
             if (invalid_spending_balance(tx, balances)) {
@@ -973,7 +976,8 @@ std::optional<StateTransitionViolation> DagCache::validate_state_to(const Sectio
         if (!section.has_value()) {
             continue;
         }
-        for (const auto& transaction : section->transactions) {
+        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
+            const auto& transaction = *ordered;
             process_transaction(transaction, balances);
             if (invalid_spending_balance(transaction, balances)) {
                 return StateTransitionViolation {
@@ -1013,7 +1017,7 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
     if (tx.type() == TransactionType::Unknown) {
         return;
     }
-    if (tx.type() == TransactionType::IntentCancel)
+    if (tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected)
         return;
     if (tx.type() == TransactionType::MiningSettlement) {
         const auto deltas = ExtraChain::Consensus::mining_settlement_deltas(tx);
@@ -1085,6 +1089,8 @@ bool DagCache::init_db() {
     if (cache_db_ && cache_db_->is_open()) {
         db_initialized_ = ensure_balance_cache_schema() && ensure_contract_catalog_schema()
                           && ensure_token_migration_schema() && ensure_token_index_schema();
+        if (db_initialized_)
+            load_token_imports();
         return db_initialized_;
     }
 
@@ -1128,6 +1134,8 @@ bool DagCache::init_db() {
 
     eLog("[DagCache] Cache database initialized");
     db_initialized_ = true;
+    // The stored balances can be past an import. The calls after it need its token at once.
+    load_token_imports();
 
     return true;
 }
@@ -1312,6 +1320,32 @@ DagCache::indexed_token_migrations() {
     return std::pair { std::move(rows), cached_section_ };
 }
 
+void DagCache::index_contract_transactions(const std::vector<const Transaction*>& ordered) {
+    std::lock_guard lock(mutex_);
+    if (std::ranges::none_of(ordered,
+                             [](const auto* transaction) {
+                                 return is_contract_transaction(transaction->type());
+                             })
+        || !init_db()) {
+        return;
+    }
+    const auto index = [&] {
+        for (const auto* transaction : ordered)
+            index_contract_transaction(*transaction);
+    };
+    // A write of its own waits for the disk, about 16 ms for each call on storage1.
+    if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION")) {
+        index();
+        return;
+    }
+    index();
+    if (!cache_db_->query("COMMIT")) {
+        eWarning("[DagCache] The contract catalog of a batch was not written at once");
+        static_cast<void>(cache_db_->query("ROLLBACK"));
+        index();
+    }
+}
+
 void DagCache::index_contract_transaction(const Transaction& transaction) {
     std::lock_guard lock(mutex_);
     if (!is_contract_transaction(transaction.type()) || !transaction.meta().has_value() || !init_db()) {
@@ -1423,8 +1457,7 @@ ExtraChain::Contracts::ContractCatalogPage DagCache::list_contracts(
             const auto section = dag->read_section(id);
             if (!section.has_value())
                 continue;
-            for (const auto& transaction : section.value().transactions)
-                index_contract_transaction(transaction);
+            index_contract_transactions(ExtraChain::Contracts::execution_order(section.value().transactions));
         }
     }
 
@@ -1488,9 +1521,7 @@ bool DagCache::rebuild_contract_catalog() {
         if (!section.has_value()) {
             continue;
         }
-        for (const auto& transaction : section->transactions) {
-            index_contract_transaction(transaction);
-        }
+        index_contract_transactions(ExtraChain::Contracts::execution_order(section->transactions));
     }
     return mark_contract_catalog_follows_cache();
 }

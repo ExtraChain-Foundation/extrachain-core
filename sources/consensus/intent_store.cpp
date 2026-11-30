@@ -458,7 +458,8 @@ namespace ExtraChain::Consensus {
                 }
                 continue;
             }
-            if (receipt.status != IntentStatus::Finalized || receipt.intent_hash != hash
+            if ((receipt.status != IntentStatus::Finalized && receipt.status != IntentStatus::Rejected)
+                || receipt.intent_hash != hash
                 || envelope.intent.account_nonce != committed_nonces[envelope.intent.sender] + 1
                 || pending.size() > 1
                 || (!pending.empty()

@@ -18,6 +18,7 @@
 #include "consensus/consensus_service.h"
 #include "contracts/contract_codec.h"
 #include "contracts/contract_hash.h"
+#include "contracts/contract_order.h"
 #include "contracts/contract_transaction.h"
 #include <fmt/format.h>
 #include <msgpack.hpp>
@@ -552,14 +553,12 @@ namespace ExtraChain::Contracts {
                                             }
                                             const auto section_number =
                                                 static_cast<std::uint64_t>(section_id.to_int().value_or(0));
-                                            for (const auto &transaction : section->transactions) {
+                                            for (const auto &ordered :
+                                                 contract_execution_order(section->transactions)) {
+                                                const auto &transaction = *ordered.transaction;
+                                                const auto *metadata    = &ordered.metadata;
                                                 if (transaction.type() != TransactionType::ContractCall
-                                                    || !transaction.meta().has_value()) {
-                                                    continue;
-                                                }
-                                                const auto metadata = Json::deserialize<ContractTransactionData>(
-                                                    *transaction.meta());
-                                                if (!metadata.has_value() || metadata->schema != 4) {
+                                                    || metadata->schema != 4) {
                                                     continue;
                                                 }
                                                 ContractTransitionData invocation;
@@ -610,7 +609,7 @@ namespace ExtraChain::Contracts {
                                                                    "Contract replay arguments are invalid");
                                                 }
                                                 const auto depth =
-                                                    replay_call_depth(metadata.value(),
+                                                    replay_call_depth(*metadata,
                                                                       transaction.receiver().to_string(),
                                                                       record.contract_id);
                                                 if (!depth.has_value()) {
@@ -625,7 +624,9 @@ namespace ExtraChain::Contracts {
                                                                                  record.contract_id,
                                                                                  invocation.caller_contract_id,
                                                                                  metadata->verified_inputs,
-                                                                                 depth.value());
+                                                                                 depth.value(),
+                                                                                       {},
+                                                                                 metadata->instructions);
                                                 const auto encoded_effects =
                                                     output.has_value()
                                                         ? Utils::to_base64(Codec::encode_effects(output->effects))
@@ -698,12 +699,10 @@ namespace ExtraChain::Contracts {
                     if (!section.has_value()) {
                         return std::nullopt;
                     }
-                    for (const auto &transaction : section->transactions) {
-                        if (!transaction.meta().has_value()) {
-                            continue;
-                        }
-                        const auto metadata = Json::deserialize<ContractTransactionData>(*transaction.meta());
-                        if (!metadata.has_value() || metadata->schema != 4) {
+                    for (const auto &ordered : contract_execution_order(section->transactions)) {
+                        const auto &transaction = *ordered.transaction;
+                        const auto *metadata    = &ordered.metadata;
+                        if (metadata->schema != 4) {
                             continue;
                         }
                         const bool root_transaction = transaction.receiver() == contract_id;
@@ -894,29 +893,47 @@ namespace ExtraChain::Contracts {
         if (cache_absence && absent_contracts_.contains(contract_id.value().to_string())) {
             return std::unexpected(failure(ContractError::NotFound, "Contract checkpoint does not exist"));
         }
-        auto checkpoint = load_checkpoint_from_dag(dfs_, dag_, contract_id.value());
-        if (!checkpoint.has_value()) {
+        auto loaded = load_from_dag(contract_id.value());
+        if (!loaded.has_value()) {
             // Missing DFS artifacts are retryable and must not become negative
             // entries. Bound entries supplied by otherwise valid remote actors.
-            if (cache_absence && checkpoint.error().error == ContractError::NotFound
+            if (cache_absence && loaded.error().error == ContractError::NotFound
                 && (dag_ == nullptr || dag_->history_revision() == revision)) {
                 if (absent_contracts_.size() >= 1024) {
                     absent_contracts_.erase(absent_contracts_.begin());
                 }
                 absent_contracts_.insert(contract_id.value().to_string());
             }
-            return std::unexpected(checkpoint.error());
+        }
+        return loaded;
+    }
+
+    std::expected<ContractRecord, ContractFailure> DfsContractStorage::load_from_dag(
+        const ActorId &contract_id) const {
+        auto checkpoint = load_checkpoint_from_dag(dfs_, dag_, contract_id);
+        if (!checkpoint.has_value()) {
+            return checkpoint;
         }
         auto replayed = replay_tail(std::move(*checkpoint), dag_);
         if (!replayed.has_value()) {
-            return std::unexpected(replayed.error());
+            return replayed;
         }
-        auto saved = save_head(dfs_, dag_, *contract_id, std::move(*replayed));
-        if (!saved.has_value()) {
-            return std::unexpected(saved.error());
+        auto saved = save_head(dfs_, dag_, contract_id, std::move(*replayed));
+        if (saved.has_value()) {
+            heads_.insert_or_assign(contract_id.to_string(), *saved);
         }
-        heads_.insert_or_assign(contract_id->to_string(), *saved);
         return saved;
+    }
+
+    std::expected<void, ContractFailure> DfsContractStorage::refresh(std::string_view contract_id_value) {
+        std::scoped_lock lock(mutex_);
+        const auto       contract_id = ActorId::create(std::string(contract_id_value));
+        if (!contract_id.has_value()) {
+            return std::unexpected(failure(ContractError::InvalidArguments, "Contract ID is invalid"));
+        }
+        absent_contracts_.erase(contract_id->to_string());
+        const auto loaded = load_from_dag(*contract_id);
+        return loaded.has_value() ? std::expected<void, ContractFailure>() : std::unexpected(loaded.error());
     }
 
     std::expected<void, ContractFailure> DfsContractStorage::stage_artifacts(const ContractRecord &record,

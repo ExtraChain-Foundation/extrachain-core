@@ -223,6 +223,10 @@ namespace ExtraChain::Consensus {
         if (!parsed.has_value() || parsed.value().schema != 4)
             return std::unexpected(ConsensusError::InvalidIntent);
         auto& input = parsed.value();
+        // The committee orders the calls: it writes the state that a call continues.
+        input.previous_state_hash.clear();
+        input.revision = 1;
+        input.sequence = 0;
         input.state_hash.clear();
         input.effects_hash.clear();
         input.effects_base64.clear();
@@ -383,7 +387,10 @@ namespace ExtraChain::Consensus {
         const auto amount    = BigNumberFloat::create(envelope.value().intent.amount);
         const auto signature = ByteArray::fromBase64(envelope.value().intent.signature);
         return type.has_value() && amount.has_value() && signature.has_value()
-               && signature.value().size() == crypto_sign_BYTES && transaction.type() == type.value()
+               && signature.value().size() == crypto_sign_BYTES
+               && (transaction.type() == type.value()
+                   || (transaction.type() == TransactionType::ContractRejected
+                       && is_contract_operation(envelope.value().intent.operation)))
                && transaction.sender() == envelope.value().intent.sender
                && transaction.receiver() == envelope.value().intent.receiver
                && transaction.token() == envelope.value().intent.token && transaction.amount() == amount.value()
@@ -537,11 +544,13 @@ namespace ExtraChain::Consensus {
         const auto                  can_bundle = [](IntentOperation operation) {
             return operation == IntentOperation::Transfer || operation == IntentOperation::StorageRegister
                    || operation == IntentOperation::StorageUnregister || operation == IntentOperation::StorageProof
-                   || operation == IntentOperation::Cancel;
+                   || operation == IntentOperation::Cancel || is_contract_operation(operation);
         };
-        std::size_t                 selected_bytes           = 0;
-        bool                        contract_change_selected = false;
-        bool                        epoch_change_selected    = false;
+        std::size_t                    selected_bytes        = 0;
+        bool                           contract_selected     = false;
+        bool                           migration_selected    = false;
+        bool                           epoch_change_selected = false;
+        std::map<ActorId, std::size_t> contract_requests;
         while (!candidates.empty() && result.size() < maximum_count) {
             auto candidate = candidates.top();
             candidates.pop();
@@ -550,20 +559,23 @@ namespace ExtraChain::Consensus {
             if (candidate.entry->bytes > maximum_bytes - std::min(selected_bytes, maximum_bytes)) {
                 continue;
             }
-            const auto& intent           = candidate.entry->envelope.intent;
-            const bool  changes_contract = intent.operation == IntentOperation::ContractDeploy
-                                          || intent.operation == IntentOperation::ContractCall
-                                          || intent.operation == IntentOperation::ContractUpgrade
-                                          || intent.operation == IntentOperation::TokenMigration;
-            if ((changes_contract && contract_change_selected)
+            const auto& intent    = candidate.entry->envelope.intent;
+            const bool  contract  = is_contract_operation(intent.operation);
+            const bool  migration = intent.operation == IntentOperation::TokenMigration;
+            // A migration plan reads the applied state of its target contract.
+            if ((contract
+                 && (migration_selected || contract_requests[candidate.sender] >= MaximumSenderContractRequests))
+                || (migration && (migration_selected || contract_selected))
                 || (intent.operation == IntentOperation::EpochChange && epoch_change_selected)) {
                 continue;
             }
             result.push_back(candidate.entry->envelope);
             selected_bytes += candidate.entry->bytes;
-            if (changes_contract) {
-                contract_change_selected = true;
+            if (contract) {
+                contract_selected = true;
+                ++contract_requests[candidate.sender];
             }
+            migration_selected    = migration_selected || migration;
             epoch_change_selected = epoch_change_selected || intent.operation == IntentOperation::EpochChange;
             if (can_bundle(intent.operation) && candidate.nonce < std::numeric_limits<std::uint64_t>::max()) {
                 const auto& queue = by_sender.at(candidate.sender);
