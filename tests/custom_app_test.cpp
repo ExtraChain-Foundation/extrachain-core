@@ -246,8 +246,9 @@ int main() {
         stranger.create(ActorType::User);
         Actor<KeyPrivate> other;
         other.create(ActorType::User);
+        // Signed by the key it carries, but naming someone else as the sender: an impersonation
         const auto key = ByteArray(other.key().public_key()).toString();
-        receive(sign_with(stranger.key(),
+        receive(sign_with(other.key(),
                           custom_body(CustomMessage { .data = "mismatch", .app = "t/1", .sender_key = key },
                                       stranger.id())));
         // Its own key with its own id passes, as any throwaway sender does.
