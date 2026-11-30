@@ -5309,8 +5309,8 @@ void Dag::clear_dag() {
     std::lock_guard pack_lock(pack_mutex_);
     auto            max_section = file_section(current_section_);
 
+    // The balance cache is emptied by reset_db below: its file removed under the open connection turns read-only
     std::error_code error;
-    std::filesystem::remove(ChainConst::BALANCE_CACHE, error);
     std::filesystem::remove(ChainConst::DAG_RANGE_PATH, error);
 
     #if defined(__ANDROID__) || defined(__APPLE__)
