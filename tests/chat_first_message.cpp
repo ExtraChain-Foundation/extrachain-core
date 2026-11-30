@@ -18,7 +18,7 @@ namespace {
     // on_connection_changed takes one reconnect per half second
     void reconnect(ChatManager &manager) {
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
-        reconnect(manager);
+        manager.on_connection_changed(true);
     }
 
     std::size_t invite_files(ExtraChain::Core::ExtraChainNode &node, const ActorId &peer) {
