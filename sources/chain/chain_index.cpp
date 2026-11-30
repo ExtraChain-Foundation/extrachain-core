@@ -176,6 +176,10 @@ struct ChainIndex::Impl {
     std::size_t                           write_batch_sections = 0;
     std::chrono::steady_clock::time_point write_batch_started;
 
+    // Taken after write_mutex when both are necessary. Not held during database work.
+    std::mutex                   queued_mutex;
+    std::map<SectionId, Section> queued_sections;
+
     BlobIdCache actor_cache;
     BlobIdCache token_cache;
 
@@ -267,6 +271,17 @@ struct ChainIndex::Impl {
         if (write_batch_sections < LIVE_WRITE_BATCH_SIZE && age < LIVE_WRITE_BATCH_AGE)
             return true;
         return flush_write_batch();
+    }
+
+    // The caller holds write_mutex, so no other write can be between this and its rows.
+    auto take_queued_section(const SectionId &id) {
+        std::lock_guard<std::mutex> lock(queued_mutex);
+        return queued_sections.extract(id);
+    }
+
+    void drop_queued_sections() {
+        std::lock_guard<std::mutex> lock(queued_mutex);
+        queued_sections.clear();
     }
 
     bool invalidate_derived_index() {
@@ -549,6 +564,33 @@ struct ChainIndex::Impl {
         return true;
     }
 
+    void write_section(const Section &s) {
+        if (!begin_write_batch())
+            return;
+        auto section = static_cast<sqlite3_int64>(section_to_u64(s.id));
+        sqlite3_reset(stmt_delete_section);
+        sqlite3_bind_int64(stmt_delete_section, 1, section);
+        if (sqlite3_step(stmt_delete_section) != SQLITE_DONE) {
+            eWarning("[ChainIndex] section cleanup failed: {}", sqlite3_errmsg(db));
+            rollback_write_batch();
+            return;
+        }
+        sqlite3_reset(stmt_delete_contract_section);
+        sqlite3_bind_int64(stmt_delete_contract_section, 1, section);
+        if (sqlite3_step(stmt_delete_contract_section) != SQLITE_DONE) {
+            eWarning("[ChainIndex] contract section cleanup failed: {}", sqlite3_errmsg(db));
+            rollback_write_batch();
+            return;
+        }
+        for (const auto &tx : s.transactions) {
+            if (!insert_tx(tx, s.id)) {
+                rollback_write_batch();
+                return;
+            }
+        }
+        finish_section_write();
+    }
+
     static ChainIndexEntry row_to_entry(sqlite3_stmt *s) {
         // Column order: section, sender_blob, receiver_blob, token_blob, type,
         // timestamp, amount. Hash isn't stored — callers fetch it via Dag if needed.
@@ -643,30 +685,27 @@ void ChainIndex::on_section_written(const Section &s) {
         return;
 
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
-    if (!impl_->begin_write_batch())
+    impl_->take_queued_section(s.id);
+    impl_->write_section(s);
+}
+
+void ChainIndex::queue_section(Section s) {
+    if (!impl_->db)
         return;
-    auto section = static_cast<sqlite3_int64>(section_to_u64(s.id));
-    sqlite3_reset(impl_->stmt_delete_section);
-    sqlite3_bind_int64(impl_->stmt_delete_section, 1, section);
-    if (sqlite3_step(impl_->stmt_delete_section) != SQLITE_DONE) {
-        eWarning("[ChainIndex] section cleanup failed: {}", sqlite3_errmsg(impl_->db));
-        impl_->rollback_write_batch();
+
+    std::lock_guard<std::mutex> lock(impl_->queued_mutex);
+    const auto                  id = s.id;
+    impl_->queued_sections.insert_or_assign(id, std::move(s));
+}
+
+void ChainIndex::write_queued_section(const SectionId &id) {
+    if (!impl_->db)
         return;
-    }
-    sqlite3_reset(impl_->stmt_delete_contract_section);
-    sqlite3_bind_int64(impl_->stmt_delete_contract_section, 1, section);
-    if (sqlite3_step(impl_->stmt_delete_contract_section) != SQLITE_DONE) {
-        eWarning("[ChainIndex] contract section cleanup failed: {}", sqlite3_errmsg(impl_->db));
-        impl_->rollback_write_batch();
-        return;
-    }
-    for (const auto &tx : s.transactions) {
-        if (!impl_->insert_tx(tx, s.id)) {
-            impl_->rollback_write_batch();
-            return;
-        }
-    }
-    impl_->finish_section_write();
+
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    const auto                  queued = impl_->take_queued_section(id);
+    if (!queued.empty())
+        impl_->write_section(queued.mapped());
 }
 
 std::vector<ChainIndexEntry> ChainIndex::find_sent_by(const std::string &actor,
@@ -827,6 +866,8 @@ void ChainIndex::rebuild_from_disk(std::stop_token stop) {
     eLog("[ChainIndex] Rebuild started");
 
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    // Queued sections are already stored, so the rebuild reads them.
+    impl_->drop_queued_sections();
 
     if (!impl_->invalidate_derived_index() || stop.stop_requested())
         return;
@@ -906,6 +947,7 @@ void ChainIndex::clear() {
     if (!impl_->db)
         return;
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    impl_->drop_queued_sections();
     if (!impl_->flush_write_batch())
         return;
     if (!impl_->exec("DELETE FROM tx_index") || !impl_->exec("DELETE FROM contract_tx_index")

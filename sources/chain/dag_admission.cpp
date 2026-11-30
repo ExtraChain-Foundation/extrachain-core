@@ -53,8 +53,8 @@ struct Dag::AdmissionState {
     };
 
     struct DerivedBatch {
-        std::map<SectionId, Section> sections;
-        std::vector<Transaction>     local_transactions;
+        std::vector<SectionId>   sections;
+        std::vector<Transaction> local_transactions;
     };
 
     explicit AdmissionState(Dag *owner_value)
@@ -300,8 +300,8 @@ private:
 
     void process_derived(const DerivedBatch &batch) {
         if (owner->chain_index_enabled_ && owner->chain_index_) {
-            for (const auto &entry : batch.sections)
-                owner->chain_index_->on_section_written(entry.second);
+            for (const auto &section : batch.sections)
+                owner->chain_index_->write_queued_section(section);
         }
         for (const auto &transaction : batch.local_transactions)
             owner->check_self(transaction);
@@ -521,8 +521,16 @@ private:
             if (local)
                 local_transactions.push_back(transaction);
         }
-        enqueue_derived(
-            DerivedBatch { .sections = std::move(sections), .local_transactions = std::move(local_transactions) });
+        // Still under save_mutex_, so each later write of these sections replaces the queued rows.
+        std::vector<SectionId> section_ids;
+        section_ids.reserve(sections.size());
+        for (auto &[id, section] : sections) {
+            section_ids.push_back(id);
+            if (owner->chain_index_enabled_ && owner->chain_index_)
+                owner->chain_index_->queue_section(std::move(section));
+        }
+        enqueue_derived(DerivedBatch { .sections           = std::move(section_ids),
+                                       .local_transactions = std::move(local_transactions) });
         {
             std::lock_guard lock(mutex);
             cache_catchup_pending = true;
