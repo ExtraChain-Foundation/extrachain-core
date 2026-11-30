@@ -417,6 +417,29 @@ namespace ExtraChain::Core {
                     }
                 });
             }));
+        core_connections_.emplace_back(
+            dfs_->added_event().subscribe([this](const ActorId& owner_id, const Dfs::DirRow& row) {
+                boost::asio::post(serial_executor(), [this, owner_id, row] {
+                    if (chat_manager_) {
+                        chat_manager_->on_file_added(owner_id, row);
+                    }
+                });
+            }));
+        core_connections_.emplace_back(actor_index_->actor_saved_event().subscribe([this](ActorId actor_id) {
+            boost::asio::post(serial_executor(), [this, actor_id] {
+                if (chat_manager_) {
+                    chat_manager_->on_actor_saved(actor_id);
+                }
+            });
+        }));
+        core_connections_.emplace_back(
+            network_service_->connection_state_event().subscribe([this](bool connected, int) {
+                boost::asio::post(serial_executor(), [this, connected] {
+                    if (chat_manager_) {
+                        chat_manager_->on_connection_changed(connected);
+                    }
+                });
+            }));
         thoth_manager_                 = std::make_unique<ThothManager>(this, application_version_);
         auto thoth_registry_downloaded = [this](const ActorId& owner_id, const Dfs::DirRow& row) {
             if (thoth_manager_) {
@@ -499,6 +522,9 @@ namespace ExtraChain::Core {
         core_connections_.clear();
         // Before the runtime stops: the service's timer runs on it, and its work uses the managers below
         secret_chats_.reset();
+        if (chat_manager_) {
+            chat_manager_->prepare_shutdown();
+        }
         dag_sync_timer_.reset();
         dag_peer_info_timer_.reset();
         backfill_timer_.reset();

@@ -53,6 +53,15 @@ namespace Chat {
         Bot
     };
 
+    // A chat this device joined through an invite becomes usable only after its history is here and
+    // its own Join is written; a chat it created is Ready at once
+    enum class SyncState {
+        LoadingHistory,
+        Joining,
+        Ready,
+        Error
+    };
+
     struct ChatData {
         std::optional<ChatType> chat_type;
         std::optional<ActorId>  peer_id;
@@ -71,6 +80,9 @@ namespace Chat {
         std::optional<Actor<KeyPublic>>   peer_per_chat;
         std::optional<Signature>          peer_bind_signature;
         bool                              invite_pending = false;
+        // The invite file last stored for the peer; sent again instead of a new one while it is here
+        std::optional<std::string>        invite_file_id;
+        std::optional<SyncState>          sync_state;
     };
     BOOST_DESCRIBE_STRUCT(Chat,
                           (),
@@ -83,7 +95,15 @@ namespace Chat {
                            peer_chat_main_id,
                            peer_per_chat,
                            peer_bind_signature,
-                           invite_pending))
+                           invite_pending,
+                           invite_file_id,
+                           sync_state))
+
+    struct SendResult {
+        std::string message_id;
+        bool        stored = false;
+    };
+    BOOST_DESCRIBE_STRUCT(SendResult, (), (message_id, stored))
 
     struct ChatInvite {
         ActorId                 owner_id;

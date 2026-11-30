@@ -26,8 +26,11 @@
 #include "managers/account_controller.h"
 #include "chain/actor_index.h"
 #include "managers/thoth_manager.h"
+#include "runtime/deadline_task.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <set>
 
 #include <sodium.h>
@@ -40,6 +43,17 @@ bool is_valid_chat_link(const Chat::Chat& chat) {
 bool row_is_from_owner(const DbRow& row, const ActorId& owner) {
     const auto author = row.find("actor");
     return author != row.end() && author->second == owner.to_string();
+}
+
+constexpr std::int64_t PendingInviteRetryIntervalMs = 30'000;
+
+std::int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+bool is_recipient(const Chat::Chat& chat) {
+    return chat.my_per_chat_id.has_value() && chat.my_per_chat_id.value() != chat.owner_id;
 }
 
 bool same_chat_link(const Chat::Chat& lhs, const Chat::Chat& rhs) {
@@ -83,6 +97,70 @@ std::optional<Chat::Message> parse_message_row(DbRow row) {
 
 ChatManager::ChatManager(ExtraChain::Core::ExtraChainNode* node)
     : node(node) {
+    // Both run on the node's serial executor, where the DFS and network hooks run too
+    pending_invite_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
+        if (activated_) {
+            retry_pending_invites();
+        }
+    });
+    invite_retries_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
+        invite_retries_scheduled_ = false;
+        if (activated_) {
+            retry_pending_invites();
+            retry_received_invites();
+        }
+    });
+}
+
+void ChatManager::on_file_added(const ActorId& owner_id, const Dfs::DirRow& dir_row) {
+    if (!activated_ || owner_id != current_chat_actor_id()) {
+        return;
+    }
+    // Invite metadata can arrive after startup synchronization. Parse it at once;
+    // parse_invite requests the content if only the row exists.
+    parse_invite(owner_id, dir_row);
+}
+
+void ChatManager::on_actor_saved(const ActorId& actor_id) {
+    if (!activated_) {
+        return;
+    }
+    const auto chats = this->chats();
+    {
+        std::lock_guard lock(invite_retry_mutex_);
+        for (const auto& chat : chats) {
+            if (chat.invite_pending && chat.peer_chat_main_id == actor_id) {
+                pending_invite_retry_ms_.erase(chat.id);
+            }
+        }
+    }
+    schedule_invite_retries();
+}
+
+void ChatManager::on_connection_changed(bool connected) {
+    if (!connected || !activated_) {
+        return;
+    }
+    const auto now      = steady_now_ms();
+    const auto previous = reconnect_recovery_last_ms_.exchange(now);
+    if (previous > 0 && now - previous < 500) {
+        return;
+    }
+    {
+        std::lock_guard lock(invite_retry_mutex_);
+        pending_invite_retry_ms_.clear();
+    }
+    static_cast<void>(read_chats());
+    retry_received_invites();
+}
+
+void ChatManager::prepare_shutdown() {
+    if (pending_invite_timer_) {
+        pending_invite_timer_->stop();
+    }
+    if (invite_retries_timer_) {
+        invite_retries_timer_->stop();
+    }
 }
 
 void ChatManager::on_file_downloaded(const ActorId& owner_id, const Dfs::DirRow& dir_row) {
@@ -95,8 +173,11 @@ void ChatManager::on_file_downloaded(const ActorId& owner_id, const Dfs::DirRow&
         }
     }
 
-    for (const auto& chat : this->chats()) {
+    for (auto& chat : this->chats()) {
         if ((chat.owner_id == owner_id || chat.chat.peer_id == owner_id) && chat.file_id == dir_row.file_id) {
+            if (is_recipient(chat) && chat.sync_state.value_or(Chat::SyncState::Joining) != Chat::SyncState::Ready) {
+                ensure_chat_join(chat);
+            }
             chat_updated_event_.publish(chat);
         }
     }
@@ -140,22 +221,9 @@ void ChatManager::on_vector_row_added(const ActorId& owner_id, const Dfs::DirRow
             continue;
         }
 
-        if (message->message.type == Chat::MessageType::Join && !chat.peer_per_chat.has_value()
-            && chat.peer_chat_main_id.has_value() && message->message.data.has_value()) {
-            auto join = Json::deserialize<Chat::MessageJoinData>(message->message.data.value());
-            if (join.has_value()) {
-                auto peer_main = node->actor_index()->read_actor(chat.peer_chat_main_id.value());
-                if (peer_main.has_value()) {
-                    auto bind_data = ByteArray(join->per_chat.key().public_key()).toBytes();
-                    auto verify    = peer_main->key().verify(bind_data, join->bind_signature);
-                    if (verify.has_value() && verify.value()) {
-                        chat.peer_per_chat       = join->per_chat;
-                        chat.peer_bind_signature = join->bind_signature;
-                        if (!update_chat_in_mychats(chat).has_value()) {
-                            eWarning("[Chat] Failed to persist peer key for {}", chat.file_id);
-                        }
-                    }
-                }
+        if ((chat.invite_pending || !chat.peer_per_chat.has_value()) && accept_peer_join(chat, message.value())) {
+            if (!update_chat_in_mychats(chat).has_value()) {
+                eWarning("[Chat] Failed to persist peer key for {}", chat.file_id);
             }
         }
 
@@ -242,13 +310,7 @@ std::expected<void, ChatError> ChatManager::activate() {
     // arrives with the dirs sync later, and creating one now makes a duplicate.
     // set_name/set_bio/set_avatar create the row lazily when actually writing.
 
-    auto db       = node->dfs()->get_db_instance();
-    auto dir_rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db, chat_actor_id);
-    if (dir_rows.has_value()) {
-        for (const auto& dir_row : dir_rows.value()) {
-            this->parse_invite(chat_actor_id, dir_row);
-        }
-    }
+    retry_received_invites();
 
     return {};
 }
@@ -413,14 +475,15 @@ std::expected<Chat::Chat, ChatError> ChatManager::create_dialogue(ActorId with) 
 
     auto invite_result = invite(persisted.value());
     if (invite_result.has_value()) {
-        persisted->invite_pending = false;
-        auto update_result = update_chat_in_mychats(persisted.value());
+        // Local storage is not delivery. Keep the invite pending until the
+        // recipient writes a signed Join message to the chat vector.
+        invite_result->invite_pending = true;
+        auto update_result            = update_chat_in_mychats(invite_result.value());
         if (update_result.has_value()) {
             persisted = update_result;
         } else {
-            persisted->invite_pending = true;
-            eWarning("[Chat] Invite for {} was queued, but its delivery state could not be saved",
-                     persisted->file_id);
+            eWarning("[Chat] Invite file for {} was stored, but its retry state could not be saved",
+                     invite_result->file_id);
         }
 
         auto invite_message = add_new_message_invite(persisted->owner_id, persisted->file_id, with);
@@ -431,6 +494,12 @@ std::expected<Chat::Chat, ChatError> ChatManager::create_dialogue(ActorId with) 
     } else {
         eWarning("[Chat] Dialogue {} was saved locally; invite remains pending", persisted->file_id);
     }
+
+    {
+        std::lock_guard lock(invite_retry_mutex_);
+        pending_invite_retry_ms_[persisted->id] = steady_now_ms();
+    }
+    schedule_pending_invite_retry();
 
     auto custom = ThothCustom { .ignored = { persisted->my_per_chat_id.value_or(current_chat_actor_id()) } };
     node->thoth_manager()->add_thoth_record(persisted->owner_id, persisted->file_id, Json::serialize(custom));
@@ -456,6 +525,19 @@ std::expected<Chat::Chat, ChatError> ChatManager::invite(const Chat::Chat& chat)
         return std::unexpected(ChatError::Unknown);
     }
     const auto& per_chat = per_chat_actor_result->get();
+
+    auto updated_chat = chat;
+    if (chat.invite_file_id.has_value()) {
+        auto existing = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(node->dfs()->get_db_instance(),
+                                                                        chat.peer_chat_main_id.value(),
+                                                                        chat.invite_file_id.value());
+        if (existing.has_value() && existing->state == Dfs::FileState::Ready
+            && node->dfs()->is_file_already_downloaded(existing->owner_id, existing->file_id, existing->hash)) {
+            node->dfs()->broadcast_stored(existing->owner_id, existing.value());
+            node->dfs()->download_manager().broadcast_file_exist(existing->owner_id, existing->file_id);
+            return updated_chat;
+        }
+    }
 
     auto bind_data      = ByteArray(per_chat.key().public_key()).toBytes();
     auto bind_signature = chat_main.key().sign(bind_data);
@@ -490,7 +572,8 @@ std::expected<Chat::Chat, ChatError> ChatManager::invite(const Chat::Chat& chat)
         return std::unexpected(ChatError::Unknown);
     }
 
-    return chat;
+    updated_chat.invite_file_id = res->file_id;
+    return updated_chat;
 }
 
 std::expected<Chat::Chat, ChatError> ChatManager::create_channel(const std::string &name) {
@@ -750,6 +833,13 @@ std::expected<std::vector<Chat::Chat>, ChatError> ChatManager::read_chats() {
             node->account_controller()->restore_actor(ActorId(), label, ActorType::User);
         }
 
+        // Old senders could mark an invite as delivered immediately after local
+        // storage. A missing peer binding means no signed Join was received.
+        const bool sender = chat->my_per_chat_id.has_value() && chat->my_per_chat_id == chat->owner_id;
+        if (sender && chat->peer_chat_main_id.has_value() && !chat->peer_per_chat.has_value()) {
+            chat->invite_pending = true;
+        }
+
         mark_chat_priority(chat.value());
         chats.push_back(std::move(chat).value());
     }
@@ -760,6 +850,11 @@ std::expected<std::vector<Chat::Chat>, ChatError> ChatManager::read_chats() {
     }
 
     retry_pending_invites();
+    for (auto& chat : this->chats()) {
+        if (is_recipient(chat) && chat.sync_state.value_or(Chat::SyncState::Joining) != Chat::SyncState::Ready) {
+            ensure_chat_join(chat);
+        }
+    }
     node->thoth_manager()->reconcile_tokens_for_chats(this->chats());
 
     // From-scratch import: staged startup sync only pulls .dirs for network/priority/my
@@ -949,6 +1044,20 @@ std::expected<bool, ChatError> ChatManager::add_new_message(const ActorId&      
 std::expected<bool, ChatError> ChatManager::add_new_message_text(const ActorId&           owner_id,
                                                                  const std::string&       file_id,
                                                                  const Chat::MessageText& message_text) {
+    auto result = send_text_message(owner_id, file_id, message_text);
+    if (!result.has_value()) {
+        return std::unexpected(result.error());
+    }
+    return result->stored;
+}
+
+std::expected<Chat::SendResult, ChatError> ChatManager::send_text_message(const ActorId&           owner_id,
+                                                                          const std::string&       file_id,
+                                                                          const Chat::MessageText& message_text) {
+    if (chat_sync_state(owner_id, file_id) != Chat::SyncState::Ready) {
+        return std::unexpected(ChatError::StorageUnavailable);
+    }
+
     auto text = Utils::trim(Utils::sanitize_text(message_text.text));
     if (text.empty()) {
         return std::unexpected(ChatError::Unknown);
@@ -957,8 +1066,11 @@ std::expected<bool, ChatError> ChatManager::add_new_message_text(const ActorId& 
     auto message_data = Chat::MessageData { .data = text, .reply_id = message_text.reply_id };
     message_data.type = Chat::MessageType::Text;
     auto message = Chat::Message { .id = new_message_id(), .message = message_data };
-    // TODO: with id exists check
-    return add_new_message(owner_id, file_id, message);
+    auto stored  = add_new_message(owner_id, file_id, message);
+    if (!stored.has_value()) {
+        return std::unexpected(stored.error());
+    }
+    return Chat::SendResult { .message_id = message.id, .stored = stored.value() };
 }
 
 std::expected<bool, ChatError> ChatManager::add_new_message_created(const ActorId&     owner_id,
@@ -1363,12 +1475,40 @@ void ChatManager::cache_chat(const Chat::Chat& chat) {
     }
 }
 
+void ChatManager::schedule_pending_invite_retry() {
+    if (pending_invite_timer_) {
+        pending_invite_timer_->schedule_earlier(std::chrono::milliseconds(PendingInviteRetryIntervalMs));
+    }
+}
+
+void ChatManager::schedule_invite_retries() {
+    // Not inline: every saved actor would re-read every invite row and pending chat from disk, and a
+    // startup sync saves hundreds of actors (7700 parses of one missing invite in 5 s).
+    if (!invite_retries_scheduled_.exchange(true) && invite_retries_timer_) {
+        invite_retries_timer_->schedule_after(std::chrono::seconds(1));
+    }
+}
+
 void ChatManager::retry_pending_invites() {
+    const auto              now         = steady_now_ms();
+    bool                    has_pending = false;
     std::vector<Chat::Chat> pending;
-    for (const auto& chat : this->chats()) {
-        if (chat.invite_pending && chat.peer_chat_main_id.has_value()) {
-            pending.push_back(chat);
+    for (auto& chat : this->chats()) {
+        if (!chat.invite_pending || !chat.peer_chat_main_id.has_value()) {
+            continue;
         }
+        if (reconcile_peer_join(chat)) {
+            update_chat_in_mychats(chat);
+            continue;
+        }
+        has_pending = true;
+        std::lock_guard lock(invite_retry_mutex_);
+        const auto      last_retry = pending_invite_retry_ms_.find(chat.id);
+        if (last_retry != pending_invite_retry_ms_.end() && now - last_retry->second < PendingInviteRetryIntervalMs) {
+            continue;
+        }
+        pending_invite_retry_ms_[chat.id] = now;
+        pending.push_back(chat);
     }
 
     for (auto& chat : pending) {
@@ -1377,24 +1517,140 @@ void ChatManager::retry_pending_invites() {
             continue;
         }
 
-        chat.invite_pending = false;
-        auto update_result  = update_chat_in_mychats(chat);
-        if (!update_result.has_value()) {
-            eWarning("[Chat] Pending invite for {} was sent, but its state remains pending",
-                     chat.file_id);
-            continue;
-        }
-
-        if (chat.peer_chat_main_id.has_value()) {
-            auto invite_message = add_new_message_invite(chat.owner_id,
-                                                         chat.file_id,
-                                                         chat.peer_chat_main_id.value());
-            if (!invite_message.has_value()) {
-                eWarning("[Chat] Pending invite for {} was sent without an Invite message",
-                         chat.file_id);
+        invite_result->invite_pending = true;
+        if (invite_result->invite_file_id != chat.invite_file_id) {
+            auto update_result = update_chat_in_mychats(invite_result.value());
+            if (!update_result.has_value()) {
+                eWarning("[Chat] Pending invite retry for {} could not be saved", chat.file_id);
             }
         }
     }
+
+    if (has_pending) {
+        schedule_pending_invite_retry();
+    }
+}
+
+bool ChatManager::accept_peer_join(Chat::Chat& chat, const Chat::Message& message) {
+    if (message.message.type != Chat::MessageType::Join || !message.message.data.has_value()
+        || !chat.peer_chat_main_id.has_value()) {
+        return false;
+    }
+
+    auto join = Json::deserialize<Chat::MessageJoinData>(message.message.data.value());
+    if (!join.has_value() || message.actor != join->per_chat.id()) {
+        return false;
+    }
+
+    auto peer_main = node->actor_index()->read_actor(chat.peer_chat_main_id.value());
+    if (!peer_main.has_value()) {
+        return false;
+    }
+
+    auto bind_data = ByteArray(join->per_chat.key().public_key()).toBytes();
+    auto verify    = peer_main->key().verify(bind_data, join->bind_signature);
+    if (!verify.has_value() || !verify.value()) {
+        return false;
+    }
+
+    chat.peer_per_chat       = join->per_chat;
+    chat.peer_bind_signature = join->bind_signature;
+    chat.invite_pending      = false;
+    chat.invite_file_id.reset();
+    std::lock_guard lock(invite_retry_mutex_);
+    pending_invite_retry_ms_.erase(chat.id);
+    return true;
+}
+
+bool ChatManager::reconcile_peer_join(Chat::Chat& chat) {
+    auto messages = read_chat_messages(chat.owner_id, chat.file_id, false);
+    if (!messages.has_value()) {
+        return false;
+    }
+
+    return std::any_of(messages->cbegin(), messages->cend(), [this, &chat](const auto& message) {
+        return accept_peer_join(chat, message);
+    });
+}
+
+void ChatManager::retry_received_invites() {
+    if (!activated_) {
+        return;
+    }
+
+    const auto chat_actor_id = current_chat_actor_id();
+    if (chat_actor_id.is_zero()) {
+        return;
+    }
+    auto dir_rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(node->dfs()->get_db_instance(), chat_actor_id);
+    if (!dir_rows.has_value()) {
+        return;
+    }
+    for (const auto& dir_row : dir_rows.value()) {
+        parse_invite(chat_actor_id, dir_row);
+    }
+}
+
+bool ChatManager::ensure_chat_join(Chat::Chat& chat) {
+    if (!is_recipient(chat)) {
+        chat.sync_state = Chat::SyncState::Ready;
+        return true;
+    }
+
+    auto messages = read_chat_messages(chat.owner_id, chat.file_id, false);
+    if (!messages.has_value()) {
+        chat.sync_state = Chat::SyncState::LoadingHistory;
+        node->dfs()->refresh_actors({ chat.owner_id });
+        node->dfs()->request_file(chat.owner_id, chat.file_id);
+        update_chat_in_mychats(chat);
+        return false;
+    }
+
+    // One Join per member and chat: its id comes from the chat and the member, so a retry finds it
+    const auto join_id =
+        Utils::calculate_hash(chat.owner_id.to_string() + chat.file_id + chat.my_per_chat_id->to_string())
+            .substr(0, 12);
+    const auto existing = std::find_if(messages->cbegin(), messages->cend(), [&join_id](const auto& message) {
+        return message.id == join_id;
+    });
+    if (existing == messages->cend()) {
+        auto my_per_chat = node->account_controller()->current_profile().get_actor(chat.my_per_chat_id.value());
+        auto chat_main   = current_chat_actor();
+        if (!my_per_chat.has_value() || !chat_main.has_value()) {
+            chat.sync_state = Chat::SyncState::Error;
+            update_chat_in_mychats(chat);
+            return false;
+        }
+
+        auto bind_data = ByteArray(my_per_chat->get().key().public_key()).toBytes();
+        auto bind      = chat_main->get().key().sign(bind_data);
+        if (!bind.has_value()) {
+            chat.sync_state = Chat::SyncState::Error;
+            update_chat_in_mychats(chat);
+            return false;
+        }
+
+        Chat::MessageJoinData join_data { .per_chat = my_per_chat->get().to_public(), .bind_signature = bind.value() };
+        auto message_data = Chat::MessageData { .type = Chat::MessageType::Join, .data = Json::serialize(join_data) };
+        auto message = Chat::Message { .id = join_id, .actor = chat.my_per_chat_id.value(), .message = message_data };
+        chat.sync_state = Chat::SyncState::Joining;
+        auto result     = add_new_message(chat.owner_id, chat.file_id, message);
+        if (!result.has_value() || !result.value()) {
+            update_chat_in_mychats(chat);
+            return false;
+        }
+    }
+
+    chat.sync_state = Chat::SyncState::Ready;
+    return update_chat_in_mychats(chat).has_value();
+}
+
+Chat::SyncState ChatManager::chat_sync_state(const ActorId& owner_id, const std::string& file_id) {
+    auto chat = get_chat(owner_id, file_id);
+    if (!chat.has_value()) {
+        return Chat::SyncState::Error;
+    }
+    return chat->sync_state.value_or(Chat::SyncState::Ready);
 }
 
 void ChatManager::mark_chat_priority(const Chat::Chat& chat) {
@@ -1423,6 +1679,10 @@ void ChatManager::update_dfs_files() {
 
 bool ChatManager::parse_invite(const ActorId& owner_id, const Dfs::DirRow& dir_row) {
     if (dir_row.folder != CHAT_DAPP_INVITE_FOLDER) {
+        return false;
+    }
+
+    if (dir_row.state == Dfs::FileState::Removed) {
         return false;
     }
 
@@ -1474,6 +1734,13 @@ bool ChatManager::parse_invite(const ActorId& owner_id, const Dfs::DirRow& dir_r
         return false;
     }
 
+    // A retried invite must not create another derived per-chat actor. Check the
+    // stable chat link before changing the local profile.
+    if (get_chat(chat_invite->owner_id, chat_invite->file_id).has_value()) {
+        this->node->dfs()->remove_stored_file(owner_id, dir_row.file_id);
+        return true;
+    }
+
     // Invite is signed by the sender's per-chat actor, so the DFS author must match
     // the per_chat claimed in the payload, not chat_main.
     if (dir_row.actor_id != chat_invite->sender_per_chat.id()) {
@@ -1517,7 +1784,8 @@ bool ChatManager::parse_invite(const ActorId& owner_id, const Dfs::DirRow& dir_r
                      .my_per_chat_id      = my_per_chat.id(),
                      .peer_chat_main_id   = chat_invite->sender_chat_main_id,
                      .peer_per_chat       = chat_invite->sender_per_chat,
-                     .peer_bind_signature = chat_invite->bind_signature };
+                     .peer_bind_signature = chat_invite->bind_signature,
+                     .sync_state          = Chat::SyncState::LoadingHistory };
 
     // TODO: check if myself == myself? if i have ~ devices
 
@@ -1531,25 +1799,13 @@ bool ChatManager::parse_invite(const ActorId& owner_id, const Dfs::DirRow& dir_r
         eWarning("[Chat] Failed to remove processed invite {}:{}", owner_id, dir_row.file_id);
     }
 
-    // Join message — carries my per_chat public key + bind so sender learns who I am.
-    auto chat_main_result = current_chat_actor();
-    if (chat_main_result.has_value()) {
-        auto my_bind_data = ByteArray(my_per_chat.key().public_key()).toBytes();
-        auto my_bind      = chat_main_result->get().key().sign(my_bind_data);
-        if (my_bind.has_value()) {
-            Chat::MessageJoinData join_data { .per_chat = my_per_chat.to_public(),
-                                              .bind_signature = my_bind.value() };
-            auto                  join_json = Json::serialize(join_data);
-            auto message_data = Chat::MessageData { .type = Chat::MessageType::Join, .data = join_json };
-            auto message      = Chat::Message { .id      = new_message_id(),
-                                                .actor   = my_per_chat.id(),
-                                                .message = message_data };
-            auto join_added = add_new_message(chat.owner_id, chat.file_id, message);
-            if (!join_added.has_value()) {
-                eWarning("[Chat] Failed to add Join message to {}:{}", chat.owner_id, chat.file_id);
-            }
-        }
-    }
+    // The history arrives first; then ensure_chat_join writes the Join that carries my per_chat key
+    // and bind, so the sender learns who I am and stops sending the invite again.
+    chat = mychats_insert_result.value();
+    mark_chat_priority(chat);
+    node->dfs()->refresh_actors({ chat.owner_id });
+    node->dfs()->request_file(chat.owner_id, chat.file_id);
+    ensure_chat_join(chat);
 
     auto custom = ThothCustom { .ignored = { chat.my_per_chat_id.value_or(current_chat_actor_id()) } };
     node->thoth_manager()->add_thoth_record(chat.owner_id, chat.file_id, Json::serialize(custom));

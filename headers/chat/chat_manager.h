@@ -22,7 +22,9 @@
 #include <extrachain_global.h>
 #include <expected>
 #include <atomic>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "chain/actor.h"
 #include "chain/actor_id.h"
@@ -46,6 +48,7 @@ static const std::string CHAT_SERVICE_ACTOR = "46710a2d823c23db9fc2ac01e0f84212a
 
 namespace ExtraChain::Core {
     class ExtraChainNode;
+    class DeadlineTask;
 }
 
 class EXTRACHAIN_EXPORT ChatManager {
@@ -74,6 +77,14 @@ public:
     void on_file_downloaded(const ActorId &owner_id, const Dfs::DirRow &dir_row);
     void on_vector_row_added(const ActorId &owner_id, const Dfs::DirRow &dir_row, const DbRow &row);
     void on_vector_row_removed(const ActorId &owner_id, const Dfs::DirRow &dir_row, const DbRow &row);
+    // An invite row can arrive after the startup sync: it is parsed as soon as it is added
+    void on_file_added(const ActorId &owner_id, const Dfs::DirRow &dir_row);
+    // A peer's chat_main or per-chat actor became known: pending and received invites are tried again
+    void on_actor_saved(const ActorId &actor_id);
+    // Back online: the chat list is read again and received invites are tried again
+    void on_connection_changed(bool connected);
+    // Stops the invite retry timers before the runtime stops
+    void prepare_shutdown();
 
     void              set_mode(ChatMode mode);
     ChatMode          mode() const;
@@ -116,6 +127,11 @@ public:
     std::expected<bool, ChatError> add_new_message_text(const ActorId           &owner_id,
                                                         const std::string       &file_id,
                                                         const Chat::MessageText &message_text);
+    // Refused with StorageUnavailable until the chat is Ready (see Chat::SyncState)
+    std::expected<Chat::SendResult, ChatError> send_text_message(const ActorId           &owner_id,
+                                                                 const std::string       &file_id,
+                                                                 const Chat::MessageText &message_text);
+    Chat::SyncState chat_sync_state(const ActorId &owner_id, const std::string &file_id);
 
     std::expected<bool, ChatError> add_new_message_created(const ActorId &owner_id, const std::string &file_id);
 
@@ -172,6 +188,13 @@ private:
     std::expected<Chat::Chat, ChatError>  insert_chat_to_mychats(const Chat::Chat &chat);
     std::expected<Chat::Chat, ChatError>  update_chat_in_mychats(const Chat::Chat &chat);
     void                                  retry_pending_invites();
+    void                                  schedule_pending_invite_retry();
+    void                                  retry_received_invites();
+    // Coalesces the invite retries for bursts of saved actors (a startup sync saves hundreds)
+    void                                  schedule_invite_retries();
+    bool                                  accept_peer_join(Chat::Chat &chat, const Chat::Message &message);
+    bool                                  reconcile_peer_join(Chat::Chat &chat);
+    bool                                  ensure_chat_join(Chat::Chat &chat);
     bool                                  parse_invite(const ActorId &owner_id, const Dfs::DirRow &dir_row);
     ActorId                               current_chat_actor_id();
     std::expected<std::reference_wrapper<const Actor<KeyPrivate>>, ChatError> current_chat_actor();
@@ -182,6 +205,13 @@ private:
     // Chat owner-actors already sent a targeted dirs-sync this session (see read_chats):
     // without it, chat vectors have no dir_row after a from-scratch import.
     std::set<ActorId>       dirs_refreshed_actors_;
+    // When each pending invite (by chat id) was last sent again
+    std::mutex                                       invite_retry_mutex_;
+    std::unordered_map<std::string, std::int64_t>    pending_invite_retry_ms_;
+    std::shared_ptr<ExtraChain::Core::DeadlineTask>  pending_invite_timer_;
+    std::shared_ptr<ExtraChain::Core::DeadlineTask>  invite_retries_timer_;
+    std::atomic_bool                                 invite_retries_scheduled_ { false };
+    std::atomic_int64_t                              reconnect_recovery_last_ms_ { 0 };
     std::atomic<ChatMode>   mode_      = ChatMode::Enabled;
     std::atomic_bool        activated_ = false;
     Dfs::DirRow             my_chats_row_;
