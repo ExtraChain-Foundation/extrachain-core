@@ -2871,7 +2871,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::validate_shadow_
             contracts_executed = true;
         }
     }
-    ExtraChain::Contracts::ContractOverlay overlay;
+    ExtraChain::Contracts::ContractOverlay    overlay;
     ExtraChain::Contracts::ContractBatchUsage usage;
     ExtraChain::Contracts::ContractExecution  execution { .overlay = &overlay, .usage = &usage };
     if (!contracts_executed) {
