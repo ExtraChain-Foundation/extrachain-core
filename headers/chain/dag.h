@@ -613,6 +613,10 @@ public:
     // Always -1 without the hot database, because a write then changes other files.
     [[nodiscard]] SectionId last_packed_section() const;
     [[nodiscard]] bool      has_pack(const SectionId &section) const;
+    // Last section of the packs that follow each other without a gap from section 0, or -1.
+    [[nodiscard]] SectionId packed_through() const;
+    // Control of a packed section. No value if a mutable copy has a different control.
+    [[nodiscard]] std::optional<std::string> sealed_control(const SectionId &section_id) const;
     // Changes when stored history changes, including repair and backfill.
     [[nodiscard]] std::uint64_t history_revision() const noexcept {
         return history_revision_.load(std::memory_order_acquire);

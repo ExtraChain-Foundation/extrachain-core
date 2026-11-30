@@ -23,11 +23,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
 
 #include "extrachain_global.h"
 #include "utils/bignumber.h"
+
+class Dag;
 
 namespace ExtraChain::Core {
     class ExtraChainNode;
@@ -43,6 +46,10 @@ namespace ExtraChain::Core {
  *
  * Not part of consensus: if the file is missing or stale, rebuild_from_dag()
  * repopulates it from the on-disk control sections.
+ *
+ * The durable sealed position limits the work after an unclean stop. Each section
+ * at or below it that can have a control has one row, with the value from its pack.
+ * Any later change of such a row first moves the position below it.
  */
 class EXTRACHAIN_EXPORT ControlIndex {
 public:
@@ -66,10 +73,21 @@ public:
     // equivalent of Dag::find_last_control's backward walk.
     std::optional<std::pair<SectionId, std::string>> last_at_or_below(const SectionId &from) const;
 
-    // Rebuild the whole index by scanning control sections on disk. Blocking.
+    // Rebuild the index by scanning control sections on disk. Blocking. After an
+    // unclean stop, an index with complete sealed rows gets new rows only above its
+    // sealed position. Any other index gets a full rebuild.
     void rebuild_from_dag();
 
-    // Drop all rows (wipe flows).
+    // Write the rows of newly packed sections again and move the sealed position.
+    // Without a position, this starts at section 0. Sections are read without the
+    // index lock, so lookups do not wait. Only one thread can call this at a time.
+    void index_sealed(const Dag &dag, std::stop_token stop = {});
+
+    // Move the sealed position below this section before it changes. Only a write
+    // without the hot database needs this: recovery finds the hot sections.
+    void unseal(const SectionId &section_id);
+
+    // Drop all rows and the sealed position (wipe flows).
     void clear();
 
     std::uint64_t row_count() const;

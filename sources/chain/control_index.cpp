@@ -21,8 +21,10 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <mutex>
+#include <vector>
 
 #include "chain/dag.h"
 #include "core/extrachain_node.h"
@@ -31,7 +33,8 @@
 
 namespace {
 
-    constexpr const char *DB_FILENAME = "Control.db";
+    constexpr const char *DB_FILENAME     = "Control.db";
+    constexpr std::size_t SEAL_BATCH_SIZE = 500;
 
     constexpr const char *SCHEMA_SQL = R"(
     CREATE TABLE IF NOT EXISTS control_index (
@@ -51,6 +54,11 @@ namespace {
         }
     }
 
+    // Number of sections through `section` that can have a control. -1 gives 0.
+    constexpr long long control_slots(long long section) {
+        return (section + CONTROL_INTERVAL_MOD) / CONTROL_INTERVAL_MOD;
+    }
+
 } // namespace
 
 struct ControlIndex::Impl {
@@ -64,8 +72,11 @@ struct ControlIndex::Impl {
     sqlite3_stmt *stmt_count    = nullptr;
     sqlite3_stmt *stmt_count_to = nullptr;
 
-    mutable std::mutex mutex;
-    bool               rebuild_required = true;
+    mutable std::mutex       mutex;
+    bool                     rebuild_required = true;
+    std::optional<long long> sealed_through;
+    // Lowest section with a changed row since index_sealed() last started to read.
+    long long lowest_changed = INT64_MAX;
 
     ~Impl() {
         auto finalize = [](sqlite3_stmt *&s) {
@@ -108,14 +119,119 @@ struct ControlIndex::Impl {
         return s;
     }
 
-    void put_unlocked(const SectionId &section_id, const std::string &hash) {
+    bool put_unlocked(const SectionId &section_id, const std::string &hash) {
         sqlite3_reset(stmt_put);
         sqlite3_clear_bindings(stmt_put);
         sqlite3_bind_int64(stmt_put, 1, static_cast<sqlite3_int64>(section_to_u64(section_id)));
         sqlite3_bind_text(stmt_put, 2, hash.c_str(), -1, SQLITE_TRANSIENT);
         if (sqlite3_step(stmt_put) != SQLITE_DONE) {
             eWarning("[ControlIndex] put failed: {}", sqlite3_errmsg(db));
+            return false;
         }
+        return true;
+    }
+
+    std::optional<std::string> get_unlocked(const SectionId &section_id) {
+        sqlite3_reset(stmt_get);
+        sqlite3_bind_int64(stmt_get, 1, static_cast<sqlite3_int64>(section_to_u64(section_id)));
+        std::optional<std::string> result;
+        if (sqlite3_step(stmt_get) == SQLITE_ROW) {
+            const auto *text = reinterpret_cast<const char *>(sqlite3_column_text(stmt_get, 0));
+            if (text != nullptr)
+                result = text;
+        }
+        sqlite3_reset(stmt_get);
+        return result;
+    }
+
+    std::uint64_t count_unlocked(const SectionId &section_id) {
+        sqlite3_reset(stmt_count_to);
+        sqlite3_bind_int64(stmt_count_to, 1, static_cast<sqlite3_int64>(section_to_u64(section_id)));
+        std::uint64_t result = 0;
+        if (sqlite3_step(stmt_count_to) == SQLITE_ROW)
+            result = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_count_to, 0));
+        sqlite3_reset(stmt_count_to);
+        return result;
+    }
+
+    bool store_position(long long section) {
+        return exec(fmt::format("INSERT INTO control_meta(key,value) VALUES('sealed_through',{})"
+                                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                section)
+                        .c_str());
+    }
+
+    // A power loss can keep a changed row but lose the hot copy of its section.
+    // The lower position is thus stored before the row changes.
+    void unseal(const SectionId &section_id) {
+        const auto section = static_cast<long long>(section_to_u64(section_id));
+        lowest_changed     = std::min(lowest_changed, section);
+        if (!sealed_through.has_value() || section > sealed_through.value())
+            return;
+        sealed_through = section - 1;
+        store_position(sealed_through.value());
+    }
+
+    // After a hard stop, the rows through this section are still correct.
+    // -1 requires a full rebuild.
+    long long reusable_through(const Dag &dag) {
+        const auto sealed = sealed_through.value_or(-1);
+        if (sealed < 0)
+            return -1;
+        const SectionId last(sealed);
+        if (last > dag.packed_through()
+            || count_unlocked(last) != static_cast<std::uint64_t>(control_slots(sealed)))
+            return -1;
+        // A stop can come between a section write and the change of its row.
+        const auto hot = dag.hot_section_ids(SectionId(0), last);
+        if (!hot.has_value())
+            return -1;
+        for (const auto &id : hot.value()) {
+            if (id % CONTROL_INTERVAL_MOD == 0 && dag.sealed_control(id) != get_unlocked(id))
+                return static_cast<long long>(section_to_u64(id)) - 1;
+        }
+        return sealed;
+    }
+
+    // Writes all rows above `sealed` and the new position in one transaction.
+    bool rebuild_above(Dag &dag, long long sealed) {
+        const auto cancel = [this] {
+            exec("ROLLBACK");
+            return false;
+        };
+        if (!exec("BEGIN IMMEDIATE"))
+            return false;
+        const auto remove = sealed < 0 ? std::string("DELETE FROM control_index")
+                                       : fmt::format("DELETE FROM control_index WHERE section > {}", sealed);
+        if (!exec(remove.c_str()))
+            return cancel();
+
+        const SectionId packed  = dag.packed_through();
+        const SectionId last    = dag.current_section();
+        const SectionId first   = sealed < 0 ? std::max(dag.first_saved_section(), SectionId(0))
+                                             : SectionId(control_slots(sealed) * CONTROL_INTERVAL_MOD);
+        bool            sealing = true;
+        std::uint64_t   added   = 0;
+        for (SectionId i = first; i <= last; i += CONTROL_INTERVAL_MOD) {
+            // Read the section directly (not read_control, which consults this index).
+            auto control = sealing && i <= packed ? dag.sealed_control(i) : std::nullopt;
+            sealing      = control.has_value();
+            if (sealing) {
+                sealed = static_cast<long long>(section_to_u64(i));
+            } else if (auto section = dag.read_section(i); section.has_value()) {
+                control = std::move(section.value().control);
+            }
+            if (!control.has_value())
+                continue;
+            if (!put_unlocked(i, control.value()))
+                return cancel();
+            ++added;
+        }
+        if (!store_position(sealed) || !exec("COMMIT"))
+            return cancel();
+        sealed_through = sealed;
+        eLog("[ControlIndex] rebuilt: {} control points [{}..{}], sealed through {}", added, first, last, sealed);
+        return true;
     }
 
     bool open() {
@@ -147,6 +263,12 @@ struct ControlIndex::Impl {
                            || sqlite3_column_int(clean_state, 0) != 1;
         if (clean_state != nullptr)
             sqlite3_finalize(clean_state);
+        sqlite3_stmt *position = prepare("SELECT value FROM control_meta WHERE key='sealed_through'");
+        if (position != nullptr && sqlite3_step(position) == SQLITE_ROW
+            && sqlite3_column_type(position, 0) == SQLITE_INTEGER)
+            sealed_through = sqlite3_column_int64(position, 0);
+        if (position != nullptr)
+            sqlite3_finalize(position);
         if (!exec("INSERT INTO control_meta(key,value) VALUES('clean_shutdown',0)"
                   " ON CONFLICT(key) DO UPDATE SET value=excluded.value"))
             return false;
@@ -180,6 +302,7 @@ void ControlIndex::put(const SectionId &section_id, const std::string &hash) {
     if (!impl_->db || !impl_->stmt_put)
         return;
     std::lock_guard lock(impl_->mutex);
+    impl_->unseal(section_id);
     impl_->put_unlocked(section_id, hash);
 }
 
@@ -187,29 +310,24 @@ void ControlIndex::erase(const SectionId &section_id) {
     if (!impl_->db || !impl_->stmt_erase)
         return;
     std::lock_guard lock(impl_->mutex);
+    impl_->unseal(section_id);
     sqlite3_reset(impl_->stmt_erase);
     sqlite3_bind_int64(impl_->stmt_erase, 1, static_cast<sqlite3_int64>(section_to_u64(section_id)));
     sqlite3_step(impl_->stmt_erase);
+}
+
+void ControlIndex::unseal(const SectionId &section_id) {
+    if (!impl_->db)
+        return;
+    std::lock_guard lock(impl_->mutex);
+    impl_->unseal(section_id);
 }
 
 std::optional<std::string> ControlIndex::get(const SectionId &section_id) const {
     if (!impl_->db || !impl_->stmt_get)
         return std::nullopt;
     std::lock_guard lock(impl_->mutex);
-    sqlite3_reset(impl_->stmt_get);
-    sqlite3_bind_int64(impl_->stmt_get, 1, static_cast<sqlite3_int64>(section_to_u64(section_id)));
-    if (sqlite3_step(impl_->stmt_get) != SQLITE_ROW) {
-        sqlite3_reset(impl_->stmt_get);
-        return std::nullopt;
-    }
-    auto *txt = reinterpret_cast<const char *>(sqlite3_column_text(impl_->stmt_get, 0));
-    if (!txt) {
-        sqlite3_reset(impl_->stmt_get);
-        return std::nullopt;
-    }
-    std::string result(txt);
-    sqlite3_reset(impl_->stmt_get);
-    return result;
+    return impl_->get_unlocked(section_id);
 }
 
 std::optional<std::pair<SectionId, std::string>> ControlIndex::last_at_or_below(const SectionId &from) const {
@@ -241,7 +359,10 @@ void ControlIndex::clear() {
     if (!impl_->db)
         return;
     std::lock_guard lock(impl_->mutex);
-    impl_->exec("DELETE FROM control_index");
+    impl_->lowest_changed = -1;
+    impl_->sealed_through.reset();
+    // Remove the position first. It must not cover rows that are already deleted.
+    impl_->exec("DELETE FROM control_meta WHERE key='sealed_through';DELETE FROM control_index");
 }
 
 std::uint64_t ControlIndex::row_count() const {
@@ -262,16 +383,7 @@ std::uint64_t ControlIndex::row_count_at_or_below(const SectionId &section_id) c
     if (!impl_->db || !impl_->stmt_count_to)
         return 0;
     std::lock_guard lock(impl_->mutex);
-    sqlite3_reset(impl_->stmt_count_to);
-    sqlite3_clear_bindings(impl_->stmt_count_to);
-    sqlite3_bind_int64(impl_->stmt_count_to, 1, static_cast<sqlite3_int64>(section_to_u64(section_id)));
-    if (sqlite3_step(impl_->stmt_count_to) != SQLITE_ROW) {
-        sqlite3_reset(impl_->stmt_count_to);
-        return 0;
-    }
-    const auto result = static_cast<std::uint64_t>(sqlite3_column_int64(impl_->stmt_count_to, 0));
-    sqlite3_reset(impl_->stmt_count_to);
-    return result;
+    return impl_->count_unlocked(section_id);
 }
 
 bool ControlIndex::rebuild_required() const {
@@ -287,32 +399,59 @@ void ControlIndex::rebuild_from_dag() {
     if (!dag)
         return;
 
-    // Walk control-aligned sections and copy their hashes into the index. Reads
-    // go through Dag::read_section (pack + hot aware). One transaction for speed.
+    // Reads go through the Dag (pack + hot aware). A writer changes its section before
+    // its row, so it corrects the row after this lock if the read was too early.
     std::lock_guard lock(impl_->mutex);
-    if (!impl_->exec("BEGIN IMMEDIATE"))
-        return;
-    if (!impl_->exec("DELETE FROM control_index")) {
-        impl_->exec("ROLLBACK");
-        return;
-    }
+    impl_->lowest_changed = -1;
+    const auto sealed     = impl_->rebuild_required ? impl_->reusable_through(*dag) : -1;
+    if (impl_->rebuild_above(*dag, sealed) || (sealed >= 0 && impl_->rebuild_above(*dag, -1)))
+        impl_->rebuild_required = false;
+}
 
-    SectionId     first = dag->first_saved_section();
-    SectionId     last  = dag->current_section();
-    std::uint64_t added = 0;
-    for (SectionId i = (first < SectionId(0) ? SectionId(0) : first); i <= last; i += CONTROL_INTERVAL_MOD) {
-        // Read the section directly (not read_control, which consults this index).
-        auto section = dag->read_section(i);
-        if (section.has_value() && section->control.has_value()) {
-            impl_->put_unlocked(i, section->control.value());
-            ++added;
+void ControlIndex::index_sealed(const Dag &dag, std::stop_token stop) {
+    if (!impl_->db || !impl_->stmt_put)
+        return;
+
+    const SectionId packed = dag.packed_through();
+    while (true) {
+        long long position;
+        {
+            std::lock_guard lock(impl_->mutex);
+            // A lookup starts the rebuild of a cleared index only while it is empty.
+            if (!impl_->sealed_through.has_value() && impl_->count_unlocked(SectionId(INT64_MAX)) == 0)
+                return;
+            impl_->lowest_changed = INT64_MAX;
+            position              = impl_->sealed_through.value_or(-1);
         }
-    }
+        std::vector<std::pair<SectionId, std::string>> controls;
+        for (SectionId i(control_slots(position) * CONTROL_INTERVAL_MOD);
+             i <= packed && controls.size() < SEAL_BATCH_SIZE;
+             i += CONTROL_INTERVAL_MOD) {
+            if (stop.stop_requested())
+                return;
+            auto control = dag.sealed_control(i);
+            if (!control.has_value())
+                break;
+            controls.emplace_back(i, std::move(control.value()));
+        }
+        if (controls.empty())
+            return;
 
-    if (!impl_->exec("COMMIT")) {
-        impl_->exec("ROLLBACK");
-        return;
+        const auto      sealed = static_cast<long long>(section_to_u64(controls.back().first));
+        std::lock_guard lock(impl_->mutex);
+        // A change after the read can make these values old.
+        if (impl_->lowest_changed <= sealed)
+            continue;
+        if (!impl_->exec("BEGIN IMMEDIATE"))
+            return;
+        if (!std::ranges::all_of(controls,
+                                 [this](const auto &row) {
+                                     return impl_->put_unlocked(row.first, row.second);
+                                 })
+            || !impl_->store_position(sealed) || !impl_->exec("COMMIT")) {
+            impl_->exec("ROLLBACK");
+            return;
+        }
+        impl_->sealed_through = sealed;
     }
-    impl_->rebuild_required = false;
-    eLog("[ControlIndex] rebuilt: {} control points [{}..{}]", added, first, last);
 }
