@@ -112,12 +112,10 @@ committee only logs timeout certificates; heights advance when requests arrive.
   5.5 minutes to see a transfer finalized (stand run of 2026-11-29); now about 3 s.
 - A finalized batch publishes the `TokensRegistry` row of a token the node created, as
   the legacy admission path does.
-- A contract request executes against the applied state. A batch must not touch a contract
-  (the receiver or a nested call target) that a certified but unapplied ancestor or an
-  earlier transaction of the same batch touches. The leader keeps such a request for later;
-  a validator rejects such a batch. Without this rule both calls can be certified, the
-  second cannot be applied, and the validators stop voting. `ctest -R contract-storage`
-  checks the rule.
+- The committee orders contract requests. Each call continues the result of the previous
+  call, also when the previous batch is certified but not applied. A request that fails
+  uses its nonce and gets the final status `Rejected`. See `CONTRACT_QUEUE.md`.
+  `ctest -R 'contract-(storage|queue)'` checks the rules.
 
 ## Users who upgrade later
 
