@@ -48,6 +48,7 @@ enum class TransactionType {
     StorageProof      = 15,
     MiningSettlement  = 16,
     IntentCancel      = 17,
+    ContractRejected  = 18, ///< An ordered contract request that failed; it only uses its nonce
     Balance         = 99, ///< Balance query transaction
     Unknown         = 100 ///< Unrecognized transaction type
 };
@@ -136,7 +137,8 @@ enum class TransactionProveError {
     AdmissionBusy,
     StateUnavailable,
     IntentRequired, ///< Legacy transaction arrived after the V2 activation point
-    MiningProofRequired
+    MiningProofRequired,
+    ContractCallFailed ///< An ordered contract request fails on each node
 };
 
 /**

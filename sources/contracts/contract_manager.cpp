@@ -265,29 +265,18 @@ namespace ExtraChain::Contracts {
         bytes += other.bytes;
     }
 
-    ContractBatchUsage ContractBatchUsage::of(const PreparedContractChange &change,
-                                              std::int32_t                  instruction_limit) {
-        ContractBatchUsage result { .transactions = 1 };
-        const auto charge = [&](const auto &self, const PreparedContractChange &current) -> void {
-            // An upgrade runs the authorization and the migration.
-            const auto &version = current.record.versions.at(current.record.active_version - 1);
-            const bool  upgrade =
-                current.kind == ContractChangeKind::Replace && current.expected_version != version.version;
-            result.instructions += static_cast<std::uint64_t>(instruction_limit) * (upgrade ? 2 : 1);
-            result.bytes += version.module.size() + version.revisions.back().state.size();
-            for (const auto &child : current.children)
-                self(self, child);
-        };
-        charge(charge, change);
-        return result;
-    }
-
     void ContractExecution::accept(std::string_view transaction_hash) {
         if (!change.has_value())
             return;
-        if (usage != nullptr)
-            usage->add(ContractBatchUsage::of(change.value(), instructions));
         overlay->apply(change.value(), transaction_hash);
+        refuse();
+    }
+
+    void ContractExecution::refuse() {
+        spent.transactions = 1;
+        if (usage != nullptr)
+            usage->add(spent);
+        spent = {};
         change.reset();
     }
 
@@ -355,7 +344,8 @@ namespace ExtraChain::Contracts {
         const VerifiedInputs         &verified,
         std::uint32_t                 depth,
         std::string_view              module_hash,
-        std::int32_t                  instructions) const {
+        std::int32_t                  instructions,
+        ContractBatchUsage           *spent) const {
         if (depth > ContractMaximumCallDepth) {
             return std::unexpected(failure(ContractError::CallDepthExceeded, "Contract call depth is too large"));
         }
@@ -372,6 +362,16 @@ namespace ExtraChain::Contracts {
         const auto stored = ContractStateView::parse(state);
         if (!stored.has_value()) {
             return std::unexpected(failure(ContractError::StorageError, stored.error()));
+        }
+        if (spent != nullptr) {
+            const auto limit = static_cast<std::uint64_t>(instructions > 0 ? instructions : limits_.instructions);
+            if (spent->instructions + limit > ContractBatchUsage::MaximumInstructions
+                || spent->bytes > ContractBatchUsage::MaximumBytes) {
+                return std::unexpected(failure(ContractError::CallDepthExceeded,
+                                               "Contract call exceeds the budget of a transaction"));
+            }
+            spent->instructions += limit;
+            spent->bytes += module.size() + state.size();
         }
         ContractStateAccess access(stored.value());
         auto input     = Codec::encode_request(context, method, arguments, stored.value().root(), verified);
@@ -419,6 +419,8 @@ namespace ExtraChain::Contracts {
             return std::unexpected(
                 failure(ContractError::ExecutionFailed, output->error.value_or("Contract rejected the call")));
         }
+        if (spent != nullptr)
+            spent->bytes += output->state.size();
         return output;
     }
 
@@ -501,19 +503,19 @@ namespace ExtraChain::Contracts {
             return std::unexpected(failure(ContractError::InvalidModule, language.error()));
         }
         const auto module_hash = content_hash(module);
-        auto       output =
-            evaluate(module,
-                     owner_id,
-                     "init",
-                     init_arguments,
-                     {},
-                     block,
-                     contract_id,
-                     {},
-                     {},
-                     0,
-                     module_hash,
-                     scope.instructions);
+        auto       output      = evaluate(module,
+                               owner_id,
+                               "init",
+                               init_arguments,
+                                          {},
+                               block,
+                               contract_id,
+                                          {},
+                                          {},
+                               0,
+                               module_hash,
+                               scope.instructions,
+                               scope.spent);
         if (!output.has_value()) {
             return std::unexpected(output.error());
         }
@@ -629,7 +631,8 @@ namespace ExtraChain::Contracts {
                                verified,
                                depth,
                                version.module_hash,
-                               scope.instructions);
+                               scope.instructions,
+                               scope.spent);
         if (!output.has_value()) {
             return std::unexpected(output.error());
         }
@@ -668,12 +671,6 @@ namespace ExtraChain::Contracts {
             if (call_count >= ContractMaximumCalls || depth >= ContractMaximumCallDepth) {
                 return std::unexpected(
                     failure(ContractError::CallDepthExceeded, "Contract call graph exceeds its limit"));
-            }
-            // A signed limit applies to each execution; stop before the next one exceeds the budget.
-            if (static_cast<std::uint64_t>(scope.instructions) * (call_count + 1)
-                > ContractBatchUsage::MaximumInstructions) {
-                return std::unexpected(failure(ContractError::CallDepthExceeded,
-                                               "Contract call graph exceeds its instruction budget"));
             }
             if (std::ranges::find(stack, effect.target) != stack.end() || touched.contains(effect.target)) {
                 return std::unexpected(
@@ -805,7 +802,8 @@ namespace ExtraChain::Contracts {
                                       VerifiedInputs {},
                                       0,
                                       current.module_hash,
-                                      scope.instructions);
+                                      scope.instructions,
+                                      scope.spent);
         if (!authorization.has_value()) {
             return std::unexpected(failure(ContractError::UpgradeDenied, authorization.error().detail));
         }
@@ -824,7 +822,8 @@ namespace ExtraChain::Contracts {
                                   {},
                                   0,
                                   new_module_hash,
-                                  scope.instructions);
+                                  scope.instructions,
+                                  scope.spent);
         if (!migration.has_value()) {
             return std::unexpected(migration.error());
         }

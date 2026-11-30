@@ -66,9 +66,23 @@ static constexpr long long RANGE_PERSIST_INTERVAL = 256;
 // Finality follows the highest certificate by a few heights; forks need some more.
 static constexpr std::size_t CONTRACT_OVERLAYS_LIMIT = 8;
 // The leader stops to run new contract requests after this time and proposes the batch.
-static constexpr auto CONTRACT_BUILD_TIME = std::chrono::milliseconds(1000);
+// The first round of the activation documents is 2 s for the leader and the validators.
+static constexpr auto CONTRACT_BUILD_TIME = std::chrono::milliseconds(500);
 
 static bool is_contract_intent(const Transaction &transaction) {
+    return transaction.consensus_intent().has_value()
+           && (is_contract_transaction(transaction.type())
+               || transaction.type() == TransactionType::ContractRejected);
+}
+
+// The leader ran the calls of a batch before the batch had a header. The parent and the
+// manifest bind the same calls on the same state.
+static std::string built_batch_key(const std::string                                 &parent_hash,
+                                   const ExtraChain::Consensus::SectionBatchManifest &manifest) {
+    return "built:" + parent_hash + ":" + ExtraChain::Consensus::hash_batch_manifest(manifest);
+}
+
+static bool changes_contracts(const Transaction &transaction) {
     return transaction.consensus_intent().has_value() && is_contract_transaction(transaction.type());
 }
 
@@ -77,7 +91,7 @@ static std::map<std::string, std::pair<std::uint64_t, std::string>> contract_res
     const std::vector<const Transaction *> &transactions) {
     std::map<std::string, std::pair<std::uint64_t, std::string>> result;
     for (const auto *transaction : transactions) {
-        if (!is_contract_intent(*transaction))
+        if (!changes_contracts(*transaction))
             continue;
         const auto metadata = Json::deserialize<ContractTransactionData>(transaction->meta().value_or(""));
         if (!metadata.has_value())
@@ -131,7 +145,7 @@ std::expected<ExtraChain::Contracts::ContractOverlay, ExtraChain::Consensus::Con
     ExtraChain::Contracts::ContractOverlay   overlay;
     ExtraChain::Contracts::ContractExecution execution { .overlay = &overlay };
     for (const auto *transaction : ancestors) {
-        if (!is_contract_intent(*transaction))
+        if (!changes_contracts(*transaction))
             continue;
         const auto result = node->validate_contract_transaction(*transaction, false, &execution);
         if (result != TransactionProveError::NoError) {
@@ -2721,6 +2735,8 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     }
     batch.manifest.payload_bytes = payload_bytes;
     batch.manifest.parent_time   = logical_time;
+    if (usage.transactions != 0)
+        keep_contract_overlay(built_batch_key(parent_hash, batch.manifest), std::move(overlay.value()));
     return batch;
 }
 
@@ -2846,7 +2862,15 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::validate_shadow_
             cache_.process_transaction(*transaction, balances);
     }
     // The header hash binds the batch and its ancestors, so one check of the calls is enough.
-    const bool                             contracts_executed = contract_overlay_of(batch.header_hash).has_value();
+    bool contracts_executed = contract_overlay_of(batch.header_hash).has_value();
+    if (!contracts_executed) {
+        const auto key = built_batch_key(proposal.parent_certificate.header_hash, batch.manifest);
+        if (auto built = contract_overlay_of(key); built.has_value()) {
+            drop_contract_overlay(key);
+            keep_contract_overlay(batch.header_hash, std::move(built.value()));
+            contracts_executed = true;
+        }
+    }
     ExtraChain::Contracts::ContractOverlay overlay;
     ExtraChain::Contracts::ContractBatchUsage usage;
     ExtraChain::Contracts::ContractExecution  execution { .overlay = &overlay, .usage = &usage };
@@ -3251,7 +3275,7 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     if (tx.amount() == BigNumberFloat(0) && !is_contract_transaction(tx.type())
         && !is_token_migration_transaction(tx.type()) && !is_epoch_change_transaction(tx.type())
         && !is_mining_request(tx.type()) && tx.type() != TransactionType::MiningSettlement
-        && tx.type() != TransactionType::IntentCancel) {
+        && tx.type() != TransactionType::IntentCancel && tx.type() != TransactionType::ContractRejected) {
         return TransactionProveError::AmountZero;
     }
 
@@ -3337,6 +3361,14 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     if (tx.type() == TransactionType::IntentCancel) {
         return tx.consensus_intent().has_value() && verify_stored_hash() ? TransactionProveError::NoError
                                                                          : TransactionProveError::InvalidSignature;
+    }
+
+    if (tx.type() == TransactionType::ContractRejected) {
+        if (!tx.consensus_intent().has_value() || !verify_stored_hash())
+            return TransactionProveError::InvalidSignature;
+        if (facts != nullptr && facts->contract_executed)
+            return TransactionProveError::NoError;
+        return node->verify_contract_rejection(tx, facts == nullptr ? nullptr : facts->contract_execution);
     }
 
     if (is_mining_request(tx.type())) {
@@ -5785,8 +5817,9 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                         return reject("invalid mining settlement proof");
                     continue;
                 }
-                if (tx.type() == TransactionType::IntentCancel && !tx.consensus_intent().has_value())
-                    return reject("missing cancellation intent");
+                if ((tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected)
+                    && !tx.consensus_intent().has_value())
+                    return reject("missing cancellation or rejection intent");
                 if (Utils::is_container_empty(tx.signature()))
                     return reject("missing transaction signature");
 

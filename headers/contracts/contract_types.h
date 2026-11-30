@@ -288,42 +288,42 @@ namespace ExtraChain::Contracts {
         std::map<std::string, std::shared_ptr<const ContractRecord>, std::less<>> records_;
     };
 
-    // Where a call reads its contracts and how much it can execute. The defaults are the
-    // applied state and the runtime limit.
-    struct ExecutionScope {
-        const ContractOverlay *overlay      = nullptr;
-        std::int32_t           instructions = 0;
-    };
-
     // The contract transactions of one batch. The signed instruction limits bound the time,
     // and the record bytes bound the memory and the host copies. One transaction can use the
     // complete budget, and a batch takes transactions until the budget is used, so a batch
     // uses less than two budgets.
     struct EXTRACHAIN_EXPORT ContractBatchUsage {
         static constexpr std::uint64_t MaximumInstructions = 50'000'000;
-        static constexpr std::uint64_t MaximumBytes        = 64 * 1024 * 1024;
+        static constexpr std::uint64_t MaximumBytes        = 128 * 1024 * 1024;
 
         std::uint32_t transactions = 0;
         std::uint64_t instructions = 0;
         std::uint64_t bytes        = 0;
 
-        // The use of one transaction.
-        [[nodiscard]] static ContractBatchUsage of(const PreparedContractChange &change,
-                                                   std::int32_t                  instruction_limit);
-
         [[nodiscard]] bool full() const;
         void               add(const ContractBatchUsage &other);
     };
 
+    // Where a call reads its contracts and how much it can execute. The defaults are the
+    // applied state and the runtime limit. Each execution adds its use to `spent` and stops
+    // when one transaction exceeds the budget, so a failed call has a bounded use too.
+    struct ExecutionScope {
+        const ContractOverlay *overlay      = nullptr;
+        std::int32_t           instructions = 0;
+        ContractBatchUsage    *spent        = nullptr;
+    };
+
     // The execution of ordered contract intents. A replay of certified ancestors has no usage.
     struct EXTRACHAIN_EXPORT ContractExecution {
-        ContractOverlay                      *overlay      = nullptr;
-        ContractBatchUsage                   *usage        = nullptr;
-        std::int32_t                          instructions = 0;
-        std::optional<PreparedContractChange> change;
+        ContractOverlay                      *overlay = nullptr;
+        ContractBatchUsage                   *usage   = nullptr;
+        ContractBatchUsage                    spent   = {};
+        std::optional<PreparedContractChange> change  = std::nullopt;
 
-        // Adds the checked change to the overlay and to the usage.
+        // Adds the checked change to the overlay and the use of the transaction to the batch.
         void accept(std::string_view transaction_hash);
+        // Adds only the use of the transaction.
+        void refuse();
     };
 
 } // namespace ExtraChain::Contracts

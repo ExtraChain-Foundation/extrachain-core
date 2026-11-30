@@ -372,9 +372,14 @@ namespace ExtraChain::Core {
             const Transaction&                        transaction,
             bool                                      stage_change = true,
             ExtraChain::Contracts::ContractExecution* execution    = nullptr);
+        /// Writes the result of a contract request. With \p execution a request that fails on
+        /// each node becomes a ContractRejected transaction.
         TransactionProveError complete_contract_intent(
             Transaction&                              transaction,
             ExtraChain::Contracts::ContractExecution* execution = nullptr);
+        /// Runs the request of a ContractRejected transaction: it must fail here too.
+        TransactionProveError verify_contract_rejection(const Transaction&                        transaction,
+                                                        ExtraChain::Contracts::ContractExecution* execution);
         std::expected<Transaction, ExtraChain::Contracts::ContractFailure> submit_contract_deploy(
             std::string                   kind,
             std::span<const std::uint8_t> module,
@@ -429,6 +434,8 @@ namespace ExtraChain::Core {
             bool                                      stage_change,
             ContractTransactionData*                  computed,
             ExtraChain::Contracts::ContractExecution* execution);
+        TransactionProveError run_contract_request(Transaction&                              transaction,
+                                                   ExtraChain::Contracts::ContractExecution* execution);
         /// The smallest signed limit that leaves room for another contract state.
         std::int32_t          contract_instruction_limit(const Transaction&                                   transaction,
                                                          const ContractTransactionData&                       metadata,

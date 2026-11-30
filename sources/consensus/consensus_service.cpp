@@ -1379,8 +1379,8 @@ namespace ExtraChain::Consensus {
         for (const auto& [envelope, receipt] : ordered) {
             const auto hash          = hash_intent(envelope.intent);
             const auto current_nonce = next_nonces[envelope.intent.sender];
-            if (receipt.status != IntentStatus::Finalized || receipt.intent_hash != hash
-                || envelope.intent.account_nonce > current_nonce + 1) {
+            if ((receipt.status != IntentStatus::Finalized && receipt.status != IntentStatus::Rejected)
+                || receipt.intent_hash != hash || envelope.intent.account_nonce > current_nonce + 1) {
                 return std::unexpected(ConsensusError::InvalidNonce);
             }
             if (envelope.intent.account_nonce == current_nonce + 1) {
@@ -3455,14 +3455,16 @@ namespace ExtraChain::Consensus {
                 if (!envelope.has_value()) {
                     return std::unexpected(envelope.error());
                 }
+                // A failed contract request uses its nonce, so its sender can continue.
+                const bool failed = transaction.type() == TransactionType::ContractRejected;
                 result.emplace_back(envelope.value(),
                                     IntentReceipt {
-                                        .intent_hash      = hash_intent(envelope.value().intent),
-                                        .status           = IntentStatus::Finalized,
+                                        .intent_hash = hash_intent(envelope.value().intent),
+                                        .status      = failed ? IntentStatus::Rejected : IntentStatus::Finalized,
                                         .consensus_height = proposal.header.height,
                                         .dag_section      = section,
                                         .position         = position,
-                                        .error            = ConsensusError::NotReady,
+                                        .error = failed ? ConsensusError::InvalidIntent : ConsensusError::NotReady,
                                     });
                 ++position;
             }

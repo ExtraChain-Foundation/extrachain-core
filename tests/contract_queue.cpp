@@ -189,7 +189,12 @@ int main(int argc, char** argv) {
                 next.transactions.push_back(transaction);
             }
         }
-        start = std::chrono::steady_clock::now();
+        // Another batch identity: the node checks the calls as a validator, not as the leader.
+        next.batch.manifest.parent_time += 1;
+        next.proposal.batch             = next.batch.manifest;
+        next.proposal.header.batch_root = hash_batch_manifest(next.batch.manifest);
+        next.batch.header_hash          = hash_header(next.proposal.header);
+        start                           = std::chrono::steady_clock::now();
         TEST_REQUIRE(dag->validate_shadow_batch(next.proposal,
                                                 next.batch,
                                                 MaximumBatchBytes,
@@ -253,6 +258,16 @@ int main(int argc, char** argv) {
     for (std::size_t index = 1; index + 1 < holders.size(); ++index)
         chain.push_back(transfer(holders[index], holders[index + 1].id(), 5));
     propose_all(std::move(chain));
+    // The holder has 90 tokens. The second transfer fails, and the third does not wait.
+    const auto& spender = holders[2];
+    propose_all({ transfer(spender, owner.id(), 60),
+                  transfer(spender, owner.id(), 60),
+                  transfer(spender, owner.id(), 20) });
+    std::size_t rejected = 0;
+    for (const auto& transaction : unapplied.back().transactions)
+        rejected += transaction.type() == TransactionType::ContractRejected ? 1 : 0;
+    TEST_REQUIRE_EQ(unapplied.back().transactions.size(), 3U);
+    TEST_REQUIRE_EQ(rejected, 1U);
     for (const auto& pending : unapplied)
         install(pending);
     dag->flush_admission();
@@ -263,6 +278,8 @@ int main(int argc, char** argv) {
         expected[holders[index].id()] = index == 0 ? 0 : Share - 10;
     expected[holders[1].id()] += Share + 10 * (holder_count - 1) - 5;
     expected[holders.back().id()] += 5;
+    expected[spender.id()] -= 80;
+    expected[owner.id()] += 80;
 
     std::vector<ActorId> actors;
     for (const auto& [actor, _] : expected)
@@ -287,7 +304,7 @@ int main(int argc, char** argv) {
     TEST_REQUIRE(!dag->cache().validate_state_to(dag->current_section()).has_value());
 
     const auto head = node->contract_manager()->inspect(token.id().to_string())->versions.back().revisions.back();
-    TEST_REQUIRE_EQ(head.revision, 2 * holder_count + (holder_count - 1));
+    TEST_REQUIRE_EQ(head.revision, 2 * holder_count + (holder_count - 1) + 2);
     std::filesystem::remove(std::filesystem::path("contract-heads") / (token.id().to_string() + ".msgpack"));
     DfsContractStorage storage(node->dfs(), dag);
     const auto         rebuilt = storage.load(token.id().to_string());

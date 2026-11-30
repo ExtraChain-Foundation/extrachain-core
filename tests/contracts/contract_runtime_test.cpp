@@ -1547,14 +1547,50 @@ namespace {
             ordered.prepare_call("new-contract", Alice, "approve", pair_argument(Bob, 6), 4, {}, small);
         require(!stopped.has_value() && stopped.error().detail.find("instruction limit") != std::string::npos,
                 "A call used more than its signed instruction limit");
+        ContractBatchUsage spent;
+        const auto         measured = [&](std::int32_t instructions) {
+            spent = {};
+            return ExecutionScope { .overlay = nullptr, .instructions = instructions, .spent = &spent };
+        };
+        require(ordered.prepare_upgrade("new-contract",
+                                        Alice,
+                                        fungible_module,
+                                        empty_arguments(),
+                                        4,
+                                        measured(2'000'000))
+                        .has_value()
+                    && spent.instructions == 4'000'000 && spent.bytes > 2 * fungible_module.size(),
+                "A transaction does not count both executions of an upgrade");
+        require(!ordered.prepare_call("new-contract",
+                                      Bob,
+                                      "transfer",
+                                      pair_argument(Alice, 1),
+                                      4,
+                                      {},
+                                      measured(500'000))
+                        .has_value()
+                    && spent.instructions == 500'000 && spent.bytes > fungible_module.size(),
+                "A failed call has no use");
+        const auto full    = measured(500'000);
+        spent.instructions = ContractBatchUsage::MaximumInstructions - 499'999;
+        const auto exceeded =
+            ordered.prepare_call("new-contract", Alice, "approve", pair_argument(Bob, 6), 4, {}, full);
+        require(!exceeded.has_value() && exceeded.error().error == ContractError::CallDepthExceeded,
+                "A transaction exceeded its instruction budget");
         ContractBatchUsage usage;
         require(!usage.full(), "An empty batch is full");
-        usage.add(ContractBatchUsage::of(*upgrade, 1'000));
-        require(usage.transactions == 1 && usage.instructions == 2'000 && usage.bytes > fungible_module.size(),
-                "A batch does not count both executions of an upgrade");
-        usage.add(
-            ContractBatchUsage::of(*call, static_cast<std::int32_t>(ContractBatchUsage::MaximumInstructions)));
-        require(usage.transactions == 2 && usage.full(), "A batch does not stop at its instruction budget");
+        ContractOverlay   target;
+        ContractExecution execution { .overlay = &target, .usage = &usage };
+        execution.spent.instructions = ContractBatchUsage::MaximumInstructions - 1;
+        execution.refuse();
+        require(usage.transactions == 1 && !usage.full() && target.records().empty(),
+                "A failed request has an invalid use");
+        execution.spent.instructions = 1;
+        execution.change             = *call;
+        execution.accept("accepted");
+        require(usage.transactions == 2 && usage.full() && target.find("new-contract") != nullptr
+                    && !execution.change.has_value() && execution.spent.instructions == 0,
+                "A batch does not stop at its instruction budget");
     }
 
     void test_prepare_and_artifact_stage_are_separate(const Bytes &message_module) {

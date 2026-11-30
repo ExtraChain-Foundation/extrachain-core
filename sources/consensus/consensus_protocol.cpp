@@ -387,7 +387,10 @@ namespace ExtraChain::Consensus {
         const auto amount    = BigNumberFloat::create(envelope.value().intent.amount);
         const auto signature = ByteArray::fromBase64(envelope.value().intent.signature);
         return type.has_value() && amount.has_value() && signature.has_value()
-               && signature.value().size() == crypto_sign_BYTES && transaction.type() == type.value()
+               && signature.value().size() == crypto_sign_BYTES
+               && (transaction.type() == type.value()
+                   || (transaction.type() == TransactionType::ContractRejected
+                       && is_contract_operation(envelope.value().intent.operation)))
                && transaction.sender() == envelope.value().intent.sender
                && transaction.receiver() == envelope.value().intent.receiver
                && transaction.token() == envelope.value().intent.token && transaction.amount() == amount.value()

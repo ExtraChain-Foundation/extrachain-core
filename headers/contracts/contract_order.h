@@ -34,8 +34,9 @@ namespace ExtraChain::Contracts {
     [[nodiscard]] std::vector<const Transaction *> execution_order(const Transactions &transactions) {
         std::vector<std::pair<std::tuple<SectionId, bool, std::uint32_t>, const Transaction *>> keyed;
         for (const Transaction &transaction : transactions) {
-            const bool ordered =
-                transaction.consensus_intent().has_value() && is_contract_transaction(transaction.type());
+            const bool ordered = transaction.consensus_intent().has_value()
+                                 && (is_contract_transaction(transaction.type())
+                                     || transaction.type() == TransactionType::ContractRejected);
             std::uint32_t sequence = 0;
             if (ordered) {
                 const auto metadata =

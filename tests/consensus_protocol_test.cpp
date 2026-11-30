@@ -389,6 +389,13 @@ int main() {
                            14,
                            {});
     const auto completed_call_tx = materialize_intent(completed_call, 220, 14, {});
+    auto       rejected_call_tx  = pending_call_tx.value();
+    rejected_call_tx.set_type(TransactionType::ContractRejected);
+    auto rejected_transfer_tx = materialize_intent(first_envelope, 220, 14, {}).value();
+    rejected_transfer_tx.set_type(TransactionType::ContractRejected);
+    check("only a contract request can become a rejection",
+          verify_materialized_intent(rejected_call_tx, Utils::to_base64(contract_sender.key().public_key()))
+              && !verify_materialized_intent(rejected_transfer_tx, sender_public_key));
     check("the DAG transaction hash binds the computed result",
           pending_call_tx.has_value() && completed_call_tx.has_value()
               && pending_call_tx.value().hash() != completed_call_tx.value().hash()

@@ -147,12 +147,13 @@ namespace ExtraChain::Contracts {
             std::span<const std::uint8_t> arguments,
             std::span<const std::uint8_t> state,
             std::uint64_t                 block,
-            std::string_view              contract_id = {},
-            std::string_view              caller      = {},
-            const VerifiedInputs         &verified    = {},
-            std::uint32_t                 depth       = 0,
+            std::string_view              contract_id  = {},
+            std::string_view              caller       = {},
+            const VerifiedInputs         &verified     = {},
+            std::uint32_t                 depth        = 0,
             std::string_view              module_hash  = {},
-            std::int32_t                  instructions = 0) const;
+            std::int32_t                  instructions = 0,
+            ContractBatchUsage           *spent        = nullptr) const;
 
     private:
         [[nodiscard]] std::expected<PreparedContractChange, ContractFailure> prepare_call_unlocked(

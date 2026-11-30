@@ -445,7 +445,8 @@ int main() {
                                        const char*              method,
                                        const ActorId&           target,
                                        std::uint64_t            amount,
-                                       std::uint64_t            nonce) {
+                                       std::uint64_t            nonce,
+                                       std::int32_t             instructions = 500'000) {
             const auto arguments =
                 Codec::encode_json("[\"" + target.to_string() + "\"," + std::to_string(amount) + "]");
             TEST_REQUIRE(arguments.has_value());
@@ -455,7 +456,7 @@ int main() {
                       .method           = method,
                       .arguments_base64 = Utils::to_base64(arguments.value()),
                       .module_hash      = base.module_hash,
-                      .instructions     = 500'000,
+                      .instructions     = instructions,
             });
             const auto signed_call = make_intent(
                 TransactionIntentV2 {
@@ -548,14 +549,20 @@ int main() {
         const auto               approval = contract_call(owner, "approve", other.id(), 7, owner_nonce + 2);
         std::vector<std::string> refused;
         const auto first_batch = build(first_section, { funding, spending, failing, approval }, refused);
-        TEST_REQUIRE_EQ(refused, std::vector<std::string> { hash_intent(failing.intent) });
+        TEST_REQUIRE(refused.empty());
         const auto first_transactions = transactions_of(first_batch);
-        TEST_REQUIRE_EQ(first_transactions.size(), 3U);
+        TEST_REQUIRE_EQ(first_transactions.size(), 4U);
+        const auto all = execution_order(first_transactions);
+        TEST_REQUIRE_EQ(all.size(), 4U);
+        const auto& rejection = *all[2];
+        TEST_REQUIRE_EQ(rejection.type(), TransactionType::ContractRejected);
+        TEST_REQUIRE_EQ(rejection.request_hash(), hash_intent(failing.intent));
+        TEST_REQUIRE(rejection.verify(other.to_public()));
         const auto order = contract_execution_order(first_transactions);
         TEST_REQUIRE_EQ(order.size(), 3U);
         auto state = base.revisions.back();
         for (std::size_t index = 0; index < order.size(); ++index) {
-            TEST_REQUIRE_EQ(order[index].metadata.sequence, index);
+            TEST_REQUIRE_EQ(order[index].metadata.sequence, index == 2 ? 3U : index);
             TEST_REQUIRE_EQ(order[index].metadata.revision, state.revision + 1);
             TEST_REQUIRE_EQ(order[index].metadata.previous_state_hash, state.state_hash);
             state.revision   = order[index].metadata.revision;
@@ -587,29 +594,77 @@ int main() {
         TEST_REQUIRE(!accepts(changed(0, [](auto& metadata) {
             metadata.instructions = 0;
         })));
-        for (std::size_t skipped = 0; skipped + 1 < order.size(); ++skipped) {
+        for (std::size_t skipped = 0; skipped + 1 < all.size(); ++skipped) {
             auto transactions = first_transactions;
-            transactions.erase(*order[skipped].transaction);
+            transactions.erase(*all[skipped]);
             TEST_REQUIRE(!accepts(propose(batch_of(first_section, transactions))));
         }
+        // A leader cannot refuse a request that succeeds, move a rejection or add data to it.
+        const auto rejected_as = [&](const Transaction& source, const std::string& request, auto change) {
+            auto transactions = first_transactions;
+            transactions.erase(source);
+            auto metadata     = Json::deserialize<ContractTransactionData>(request).value();
+            metadata.sequence = Json::deserialize<ContractTransactionData>(source.meta().value()).value().sequence;
+            change(metadata);
+            auto transaction = source;
+            transaction.set_type(TransactionType::ContractRejected);
+            transaction.set_meta(Json::serialize(metadata));
+            transaction.update_hash();
+            TEST_REQUIRE(
+                transaction.verify(source.sender() == owner.id() ? owner.to_public() : other.to_public()));
+            transactions.insert(transaction);
+            return propose(batch_of(first_section, transactions));
+        };
+        const auto last_request = contract_intent_request_metadata(order.back().transaction->meta().value());
+        TEST_REQUIRE(last_request.has_value());
+        TEST_REQUIRE(!accepts(rejected_as(*order.back().transaction, last_request.value(), [](auto&) {
+        })));
+        const auto failed_request = contract_intent_request_metadata(rejection.meta().value());
+        TEST_REQUIRE(failed_request.has_value());
+        TEST_REQUIRE(accepts(rejected_as(rejection, failed_request.value(), [](auto&) {
+        })));
+        TEST_REQUIRE(!accepts(rejected_as(rejection, failed_request.value(), [](auto& metadata) {
+            metadata.sequence = 9;
+        })));
+        TEST_REQUIRE(!accepts(rejected_as(rejection, failed_request.value(), [](auto& metadata) {
+            metadata.effects_base64 = "AA";
+        })));
+        for (const std::int32_t limit : { -1, 0, 5'000'001 }) {
+            const auto unlimited    = contract_call(other, "approve", owner.id(), 1, other_nonce + 1, limit);
+            auto       pending_call = materialize_intent(unlimited, first_section, 1, {});
+            TEST_REQUIRE(pending_call.has_value());
+            TEST_REQUIRE_EQ(node->complete_contract_intent(pending_call.value()),
+                            TransactionProveError::InvalidContractPayload);
+        }
+        auto alone = materialize_intent(failing, first_section, 1, {});
+        TEST_REQUIRE(alone.has_value());
+        TEST_REQUIRE_EQ(node->complete_contract_intent(alone.value()),
+                        TransactionProveError::InvalidContractPayload);
         const auto first = propose(first_batch, "first-parent");
         TEST_REQUIRE(accepts(first));
         TEST_REQUIRE_EQ(head().revision, base.revisions.back().revision);
 
         // The next batch continues the certified batch, from the kept records or from a replay.
         std::vector<Transaction> ancestors(first_transactions.begin(), first_transactions.end());
-        const auto second_spending = contract_call(other, "transfer", owner.id(), 5, other_nonce + 2);
+        const auto second_spending = contract_call(other, "transfer", owner.id(), 5, other_nonce + 3);
         const auto second_batch =
             build(first_section + 1, { second_spending }, refused, ancestors, first.second.header_hash);
-        TEST_REQUIRE_EQ(refused.size(), 1U);
+        TEST_REQUIRE(refused.empty());
         TEST_REQUIRE_EQ(transactions_of(second_batch).size(), 1U);
+        TEST_REQUIRE_EQ(transactions_of(second_batch).begin()->type(), TransactionType::ContractCall);
         const auto rerun = build(first_section + 1, { second_spending }, refused, ancestors, "unknown-parent");
         TEST_REQUIRE_EQ(rerun.sections.front().second, second_batch.sections.front().second);
-        const auto second = propose(second_batch, first.second.header_hash);
+        // A validator did not build the batch, so its identity is not known here.
+        auto received = second_batch;
+        ++received.manifest.parent_time;
+        const auto second = propose(received, first.second.header_hash);
         TEST_REQUIRE(!accepts(second));
         TEST_REQUIRE(node->dag()->unprovable_batch_transactions(second_batch, first_transactions).empty());
         TEST_REQUIRE_EQ(node->dag()->unprovable_batch_transactions(second_batch, {}).size(), 1U);
         TEST_REQUIRE(accepts(second, first_transactions));
+        // The leader uses the result of its build for the same batch on the same parent only.
+        TEST_REQUIRE(!accepts(propose(second_batch, "another-parent")));
+        TEST_REQUIRE(accepts(propose(second_batch, first.second.header_hash)));
 
         // The install writes the last state only, and a second install changes nothing.
         TEST_REQUIRE(installs(first, "first-proof") && installs(first, "first-proof"));
@@ -638,6 +693,32 @@ int main() {
         const auto         rebuilt = from_history.load(contract_id);
         TEST_REQUIRE_MESSAGE(rebuilt.has_value(), rebuilt.has_value() ? "" : rebuilt.error().detail);
         TEST_REQUIRE_EQ(rebuilt->versions.back().revisions.back().state, applied.state);
+
+        // Ten calls with the largest limit use the budget of a batch. The leader stops there. A
+        // validator refuses one more call, also when its position and its result are correct.
+        std::vector<IntentEnvelope> large;
+        for (std::uint64_t index = 0; index < 11; ++index)
+            large.push_back(
+                contract_call(owner, "approve", other.id(), index + 20, owner_nonce + 3 + index, 5'000'000));
+        const auto budget_section = first_section + 2;
+        const auto full_batch     = build(budget_section, large, refused);
+        auto       full           = transactions_of(full_batch);
+        TEST_REQUIRE(refused.empty());
+        TEST_REQUIRE_EQ(full.size(), 10U);
+        ContractOverlay   after;
+        ContractExecution replay { .overlay = &after };
+        for (const auto* transaction : execution_order(full))
+            TEST_REQUIRE_EQ(node->validate_contract_transaction(*transaction, false, &replay),
+                            TransactionProveError::NoError);
+        ContractBatchUsage open { .transactions = 10 };
+        ContractExecution  next { .overlay = &after, .usage = &open };
+        auto               extra = materialize_intent(large.back(), budget_section, 1, {});
+        TEST_REQUIRE(extra.has_value());
+        TEST_REQUIRE_EQ(node->complete_contract_intent(extra.value(), &next), TransactionProveError::NoError);
+        TEST_REQUIRE_EQ(extra->type(), TransactionType::ContractCall);
+        TEST_REQUIRE(accepts(propose(batch_of(budget_section, full))));
+        full.insert(extra.value());
+        TEST_REQUIRE(!accepts(propose(batch_of(budget_section, full))));
         std::printf("ordered contract calls: pass\n");
         std::fflush(stdout);
     }
