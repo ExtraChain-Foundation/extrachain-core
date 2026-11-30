@@ -67,18 +67,47 @@ sender node selects the limit: the smallest step whose half is enough for a loca
 
 `extrachain-contract-queue <holders>` sends one token from all holders to one holder at the same
 time. The test compares the contract, the balance view, the total supply and a replay from the
-history. The results are on storage1 (Release, Rust token) before the rejections. The times are
-the maximum for one batch.
+history. The results are on storage1 (Release, Rust token). The times are the maximum for one
+batch.
 
 | Holders | Calls / batches | Largest batch | Build | Validation | Application |
 | --- | --- | --- | --- | --- | --- |
-| 1,000 | 999 / 5 | 200 | 121 ms | 104 ms | 97 ms |
-| 7,345 | 7,344 / 37 | 200 | 196 ms | 146 ms | 168 ms |
+| 1,000 | 999 / 5 | 200 | 118 ms | 108 ms | 108 ms |
+| 7,345 | 7,344 / 37 | 200 | 206 ms | 144 ms | 183 ms |
 
 Before the catalog used one database transaction, the application of 200 calls took 3.1 s.
 
+## Network runs
+
+Four validators and two observers moved ROCC to a Rust contract. Each of the six nodes then sent
+transfers at the same time. Every second wave had a transfer without a sufficient balance, and
+every third wave restarted a validator with SIGTERM or SIGKILL. After each wave, the balances of
+all nodes were compared with the expected balances.
+
+| Measurement | 15 minutes | 6 hours |
+| --- | --- | --- |
+| Waves | 215 | 4,488 |
+| Requests, including expected rejections | 14,517 | 302,940 |
+| Expected rejections | 107 | 2,244 |
+| Validator restarts | 71 | 1,496 |
+| Wait for the final statuses, median / maximum | 2.3 s / 4.4 s | 2.3 s / 10.4 s |
+| Maximum memory of a node | 91 MiB | 119 MiB |
+
+No balance was wrong, the API refused no request, and the logs have no message that voting paused.
+Without a restart, the longest wait was 4.5 s. All longer waits were after a SIGKILL. In
+the five of these waves that were examined, the other validators continued to finalize batches,
+but they also waited for the missing leader.
+
 ## Open items
 
+- After a hard stop, a node builds `ChainIndex` again from the full history. The finality
+  application waits for it, so the node returns later as the history grows: 0.1 s at 7,040
+  sections and 6.5 s at 498,620 sections (306,403 transactions). On average, the wait after a
+  SIGKILL grew from 0.9 s in the first two hours to 5.4 s in the last two. After a SIGTERM it was
+  less than 0.1 s. This is the code before the queue (`454f065c`).
+- In one run, a validator waited for the module of a new contract that its peers did not send, and
+  was five heights behind. A run before the queue has the same type of errors. The cause in the
+  file delivery is not known.
 - A Light client has only an inclusion proof of the request. It shows `Finalized` for a rejected
   request too. A proof of the result needs a change of the transaction commitment.
 - A request for a contract that does not exist waits until it expires, and the next requests of
