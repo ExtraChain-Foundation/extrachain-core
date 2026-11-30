@@ -51,6 +51,7 @@
 #include "extrachain_global.h"
 #include "chain/dag.h"
 #include "contracts/contract_types.h"
+#include "core/types.h"
 #include "contracts/contract_transaction.h"
 #include "runtime/event.h"
 #include "runtime/runtime.h"
@@ -221,6 +222,7 @@ namespace ExtraChain::Core {
         std::set<std::pair<std::string, std::string>> identifiers_after_actors_sync_;
 
         std::uint16_t ws_port_;
+        DfsMode       client_dfs_mode_ = DfsMode::Light;
 
     public:
         static constexpr const char* CHANNELS_VECTOR_NAME = "Channels";
@@ -259,6 +261,10 @@ namespace ExtraChain::Core {
         bool            create_subscription_vector(const std::string& file_name);
         void            start();
         bool            is_client_application() const;
+        // DFS mode a client application starts in. The DFS service is created inside process(), so
+        // this is the only way to choose it before the first sync: call before process().
+        void            set_client_dfs_mode(DfsMode mode);
+        DfsMode         client_dfs_mode() const;
         RuntimeProfile  runtime_profile() const;
         RuntimeActivity runtime_activity() const;
         [[nodiscard]] const std::string& bind_address() const noexcept;

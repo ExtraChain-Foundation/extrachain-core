@@ -2512,6 +2512,14 @@ namespace ExtraChain::Core {
                                : dag_->cache().list_contracts(filter);
     }
 
+    void ExtraChainNode::set_client_dfs_mode(DfsMode mode) {
+        client_dfs_mode_ = mode;
+    }
+
+    DfsMode ExtraChainNode::client_dfs_mode() const {
+        return client_dfs_mode_;
+    }
+
     ChatManager* ExtraChainNode::chat_manager() {
         return chat_manager_.get();
     }
