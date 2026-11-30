@@ -1334,6 +1334,9 @@ std::expected<SectionId, ExtraChain::Consensus::ConsensusError> Dag::prepare_sha
     std::optional<SectionId> requested_boundary) {
     using ExtraChain::Consensus::ConsensusError;
 
+    if (!requested_boundary.has_value() && !state_projection_ready()) {
+        static_cast<void>(reverify_replay_incidents());
+    }
     if (mode_ != DagMode::Full || status_ != DagStatus::Ready
         || (!requested_boundary.has_value() && !state_projection_ready())
         || shadow_transition_sealed_.exchange(true, std::memory_order_acq_rel)) {
@@ -1949,8 +1952,60 @@ bool Dag::replay_repaired_state(const SectionId   &first,
     return true;
 }
 
+// A balance replay of an earlier build may have recorded an incident on history it misjudged.
+// The local data is replayed again first; only a violation that stands asks peers for a repair
+bool Dag::reverify_replay_incidents() {
+    std::lock_guard lock(replay_reverify_mutex_);
+    if (replay_reverified_) {
+        return state_projection_ready();
+    }
+    replay_reverified_ = true;
+    if (!recovery_journal_ || mode_ != DagMode::Full) {
+        return false;
+    }
+    auto incidents = recovery_journal_->pending();
+    std::erase_if(incidents, [](const auto &incident) {
+        return incident.stage == DagRecoveryStage::Failed || incident.source != "balance-cache-replay";
+    });
+    if (incidents.empty()) {
+        return false;
+    }
+    eInfo("[Dag] Replaying balances again for {} incident(s) of an earlier replay", incidents.size());
+    set_state_projection(StateProjectionStatus::Replaying, cache_.section(), incidents.front().reason);
+    cache_.reset_db();
+    if (!cache_.init_db()) {
+        set_state_projection(StateProjectionStatus::RepairPending, SectionId(-1), incidents.front().reason);
+        return false;
+    }
+    cache_.check_and_update_cache_thread(current_section_);
+    if (state_projection().status != StateProjectionStatus::Replaying) {
+        // The replay found the violation again and reported it: the repair goes on
+        return false;
+    }
+    if (const auto violation = cache_.validate_state_to(current_section_); violation.has_value()) {
+        set_state_projection(StateProjectionStatus::RepairPending, cache_.section(), incidents.front().reason);
+        return false;
+    }
+    for (const auto &incident : incidents) {
+        static_cast<void>(recovery_journal_->advance(incident.id, DagRecoveryStage::Resolved));
+    }
+    const auto remaining = recovery_journal_->pending();
+    if (std::ranges::any_of(remaining, [](const auto &incident) {
+            return incident.stage != DagRecoveryStage::Failed;
+        })) {
+        set_state_projection(StateProjectionStatus::RepairPending, cache_.section(), remaining.front().reason);
+        return false;
+    }
+    set_state_projection(StateProjectionStatus::Ready, current_section_);
+    eInfo("[Dag] Balance replay incidents resolved locally through section {}", current_section_);
+    return true;
+}
+
 void Dag::resume_state_recovery() {
     if (!recovery_journal_ || state_projection().status == StateProjectionStatus::Failed) {
+        return;
+    }
+    if (reverify_replay_incidents()) {
         return;
     }
     const auto incidents = recovery_journal_->pending();
