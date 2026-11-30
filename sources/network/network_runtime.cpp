@@ -22,6 +22,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core/tcp_stream.hpp>
 #include <boost/beast/core/flat_buffer.hpp>
@@ -275,20 +276,21 @@ namespace ExtraChain::Core {
             return;
         }
 
-        const auto resolver = std::make_shared<Tcp::resolver>(runtime_.executor());
-        const auto stream   = std::make_shared<boost::beast::tcp_stream>(runtime_.executor());
-        const auto operation =
-            std::make_shared<AsyncOperation>([executor = runtime_.executor(), resolver, stream] {
-                boost::asio::dispatch(executor, [resolver, stream] {
-                    resolver->cancel();
-                    boost::system::error_code ignored;
-                    stream->cancel();
-                    stream->socket().close(ignored);
-                });
+        // The stream's timeout closes its socket, so whatever touches the socket runs on one strand
+        const auto strand    = boost::asio::make_strand(runtime_.executor());
+        const auto resolver  = std::make_shared<Tcp::resolver>(strand);
+        const auto stream    = std::make_shared<boost::beast::tcp_stream>(strand);
+        const auto operation = std::make_shared<AsyncOperation>([executor = strand, resolver, stream] {
+            boost::asio::dispatch(executor, [resolver, stream] {
+                resolver->cancel();
+                boost::system::error_code ignored;
+                stream->cancel();
+                stream->socket().close(ignored);
             });
+        });
         register_operation(operation);
         boost::asio::co_spawn(
-            runtime_.executor(),
+            strand,
             [host = std::move(host),
              port,
              timeout,
@@ -339,20 +341,21 @@ namespace ExtraChain::Core {
             return;
         }
 
-        const auto resolver = std::make_shared<Tcp::resolver>(runtime_.executor());
-        const auto stream   = std::make_shared<boost::beast::tcp_stream>(runtime_.executor());
-        const auto operation =
-            std::make_shared<AsyncOperation>([executor = runtime_.executor(), resolver, stream] {
-                boost::asio::dispatch(executor, [resolver, stream] {
-                    resolver->cancel();
-                    boost::system::error_code ignored;
-                    stream->cancel();
-                    stream->socket().close(ignored);
-                });
+        // The stream's timeout closes its socket, so whatever touches the socket runs on one strand
+        const auto strand    = boost::asio::make_strand(runtime_.executor());
+        const auto resolver  = std::make_shared<Tcp::resolver>(strand);
+        const auto stream    = std::make_shared<boost::beast::tcp_stream>(strand);
+        const auto operation = std::make_shared<AsyncOperation>([executor = strand, resolver, stream] {
+            boost::asio::dispatch(executor, [resolver, stream] {
+                resolver->cancel();
+                boost::system::error_code ignored;
+                stream->cancel();
+                stream->socket().close(ignored);
             });
+        });
         register_operation(operation);
         boost::asio::co_spawn(
-            runtime_.executor(),
+            strand,
             [host = std::move(host),
              port,
              target = std::move(target),
@@ -439,20 +442,21 @@ namespace ExtraChain::Core {
             return;
         }
 
-        const auto resolver = std::make_shared<Tcp::resolver>(runtime_.executor());
-        const auto stream   = std::make_shared<boost::beast::tcp_stream>(runtime_.executor());
-        const auto operation =
-            std::make_shared<AsyncOperation>([executor = runtime_.executor(), resolver, stream] {
-                boost::asio::dispatch(executor, [resolver, stream] {
-                    resolver->cancel();
-                    boost::system::error_code ignored;
-                    stream->cancel();
-                    stream->socket().close(ignored);
-                });
+        // The stream's timeout closes its socket, so whatever touches the socket runs on one strand
+        const auto strand    = boost::asio::make_strand(runtime_.executor());
+        const auto resolver  = std::make_shared<Tcp::resolver>(strand);
+        const auto stream    = std::make_shared<boost::beast::tcp_stream>(strand);
+        const auto operation = std::make_shared<AsyncOperation>([executor = strand, resolver, stream] {
+            boost::asio::dispatch(executor, [resolver, stream] {
+                resolver->cancel();
+                boost::system::error_code ignored;
+                stream->cancel();
+                stream->socket().close(ignored);
             });
+        });
         register_operation(operation);
         boost::asio::co_spawn(
-            runtime_.executor(),
+            strand,
             [host = std::move(host),
              port,
              target       = std::move(target),
