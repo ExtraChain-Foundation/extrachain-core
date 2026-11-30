@@ -78,6 +78,13 @@ public:
     // the live path does not pay one durable commit for every section.
     void on_section_written(const Section &s);
 
+    // Background writes. queue_section() keeps a stored section without waiting for an index
+    // write, and write_queued_section() writes its rows later. Queue the section before the next
+    // write of it can start. A newer on_section_written(), a rebuild or clear() drops the kept
+    // section, so a late background write cannot put older rows back.
+    void queue_section(Section s);
+    void write_queued_section(const SectionId &id);
+
     // All tx where sender == actor OR receiver == actor, optionally filtered by
     // token, newer-than timestamp filter, newest first. limit caps result size.
     std::vector<ChainIndexEntry> find_for_actor(const std::string &actor,
