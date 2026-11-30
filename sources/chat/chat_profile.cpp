@@ -27,7 +27,7 @@ ChatProfile::ChatProfile(ChatManager* owner)
     : owner_(owner) {
 }
 
-static std::vector<Dfs::DirRow> profile_storage_rows(ExtraChainNode* node, const ActorId& chat_main_id);
+static std::vector<Dfs::DirRow> profile_storage_rows(ExtraChain::Core::ExtraChainNode* node, const ActorId& chat_main_id);
 
 std::expected<Dfs::DirRow, ChatError> ChatProfile::ensure_storage_row() {
     auto existing = find_storage_row(owner_->current_chat_actor_id());
