@@ -2369,15 +2369,28 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_repair_candidate(
         candidate.value().id = section_id;
 
         candidate.value().control.reset();
-        for (const auto &transaction : candidate->transactions) {
-            if (transaction.section() != section_id) {
-                return std::nullopt;
+        // Each transaction is proven with the rest of its moment already accepted
+        const auto ordered = ExtraChain::Contracts::execution_order(candidate->transactions);
+        for (std::size_t begin = 0; begin < ordered.size();) {
+            const auto end = ExtraChain::Contracts::legacy_moment_end(ordered, begin);
+            for (auto index = begin; index < end; ++index) {
+                if (ordered[index]->section() != section_id) {
+                    return std::nullopt;
+                }
+                accepted_transactions.insert(*ordered[index]);
             }
-            if (!validate_repair_transaction(transaction, accepted_transactions, true, nullptr, true)) {
-                eWarning("[Dag] Reject repair candidate transaction {}", transaction.hash());
-                return std::nullopt;
+            for (auto index = begin; index < end; ++index) {
+                const auto &transaction = *ordered[index];
+                accepted_transactions.erase(transaction);
+                const bool valid =
+                    validate_repair_transaction(transaction, accepted_transactions, true, nullptr, true);
+                accepted_transactions.insert(transaction);
+                if (!valid) {
+                    eWarning("[Dag] Reject repair candidate transaction {}", transaction.hash());
+                    return std::nullopt;
+                }
             }
-            accepted_transactions.insert(transaction);
+            begin = end;
         }
         candidate_sections.insert_or_assign(section_id, std::move(candidate.value()));
     }
@@ -2456,20 +2469,52 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_sync_candidate(
                                           std::less<Transaction> { }))) {
             return std::nullopt;
         }
-        for (const auto *ordered : ExtraChain::Contracts::execution_order(candidate.value().transactions)) {
-            const auto &transaction = *ordered;
-            if (transaction.section() != section_id) {
-                return std::nullopt;
+        // Each transaction is proven with the rest of its moment applied
+        const auto ordered = ExtraChain::Contracts::execution_order(candidate.value().transactions);
+        for (std::size_t begin = 0; begin < ordered.size();) {
+            const auto end = ExtraChain::Contracts::legacy_moment_end(ordered, begin);
+            for (auto index = begin; index < end; ++index) {
+                if (ordered[index]->section() != section_id) {
+                    return std::nullopt;
+                }
             }
-            if (local.has_value() && local.value().transactions.contains(transaction)) {
+            const auto is_local = [&](const Transaction &transaction) {
+                return local.has_value() && local.value().transactions.contains(transaction);
+            };
+            if (end == begin + 1) {
+                const auto &transaction = *ordered[begin];
+                if (!is_local(transaction)) {
+                    if (!validate_repair_transaction(transaction, pending, true, &balances, true)) {
+                        return std::nullopt;
+                    }
+                    pending.insert(transaction);
+                }
                 cache_.process_transaction(transaction, balances);
+                begin = end;
                 continue;
             }
-            if (!validate_repair_transaction(transaction, pending, true, &balances, true)) {
-                return std::nullopt;
+            auto moment = balances;
+            for (auto index = begin; index < end; ++index) {
+                cache_.process_transaction(*ordered[index], moment);
             }
-            cache_.process_transaction(transaction, balances);
-            pending.insert(transaction);
+            for (auto index = begin; index < end; ++index) {
+                const auto &transaction = *ordered[index];
+                if (is_local(transaction)) {
+                    continue;
+                }
+                auto before = moment;
+                cache_.apply_transaction(transaction, before, true);
+                if (!validate_repair_transaction(transaction, pending, true, &before, true)) {
+                    return std::nullopt;
+                }
+            }
+            for (auto index = begin; index < end; ++index) {
+                if (!is_local(*ordered[index])) {
+                    pending.insert(*ordered[index]);
+                }
+            }
+            balances = std::move(moment);
+            begin    = end;
         }
         candidate.value().control.reset();
         result.emplace(section_id, Json::serialize(candidate.value()));

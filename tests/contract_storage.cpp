@@ -44,6 +44,29 @@ int main() {
                     ContractMaximumCallDepth);
     TEST_REQUIRE(!replay_call_depth(graph, "0", std::to_string(ContractMaximumCallDepth + 1)).has_value());
 
+    // A legacy reward and the conversion of it share a moment; the next moment stands apart
+    {
+        const auto  miner = ActorId("d432934594314617d2d01f2ee5a577a5e0278346");
+        Transaction reward, conversion, later;
+        for (auto* transaction : { &reward, &conversion, &later }) {
+            transaction->set_sender(miner);
+            transaction->set_receiver(miner);
+            transaction->set_section(SectionId(58));
+            transaction->set_amount(BigNumberFloat("2"));
+            transaction->set_timestamp(1747413421506);
+        }
+        reward.set_type(TransactionType::Reward);
+        conversion.set_type(TransactionType::Conversion);
+        conversion.set_token(TokenId("468faf2f1be6504a9a26f7f027f7e43380b0d77d"));
+        later.set_type(TransactionType::Regular);
+        later.set_timestamp(1747413421507);
+        const std::set<Transaction> section { reward, conversion, later };
+        const auto                  ordered = execution_order(section);
+        TEST_REQUIRE_EQ(ordered.size(), std::size_t(3));
+        TEST_REQUIRE_EQ(legacy_moment_end(ordered, 0), std::size_t(2));
+        TEST_REQUIRE_EQ(legacy_moment_end(ordered, 2), std::size_t(3));
+    }
+
     const auto original = std::filesystem::current_path();
     const auto directory =
         std::filesystem::temp_directory_path() / ("extrachain-contract-storage-" + Utils::generate_random_hex(8));
