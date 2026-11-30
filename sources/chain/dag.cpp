@@ -179,7 +179,7 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
                 break;
             ++first_missing;
         }
-        next_pack_index_ = SectionId(first_missing);
+        next_pack_index_ = first_missing;
     }
 
 #ifdef IS_APP_CLIENT
@@ -1435,6 +1435,22 @@ std::map<SectionId, Section> Dag::read_section_batch(const SectionId &from, cons
     return result;
 }
 
+std::optional<std::set<SectionId>> Dag::hot_section_ids(const SectionId &from, const SectionId &to) const {
+    if (!hot_section_store_)
+        return std::nullopt;
+    return hot_section_store_->section_ids(from, to);
+}
+
+SectionId Dag::last_packed_section() const {
+    if (!hot_section_store_ || !hot_section_store_->is_open())
+        return SectionId(-1);
+    return SectionId(next_pack_index_.load()) * Config::DataStorage::SECTION_SIZE - 1;
+}
+
+bool Dag::has_pack(const SectionId &section) const {
+    return pack_registry_ && pack_registry_->find_pack_for_section(section).has_value();
+}
+
 bool Dag::exists_section_file(const SectionId &section_id) const {
     if (hot_section_store_ && hot_section_store_->contains(section_id)) {
         return true;
@@ -1465,6 +1481,10 @@ std::optional<bool> Dag::write_section(const Section &section) {
     // Callers that need the pipeline quiet before writing must flush before taking the
     // lock; see save_transaction.
     try {
+        // Index recovery finds a changed sealed section only in the hot database. An index
+        // rebuild reads sections with the index lock held, so do not call this with section_mutex_.
+        if (chain_index_ && (!hot_section_store_ || !hot_section_store_->is_open()))
+            static_cast<void>(chain_index_->invalidate_derived_index());
         {
             std::unique_lock<std::shared_mutex> lock(section_mutex_);
 
@@ -5261,7 +5281,7 @@ void Dag::clear_dag() {
     std::filesystem::create_directories(ChainConst::DAG_PACKS_FOLDER);
     if (pack_registry_)
         pack_registry_->rescan();
-    next_pack_index_ = SectionId(0);
+    next_pack_index_ = 0;
     if (chain_index_enabled_ && chain_index_)
         chain_index_->clear();
     if (control_index_)
@@ -5535,6 +5555,10 @@ void Dag::issue_pack_window(const Responder &responder) {
 
 bool Dag::mark_pack_history_dirty() {
     std::lock_guard lock(pack_sync_mutex_);
+    if (chain_index_ && !chain_index_->invalidate_derived_index()) {
+        eWarning("[Dag] Cannot retain pending index reconstruction");
+        return false;
+    }
     if (pack_history_dirty_)
         return true;
     // Persist before the pack becomes visible: a stop between installation and
@@ -5934,10 +5958,18 @@ void Dag::try_pack_hot() {
     });
 
     try {
-        node->post_storage([this, guard, state = pack_hot_completion_, max_pack_idx, first_saved, generation]() {
+        node->post_storage([this,
+                            guard,
+                            state = pack_hot_completion_,
+                            stop  = index_rebuild_stop_.get_token(),
+                            max_pack_idx,
+                            first_saved,
+                            generation]() {
             state->running.store(true);
             try {
                 pack_hot_sections(max_pack_idx, first_saved, generation);
+                if (chain_index_ && mode_ == DagMode::Full)
+                    chain_index_->index_sealed(stop);
             } catch (const std::exception &error) {
                 eWarning("[Dag] Pack worker failed: {}", error.what());
             } catch (...) {
@@ -5972,12 +6004,12 @@ void Dag::pack_hot_sections(const SectionId    &max_pack_idx,
     // any re-read content must not pick up an ambient wire (hex) scope.
     WireFormat::Scope disk_scope(WireFormat::Mode::Canonical);
 
-    while (next_pack_index_ <= max_pack_idx) {
+    while (SectionId(next_pack_index_.load()) <= max_pack_idx) {
         if (generation != pack_hot_generation_.load() || status_ == DagStatus::Sync)
             return;
 
-        const auto pack_idx   = next_pack_index_;
-        SectionId  pack_first = pack_idx * section_size;
+        const Pack::PackId pid        = next_pack_index_;
+        SectionId          pack_first = SectionId(pid) * section_size;
 
         if (pack_registry_->find_pack_for_section(pack_first).has_value()) {
             if (hot_section_store_) {
@@ -6022,15 +6054,6 @@ void Dag::pack_hot_sections(const SectionId    &max_pack_idx,
             continue;
         }
 
-        Pack::PackId pid;
-        {
-            auto candidate_int = pack_idx.to_int();
-            if (!candidate_int.has_value() || *candidate_int < 0) {
-                eCritical("[Dag] Invalid pack cursor: {}", pack_idx.to_string());
-                return;
-            }
-            pid = static_cast<Pack::PackId>(*candidate_int);
-        }
         const auto first_int = pack_first.to_int();
         const auto last_int  = pack_last.to_int();
         if (!first_int.has_value() || !last_int.has_value() || *first_int < 0 || *last_int < *first_int) {

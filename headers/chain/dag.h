@@ -597,6 +597,13 @@ public:
     std::optional<Section> read_section(const SectionId &section_id) const;
     // Read at most one frame of history; preserve hot, legacy, then pack precedence.
     std::map<SectionId, Section> read_section_batch(const SectionId &from, const SectionId &to) const;
+    // Mutable copies. One at or below last_packed_section() can be newer than the sealed copy.
+    std::optional<std::set<SectionId>> hot_section_ids(const SectionId &from, const SectionId &to) const;
+    // Last section of the ranges that the packer has passed, or -1. The packer also
+    // passes a range below the first saved section, and such a range has no pack.
+    // Always -1 without the hot database, because a write then changes other files.
+    [[nodiscard]] SectionId last_packed_section() const;
+    [[nodiscard]] bool      has_pack(const SectionId &section) const;
     // Changes when stored history changes, including repair and backfill.
     [[nodiscard]] std::uint64_t history_revision() const noexcept {
         return history_revision_.load(std::memory_order_acquire);
@@ -925,7 +932,7 @@ private:
     // Immutable packed storage for cold sections (10k per pack)
     std::unique_ptr<Pack::Registry>                pack_registry_;
     std::unique_ptr<HotSectionStore>               hot_section_store_;
-    SectionId                                      next_pack_index_ = SectionId(0);
+    std::atomic<Pack::PackId>                      next_pack_index_ = 0; // Changed under pack_mutex_
     std::mutex                                     pack_mutex_;
     // Shared with the queued pack worker (#77). `scheduled` stops a second worker
     // from being queued; `running` is set only once the worker actually executes.
