@@ -3049,8 +3049,12 @@ void NetworkService::message_received(const std::string &message,
                 break;
             const auto request =
                 MessagePack::deserialize<ExtraChain::Consensus::LightSnapshotRequestV1>(serialized);
-            if (!request.has_value())
+            if (!request.has_value()) {
+                if (access.has_value() && access.value().update_required
+                    && MessagePack::deserialize<bool>(serialized).has_value())
+                    node->dag()->network_request_legacy_light(responder);
                 break;
+            }
             node->dag()->network_request_light(responder, request.value());
         } else if (status == MessageStatus::Response) {
             node->dag()->network_response_light(serialized, responder);

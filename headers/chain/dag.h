@@ -321,6 +321,15 @@ struct DagControlRangeRequest {
 };
 BOOST_DESCRIBE_STRUCT(DagControlRangeRequest, (), (from, to))
 
+// Light data as a peer awaiting an update reads it: balances at the cached section, then the transactions after it
+struct DagLightPackage {
+    Balances                                       cache;
+    SectionId                                      cache_section;
+    std::set<Transaction>                          txs;
+    std::vector<std::pair<SectionId, std::string>> controls;
+};
+BOOST_DESCRIBE_STRUCT(DagLightPackage, (), (cache, cache_section, txs, controls))
+
 struct DagControlRangeResponse {
     SectionId               from;
     SectionId               to;
@@ -721,6 +730,8 @@ public:
      */
     void network_request_light(const Responder                                     &responder,
                                const ExtraChain::Consensus::LightSnapshotRequestV1 &request);
+    // A light client awaiting an update asks with a bare flag and reads balances without a finality proof
+    void network_request_legacy_light(const Responder &responder);
     void request_light(const Responder &responder);
 
     /**

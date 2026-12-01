@@ -4778,6 +4778,56 @@ void Dag::network_request_light(const Responder                                 
     });
 }
 
+void Dag::network_request_legacy_light(const Responder &responder) {
+    if (mode_ != DagMode::Full || status_ != DagStatus::Ready || responder.identifiers().size() != 1) {
+        return;
+    }
+    auto reservation = file_sync_budget_.reserve(*responder.identifiers().begin(), 1);
+    if (!reservation) {
+        return;
+    }
+    node->post_storage([this, responder, reservation = std::move(reservation)] {
+        if (reservation->stopped()) {
+            return;
+        }
+        auto [cache_section, balances] = cache_.read_cached_balances();
+        if (cache_section < SectionId(0)) {
+            return;
+        }
+        DagLightPackage package { .cache = std::move(balances), .cache_section = cache_section };
+        const auto      collect = [this, &package](const SectionId &section_id) {
+            const auto section = read_section(section_id);
+            if (!section.has_value()) {
+                return;
+            }
+            if (section->control.has_value()) {
+                package.controls.emplace_back(section_id, section->control.value());
+            }
+            package.txs.insert(section->transactions.begin(), section->transactions.end());
+        };
+        collect(SectionId(0));
+        for (auto section_id = cache_section; section_id <= current_section_; section_id++) {
+            collect(section_id);
+        }
+        if (const auto before = read_section(cache_section - CONTROL_INTERVAL);
+            before.has_value() && before->control.has_value()) {
+            package.controls.emplace_back(cache_section - CONTROL_INTERVAL, before->control.value());
+        }
+        if (package.txs.empty()) {
+            return;
+        }
+        eLog("[Dag] Sent legacy light data: cache section {}, {} balances, {} transactions",
+             package.cache_section,
+             package.cache.size(),
+             package.txs.size());
+        node->network()->send_message(package,
+                                      MessageType::DagLightData,
+                                      SendMode::Focused,
+                                      MessageStatus::Response,
+                                      responder);
+    });
+}
+
 void Dag::network_response_light(const std::string &serialized, const Responder &responder) {
     using namespace ExtraChain::Consensus;
     if (mode_ != DagMode::Light || serialized.empty() || serialized.size() > MaximumBalanceSnapshotBytes) {
