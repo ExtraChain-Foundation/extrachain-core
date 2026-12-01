@@ -517,6 +517,16 @@ void NetworkService::set_avoided_peers(const std::set<std::string> &ips) {
     });
 }
 
+void NetworkService::allow_custom_for_restricted_peers(bool allowed) {
+    restricted_custom_.store(allowed, std::memory_order_relaxed);
+}
+
+bool NetworkService::restricted_message_allowed(MessageType type, MessageStatus status, bool incoming) const {
+    if (type == MessageType::Custom)
+        return restricted_custom_.load(std::memory_order_relaxed);
+    return Network::restricted_peer_message_allowed(type, status, incoming);
+}
+
 bool NetworkService::is_avoided_peer(const std::string &ip) const {
     // The first nodes are the way back into the network, whoever asked to keep away from them
     if (Utils::vector_contains(first_nodes_, ip) || ip == first_node_) {
@@ -1384,9 +1394,7 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         for (const auto &service : connections) {
             if (service->is_active()
                 && (!service->peer_meta().update_required
-                    || Network::restricted_peer_message_allowed(message_type,
-                                                                non_serialized_message.status,
-                                                                false))) {
+                    || restricted_message_allowed(message_type, non_serialized_message.status, false))) {
                 active_identifiers.push_back(service);
             }
         }
@@ -1432,14 +1440,17 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
 
     for (const auto &service : connections) {
         if (service->peer_meta().update_required
-            && !Network::restricted_peer_message_allowed(message_type, non_serialized_message.status, false))
+            && !restricted_message_allowed(message_type, non_serialized_message.status, false))
             continue;
         if (!service->is_active()) {
             ++skipped_inactive;
             continue;
         }
 
-        if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused) {
+        // A peer awaiting an update is held to a light socket, yet the host may still address it with Custom
+        const bool restricted_custom = message_type == MessageType::Custom && service->peer_meta().update_required
+                                       && restricted_custom_.load(std::memory_order_relaxed);
+        if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused && !restricted_custom) {
             ++skipped_light;
             continue;
         }
@@ -2058,7 +2069,7 @@ void NetworkService::message_received(const std::string &message,
     MessageBody message_body = std::move(message_body_expected).value();
     const auto  access       = peer_meta_for(identifier);
     if (access.has_value() && access.value().update_required
-        && !Network::restricted_peer_message_allowed(message_body.message_type, message_body.status, true))
+        && !restricted_message_allowed(message_body.message_type, message_body.status, true))
         return;
     const auto  bounded_identifier = [](const std::string &value) {
         return value.size() <= 64;
