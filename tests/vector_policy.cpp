@@ -110,6 +110,32 @@ int main() {
     TEST_REQUIRE(!Dfs::vector_storage_template(names, false).has_value());
     schema.set_write_policy(static_cast<Dfs::VectorWritePolicy>(99));
     TEST_REQUIRE(!Dfs::vector_storage_template(schema, false).has_value());
+
+    // A catalog written before template hashes: a dictionary has the system schema, a vector has none to trust
+    const auto catalog        = node->dfs()->dirs_manager().get_db_instance();
+    const auto legacy_catalog = [&](const std::string& file_id) {
+        TEST_REQUIRE(catalog->update(Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                     { { "template_hash", "" }, { "metadata_revision", "0" } },
+                                     { { "owner_id", owner.id().to_string() }, { "file_id", file_id } }));
+    };
+    const auto dictionary_file = node->dfs()->store_dictionary(owner.id(), owner.id(), "LegacyDictionary");
+    TEST_REQUIRE(dictionary_file.has_value());
+    const auto& dictionary_id = dictionary_file.value().file_id;
+    legacy_catalog(dictionary_id);
+    TEST_REQUIRE(node->dfs()->dictionary_set_value(owner.id(), dictionary_id, "key", "value", owner.id()));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+    auto dictionary = node->dfs()->make_vector(owner.id(), dictionary_id).value().second;
+    package         = dictionary.generate_content_package().value();
+    invalid         = package;
+    invalid.vector_template.set_write_policy(Dfs::VectorWritePolicy::ActorNamespace);
+    const auto dictionary_path = Dfs::Path::file_path(owner.id(), dictionary_id).value();
+    std::filesystem::remove(dictionary_path.native());
+    TEST_REQUIRE(!dictionary.handle_package(invalid));
+    TEST_REQUIRE(dictionary.handle_package(package));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+    legacy_catalog(owned_file.value().file_id);
+    DbRow later { { "id", "two" }, { "payload", "later" } };
+    TEST_REQUIRE(!owned.store_add(later));
     node.reset();
     std::filesystem::current_path(original);
     std::filesystem::remove_all(directory);

@@ -489,8 +489,8 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!catalog.has_value() || catalog.value().state == Dfs::FileState::Removed
-        || catalog.value().metadata_revision == 0
-        || catalog.value().template_hash != Dfs::vector_template_hash(vector_template))
+        || (file_type_ != Dfs::FileType::Dictionary && catalog.value().metadata_revision == 0)
+        || !schema_matches_catalog(catalog.value(), vector_template))
         return false;
     if (!Dfs::vector_storage_template(vector_template, is_encrypted_).has_value())
         return false;
@@ -546,7 +546,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!current.has_value() || current.value().state == Dfs::FileState::Removed
-        || current.value().template_hash != Dfs::vector_template_hash(vector_template))
+        || !schema_matches_catalog(current.value(), vector_template))
         return false;
 
     // The owner's directory may not exist yet: vector content can arrive before anything
@@ -665,7 +665,7 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
                                                        file_actor_id_,
                                                        file_id_);
     if (!catalog.has_value() || catalog.value().state == Dfs::FileState::Removed
-        || catalog.value().template_hash != Dfs::vector_template_hash(collection_template_))
+        || !schema_matches_catalog(catalog.value(), collection_template_))
         return std::unexpected(DfsVectorError::Adding);
     if (!local && !verify_signature(row)) {
         eWarning("[DfsVector] local_add refused, row does not verify: {} / {}", file_actor_id_, file_id_);
@@ -908,6 +908,13 @@ bool DfsVector::authorized(const DbRow &row) {
                && node->token_manager()->validate_registry_row(row);
     }
     return false;
+}
+
+// A dictionary always has the core's own schema, so a catalog from before template hashes still identifies it
+bool DfsVector::schema_matches_catalog(const Dfs::DirRow &catalog, const Dfs::CollectionTemplate &schema) const {
+    if (file_type_ == Dfs::FileType::Dictionary)
+        return Json::serialize(schema) == Json::serialize(Dfs::dictionary_template());
+    return catalog.template_hash == Dfs::vector_template_hash(schema);
 }
 
 bool DfsVector::verify(const DbRow &row) {

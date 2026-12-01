@@ -59,6 +59,9 @@ private:
     bool                                                 verify_signature(const DbRow& row);
     std::string                                          row_key(const std::string& key) const;
     std::expected<Dfs::VectorDescriptor, DfsVectorError> load_descriptor();
+
+    bool schema_matches_catalog(const Dfs::DirRow& catalog, const Dfs::CollectionTemplate& schema) const;
+
     DfsVector(ExtraChain::Core::ExtraChainNode* node,
               const Actor<KeyPrivate>&          actor,
               const ActorId&                    file_actor_id,
