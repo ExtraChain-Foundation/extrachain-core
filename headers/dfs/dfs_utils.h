@@ -551,13 +551,6 @@ namespace Dfs {
 
     namespace Tables {
         namespace DirsFile {
-            static const std::string TableNameDirs = "Dirs";
-            static const std::string CreateTableQueryDirs = "CREATE TABLE IF NOT EXISTS " + TableNameDirs
-                                            + "("
-                                              "actor_id      TEXT PRIMARY KEY NOT NULL,"
-                                              "last_modified INTEGER          NOT NULL "
-                                              ");";
-
             static const std::string TableNameActorsFiles = "ActorsFiles";
             //"owner_id      TEXT PRIMARY KEY  NOT NULL,"
             static const std::string CreateTableQueryActorsFiles = "CREATE TABLE IF NOT EXISTS " + TableNameActorsFiles
@@ -601,37 +594,14 @@ namespace Dfs {
                 "CREATE INDEX IF NOT EXISTS idx_actorsfiles_state ON " + TableNameActorsFiles + "(state);";
 
             namespace DirsSpace {
-                struct DirsRow {
-                    ActorId       actor_id;
-                    std::uint64_t last_modified;
-                };
-                BOOST_DESCRIBE_STRUCT(DirsRow, (), (actor_id, last_modified))
-
                 enum class DirsError {
                     Unknown,
-                    DirsNotOpen,
-                    NoRows
+                    DirsNotOpen
                 };
 
                 std::expected<std::shared_ptr<DbConnector>, DirsError> database();
                 std::expected<std::shared_ptr<DbConnector>, Dfs::Tables::DirsFile::DirsSpace::DirsError>
                 create_file();
-
-                std::expected<std::uint64_t, DirsError> max_last_modified(const std::shared_ptr<DbConnector> db);
-                std::expected<std::uint64_t, DirsError> last_modified(const std::shared_ptr<DbConnector> db,
-                                                                      const ActorId&                     actor_id);
-                void                                    update_row(const std::shared_ptr<DbConnector> db,
-                                                                   const ActorId&                     actor_id,
-                                                                   std::uint64_t                      last_modified);
-                std::expected<std::vector<DirsRow>, DirsError> load_all(const std::shared_ptr<DbConnector> db);
-                std::expected<std::vector<DirsRow>, DirsError> load_from_modified(
-                    const std::shared_ptr<DbConnector> db,
-                    std::uint64_t                      last_modified);
-
-                void update_from_files(const std::shared_ptr<DbConnector> db, const ActorId& actor_id);
-
-                bool insert(const std::shared_ptr<DbConnector> db, const DirsRow& dirs_row);
-                void insert_vector(const std::shared_ptr<DbConnector> db, const std::vector<DirsRow>& dirs_rows);
             } // namespace DirsSpace
 
             namespace ActorSpace {
@@ -656,6 +626,8 @@ namespace Dfs {
                     const ActorId&                     owner_id,
                     std::uint64_t                      last_modified = 0,
                     const std::string&                 post_query    = "");
+
+                std::vector<ActorId> get_owners(const std::shared_ptr<DbConnector> db);
 
                 std::expected<std::unordered_map<std::string, Dfs::DirRow>, Dfs::DfsError> get_dir_rows_map(
                     const std::shared_ptr<DbConnector> db,

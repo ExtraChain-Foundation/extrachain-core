@@ -188,6 +188,17 @@ std::expected<std::vector<Dfs::DirRow>, Dfs::DfsError> Dfs::Tables::DirsFile::Ac
     return dir_rows;
 }
 
+std::vector<ActorId> Dfs::Tables::DirsFile::ActorSpace::get_owners(const std::shared_ptr<DbConnector> db) {
+    std::vector<ActorId> owners;
+    for (const auto &row : db->select("SELECT DISTINCT owner_id FROM ActorsFiles")) {
+        const auto owner_id = ActorId::create(row.at("owner_id"));
+        if (owner_id.has_value()) {
+            owners.push_back(owner_id.value());
+        }
+    }
+    return owners;
+}
+
 std::expected<std::unordered_map<std::string, Dfs::DirRow>, Dfs::DfsError> Dfs::Tables::DirsFile::ActorSpace::
     get_dir_rows_map(const std::shared_ptr<DbConnector> db, const ActorId &owner_id, std::uint64_t last_modified) {
     std::unordered_map<std::string, Dfs::DirRow> dir_rows;
@@ -690,10 +701,6 @@ std::expected<std::shared_ptr<DbConnector>, Dfs::Tables::DirsFile::DirsSpace::Di
     }
     auto db = db_res.value();
 
-    if (!db->create_table(Dfs::Tables::DirsFile::CreateTableQueryDirs)) {
-        return std::unexpected(DirsError::Unknown);
-    }
-
     if (!db->query(DfsT::DirsFile::CreateTableQueryActorsFiles)) {
         return std::unexpected(DirsError::Unknown);
     }
@@ -729,123 +736,6 @@ std::expected<std::shared_ptr<DbConnector>, Dfs::Tables::DirsFile::DirsSpace::Di
     }
 
     return db;
-}
-
-std::expected<std::vector<Dfs::Tables::DirsFile::DirsSpace::DirsRow>, Dfs::Tables::DirsFile::DirsSpace::DirsError>
-Dfs::Tables::DirsFile::DirsSpace::load_all(const std::shared_ptr<DbConnector> db) {
-    return load_from_modified(db, 0);
-}
-
-std::expected<std::vector<Dfs::Tables::DirsFile::DirsSpace::DirsRow>, Dfs::Tables::DirsFile::DirsSpace::DirsError>
-Dfs::Tables::DirsFile::DirsSpace::load_from_modified(const std::shared_ptr<DbConnector> db,
-                                                     uint64_t                           last_modified) {
-    auto                 query      = fmt::format("SELECT * FROM {} WHERE last_modified > {}",
-                             Dfs::Tables::DirsFile::TableNameDirs,
-                             last_modified);
-    auto                 all_dbrows = db->select(query);
-    std::vector<DirsRow> dirs_rows;
-    dirs_rows.reserve(all_dbrows.size());
-
-    for (const auto &dbrow : all_dbrows) {
-        auto dirs_row = Utils::from_dbrow<DirsRow>(dbrow);
-        if (!dirs_row.has_value()) {
-            continue;
-        }
-        dirs_rows.push_back(dirs_row.value());
-    }
-
-    return dirs_rows;
-}
-
-bool Dfs::Tables::DirsFile::DirsSpace::insert(const std::shared_ptr<DbConnector> db, const DirsRow &dirs_row) {
-    auto dbrow = Utils::to_dbrow(dirs_row);
-    bool res   = db->replace(Dfs::Tables::DirsFile::TableNameDirs, dbrow);
-
-    if (!res) {
-        eWarning("[DirsManager] Can't update dirs file");
-    }
-
-    return res;
-}
-
-void Dfs::Tables::DirsFile::DirsSpace::insert_vector(const std::shared_ptr<DbConnector> db,
-                                                     const std::vector<DirsRow>        &dirs_rows) {
-    // begin transaction
-    for (const auto &dirs_row : dirs_rows) {
-        auto dbrow = Utils::to_dbrow(dirs_row);
-        bool res   = db->insert(Dfs::Tables::DirsFile::TableNameDirs, dbrow);
-    }
-    // end transaction
-}
-
-std::expected<std::uint64_t, Dfs::Tables::DirsFile::DirsSpace::DirsError> Dfs::Tables::DirsFile::DirsSpace::
-    max_last_modified(const std::shared_ptr<DbConnector> db) {
-    auto query      = fmt::format("SELECT MAX(last_modified) FROM {}", Dfs::Tables::DirsFile::TableNameDirs);
-    auto all_dbrows = db->select(query);
-    if (all_dbrows.empty()) {
-        return 0;
-    }
-    if (all_dbrows.front().empty()) {
-        return 0;
-    }
-
-    try {
-        std::uint64_t max_last = std::stoull(all_dbrows.front().at("MAX(last_modified)"));
-        return max_last;
-    } catch (const std::exception &) {
-        return std::unexpected(DirsError::NoRows);
-    }
-}
-
-std::expected<uint64_t, Dfs::Tables::DirsFile::DirsSpace::DirsError> Dfs::Tables::DirsFile::DirsSpace::
-    last_modified(const std::shared_ptr<DbConnector> db, const ActorId &actor_id) {
-    auto query      = fmt::format("SELECT last_modified FROM {} WHERE actor_id = '{}'",
-                             Dfs::Tables::DirsFile::TableNameDirs,
-                             actor_id);
-    auto all_dbrows = db->select(query);
-    if (all_dbrows.empty()) {
-        return 0;
-    }
-    if (all_dbrows.front().empty()) {
-        return 0;
-    }
-
-    try {
-        std::uint64_t max_last = std::stoull(all_dbrows.front().at("last_modified"));
-        return max_last;
-    } catch (const std::exception &) {
-        return std::unexpected(DirsError::NoRows);
-    }
-}
-
-void Dfs::Tables::DirsFile::DirsSpace::update_row(const std::shared_ptr<DbConnector> db,
-                                                  const ActorId                     &actor_id,
-                                                  std::uint64_t                      last_modified) {
-    if (last_modified > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        eWarning("[DirsManager] Directory timestamp is out of range for {}", actor_id);
-        return;
-    }
-    // Each owner has its own clock. The atomic maximum also prevents an older
-    // concurrent update from replacing a newer timestamp for the same owner.
-    const auto query = fmt::format(
-        "INSERT INTO Dirs(actor_id, last_modified) VALUES(?, {}) "
-        "ON CONFLICT(actor_id) DO UPDATE SET last_modified = MAX(Dirs.last_modified, excluded.last_modified) "
-        "RETURNING actor_id",
-        last_modified);
-    if (db->select(query, TableNameDirs, { { "actor_id", actor_id.to_string() } }).size() != 1) {
-        eWarning("[DirsManager] Cannot update directory index for {}", actor_id);
-    }
-}
-
-void Dfs::Tables::DirsFile::DirsSpace::update_from_files(const std::shared_ptr<DbConnector> db,
-                                                         const ActorId                     &actor_id) {
-    db->select(
-        "INSERT INTO Dirs(actor_id, last_modified) "
-        "SELECT owner_id, MAX(last_modified) FROM ActorsFiles WHERE owner_id = ? GROUP BY owner_id "
-        "ON CONFLICT(actor_id) DO UPDATE SET last_modified = MAX(Dirs.last_modified, excluded.last_modified) "
-        "RETURNING actor_id",
-        TableNameActorsFiles,
-        { { "owner_id", actor_id.to_string() } });
 }
 
 void Dfs::initialize_actor_folder(const ActorId &actor_id) {

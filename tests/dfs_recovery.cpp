@@ -135,26 +135,7 @@ int main() {
     node->network()->connections()->insert(source);
     auto&      manager = node->dfs()->dirs_manager();
     const auto db      = manager.get_db_instance();
-    const auto first   = ActorId::create(std::string(40, '1')).value();
-    const auto second  = ActorId::create(std::string(40, '2')).value();
     using namespace Dfs::Tables::DirsFile;
-    manager.update_dirs(first, 2000);
-    manager.update_dirs(second, 1000);
-    TEST_REQUIRE_EQ(DirsSpace::last_modified(db, first).value(), 2000U);
-    TEST_REQUIRE_EQ(DirsSpace::last_modified(db, second).value(), 1000U);
-    std::jthread newer([&] {
-        for (unsigned i = 2000; i < 2100; ++i)
-            manager.update_dirs(first, i);
-    });
-    std::jthread older([&] {
-        for (unsigned i = 1000; i < 1100; ++i)
-            manager.update_dirs(first, i);
-    });
-    newer.join();
-    older.join();
-    TEST_REQUIRE_EQ(DirsSpace::last_modified(db, first).value(), 2099U);
-    manager.update_dirs(first, std::numeric_limits<std::uint64_t>::max());
-    TEST_REQUIRE_EQ(DirsSpace::last_modified(db, first).value(), 2099U);
 
     // A signed large-file advertisement must not allocate one node per fragment.
     Dfs::DirRow large;
@@ -229,14 +210,12 @@ int main() {
             std::ofstream file(Dfs::Path::filePath(actor, remote.file_id), std::ios::binary);
             file << std::string(variant == 0 ? 512 : 2048, 'y');
         }
-        TEST_REQUIRE(DirsSpace::last_modified(db, actor).value() <= 500U);
         if (variant == 2) {
             std::filesystem::remove(Dfs::Path::filePath(actor, remote.file_id));
         }
         Responder responder(node->network());
         responder.add_identifier(std::string(64, 'c'));
         if (variant == 3) {
-            manager.update_dirs(actor, remote.last_modified);
             node->dfs()->sync(std::string(64, 'c'));
         } else {
             responder.set_message_id(manager.request_catalog_rows({ .owners = { actor } }, responder));
@@ -254,7 +233,6 @@ int main() {
             }
         }
         TEST_REQUIRE(queued);
-        TEST_REQUIRE_EQ(DirsSpace::last_modified(db, actor).value(), 500U);
         if (variant >= 2) {
             node->dfs()->network_response_file_state({ .owner_id = actor,
                                                        .file_id  = remote.file_id,

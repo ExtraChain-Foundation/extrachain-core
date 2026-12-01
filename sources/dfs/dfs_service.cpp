@@ -559,8 +559,6 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_file(const ActorId  
 
     // TODO: Fragments: create
 
-    dirs_manager_.update_dirs(owner_id, dir_row.last_modified);
-
     // insertToFiles(dir_row);
     notify_stored(owner_id, dir_row);
     notify_added(owner_id, dir_row);
@@ -718,8 +716,6 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_folder(
         return std::unexpected(Dfs::DfsError::DirError);
     }
 
-    dirs_manager_.update_dirs(owner_id, dir_row.last_modified);
-
     notify_stored(owner_id, dir_row);
     notify_added(owner_id, dir_row);
 
@@ -801,8 +797,6 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::move_to_folder(
     if (!updated.has_value() || !updated.value().changed) {
         return std::unexpected(Dfs::DfsError::DirError);
     }
-
-    dirs_manager_.update_dirs(owner_id, dir_row.last_modified);
 
     notify_stored(owner_id, dir_row);
 
@@ -909,8 +903,6 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_collection(
     if (!add_dir_row_result) {
         return std::unexpected(Dfs::DfsError::DirError);
     }
-
-    dirs_manager_.update_dirs(owner_id, dir_row.last_modified);
 
     // insertToFiles(dir_row);
     notify_stored(owner_id, dir_row);
@@ -1061,8 +1053,6 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_vector_impl(
     if (!add_dir_row_result) {
         return std::unexpected(Dfs::DfsError::DirError);
     }
-
-    dirs_manager_.update_dirs(owner_id, dir_row.last_modified);
 
     notify_stored(owner_id, dir_row);
     broadcast_stored(owner_id, dir_row);
@@ -1496,7 +1486,6 @@ ExpectedDirHistoricalRow DfsService::universal_collection_row(const ActorId     
     const auto stored = Dfs::store_catalog_metadata(db_instance, dir_row, owner.value().get().to_public(), true);
     if (!stored.has_value() || !stored.value().changed)
         return std::unexpected(Dfs::DfsError::DirError);
-    dirs_manager_.update_dirs(owner_id, dir_row.metadata_revision);
 
     node->network()->send_message(std::make_tuple(owner_id, file_id, historical_row.value()),
                                   MessageType::DfsCollectionRowChange,
@@ -2508,7 +2497,6 @@ std::expected<Dfs::CatalogUpdate, std::string> DfsService::accept_catalog_row(co
     adjust(m_totalDfsSize, previous_total, update.current.size);
     adjust(m_sizeTaken, previous_local, current_local);
     lock.unlock();
-    dirs_manager_.update_dirs(owner_id, update.current.metadata_revision);
     if (update.current.state == Dfs::FileState::Removed) {
         // Persist the signed deletion before touching the payload. A delayed
         // download cannot change this terminal catalog state.
@@ -3010,16 +2998,12 @@ size_t DfsService::load_manager_downloads_size() {
 
 void DfsService::check_all_files(std::string identifier) {
     auto db_instance = dirs_manager_.get_db_instance();
-    auto dirs        = Dfs::Tables::DirsFile::DirsSpace::load_all(db_instance);
-    if (!dirs.has_value()) {
-        return;
-    }
 
-    for (const auto &dir : dirs.value()) {
+    for (const auto &owner_id : Dfs::Tables::DirsFile::ActorSpace::get_owners(db_instance)) {
         const bool is_full   = mode() == DfsMode::Full;
-        const bool need_load = is_full || is_priority(dir.actor_id);
+        const bool need_load = is_full || is_priority(owner_id);
 
-        const auto dir_rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db_instance, dir.actor_id);
+        const auto dir_rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db_instance, owner_id);
         if (!dir_rows.has_value()) {
             continue;
         }
@@ -3035,7 +3019,7 @@ void DfsService::check_all_files(std::string identifier) {
                 // every mode. The catalog digest (#75) cannot notice this: both catalogs
                 // agree, so no rows travel and the row handler that used to re-queue
                 // such payloads on every full dump is never reached.
-                auto file_path = Dfs::Path::file_path(dir.actor_id, row.file_id);
+                auto file_path = Dfs::Path::file_path(owner_id, row.file_id);
                 if (!file_path.has_value()) {
                     continue;
                 }
@@ -3046,14 +3030,14 @@ void DfsService::check_all_files(std::string identifier) {
                         const auto size = file_path->file_size();
                         intact          = size.has_value() && size.value() == row.size;
                     } else if (row.type == Dfs::FileType::Vector || row.type == Dfs::FileType::Dictionary) {
-                        auto vector = make_vector(dir.actor_id, row.file_id);
+                        auto vector = make_vector(owner_id, row.file_id);
                         if (vector.has_value()) {
                             const auto root = vector.value().second.data_hash_size();
                             intact          = root.has_value() && root.value().first == row.hash;
                         }
                     } else {
                         const auto [hash, size] =
-                            Dfs::Tables::DirsFile::ActorSpace::calculate_collection_hash_size(dir.actor_id,
+                            Dfs::Tables::DirsFile::ActorSpace::calculate_collection_hash_size(owner_id,
                                                                                               row.file_id);
                         intact = hash == row.hash;
                     }
@@ -3066,11 +3050,11 @@ void DfsService::check_all_files(std::string identifier) {
                 continue;
             }
 
-            auto file_link = Dfs::FileLink { .owner_id = dir.actor_id, .file_id = row.file_id };
+            auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = row.file_id };
 
             // A one-shot state request can arrive before the neighbour finishes
             // its copy. Restore retries before asking whether it can serve us.
-            load_manager_.add_to_queue(dir.actor_id, row, identifier);
+            load_manager_.add_to_queue(owner_id, row, identifier);
 
             // TODO: insert to queue
 
