@@ -46,8 +46,6 @@ public:
     DirsManager(ExtraChain::Core::ExtraChainNode* node);
     ~DirsManager();
 
-    void update_dirs(const ActorId& actor_id, std::uint64_t last_modified);
-
     void        stop();
     void        temp_sync_all(const std::string &identifier);
     void        temp_sync_actors(const std::string &identifier, const std::vector<ActorId> &actors);
