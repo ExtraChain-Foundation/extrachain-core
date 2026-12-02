@@ -61,6 +61,7 @@ private:
     std::expected<Dfs::VectorDescriptor, DfsVectorError> load_descriptor();
 
     bool schema_matches_catalog(const Dfs::DirRow& catalog, const Dfs::CollectionTemplate& schema) const;
+    bool may_replace(const DbRow& existing, const DbRow& row) const;
 
     DfsVector(ExtraChain::Core::ExtraChainNode* node,
               const Actor<KeyPrivate>&          actor,

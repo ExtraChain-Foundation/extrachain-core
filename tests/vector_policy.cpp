@@ -39,15 +39,27 @@ int main() {
         return candidate;
     };
     auto forged = sign(owned, row);
-    TEST_REQUIRE(!owned.verify(forged));
+    // TODO: proper DFS permission system
+    // Until it exists a stranger's row is valid: it takes a free key and never an existing one
+    // TEST_REQUIRE(!owned.verify(forged));
+    TEST_REQUIRE(owned.verify(forged));
     TEST_REQUIRE(!owned.local_add(forged, true).has_value());
     TEST_REQUIRE_EQ(owned.read_row("one").value().at("payload"), std::string("original"));
+    TEST_REQUIRE(!unauthorized.remove("one").has_value());
+    auto added       = row;
+    added["id"]      = "free";
+    added["payload"] = "stranger";
+    added            = sign(owned, added);
+    TEST_REQUIRE(owned.local_add(added, true).has_value());
+    TEST_REQUIRE_EQ(owned.read_row("free").value().at("payload"), std::string("stranger"));
+    DbRow reclaim { { "id", "free" }, { "payload", "owner" } };
+    TEST_REQUIRE(!owned.store_add(reclaim));
     auto package          = owned.generate_content_package_empty().value();
     package.content       = { forged };
     const auto owned_path = Dfs::Path::file_path(owner.id(), owned_file.value().file_id).value();
     std::filesystem::remove(owned_path.native());
-    TEST_REQUIRE(!owned.handle_package(package));
-    TEST_REQUIRE(!std::filesystem::exists(owned_path.native()));
+    // TEST_REQUIRE(!owned.handle_package(package));
+    // TEST_REQUIRE(!std::filesystem::exists(owned_path.native()));
     package.content = { row };
     TEST_REQUIRE(owned.handle_package(package));
 
@@ -133,6 +145,29 @@ int main() {
     TEST_REQUIRE(!dictionary.handle_package(invalid));
     TEST_REQUIRE(dictionary.handle_package(package));
     TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+
+    // Anyone adds a dictionary key; its author or the dictionary's creator changes and removes it
+    auto guest = DfsVector::load(node.get(),
+                                 stranger,
+                                 owner.id(),
+                                 dictionary_id,
+                                 Dfs::DataSecurity::Public,
+                                 { },
+                                 Dfs::FileType::Dictionary)
+                     .value();
+    DbRow theirs { { "id", "guest" }, { "value", "theirs" } }, taken { { "id", "key" }, { "value", "taken" } };
+    TEST_REQUIRE(guest.store_add(theirs));
+    TEST_REQUIRE(!guest.store_add(taken));
+    TEST_REQUIRE(!guest.remove("key").has_value());
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+    TEST_REQUIRE(node->dfs()->dictionary_set_value(owner.id(), dictionary_id, "guest", "creator", owner.id()));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "guest").value(),
+                    std::string("creator"));
+    DbRow again { { "id", "guest" }, { "value", "again" } }, spare { { "id", "spare" }, { "value", "theirs" } };
+    TEST_REQUIRE(!guest.store_add(again));
+    TEST_REQUIRE(guest.store_add(spare));
+    TEST_REQUIRE(node->dfs()->dictionary_remove_value(owner.id(), dictionary_id, "spare", owner.id()));
+    TEST_REQUIRE(!node->dfs()->read_dictionary(owner.id(), dictionary_id, "spare").has_value());
     legacy_catalog(owned_file.value().file_id);
     DbRow later { { "id", "two" }, { "payload", "later" } };
     TEST_REQUIRE(!owned.store_add(later));

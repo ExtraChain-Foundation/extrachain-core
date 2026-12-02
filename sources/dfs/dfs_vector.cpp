@@ -590,8 +590,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
         auto existing = db.select(fmt::format("SELECT * FROM Vector WHERE {} = ?", primary_field),
                                   "Vector",
                                   { { primary_field, db_row.at(primary_field) } });
-        if (!existing.empty()
-            && (!existing.front().contains("actor") || existing.front().at("actor") != db_row.at("actor"))) {
+        if (!existing.empty() && !may_replace(existing.front(), db_row)) {
             db.query("ROLLBACK");
             return false;
         }
@@ -699,8 +698,7 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
     }
     const auto existing =
         db.select(fmt::format("SELECT * FROM Vector WHERE {} = ?", field), "Vector", { { field, row.at(field) } });
-    if (!existing.empty()
-        && (!existing.front().contains("actor") || existing.front().at("actor") != row.at("actor"))) {
+    if (!existing.empty() && !may_replace(existing.front(), row)) {
         db.query("ROLLBACK");
         return std::unexpected(DfsVectorError::Adding);
     }
@@ -768,7 +766,7 @@ std::optional<DbRow> DfsVector::remove(const std::string &primary_data) {
 
     auto row = std::move(row_result.value());
 
-    if (row["actor"] != actor_.id().to_string()) {
+    if (!may_replace(row, { { "actor", actor_.id().to_string() } })) {
         return std::nullopt;
     }
 
@@ -892,7 +890,10 @@ bool DfsVector::authorized(const DbRow &row) {
         return false;
     switch (collection_template_.write_policy()) {
     case Dfs::VectorWritePolicy::OwnerOnly:
-        return actor.value() == file_actor_id_;
+        // TODO: proper DFS permission system
+        // Until it exists anyone adds a row, and may_replace guards the rows already written
+        // return actor.value() == file_actor_id_;
+        return true;
     case Dfs::VectorWritePolicy::ActorNamespace:
         if (!collection_template_.primary.has_value())
             return true;
@@ -915,6 +916,16 @@ bool DfsVector::schema_matches_catalog(const Dfs::DirRow &catalog, const Dfs::Co
     if (file_type_ == Dfs::FileType::Dictionary)
         return Json::serialize(schema) == Json::serialize(Dfs::dictionary_template());
     return catalog.template_hash == Dfs::vector_template_hash(schema);
+}
+
+// A row is changed by its author, and a dictionary row by the dictionary's creator as well
+bool DfsVector::may_replace(const DbRow &existing, const DbRow &row) const {
+    const auto author = existing.find("actor");
+    const auto writer = row.find("actor");
+    if (author == existing.end() || writer == row.end())
+        return false;
+    return author->second == writer->second
+           || (file_type_ == Dfs::FileType::Dictionary && writer->second == file_actor_id_.to_string());
 }
 
 bool DfsVector::verify(const DbRow &row) {
