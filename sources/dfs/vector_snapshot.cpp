@@ -2,8 +2,10 @@
 
 #include <sqlite3.h>
 
-// A node built with an older SQLite would run and answer no vector sync request
-static_assert(SQLITE_VERSION_NUMBER >= 3051003, "Vector snapshots require SQLite 3.51.3 or later");
+// Releases before 3.51.3 can corrupt a WAL when a writer races a checkpoint. The minimum is the release the
+// nodes are built and tested with: a node with an older SQLite would run and answer no vector sync request.
+constexpr int MinimumSqlite = 3054001;
+static_assert(SQLITE_VERSION_NUMBER >= MinimumSqlite, "Vector snapshots require SQLite 3.54.1 or later");
 
 Dfs::VectorSnapshot::VectorSnapshot(const FsPath& path, const std::string& primary)
     : database_(path)
@@ -20,9 +22,8 @@ Dfs::VectorSnapshot::~VectorSnapshot() {
 std::expected<std::unique_ptr<Dfs::VectorSnapshot>, std::string> Dfs::VectorSnapshot::open(
     const FsPath&      path,
     const std::string& primary) {
-    // Older SQLite releases can corrupt a WAL when a writer races a checkpoint.
-    if (sqlite3_libversion_number() < 3051003)
-        return std::unexpected("Vector snapshots require SQLite 3.51.3 or later");
+    if (sqlite3_libversion_number() < MinimumSqlite)
+        return std::unexpected("Vector snapshots require SQLite 3.54.1 or later");
     auto snapshot = std::unique_ptr<VectorSnapshot>(new VectorSnapshot(path, primary));
     if (!snapshot->database_.open(false))
         return std::unexpected("Cannot open vector snapshot");
