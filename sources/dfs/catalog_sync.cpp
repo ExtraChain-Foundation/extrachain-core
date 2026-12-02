@@ -39,21 +39,27 @@ bool Dfs::valid_catalog_page(const CatalogRowsPage &page, const CatalogRowsReque
 }
 
 std::expected<Dfs::CatalogRowsPage, std::string> Dfs::read_catalog_page(
-    const std::shared_ptr<DbConnector> &database,
-    const CatalogRowsRequest           &request) {
+    const std::shared_ptr<DbConnector>   &database,
+    const CatalogRowsRequest             &request,
+    const std::function<bool(DirRow &)> &legacy) {
     if (!valid_catalog_request(request))
         return std::unexpected("Invalid catalog page request");
     DbConnector reader(database->file());
     if (!reader.open(false))
         return std::unexpected("Catalog reader unavailable");
-    std::string query = "SELECT * FROM ActorsFiles WHERE metadata_revision > 0 AND (owner_id,file_id) > (?,?)";
+    std::string query = legacy ? "SELECT * FROM ActorsFiles WHERE (owner_id,file_id) > (?,?)"
+                               : "SELECT * FROM ActorsFiles WHERE metadata_revision > 0 "
+                                 "AND (owner_id,file_id) > (?,?)";
     if (!request.owners.empty()) {
         query += " AND owner_id IN (";
         for (std::size_t index = 0; index < request.owners.size(); ++index)
             query += index == 0 ? "?" : ",?";
         query += ')';
     }
-    query += " ORDER BY owner_id,file_id LIMIT " + std::to_string(CatalogPageRows + 1);
+    // A refused row takes no place in the page, so the filtered read is not limited
+    query += " ORDER BY owner_id,file_id";
+    if (!legacy)
+        query += " LIMIT " + std::to_string(CatalogPageRows + 1);
     sqlite3_stmt *raw = nullptr;
     if (sqlite3_prepare_v2(reader.getDb(), query.c_str(), -1, &raw, nullptr) != SQLITE_OK)
         return std::unexpected("Cannot prepare catalog page");
@@ -92,9 +98,11 @@ std::expected<Dfs::CatalogRowsPage, std::string> Dfs::read_catalog_page(
             fields.emplace(sqlite3_column_name(raw, column),
                            std::string(reinterpret_cast<const char *>(value), size));
         }
-        const auto row = Utils::from_dbrow<DirRow>(fields);
+        auto row = Utils::from_dbrow<DirRow>(fields);
         if (!row.has_value())
             return std::unexpected("Stored catalog row is malformed");
+        if (legacy && row.value().metadata_revision == 0 && !legacy(row.value()))
+            continue;
         page.rows.push_back(row.value());
     }
 }

@@ -19,6 +19,7 @@
 
 #include "dfs/dfs_vector.h"
 #include "dfs/vector_index.h"
+#include "dfs/legacy_catalog.h"
 #include "managers/token_manager.h"
 
 #include "dfs/dfs_service.h"
@@ -489,8 +490,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!catalog.has_value() || catalog.value().state == Dfs::FileState::Removed
-        || (file_type_ != Dfs::FileType::Dictionary && catalog.value().metadata_revision == 0)
-        || !schema_matches_catalog(catalog.value(), vector_template))
+        || !schema_matches_catalog(catalog.value(), vector_template, dfs_vector_content.vector_file))
         return false;
     if (!Dfs::vector_storage_template(vector_template, is_encrypted_).has_value())
         return false;
@@ -546,7 +546,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!current.has_value() || current.value().state == Dfs::FileState::Removed
-        || !schema_matches_catalog(current.value(), vector_template))
+        || !schema_matches_catalog(current.value(), vector_template, dfs_vector_content.vector_file))
         return false;
 
     // The owner's directory may not exist yet: vector content can arrive before anything
@@ -911,11 +911,26 @@ bool DfsVector::authorized(const DbRow &row) {
     return false;
 }
 
-// A dictionary always has the core's own schema, so a catalog from before template hashes still identifies it
-bool DfsVector::schema_matches_catalog(const Dfs::DirRow &catalog, const Dfs::CollectionTemplate &schema) const {
+// A dictionary always has the core's own schema, so a catalog from before template hashes still identifies it.
+// The owner of a vector from the old network signed its template file instead of a template hash
+bool DfsVector::schema_matches_catalog(const Dfs::DirRow            &catalog,
+                                       const Dfs::CollectionTemplate &schema,
+                                       std::string_view               companion) {
     if (file_type_ == Dfs::FileType::Dictionary)
         return Json::serialize(schema) == Json::serialize(Dfs::dictionary_template());
-    return catalog.template_hash == Dfs::vector_template_hash(schema);
+    if (!Dfs::legacy_catalog_row(catalog))
+        return catalog.template_hash == Dfs::vector_template_hash(schema);
+    std::string text(companion);
+    if (text.empty()) {
+        const auto descriptor = load_descriptor();
+        if (!descriptor.has_value())
+            return false;
+        text = descriptor.value().companion;
+    }
+    const auto parsed = Json::deserialize<Dfs::CollectionTemplate>(text);
+    const auto owner  = node->actor_index()->read_actor(file_actor_id_);
+    return parsed.has_value() && Json::serialize(parsed.value()) == Json::serialize(schema) && owner.has_value()
+           && Dfs::legacy_template_signed(catalog, owner.value(), text);
 }
 
 // A row is changed by its author, and a dictionary row by the dictionary's creator as well

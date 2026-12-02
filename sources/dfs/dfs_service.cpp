@@ -19,6 +19,7 @@
 
 #include "dfs/dfs_service.h"
 #include "dfs/catalog_metadata.h"
+#include "dfs/legacy_catalog.h"
 #include "dfs/vector_descriptor.h"
 #include "dfs/vector_sync.h"
 
@@ -2117,7 +2118,8 @@ void DfsService::network_response_content_vector(
             const auto [content_hash, content_size] =
                 Dfs::Tables::DirsFile::ActorSpace::calculate_collection_hash_size(dfs_vector_content.owner_id,
                                                                                   dfs_vector_content.file_id);
-            if (!dir_row.hash.empty() && content_hash != dir_row.hash) {
+            // A row of the old network carries the hash of the template its owner signed, not of the rows
+            if (!dir_row.hash.empty() && !Dfs::legacy_catalog_row(dir_row) && content_hash != dir_row.hash) {
                 // A source can be publishing while this snapshot is transferred.
                 // Back off when a new snapshot adds no rows.
                 const Dfs::FileLink  link { .owner_id = dfs_vector_content.owner_id,
@@ -2457,8 +2459,12 @@ std::expected<Dfs::CatalogUpdate, std::string> DfsService::accept_catalog_row(co
                                                                               const Dfs::DirRow &row) {
     if (owner_id != row.owner_id)
         return std::unexpected("Catalog owner differs");
-    auto signer = node->actor_index()->read_actor(owner_id);
-    if (!signer.has_value() || !Dfs::valid_catalog_metadata(row, signer.value())) {
+    auto       signer = node->actor_index()->read_actor(owner_id);
+    const bool legacy = Dfs::legacy_catalog_row(row);
+    if (legacy) {
+        if (!signer.has_value())
+            return std::unexpected("Catalog owner unavailable");
+    } else if (!signer.has_value() || !Dfs::valid_catalog_metadata(row, signer.value())) {
         if (row.state == Dfs::FileState::Removed || row.type != Dfs::FileType::File || !row.encryption
             || row.folder != ":DApp:Chat:Invite" || row.size > 1024 * 1024)
             return std::unexpected("Catalog owner signature unavailable or invalid");
@@ -2467,7 +2473,9 @@ std::expected<Dfs::CatalogUpdate, std::string> DfsService::accept_catalog_row(co
             return std::unexpected("Invite author signature unavailable or invalid");
     }
     std::unique_lock lock(size_state_mutex_);
-    auto             result = Dfs::store_catalog_metadata(dirs_manager_.get_db_instance(), row, signer.value());
+    const auto       catalog = dirs_manager_.get_db_instance();
+    auto             result  = legacy ? Dfs::store_legacy_catalog_row(catalog, row, signer.value())
+                                      : Dfs::store_catalog_metadata(catalog, row, signer.value());
     if (!result.has_value())
         return result;
     if (!result.value().changed) {

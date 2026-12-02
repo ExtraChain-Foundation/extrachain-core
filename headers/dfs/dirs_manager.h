@@ -23,6 +23,7 @@
 #include <expected>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 
 #include "chain/actor_id.h"
@@ -78,5 +79,14 @@ private:
 
     std::mutex            digest_mutex_;
     std::set<std::string>             digest_answered_;
+
+    // Rows of the old network as their owners signed them; a row without the hash is refused
+    bool legacy_row(Dfs::DirRow &row);
+    struct LegacySignature {
+        Signature                  sign;
+        std::optional<std::string> hash;
+    };
+    std::mutex                                                     legacy_mutex_;
+    std::map<std::pair<ActorId, std::string>, LegacySignature> legacy_signed_;
     ExtraChain::Core::ExtraChainNode* node;
 };

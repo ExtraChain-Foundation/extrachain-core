@@ -1,5 +1,7 @@
 #include "dfs/catalog_metadata.h"
 
+#include "dfs/legacy_catalog.h"
+
 #include <limits>
 
 namespace {
@@ -11,6 +13,49 @@ namespace {
 
     bool mutable_vector(const Dfs::DirRow &row) {
         return row.type == Dfs::FileType::Vector || row.type == Dfs::FileType::Dictionary;
+    }
+
+    // The fields every live row carries, whatever its revision says
+    bool valid_catalog_fields(const Dfs::DirRow &row) {
+        const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        return !row.owner_id.is_zero() && digest(row.file_id) && !row.actor_id.is_zero() && !row.name.empty()
+               && row.name.size() <= 4096 && (!row.folder.has_value() || row.folder.value().size() <= 4096)
+               && (!row.prev_file_id.has_value() || row.prev_file_id.value().empty()
+                   || digest(row.prev_file_id.value()))
+               && (row.type == Dfs::FileType::File || row.type == Dfs::FileType::Folder
+                   || row.type == Dfs::FileType::Collection || row.type == Dfs::FileType::Vector
+                   || row.type == Dfs::FileType::Dictionary)
+               && row.size <= maximum && row.created <= maximum && row.last_modified <= maximum
+               && (row.type == Dfs::FileType::Folder || digest(row.hash)) && row.sign.size() == crypto_sign_BYTES;
+    }
+
+    bool write_catalog_row(DbConnector &transaction, const Dfs::DirRow &row) {
+        auto fields = Utils::to_dbrow(row);
+        if (!row.prev_file_id.has_value() || row.prev_file_id.value().empty()) {
+            fields.erase("prev_file_id");
+        }
+        std::string columns, values, updates;
+        for (const auto &[name, value] : fields) {
+            if (!columns.empty()) {
+                columns += ',';
+                values += ',';
+            }
+            columns += '"' + name + '"';
+            values += ':' + name;
+            if (name != "owner_id" && name != "file_id") {
+                if (!updates.empty()) {
+                    updates += ',';
+                }
+                updates += '"' + name + "\"=excluded.\"" + name + '"';
+            }
+        }
+        if (!fields.contains("prev_file_id")) {
+            updates += ",prev_file_id=excluded.prev_file_id";
+        }
+        return transaction.query("INSERT INTO ActorsFiles(" + columns + ") VALUES(" + values
+                                     + ") ON CONFLICT(owner_id,file_id) DO UPDATE SET " + updates,
+                                 Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                 fields);
     }
 } // namespace
 
@@ -127,37 +172,61 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_catalog_metadata(
     } else if (row.state != FileState::Removed) {
         row.state = local_payload || row.type == FileType::Folder ? FileState::Ready : FileState::Known;
     }
-    auto fields = Utils::to_dbrow(row);
-    if (!row.prev_file_id.has_value() || row.prev_file_id.value().empty()) {
-        fields.erase("prev_file_id");
-    }
-    std::string columns, values, updates;
-    for (const auto &[name, value] : fields) {
-        if (!columns.empty()) {
-            columns += ',';
-            values += ',';
-        }
-        columns += '"' + name + '"';
-        values += ':' + name;
-        if (name != "owner_id" && name != "file_id") {
-            if (!updates.empty()) {
-                updates += ',';
-            }
-            updates += '"' + name + "\"=excluded.\"" + name + '"';
-        }
-    }
-    if (!fields.contains("prev_file_id")) {
-        updates += ",prev_file_id=excluded.prev_file_id";
-    }
-    if (!transaction->query("INSERT INTO ActorsFiles(" + columns + ") VALUES(" + values
-                                + ") ON CONFLICT(owner_id,file_id) DO UPDATE SET " + updates,
-                            Tables::DirsFile::TableNameActorsFiles,
-                            fields)
-        || !transaction->query("COMMIT")) {
+    if (!write_catalog_row(*transaction, row) || !transaction->query("COMMIT")) {
         return std::unexpected("Catalog update failed");
     }
     rollback.active = false;
     result.current  = std::move(row);
     result.changed  = true;
     return result;
+}
+
+std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_legacy_catalog_row(
+    const std::shared_ptr<DbConnector> &database,
+    const DirRow                       &received,
+    const Actor<KeyPublic>             &owner) {
+    if (!valid_catalog_fields(received)) {
+        return std::unexpected("Invalid legacy catalog fields");
+    }
+    auto row = legacy_signed_row(received, owner);
+    if (!row.has_value()) {
+        return std::unexpected("Invalid legacy catalog signature");
+    }
+    const auto catalog_lock = database->transaction_lock();
+    auto       transaction  = std::make_shared<DbConnector>(database->file());
+    if (!transaction->open(false) || !transaction->query("BEGIN IMMEDIATE")) {
+        return std::unexpected("Catalog transaction unavailable");
+    }
+    struct Rollback {
+        DbConnector &database;
+        bool         active = true;
+        ~Rollback() {
+            if (active)
+                database.query("ROLLBACK");
+        }
+    } rollback { *transaction };
+    // A row from the old network never changes: the copy this node holds, and its local state, stay. Only a
+    // copy whose hash the rows replaced takes back the hash its owner signed, so it is served and counted again
+    const auto found =
+        Tables::DirsFile::ActorSpace::get_dir_row(transaction, row.value().owner_id, row.value().file_id);
+    if (found.has_value()) {
+        auto       current  = found.value();
+        const auto verified = owner.key().verify(current.calculate_legacy_hash(owner.id()), current.sign);
+        if (!legacy_catalog_row(current) || current.sign != row.value().sign
+            || (verified.has_value() && verified.value())) {
+            return CatalogUpdate { found.value(), found.value(), false };
+        }
+        current.hash = row.value().hash;
+        if (!write_catalog_row(*transaction, current) || !transaction->query("COMMIT")) {
+            return std::unexpected("Catalog update failed");
+        }
+        rollback.active = false;
+        return CatalogUpdate { found.value(), std::move(current), false };
+    }
+    row.value().state = row.value().type == FileType::Folder ? FileState::Ready : FileState::Known;
+    if (!write_catalog_row(*transaction, row.value()) || !transaction->query("COMMIT")) {
+        return std::unexpected("Catalog update failed");
+    }
+    rollback.active = false;
+    return CatalogUpdate { std::nullopt, std::move(row.value()), true };
 }

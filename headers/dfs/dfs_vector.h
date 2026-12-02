@@ -60,7 +60,9 @@ private:
     std::string                                          row_key(const std::string& key) const;
     std::expected<Dfs::VectorDescriptor, DfsVectorError> load_descriptor();
 
-    bool schema_matches_catalog(const Dfs::DirRow& catalog, const Dfs::CollectionTemplate& schema) const;
+    bool schema_matches_catalog(const Dfs::DirRow&            catalog,
+                                const Dfs::CollectionTemplate& schema,
+                                std::string_view               companion = { });
     bool may_replace(const DbRow& existing, const DbRow& row) const;
 
     std::string legacy_row_hash(const DbRow& row) const;

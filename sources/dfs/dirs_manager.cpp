@@ -34,6 +34,8 @@
 #include "dfs/load_manager.h"
 #include "dfs/vector_index.h"
 #include "dfs/legacy_catalog.h"
+#include "utils/file_io.h"
+#include "dfs/vector_descriptor.h"
 #include "managers/account_controller.h"
 #include "utils/exc_logs.h"
 #include "chain/actor_index.h"
@@ -53,6 +55,22 @@ namespace {
         const auto       root = index.root();
         return root.has_value() ? std::pair { root.value().hash, root.value().tree.bytes }
                                 : std::pair<std::string, std::uint64_t> { { }, 0 };
+    }
+
+    // The template a vector of the old network was created with, as this node keeps it
+    std::string legacy_template_text(const ActorId &owner, const std::string &file_id) {
+        const auto path = Dfs::Path::file_path(owner, file_id);
+        if (!path.has_value())
+            return { };
+        const auto companion = FileIo::read_all(path.value().native().string() + Dfs::Basic::VECTOR_FILE);
+        if (companion.has_value() && !companion.value().empty())
+            return companion.value();
+        DbConnector database(path.value());
+        if (!database.open(false))
+            return { };
+        const auto descriptor = Dfs::read_vector_descriptor(database);
+        return descriptor.has_value() && descriptor.value().has_value() ? descriptor.value().value().companion
+                                                                        : std::string { };
     }
 
     void use_local_vector_content(const ActorId &owner, Dfs::DirRow &row) {
@@ -293,7 +311,9 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
             return { };
         // Release the catalog read transaction before inspecting vector storage.
         // A blocked vector read must not prevent a catalog writer from committing.
-        const auto page = Dfs::read_catalog_page(db_, request);
+        const auto page = Dfs::read_catalog_page(db_, request, [this](Dfs::DirRow &row) {
+            return legacy_row(row);
+        });
         if (!page.has_value())
             return { };
         for (const auto &row : page.value().rows) {
@@ -308,7 +328,8 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
             }
             current   = row.owner_id;
             auto hash = row.hash;
-            if (row.state != Dfs::FileState::Removed
+            // A row of the old network counts with the hash its owner signed, the same on every node
+            if (row.metadata_revision != 0 && row.state != Dfs::FileState::Removed
                 && (row.type == Dfs::FileType::Vector || row.type == Dfs::FileType::Dictionary))
                 hash = local_vector_content(row.owner_id, row.file_id).first;
             append(row.file_id);
@@ -325,6 +346,40 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
     }
     flush();
     return digests;
+}
+
+bool DirsManager::legacy_row(Dfs::DirRow &row) {
+    const auto key = std::pair { row.owner_id, row.file_id };
+    {
+        std::lock_guard lock(legacy_mutex_);
+        const auto      found = legacy_signed_.find(key);
+        if (found != legacy_signed_.end() && found->second.sign == row.sign) {
+            if (!found->second.hash.has_value())
+                return false;
+            row.hash = found->second.hash.value();
+            return true;
+        }
+    }
+    const auto owner = node->actor_index()->read_actor(row.owner_id);
+    if (!owner.has_value())
+        return false;
+    const auto text   = row.type == Dfs::FileType::Vector ? legacy_template_text(row.owner_id, row.file_id)
+                                                          : std::string { };
+    const auto signed_row = Dfs::legacy_signed_row(row, owner.value(), text);
+    // The owner's actor or the template can still arrive: only a settled answer is kept
+    if (!signed_row.has_value() && row.type == Dfs::FileType::Vector && text.empty())
+        return false;
+    {
+        std::lock_guard lock(legacy_mutex_);
+        if (legacy_signed_.size() >= 65536)
+            legacy_signed_.clear();
+        legacy_signed_[key] = { row.sign,
+                                signed_row.has_value() ? std::optional(signed_row.value().hash) : std::nullopt };
+    }
+    if (!signed_row.has_value())
+        return false;
+    row.hash = signed_row.value().hash;
+    return true;
 }
 
 bool DirsManager::digest_answered(const std::string &identifier) {
@@ -444,13 +499,16 @@ void DirsManager::network_request_catalog_rows(const Dfs::CatalogRowsRequest &re
     auto work = [this, request, responder, ticket] {
         if (ticket->stopped())
             return;
-        auto page = Dfs::read_catalog_page(db_, request);
+        auto page = Dfs::read_catalog_page(db_, request, [this](Dfs::DirRow &row) {
+            return legacy_row(row);
+        });
         if (!page.has_value())
             return;
         for (auto &row : page.value().rows) {
             if (ticket->stopped())
                 return;
-            use_local_vector_content(row.owner_id, row);
+            if (row.metadata_revision != 0)
+                use_local_vector_content(row.owner_id, row);
         }
         WireFormat::Scope scope(WireFormat::wire());
         responder.send_response(page.value(),
