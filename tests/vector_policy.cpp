@@ -168,6 +168,29 @@ int main() {
     TEST_REQUIRE(guest.store_add(spare));
     TEST_REQUIRE(node->dfs()->dictionary_remove_value(owner.id(), dictionary_id, "spare", owner.id()));
     TEST_REQUIRE(!node->dfs()->read_dictionary(owner.id(), dictionary_id, "spare").has_value());
+
+    // A row signed before the v1 row signature: valid in a vector from that time, refused in a current one
+    const auto old_row = [&](const std::string& file_id, const std::string& id, const std::string& name) {
+        DbRow old { { "id", id },
+                    { name, "legacy" },
+                    { "status", "1" },
+                    { "timestamp", std::to_string(Utils::current_date_ms()) },
+                    { "actor", owner.id().to_string() } };
+        const auto hash =
+            Utils::calculate_hash("1" + old.at("timestamp") + owner.id().to_string() + file_id + id + "legacy");
+        old["sign"] = ByteArray(owner.key().sign(hash).value()).toString();
+        return old;
+    };
+    const auto old_entry = old_row(dictionary_id, "old", "value");
+    TEST_REQUIRE(dictionary.verify(old_entry));
+    TEST_REQUIRE(dictionary.local_add(old_entry, true).has_value());
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "old").value(), std::string("legacy"));
+    package = dictionary.generate_content_package().value();
+    std::filesystem::remove(dictionary_path.native());
+    TEST_REQUIRE(dictionary.handle_package(package));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "old").value(), std::string("legacy"));
+    TEST_REQUIRE(
+        !shared.verify(old_row(shared_file.value().file_id, owner.id().to_string() + ":old", "payload")));
     legacy_catalog(owned_file.value().file_id);
     DbRow later { { "id", "two" }, { "payload", "later" } };
     TEST_REQUIRE(!owned.store_add(later));

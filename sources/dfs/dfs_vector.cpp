@@ -962,15 +962,54 @@ bool DfsVector::verify_signature(const DbRow &row) {
                  file_id_);
         return false;
     }
-    if (!verify.value()) {
-        eWarning("[DfsVector] verify: signature mismatch for actor {} (actor {}): {} / {}",
-                 actor_id.value(),
-                 actor.empty() ? "not in index" : "loaded",
-                 file_actor_id_,
-                 file_id_);
+    if (verify.value())
+        return true;
+    // A vector from before template hashes keeps the rows its network signed the old way
+    if (const auto legacy = legacy_row_hash(row); !legacy.empty() && legacy_catalog()) {
+        const auto old = actor.key().verify(legacy, sign);
+        if (old.has_value() && old.value())
+            return true;
     }
+    eWarning("[DfsVector] verify: signature mismatch for actor {} (actor {}): {} / {}",
+             actor_id.value(),
+             actor.empty() ? "not in index" : "loaded",
+             file_actor_id_,
+             file_id_);
+    return false;
+}
 
-    return verify.value();
+// The row hash before "extrachain-vector-row-v1": status, timestamp, owner, file and the values, joined
+std::string DfsVector::legacy_row_hash(const DbRow &row) const {
+    const auto status    = row.find("status");
+    const auto timestamp = row.find("timestamp");
+    if (status == row.end() || timestamp == row.end())
+        return { };
+    std::string joined = status->second + timestamp->second + file_actor_id_.to_string() + file_id_;
+    if (joined.size() != 1 + 13 + ActorId::SIZE + 64)
+        return { };
+    if (collection_template_.primary.has_value()) {
+        const auto primary = row.find(collection_template_.primary->name());
+        if (primary == row.end())
+            return { };
+        joined += primary->second;
+    }
+    bool all_empty = true;
+    for (const auto &field : collection_template_.fields()) {
+        const auto found = row.find(field.name());
+        if (found == row.end())
+            continue;
+        all_empty = all_empty && found->second.empty();
+        joined += found->second;
+    }
+    return all_empty ? std::string { } : Utils::calculate_hash(joined);
+}
+
+bool DfsVector::legacy_catalog() const {
+    const auto catalog =
+        Dfs::Tables::DirsFile::ActorSpace::get_dir_row(node->dfs()->dirs_manager().get_db_instance(),
+                                                       file_actor_id_,
+                                                       file_id_);
+    return catalog.has_value() && catalog.value().metadata_revision == 0 && catalog.value().template_hash.empty();
 }
 
 std::expected<DbRow, DfsVectorError> DfsVector::encrypt_data(const DbRow                 &row,

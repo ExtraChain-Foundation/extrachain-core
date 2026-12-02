@@ -63,6 +63,9 @@ private:
     bool schema_matches_catalog(const Dfs::DirRow& catalog, const Dfs::CollectionTemplate& schema) const;
     bool may_replace(const DbRow& existing, const DbRow& row) const;
 
+    std::string legacy_row_hash(const DbRow& row) const;
+    bool        legacy_catalog() const;
+
     DfsVector(ExtraChain::Core::ExtraChainNode* node,
               const Actor<KeyPrivate>&          actor,
               const ActorId&                    file_actor_id,
