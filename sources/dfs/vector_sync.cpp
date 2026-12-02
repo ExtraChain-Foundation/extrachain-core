@@ -359,8 +359,14 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             auto snapshot =
                 VectorSnapshot::open(Path::file_path(request.link.owner_id, request.link.file_id).value(),
                                      primary(metadata.value().vector_template));
-            if (!snapshot.has_value())
+            if (!snapshot.has_value()) {
+                eWarning("[VectorSync] Cannot serve {} / {} to {}: {}",
+                         request.link.owner_id,
+                         request.link.file_id,
+                         source,
+                         snapshot.error());
                 return;
+            }
             const auto      id = Utils::generate_random_hex(64);
             VectorSyncReply reply { .link     = request.link,
                                     .snapshot = id,

@@ -2,6 +2,9 @@
 
 #include <sqlite3.h>
 
+// A node built with an older SQLite would run and answer no vector sync request
+static_assert(SQLITE_VERSION_NUMBER >= 3051003, "Vector snapshots require SQLite 3.51.3 or later");
+
 Dfs::VectorSnapshot::VectorSnapshot(const FsPath& path, const std::string& primary)
     : database_(path)
     , index_(database_, primary)
