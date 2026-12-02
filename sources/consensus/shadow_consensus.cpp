@@ -231,6 +231,7 @@ namespace ExtraChain::Consensus {
                                               start.bootstrap.previous_finalized_height,
                                               recovery.finalized_header_hash,
                                               start.bootstrap.previous_state_commitment)
+                    || recovery.finalized_header_hash != start.bootstrap.previous_header_hash
                     || recovery.finalized_state_commitment != start.bootstrap.previous_state_commitment
                     || recovery.activation_epoch != start.bootstrap.epoch) {
                     return std::unexpected(ConsensusError::InvalidEpoch);
@@ -521,16 +522,13 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<std::optional<Proposal>, ConsensusError> ShadowConsensus::make_checkpoint_proposal(
-        ShadowCheckpoint checkpoint,
-        std::uint64_t    round) {
-        if (!engine_->identity().has_value()) {
+        ShadowCheckpoint checkpoint) {
+        if (!engine_->is_local_leader()) {
             return std::optional<Proposal> {};
         }
-        const auto height = engine_->safety_state().highest_certificate.value().height + 1;
-        if (!engine_->is_local_leader(height, round)) {
-            return std::optional<Proposal> {};
-        }
-        auto proposal = engine_->make_proposal(std::move(checkpoint.batch), std::move(checkpoint.state), round);
+        auto proposal = engine_->make_proposal(std::move(checkpoint.batch),
+                                               std::move(checkpoint.state),
+                                               checkpoint.ends_epoch);
         if (!proposal.has_value()) {
             return std::unexpected(proposal.error());
         }
@@ -565,12 +563,11 @@ namespace ExtraChain::Consensus {
         return engine_->accept_vote(vote);
     }
 
-    std::expected<TimeoutVote, ConsensusError> ShadowConsensus::make_timeout_vote(std::uint64_t height,
-                                                                                  std::uint64_t round) {
-        return engine_->make_timeout_vote(height, round);
+    std::expected<TimeoutVote, ConsensusError> ShadowConsensus::make_timeout_vote() {
+        return engine_->make_timeout_vote();
     }
 
-    std::expected<TimeoutAcceptance, ConsensusError> ShadowConsensus::receive_timeout_vote(
+    std::expected<std::optional<TimeoutCertificate>, ConsensusError> ShadowConsensus::receive_timeout_vote(
         const TimeoutVote& vote,
         std::string_view   peer_identifier) {
         if (!peer_matches_validator(vote.validator_id, peer_identifier)) {
@@ -584,7 +581,7 @@ namespace ExtraChain::Consensus {
         return engine_->accept_timeout_certificate(certificate);
     }
 
-    std::expected<std::optional<FinalizedCheckpoint>, ConsensusError> ShadowConsensus::receive_certificate(
+    std::expected<CertificateAcceptance, ConsensusError> ShadowConsensus::receive_certificate(
         const QuorumCertificate& certificate) {
         return engine_->accept_certificate(certificate);
     }
@@ -606,10 +603,6 @@ namespace ExtraChain::Consensus {
         const auto bootstrap = make_epoch_bootstrap(change, next_validators, proof);
         if (!next.has_value() || !bootstrap.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
-        }
-        const auto& highest = engine_->safety_state().highest_certificate;
-        if (!highest.has_value() || highest.value().height + 1 > bootstrap.value().activation_height) {
-            return std::unexpected(ConsensusError::InvalidHeight);
         }
         EpochTransitionV1 transition {
             .change          = change,
@@ -633,7 +626,7 @@ namespace ExtraChain::Consensus {
             || request.change.authorization.sequence == std::numeric_limits<std::uint64_t>::max()
             || request.change.current_epoch != engine_->validators().document().epoch
             || request.change.current_validator_set_hash != engine_->validators().hash()
-            || request.change.activation_height != proposal_height + 3) {
+            || request.change.activation_height != proposal_height + 1) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
         const auto validators = ValidatorSetView::create_epoch_transition(request.next_validators,
@@ -649,13 +642,9 @@ namespace ExtraChain::Consensus {
         if (!pending_epoch_.has_value()) {
             return false;
         }
+        // The last block of this epoch is final, and the engine never finalizes a later one.
         const auto& transition = pending_epoch_.value();
-        const auto& highest    = engine_->safety_state().highest_certificate;
-        if (!highest.has_value() || highest.value().height + 1 < transition.bootstrap.activation_height) {
-            return false;
-        }
-        if (highest.value().height + 1 != transition.bootstrap.activation_height
-            || hash_certificate(highest.value()) != transition.bootstrap.previous_decision_certificate_hash
+        if (engine_->safety_state().finalized_hash != transition.bootstrap.previous_header_hash
             || !governance_policy_.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
@@ -799,17 +788,17 @@ namespace ExtraChain::Consensus {
         }
 
         EpochBootstrapV1 bootstrap {
-            .network_id                         = pending.document.network_id,
-            .previous_epoch                     = pending.document.current_epoch,
-            .epoch                              = pending.document.activation_epoch,
-            .activation_height                  = pending.document.finalized_height + 1,
-            .previous_finalized_height          = pending.document.finalized_height,
-            .first_dag_section                  = finalized.batch.last_section + 1,
-            .previous_section_root              = finalized.header.section_root,
-            .previous_state_commitment          = finalized.header.state_commitment,
-            .previous_decision_certificate_hash = hash_certificate(proof.decision_certificate),
-            .epoch_change_hash                  = recovery_action_hash(pending.document),
-            .validator_set_hash                 = hash_validator_set(pending.next_validators),
+            .network_id                = pending.document.network_id,
+            .previous_epoch            = pending.document.current_epoch,
+            .epoch                     = pending.document.activation_epoch,
+            .activation_height         = pending.document.finalized_height + 1,
+            .previous_finalized_height = pending.document.finalized_height,
+            .first_dag_section         = finalized.batch.last_section + 1,
+            .previous_section_root     = finalized.header.section_root,
+            .previous_state_commitment = finalized.header.state_commitment,
+            .previous_header_hash      = hash_header(proof.finalized_proposal.header),
+            .epoch_change_hash         = recovery_action_hash(pending.document),
+            .validator_set_hash        = hash_validator_set(pending.next_validators),
         };
         if (!verify_epoch_bootstrap(bootstrap, pending.next_validators)) {
             return std::unexpected(ConsensusError::InvalidEpoch);

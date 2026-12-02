@@ -150,9 +150,34 @@ namespace ExtraChain::Consensus {
         const auto    epoch       = parent_time / policy.value().epoch_ms;
         const bool    starts      = epoch >= state.next_epoch;
         auto          next        = state;
+        // A height has room for one settlement, so each height ends at most one window.
+        bool          closed = false;
         MiningPayouts payouts;
         for (auto entry = next.epochs.begin(); entry != next.epochs.end();) {
-            auto& frozen = entry->second;
+            auto&      frozen     = entry->second;
+            const auto settlement = mining_settlement_section(frozen);
+            if (settlement.has_value() && settlement.value() == section) {
+                if (!read_finality)
+                    return std::unexpected(ConsensusError::DataUnavailable);
+                const auto proof = read_finality(frozen.proof_last_section);
+                if (!proof.has_value())
+                    return std::unexpected(proof.error());
+                if (proof.value().has_value()) {
+                    const auto settled = settle_mining_epoch(frozen, proof.value().value(), verifier);
+                    if (!settled.has_value())
+                        return std::unexpected(settled.error());
+                    for (const auto& [provider, amount] : frozen.rewards) {
+                        if (amount > next.reserved_units - next.minted_units)
+                            return std::unexpected(ConsensusError::InvalidIntent);
+                        payouts[provider] += amount;
+                        next.minted_units += amount;
+                    }
+                    entry = next.epochs.erase(entry);
+                    continue;
+                }
+                // To wait for finality here could stop the chain: that finality needs more blocks.
+                frozen.proof_last_section = 0;
+            }
             if (starts && frozen.challenge_section == 0)
                 frozen.challenge_section = height_last;
             const auto opening = mining_window_opening_section(frozen);
@@ -162,34 +187,23 @@ namespace ExtraChain::Consensus {
                 const auto proof = read_finality(frozen.challenge_section);
                 if (!proof.has_value())
                     return std::unexpected(proof.error());
-                const auto opened = open_mining_proof_window(
-                    frozen, proof.value(), verifier, parent_time + policy.value().proof_window_ms);
-                if (!opened.has_value())
-                    return std::unexpected(opened.error());
+                if (proof.value().has_value()) {
+                    const auto opened = open_mining_proof_window(frozen,
+                                                                 proof.value().value(),
+                                                                 verifier,
+                                                                 parent_time + policy.value().proof_window_ms);
+                    if (!opened.has_value())
+                        return std::unexpected(opened.error());
+                } else {
+                    // The current height becomes the challenge, for the same reason.
+                    frozen.challenge_section = height_last;
+                }
             } else if (frozen.challenge.has_value() && frozen.proof_last_section == 0
-                       && parent_time >= frozen.proof_closes_ms) {
+                       && parent_time >= frozen.proof_closes_ms && !closed) {
                 frozen.proof_last_section = height_last;
+                closed                    = true;
             }
-            const auto settlement = mining_settlement_section(frozen);
-            if (!settlement.has_value() || settlement.value() != section) {
-                ++entry;
-                continue;
-            }
-            if (!read_finality)
-                return std::unexpected(ConsensusError::DataUnavailable);
-            const auto proof = read_finality(frozen.proof_last_section);
-            if (!proof.has_value())
-                return std::unexpected(proof.error());
-            const auto settled = settle_mining_epoch(frozen, proof.value(), verifier);
-            if (!settled.has_value())
-                return std::unexpected(settled.error());
-            for (const auto& [provider, amount] : frozen.rewards) {
-                if (amount > next.reserved_units - next.minted_units)
-                    return std::unexpected(ConsensusError::InvalidIntent);
-                payouts[provider] += amount;
-                next.minted_units += amount;
-            }
-            entry = next.epochs.erase(entry);
+            ++entry;
         }
         if (starts) {
             if (epoch == UINT64_MAX)

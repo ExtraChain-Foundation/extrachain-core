@@ -259,10 +259,6 @@ void DirsManager::old_dfs_to_new_dfs_converter() {
     }
 }
 
-void DirsManager::update_dirs(const ActorId &actor_id, uint64_t last_modified) {
-    Dfs::Tables::DirsFile::DirsSpace::update_row(db_, actor_id, last_modified);
-}
-
 std::shared_ptr<DbConnector> DirsManager::get_db_instance() {
     return db_;
 }
@@ -542,7 +538,6 @@ void DirsManager::merge_catalog_rows(const std::vector<Dfs::DirRow> &rows, const
             node->dfs()->broadcast_stored(row.owner_id, stored);
     }
     for (const auto &[owner, todo] : downloads) {
-        Dfs::Tables::DirsFile::DirsSpace::update_from_files(db_, owner);
         node->dfs()->download_manager().add_to_queue(owner, todo, *responder.identifiers().begin());
     }
 }

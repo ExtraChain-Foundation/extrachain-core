@@ -321,6 +321,15 @@ struct DagControlRangeRequest {
 };
 BOOST_DESCRIBE_STRUCT(DagControlRangeRequest, (), (from, to))
 
+// Light data as a peer awaiting an update reads it: balances at the cached section, then the transactions after it
+struct DagLightPackage {
+    Balances                                       cache;
+    SectionId                                      cache_section;
+    std::set<Transaction>                          txs;
+    std::vector<std::pair<SectionId, std::string>> controls;
+};
+BOOST_DESCRIBE_STRUCT(DagLightPackage, (), (cache, cache_section, txs, controls))
+
 struct DagControlRangeResponse {
     SectionId               from;
     SectionId               to;
@@ -721,6 +730,8 @@ public:
      */
     void network_request_light(const Responder                                     &responder,
                                const ExtraChain::Consensus::LightSnapshotRequestV1 &request);
+    // A light client awaiting an update asks with a bare flag and reads balances without a finality proof
+    void network_request_legacy_light(const Responder &responder);
     void request_light(const Responder &responder);
 
     /**
@@ -880,6 +891,9 @@ private:
     std::map<std::pair<ActorId, TokenId>, BigNumberFloat> token_allocations_cache_;
     DagCache                                              cache_; // Balance cache for fast calculations
     std::unique_ptr<DagRecoveryJournal>                   recovery_journal_;
+    // Incidents of an earlier balance replay are replayed again once per run before a repair
+    std::mutex                                            replay_reverify_mutex_;
+    bool                                                  replay_reverified_ = false;
     mutable std::mutex                                    state_projection_mutex_;
     StateProjectionSnapshot                               state_projection_;
     std::atomic<StateProjectionStatus> state_projection_status_ { StateProjectionStatus::Ready };
@@ -1071,6 +1085,7 @@ private:
                                                    const std::string &expected_root = {},
                                                    const std::string &proof_hash    = {});
     void                     resume_state_recovery();
+    bool                     reverify_replay_incidents();
     void                     schedule_section_repair(const SectionId &section_id);
     void                     schedule_progressive_audit();
     void                     commit_progressive_audit();

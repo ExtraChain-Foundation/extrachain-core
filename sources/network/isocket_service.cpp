@@ -116,19 +116,34 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
                         && handshake.node_nonce.empty() && handshake.session_key == PublicKey { }
                         && handshake.peer_session_key == PublicKey { } && handshake.signature == Signature { };
     if (!legacy) {
-        if (handshake.system_actor.empty() || !handshake.system_actor.has_valid_id()
-            || handshake.session_key != public_key_.public_key()
-            || handshake.peer_session_key != private_key_.public_key())
+        if (handshake.system_actor.empty() || !handshake.system_actor.has_valid_id()) {
+            eWarning("[Socket] First message from {} refused: system actor {} is {}",
+                     ip_,
+                     handshake.system_actor.id(),
+                     handshake.system_actor.empty() ? "empty" : "not derived from its key");
             return false;
+        }
+        if (handshake.session_key != public_key_.public_key()
+            || handshake.peer_session_key != private_key_.public_key()) {
+            eWarning("[Socket] First message from {} refused: its session keys belong to another link", ip_);
+            return false;
+        }
         const auto claimed =
             Network::peer_identifier(handshake.system_actor.key().public_key(), handshake.node_nonce);
-        if (!claimed.has_value() || claimed.value() != handshake.identifier)
+        if (!claimed.has_value() || claimed.value() != handshake.identifier) {
+            eWarning("[Socket] First message from {} refused: identifier {} does not match its key and nonce",
+                     ip_,
+                     handshake.identifier);
             return false;
+        }
         const auto verified =
             handshake.system_actor.key().verify(handshake_transcript(handshake), handshake.signature);
-        if (!verified.has_value() || !verified.value())
+        if (!verified.has_value() || !verified.value()) {
+            eWarning("[Socket] First message from {} refused: bad signature", ip_);
             return false;
+        }
     } else if (public_key_.public_key() == PublicKey { }) {
+        eWarning("[Socket] First message from {} refused: a legacy peer without a session key", ip_);
         return false;
     }
 
@@ -217,6 +232,7 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
     }
 
     if (disconnected_.load(std::memory_order_acquire)) {
+        eWarning("[Socket] First message from {} dropped: the link is already closed", ip_);
         return false;
     }
     if (context_.active_peer_count() >= context_.peer_limit()) {
@@ -286,10 +302,11 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(TOKEN_MIGRATION_CAPABILITY),
                                                 std::string(DAG_REPAIR_CAPABILITY),
                                                 std::string(SHADOW_CONSENSUS_CAPABILITY),
-                                                std::string(SHADOW_LEGACY_DATA_CAPABILITY),
-                                                std::string(SHADOW_PREVIOUS_DATA_CAPABILITY),
                                                 std::string(SHADOW_RELAY_CAPABILITY) },
     };
+    for (const auto capability : SHADOW_OLD_DATA_CAPABILITIES) {
+        message.capabilities.value().emplace(capability);
+    }
 
     for (const auto& peer : context_.shareable_peers(ip_)) {
         if (peer.ip.size() > 253 || peer.identifier.size() != 64) {

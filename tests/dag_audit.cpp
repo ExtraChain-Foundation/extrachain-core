@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <set>
 
 #include "chain/actor_index.h"
 #include "chain/dag.h"
@@ -123,6 +124,7 @@ int main(int argc, char *argv[]) {
     const auto    mining          = node->consensus()->finalized_mining_state();
     const bool    mining_required = mining_test_flag != nullptr || node->consensus()->native_mining_enabled();
     std::uint64_t mining_paid = 0, mining_settlements = 0;
+    std::set<std::uint64_t> paid_epochs;
     if (mining_required && !mining.has_value()) {
         std::printf("mining state unavailable: active=%d enabled=%d error=%d\n",
                     node->consensus()->active(),
@@ -167,11 +169,28 @@ int main(int argc, char *argv[]) {
                         continue;
                     }
                     ++mining_settlements;
+                    const auto paid_before = mining_paid;
                     for (const auto &[provider, units] : epoch.rewards) {
                         if (units > MaximumMiningEmissionUnits - mining_paid)
                             ++tx_bad_sig;
                         else
                             mining_paid += units;
+                    }
+                    std::printf(
+                        "settlement: section=%s epoch=%llu challenge=%llu first=%llu last=%llu "
+                        "closes_ms=%llu providers=%zu paid=%llu\n",
+                        i.to_string().c_str(),
+                        static_cast<unsigned long long>(epoch.epoch),
+                        static_cast<unsigned long long>(epoch.challenge_section),
+                        static_cast<unsigned long long>(epoch.proof_first_section),
+                        static_cast<unsigned long long>(epoch.proof_last_section),
+                        static_cast<unsigned long long>(epoch.proof_closes_ms),
+                        epoch.rewards.size(),
+                        static_cast<unsigned long long>(mining_paid - paid_before));
+                    if (!paid_epochs.insert(epoch.epoch).second) {
+                        std::printf("  [mining] epoch %llu is paid twice\n",
+                                    static_cast<unsigned long long>(epoch.epoch));
+                        ++total_fail;
                     }
                 }
                 continue;

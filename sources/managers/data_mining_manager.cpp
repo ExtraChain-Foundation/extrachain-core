@@ -107,6 +107,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
     std::string                                                  last_submitted_job;
     // The proof request sent for each open epoch; only advance() touches it.
     std::map<std::uint64_t, std::string>                         proofs_pending;
+    // The last reason why the proof of an open window was not sent.
+    std::map<std::uint64_t, std::string>                         proof_notes;
     std::map<std::string, std::chrono::steady_clock::time_point> retry_after;
     std::vector<boost::signals2::scoped_connection>              connections;
     bool                                                         enabled   = false;
@@ -408,8 +410,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
         local.clear();
         for (const auto& [_, entry] : datasets)
             local.insert(entry);
-        std::size_t submissions       = 0;
-        bool        admission_blocked = false;
+        std::size_t                   submissions = 0;
+        std::optional<ConsensusError> admission_blocked;
         const auto  submit            = [&](const std::string& key,
                                             LocalJob&          job,
                                             IntentOperation    operation,
@@ -423,9 +425,10 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                                                          provider,
                                                          work.value());
             if (!accepted.has_value()) {
-                admission_blocked = accepted.error() == ConsensusError::PoolFull
-                                    || accepted.error() == ConsensusError::DataUnavailable
-                                    || accepted.error() == ConsensusError::NotReady;
+                if (accepted.error() == ConsensusError::PoolFull
+                    || accepted.error() == ConsensusError::DataUnavailable
+                    || accepted.error() == ConsensusError::NotReady)
+                    admission_blocked = accepted.error();
                 return;
             }
             job.pending        = accepted.value();
@@ -502,20 +505,36 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
     }
 
     // One proof per open epoch covers every dataset this provider holds in it, read from their indexes.
+    // Writes why the proof of an open window is not sent, one time for each reason.
+    void note_unproven(std::uint64_t epoch, const std::string& reason) {
+        auto& last = proof_notes[epoch];
+        if (last == reason)
+            return;
+        last = reason;
+        eInfo("[Mining] Epoch {} proof is not sent: {}", epoch, reason);
+    }
+
     // An epoch with a held dataset this node no longer has goes unproven.
     void prove(const MiningState&                                             work,
                const Actor<KeyPrivate>&                                       provider,
                const std::map<std::string, std::pair<std::string, LocalJob>>& datasets,
-               bool                                                           admission_blocked) {
+               std::optional<ConsensusError>                                  admission_blocked) {
         std::erase_if(proofs_pending, [&](const auto& item) {
+            return !work.epochs.contains(item.first);
+        });
+        std::erase_if(proof_notes, [&](const auto& item) {
             return !work.epochs.contains(item.first);
         });
         const auto actor = provider.id().to_string();
         for (const auto& [epoch_id, epoch] : work.epochs) {
-            if (admission_blocked)
-                return;
             if (!epoch.challenge.has_value() || !mining_window_accepts(epoch, work.section))
                 continue;
+            if (admission_blocked.has_value()) {
+                note_unproven(epoch_id,
+                              fmt::format("a request was not admitted ({})",
+                                          std::to_underlying(admission_blocked.value())));
+                continue;
+            }
             const auto held = mining_provider_datasets(epoch, provider.id());
             if (held.empty() || std::ranges::any_of(epoch.datasets, [&](const auto& item) {
                     return item.second.accepted.contains(actor);
@@ -535,8 +554,15 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
             for (const auto& dataset : held) {
                 const auto identity = storage_dataset_id(work.network, dataset);
                 const auto local    = identity.has_value() ? datasets.find(identity.value()) : datasets.end();
-                if (local == datasets.end() || !local->second.second.available || !local->second.second.indexed)
+                if (local == datasets.end() || !local->second.second.available || !local->second.second.indexed) {
+                    note_unproven(epoch_id,
+                                  fmt::format("dataset {} is {}",
+                                              identity.value_or("?").substr(0, 12),
+                                              local == datasets.end()           ? "not local"
+                                              : !local->second.second.available ? "not available"
+                                                                                : "not indexed"));
                     break;
+                }
                 const auto& job  = local->second.second;
                 const auto  path = Dfs::Path::file_path(job.owner, job.file_id);
                 if (!path.has_value())
@@ -557,6 +583,7 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                     return readers[dataset](chunk);
                 });
             if (!proof.has_value()) {
+                note_unproven(epoch_id, fmt::format("the proof failed ({})", std::to_underlying(proof.error())));
                 // A file or an index changed under us: rebuild those indexes before the next epoch.
                 {
                     std::lock_guard lock(mutex);
@@ -578,6 +605,9 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                 work);
             if (accepted.has_value())
                 proofs_pending.insert_or_assign(epoch_id, accepted.value());
+            else
+                note_unproven(epoch_id,
+                              fmt::format("the request was refused ({})", std::to_underlying(accepted.error())));
         }
     }
 };

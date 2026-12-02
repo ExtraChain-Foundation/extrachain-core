@@ -899,32 +899,37 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
             continue;
         }
 
-        // Process each transaction
-        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
-            const auto& tx = *ordered;
-            process_transaction(tx, balances);
-
-            if (invalid_spending_balance(tx, balances)) {
-                static_cast<void>(cache_db_->query("ROLLBACK"));
-                eCritical("[DagCache] State transition {} creates a negative balance at section {}",
-                          tx.hash(),
-                          tx.section());
-                dag->report_state_inconsistency(tx.section(),
-                                                "negative-balance-transition",
-                                                "balance-cache-replay");
-                return { false, start_section };
+        // A spend is checked once every transaction of its moment is applied
+        const auto ordered = ExtraChain::Contracts::execution_order(section->transactions);
+        for (std::size_t begin = 0; begin < ordered.size();) {
+            const auto end = ExtraChain::Contracts::legacy_moment_end(ordered, begin);
+            for (auto index = begin; index < end; ++index) {
+                process_transaction(*ordered[index], balances);
             }
-
-            if (dag->mode() == DagMode::Full) {
-                // write_index(tx.sender(), tx.receiver(), tx.section(), tx.timestamp());
+            for (auto index = begin; index < end; ++index) {
+                const auto& tx = *ordered[index];
+                if (invalid_spending_balance(tx, balances)) {
+                    static_cast<void>(cache_db_->query("ROLLBACK"));
+                    eCritical("[DagCache] State transition {} creates a negative balance at section {}",
+                              tx.hash(),
+                              tx.section());
+                    dag->report_state_inconsistency(tx.section(),
+                                                    "negative-balance-transition",
+                                                    "balance-cache-replay");
+                    return { false, start_section };
+                }
             }
-            // Sections installed by sync never pass save_transaction; the cache pass reads
-            // every one of them, so the contract catalog follows it here.
-            index_contract_transaction(tx);
-            index_token_migration(tx);
-            if (const auto changed = index_legacy_transaction(tx, legacy_tokens)) {
-                changed_legacy_tokens.insert(changed.value());
+            for (auto index = begin; index < end; ++index) {
+                const auto& tx = *ordered[index];
+                // Sections installed by sync never pass save_transaction; the cache pass reads
+                // every one of them, so the contract catalog follows it here.
+                index_contract_transaction(tx);
+                index_token_migration(tx);
+                if (const auto changed = index_legacy_transaction(tx, legacy_tokens)) {
+                    changed_legacy_tokens.insert(changed.value());
+                }
             }
+            begin = end;
         }
     }
 
@@ -976,15 +981,21 @@ std::optional<StateTransitionViolation> DagCache::validate_state_to(const Sectio
         if (!section.has_value()) {
             continue;
         }
-        for (const auto* ordered : ExtraChain::Contracts::execution_order(section->transactions)) {
-            const auto& transaction = *ordered;
-            process_transaction(transaction, balances);
-            if (invalid_spending_balance(transaction, balances)) {
-                return StateTransitionViolation {
-                    .section          = transaction.section(),
-                    .transaction_hash = transaction.hash(),
-                };
+        const auto ordered = ExtraChain::Contracts::execution_order(section->transactions);
+        for (std::size_t begin = 0; begin < ordered.size();) {
+            const auto end = ExtraChain::Contracts::legacy_moment_end(ordered, begin);
+            for (auto index = begin; index < end; ++index) {
+                process_transaction(*ordered[index], balances);
             }
+            for (auto index = begin; index < end; ++index) {
+                if (invalid_spending_balance(*ordered[index], balances)) {
+                    return StateTransitionViolation {
+                        .section          = ordered[index]->section(),
+                        .transaction_hash = ordered[index]->hash(),
+                    };
+                }
+            }
+            begin = end;
         }
     }
     return std::nullopt;
@@ -1022,7 +1033,7 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
     if (tx.type() == TransactionType::MiningSettlement) {
         const auto deltas = ExtraChain::Consensus::mining_settlement_deltas(tx);
         if (deltas.has_value())
-            for (const auto& [provider, amount] : deltas.value())
+            for (const auto& [provider, amount] : *deltas.value())
                 credit({ provider, TokenId { } }, amount);
         return;
     }

@@ -30,6 +30,21 @@
 
 namespace ExtraChain::Core {
 
+    // A dual-stack listener sees an IPv4 peer as ::ffff:a.b.c.d; a peer is known by its plain IPv4 form
+    [[nodiscard]] inline std::string peer_address(const boost::asio::ip::address& address) {
+        if (address.is_v6() && address.to_v6().is_v4_mapped()) {
+            return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, address.to_v6()).to_string();
+        }
+        return address.to_string();
+    }
+
+    // The same for an address a peer reported or listed; a host name stays as it is
+    [[nodiscard]] inline std::string peer_address(std::string_view text) {
+        boost::system::error_code error;
+        const auto                address = boost::asio::ip::make_address(text, error);
+        return error ? std::string(text) : peer_address(address);
+    }
+
     struct NetworkConfig {
         std::string   bind_address;
         std::uint16_t port = 17593;

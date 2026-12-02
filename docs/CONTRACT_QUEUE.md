@@ -60,7 +60,7 @@ sender node selects the limit: the smallest step whose half is enough for a loca
   budgets. A validator rejects a batch with one more request. At the smallest limit (250,000) a
   batch has 200 calls.
 - The leader starts no new contract request after 0.5 s. The first request always runs. The first
-  round of the activation documents is 2 s.
+  view timeout of the activation documents is 2 s.
 - One sender has at most 16 contract requests in a batch.
 
 ## Measurements

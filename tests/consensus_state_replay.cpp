@@ -71,7 +71,7 @@ int main() {
     }
     const auto validators = make_validator_set(network.id(), 1, std::move(records), network).value();
     const auto view       = ValidatorSetView::create(validators).value();
-    const auto leader     = view.leader(1, 0).validator_id;
+    const auto leader     = view.leader(1).validator_id;
     const auto key        = std::ranges::find_if(keys, [&](const auto& candidate) {
         return validator_id_for(candidate.public_key()) == leader;
     });
@@ -115,6 +115,7 @@ int main() {
         Vote vote { .network_id   = network.id(),
                     .epoch        = 1,
                     .height       = 1,
+                    .view         = 1,
                     .header_hash  = first_batch.header_hash,
                     .validator_id = validator_id_for(signer.public_key()) };
         vote.signature = sign_payload(signer, vote_signing_payload(vote)).value();

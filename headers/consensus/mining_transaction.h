@@ -3,6 +3,9 @@
 #include "chain/transaction.h"
 #include "consensus/mining_settlement.h"
 
+#include <map>
+#include <memory>
+
 namespace ExtraChain::Consensus {
     inline constexpr std::size_t MaximumMiningSettlementBytes = 8 * 1024 * 1024;
 
@@ -16,7 +19,9 @@ namespace ExtraChain::Consensus {
         const ActorId&             network,
         const LightClientVerifier& verifier);
 
+    using MiningDeltas = std::map<ActorId, BigNumberFloat>;
     // Balance replay uses records from validated history. Admission must authenticate finality first.
-    std::expected<std::map<ActorId, BigNumberFloat>, ConsensusError> mining_settlement_deltas(
+    // A record contains all files of its epoch, so the last results are kept and shared.
+    std::expected<std::shared_ptr<const MiningDeltas>, ConsensusError> mining_settlement_deltas(
         const Transaction& transaction);
 } // namespace ExtraChain::Consensus

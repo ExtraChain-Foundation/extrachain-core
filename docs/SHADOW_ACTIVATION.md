@@ -92,6 +92,24 @@ Start every validator, then the observers. Each logs
 `Finalized height <h> at Dag section <s>` while the committee has a quorum. An idle
 committee only logs timeout certificates; heights advance when requests arrive.
 
+## Voting
+
+- Each vote has the weight of its validator. A certificate needs more than two thirds of the total
+  weight. All weights are 1 until the network has stake.
+- A view number increases for the whole epoch. Each view selects its leader at random, in
+  proportion to the weights.
+- A block and its ancestors are final after the block starts three directly linked, certified
+  blocks with consecutive views.
+- The view timer doubles for each failed view. It starts again at its first value only when three
+  consecutive views make a block final.
+- An epoch ends at the block with the epoch change. The next epoch starts at the next height, when
+  that block is final. Later blocks of the old epoch are never final.
+- `spec/consensus/weighted_voting.qnt` is the model of these rules. Run
+  `scripts/check_shadow_model.sh` after each change.
+
+Protocol 8 does not read the consensus documents or the `safety.sqlite` files of protocol 7. A
+committee of protocol 7 needs a new ceremony and empty consensus directories.
+
 ## After activation
 
 - A regular transfer sent through `ExtraChainNode::send_transaction` becomes a signed

@@ -10,11 +10,13 @@
 
 #pragma once
 
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "contracts/contract_manager.h"
+#include "utils/bignumber.h"
 
 class ActorId;
 class DfsService;
@@ -44,8 +46,12 @@ namespace ExtraChain::Contracts {
         [[nodiscard]] std::expected<void, ContractFailure> refresh(std::string_view contract_id) override;
 
     private:
+        friend class ContractStorageTestFixture;
+
         [[nodiscard]] std::expected<ContractRecord, ContractFailure> load_from_dag(
             const ActorId &contract_id) const;
+        // Whether a section can name the contract. Each section is read one time for all searches.
+        [[nodiscard]] bool names_contract(const SectionId &section, const std::string &contract_id) const;
         [[nodiscard]] std::expected<void, ContractFailure> stage_artifacts(const ContractRecord &record,
                                                                            bool include_checkpoints = true) const;
 
@@ -57,6 +63,9 @@ namespace ExtraChain::Contracts {
         mutable std::unordered_set<std::string>                 absent_contracts_;
         mutable std::uint64_t                                   absence_revision_ = 0;
         mutable std::string                                     absence_range_;
+        // The contracts that each read section names, for the sections after the last indexed one.
+        mutable std::map<SectionId, std::unordered_set<std::string>> section_contracts_;
+        mutable std::uint64_t                                        section_revision_ = 0;
     };
 
 } // namespace ExtraChain::Contracts

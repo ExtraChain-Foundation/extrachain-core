@@ -189,10 +189,16 @@ namespace ExtraChain::Consensus {
         void                                checkpoint_ready(std::uint64_t section);
         void                                queue_next_checkpoint();
         bool apply_certificate(const QuorumCertificate& certificate, bool announce = false);
+        /// Applies a certificate that came inside another message, if it is new. Asks the peer for the
+        /// block when this node does not have it.
+        void learn_certificate(const QuorumCertificate& certificate, std::string_view peer_identifier);
+        [[nodiscard]] std::optional<ShadowSyncResponse> make_sync_response(const ShadowSyncRequest& request) const;
+        /// Adds the certified blocks above the last final one from a sync response.
+        void learn_certified_blocks(const ShadowSyncResponse& response, std::string_view peer_identifier);
         std::expected<void, ConsensusError> apply_finality_proof(const FinalityProof& proof);
         std::expected<void, ConsensusError> reconcile_finalized_checkpoint();
         bool                                apply_timeout_certificate(const TimeoutCertificate& certificate);
-        void                                propose_checkpoint(std::uint64_t round);
+        void                                propose_checkpoint();
         void                                discard_stale_checkpoints(std::uint64_t next_section);
         void request_batch(const Proposal& proposal, std::string_view peer_identifier);
         /// Stop voting over a failure that may pass — a write that did not land, a
@@ -207,6 +213,9 @@ namespace ExtraChain::Consensus {
         void catch_up_deferred_finalization();
         /// Request a missing ancestor from one validator, rotating peers on retry.
         void request_ancestor_batch(const std::string& header_hash, std::string_view peer_identifier);
+        // A kept batch can be tried again only here. Its sender was checked when the batch came, and a
+        // relayed message proves its sender only then.
+        void accept_batch_data(const SectionBatchData& batch, std::string_view peer_identifier);
         void keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier);
         void retry_orphan_children(const std::string& parent_hash);
         void request_sync_from(std::string_view             peer_identifier,
@@ -215,9 +224,11 @@ namespace ExtraChain::Consensus {
         void vote_for_proposal(const Proposal& proposal, std::string_view peer_identifier);
         void timeout_elapsed();
         void reset_timeout();
-        // Sends the timeout certificate of this height to validators whose last timeout vote is
-        // for an earlier round and older than a whole round timeout (see observed_timeouts_).
-        void resend_missed_timeout_certificate(std::uint64_t height, std::chrono::steady_clock::time_point now);
+        // Sends the certificates that ended the peer's view. Nothing else sends them again.
+        void send_view_end(std::uint64_t view, const std::string& identifier);
+        // Sends them to validators whose last timeout vote is for an earlier view and older than a whole
+        // view timeout (see observed_timeouts_).
+        void resend_missed_view_ends(std::chrono::steady_clock::time_point now);
         void halt_voting();
         void send_to_peer(const auto&        payload,
                           MessageType        message_type,
@@ -286,27 +297,43 @@ namespace ExtraChain::Consensus {
             MiningState state;
             MSGPACK_DEFINE(header_hash, state)
         };
+        // The state after a batch and its root. All checks of the same batch share it.
+        struct MiningProjection {
+            MiningState state;
+            std::string root;
+        };
+        using SharedMiningState = std::shared_ptr<const MiningProjection>;
         std::expected<const LightClientVerifier*, ConsensusError> mining_verifier() const;
         std::expected<FinalityProof, ConsensusError>              mining_finality(std::uint64_t section) const;
         std::expected<void, ConsensusError>                       initialize_mining_state() const;
-        std::expected<MiningState, ConsensusError>                mining_state_for(const QuorumCertificate& parent,
-                                                                                   std::size_t              depth = 0) const;
+        std::expected<std::shared_ptr<const MiningState>, ConsensusError> mining_state_for(
+            const QuorumCertificate& parent,
+            std::size_t              depth = 0) const;
         // The finalized proposal's batch: stored, or rebuilt from the installed DAG after pruning.
-        std::optional<SectionBatchData>            finalized_batch(const Proposal& proposal) const;
-        std::expected<MiningState, ConsensusError> project_mining_state(const SectionBatchData&  batch,
-                                                                        const QuorumCertificate& parent) const;
+        std::optional<SectionBatchData>                  finalized_batch(const Proposal& proposal) const;
+        std::expected<SharedMiningState, ConsensusError> project_mining_state(const SectionBatchData&  batch,
+                                                                              const QuorumCertificate& parent,
+                                                                              std::size_t depth = 0) const;
         // Stores the state already projected for this proof and checked against its
         // signed mining_state_root; projecting it a second time replays the batch again.
         std::expected<void, ConsensusError> persist_mining_state(const FinalityProof& proof, MiningState state);
         std::expected<std::optional<Transaction>, ConsensusError> next_mining_settlement(
-            const MiningState& parent,
-            std::uint64_t      first_section) const;
+            const MiningState&       state,
+            const QuorumCertificate& parent,
+            std::uint64_t            first_section) const;
+        /// See MiningFinalityReader. Only the last three blocks of the branch of `parent` count.
+        std::expected<std::optional<FinalityProof>, ConsensusError> branch_finality(
+            const QuorumCertificate& parent,
+            std::uint64_t            section) const;
         mutable std::optional<LightClientVerifier> mining_verifier_;
         mutable std::optional<MiningSnapshot>      finalized_mining_;
-        mutable std::map<std::string, MiningState> staged_mining_;
+        // By the header of a certified block. Its root is already checked.
+        mutable std::map<std::string, SharedMiningState> staged_mining_;
+        // By the parent and the content of a batch. Its root is not checked yet.
+        mutable std::map<std::string, SharedMiningState> projected_mining_;
         // The pacemaker used to leave no trace when it stopped producing timeout votes;
-        // report each distinct failure once instead (see the round split in tracker #97).
-        std::optional<std::tuple<std::uint64_t, std::uint64_t, ConsensusError>> last_timeout_failure_;
+        // report each distinct failure once instead (see the view split in tracker #97).
+        std::optional<std::pair<std::uint64_t, ConsensusError>>                  last_timeout_failure_;
         bool                                                                     reported_stopped_pacemaker_ = false;
 
         Core::ExtraChainNode&                                         node_;
@@ -338,13 +365,12 @@ namespace ExtraChain::Consensus {
         std::optional<QuorumCertificate>                              latest_certificate_;
         std::optional<TimeoutCertificate>                             latest_timeout_certificate_;
         // When the pacemaker last moved; proposal and vote timings are logged against it.
-        std::chrono::steady_clock::time_point round_opened_ = std::chrono::steady_clock::now();
-        /// Latest timeout vote seen from each validator. A validator that missed a timeout
-        /// certificate and whose pacemaker then went quiet sends nothing to answer, so the
+        std::chrono::steady_clock::time_point view_opened_ = std::chrono::steady_clock::now();
+        /// Latest timeout vote seen from each validator. A validator that missed the certificate that
+        /// ended its view and whose pacemaker then went quiet sends nothing to answer, so the
         /// certificate is resent to it from the timer instead (tracker #97).
         struct ObservedTimeout {
-            std::uint64_t                                        height = 0;
-            std::uint64_t                                        round  = 0;
+            std::uint64_t                                        view = 0;
             std::chrono::steady_clock::time_point                seen;
             std::optional<std::chrono::steady_clock::time_point> resent;
         };
@@ -360,7 +386,7 @@ namespace ExtraChain::Consensus {
         };
         std::map<std::string, AncestorRequest>                        ancestor_requests_;
         /// Batches that arrived before their parent, by header hash. Dropping them left one
-        /// level of a missing chain per timeout round: an observer took minutes to catch up.
+        /// level of a missing chain per view timeout: an observer took minutes to catch up.
         struct OrphanBatch {
             SectionBatchData                      batch;
             std::string                           peer;

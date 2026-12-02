@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
     owner.create(ActorType::User);
     node->account_controller()->create_profile("dfs-source", ActorType::User, owner);
     node->dfs()->set_mode(DfsMode::Full);
-    const auto  db = node->dfs()->get_db_instance();
+    auto        db = node->dfs()->get_db_instance();
     Dfs::DirRow row;
     row.owner_id      = owner.id();
     row.actor_id      = owner.id();
@@ -226,7 +226,6 @@ int main(int argc, char** argv) {
     stored.erase("prev_file_id");
     using namespace Dfs::Tables::DirsFile;
     TEST_REQUIRE(db->insert(TableNameActorsFiles, stored));
-    node->dfs()->dirs_manager().update_dirs(owner.id(), row.last_modified);
     const auto state = [&] {
         const auto current = ActorSpace::get_dir_row(db, owner.id(), row.file_id);
         TEST_REQUIRE(current.has_value());
@@ -312,6 +311,32 @@ int main(int argc, char** argv) {
         TEST_REQUIRE_EQ(state(), Dfs::FileState::Removed);
         TEST_REQUIRE(!std::filesystem::exists(path.value().native()));
 
+    } else if (std::string_view(argv[1]) == "restart") {
+        // A process that stops after the catalog commit leaves only the Known row. Catalog
+        // digests ignore the local state, so only the local file scan can request the payload.
+        std::filesystem::remove(Dfs::Path::filePath(owner.id(), row.file_id));
+        db.reset();
+        node->cleanUp();
+        node.reset();
+        node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
+        node->process();
+        TEST_REQUIRE(node->login("dfs-source").has_value());
+        node->dfs()->set_mode(DfsMode::Full);
+        db = node->dfs()->get_db_instance();
+        TEST_REQUIRE_EQ(state(), Dfs::FileState::Known);
+        auto source       = std::make_shared<Source>(*node);
+        source->available = true;
+        node->network()->connections()->insert(source);
+        node->dfs()->sync(source->identifier());
+        TEST_REQUIRE(wait_for([&] {
+            return source->requests.load() > 0;
+        }));
+        TEST_REQUIRE(wait_for([&] {
+            return state() == Dfs::FileState::Ready;
+        }));
+        TEST_REQUIRE_EQ(Utils::calculate_hash_file(path.value()).value(), row.hash);
+        source->close_connection();
+        node->network()->connections()->erase(source);
     } else if (std::string_view(argv[1]) == "reprobe") {
         // A storage write holds the file's write lock and then reads the download pool.
         // The scheduler must not wait for that write lock while it holds the pool, which

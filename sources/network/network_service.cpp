@@ -152,6 +152,10 @@ void NetworkService::probe_first_node_candidate(std::size_t index) {
     }
 
     const auto address = first_nodes_[index];
+    if (failed_ips_.contains(address)) {
+        probe_first_node_candidate(index + 1);
+        return;
+    }
     network_runtime_->async_probe(address,
                                   ws_port_,
                                   std::chrono::milliseconds(1600),
@@ -219,10 +223,11 @@ std::string NetworkService::public_ip() const {
     return public_ip_;
 }
 
-void NetworkService::set_public_ip(const std::string &new_public_ip) {
-    if (new_public_ip.empty()) {
+void NetworkService::set_public_ip(const std::string &reported_ip) {
+    if (reported_ip.empty()) {
         return;
     }
+    const auto new_public_ip = ExtraChain::Core::peer_address(reported_ip);
 
     if (!is_public_address(new_public_ip)) {
         return;
@@ -512,6 +517,16 @@ void NetworkService::set_avoided_peers(const std::set<std::string> &ips) {
     });
 }
 
+void NetworkService::allow_custom_for_restricted_peers(bool allowed) {
+    restricted_custom_.store(allowed, std::memory_order_relaxed);
+}
+
+bool NetworkService::restricted_message_allowed(MessageType type, MessageStatus status, bool incoming) const {
+    if (type == MessageType::Custom)
+        return restricted_custom_.load(std::memory_order_relaxed);
+    return Network::restricted_peer_message_allowed(type, status, incoming);
+}
+
 bool NetworkService::is_avoided_peer(const std::string &ip) const {
     // The first nodes are the way back into the network, whoever asked to keep away from them
     if (Utils::vector_contains(first_nodes_, ip) || ip == first_node_) {
@@ -694,7 +709,8 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
                 }
             }
 
-            for (const auto &[ip, identifier] : connections) {
+            for (const auto &[listed_ip, identifier] : connections) {
+                const auto ip = ExtraChain::Core::peer_address(listed_ip);
                 if (failed_ips_.contains(ip) || ip == "127.0.0.1") {
                     continue;
                 }
@@ -744,7 +760,12 @@ void NetworkService::request_connection(std::string       ip,
                                         bool              request,
                                         bool              is_constant,
                                         bool              is_light) {
-    dispatch_serial([this, ip = Utils::trim(ip), protocol, request, is_constant, is_light]() mutable {
+    dispatch_serial([this,
+                     ip = ExtraChain::Core::peer_address(Utils::trim(ip)),
+                     protocol,
+                     request,
+                     is_constant,
+                     is_light]() mutable {
         check_port(std::move(ip), protocol, request, is_constant, is_light);
     });
 }
@@ -901,8 +922,8 @@ void NetworkService::start_network() {
                                          socket.close(error);
                                          return;
                                      }
-                                     const auto  ip              = endpoint.address().to_string();
-                                     std::size_t pending         = 0;
+                                     const auto  ip      = ExtraChain::Core::peer_address(endpoint.address());
+                                     std::size_t pending = 0;
                                      std::size_t pending_from_ip = 0;
                                      std::size_t active          = 0;
                                      for (const auto &connection : connection_snapshot()) {
@@ -1004,7 +1025,12 @@ void NetworkService::request_endpoint(std::string   ip,
                                       bool          request_list_nodes,
                                       bool          is_constant,
                                       bool          is_light) {
-    dispatch_serial([this, ip = Utils::trim(ip), port, request_list_nodes, is_constant, is_light]() mutable {
+    dispatch_serial([this,
+                     ip = ExtraChain::Core::peer_address(Utils::trim(ip)),
+                     port,
+                     request_list_nodes,
+                     is_constant,
+                     is_light]() mutable {
         if (ip.empty() || port == 0) {
             eWarning("[NetworkService] Invalid endpoint {}:{}", ip, port);
             return;
@@ -1368,9 +1394,7 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         for (const auto &service : connections) {
             if (service->is_active()
                 && (!service->peer_meta().update_required
-                    || Network::restricted_peer_message_allowed(message_type,
-                                                                non_serialized_message.status,
-                                                                false))) {
+                    || restricted_message_allowed(message_type, non_serialized_message.status, false))) {
                 active_identifiers.push_back(service);
             }
         }
@@ -1416,14 +1440,17 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
 
     for (const auto &service : connections) {
         if (service->peer_meta().update_required
-            && !Network::restricted_peer_message_allowed(message_type, non_serialized_message.status, false))
+            && !restricted_message_allowed(message_type, non_serialized_message.status, false))
             continue;
         if (!service->is_active()) {
             ++skipped_inactive;
             continue;
         }
 
-        if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused) {
+        // A peer awaiting an update is held to a light socket, yet the host may still address it with Custom
+        const bool restricted_custom = message_type == MessageType::Custom && service->peer_meta().update_required
+                                       && restricted_custom_.load(std::memory_order_relaxed);
+        if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused && !restricted_custom) {
             ++skipped_light;
             continue;
         }
@@ -2138,7 +2165,7 @@ void NetworkService::message_received(const std::string &message,
     MessageBody message_body = std::move(message_body_expected).value();
     const auto  access       = peer_meta_for(identifier);
     if (access.has_value() && access.value().update_required
-        && !Network::restricted_peer_message_allowed(message_body.message_type, message_body.status, true))
+        && !restricted_message_allowed(message_body.message_type, message_body.status, true))
         return;
     const auto  bounded_identifier = [](const std::string &value) {
         return value.size() <= 64;
@@ -2442,9 +2469,10 @@ void NetworkService::message_received(const std::string &message,
                 return;
             }
 
-            for (const auto &ip_address : deserialized_ips_result.value()) {
-                bool can_connect        = true;
-                auto locked_connections = *connections_;
+            for (const auto &listed_ip : deserialized_ips_result.value()) {
+                const auto ip_address         = ExtraChain::Core::peer_address(listed_ip);
+                bool       can_connect        = true;
+                auto       locked_connections = *connections_;
                 for (const auto &existing_connection : *locked_connections) {
                     if (ip_address == existing_connection->ip()) {
                         can_connect = false;
@@ -3131,8 +3159,12 @@ void NetworkService::message_received(const std::string &message,
                 break;
             const auto request =
                 MessagePack::deserialize<ExtraChain::Consensus::LightSnapshotRequestV1>(serialized);
-            if (!request.has_value())
+            if (!request.has_value()) {
+                if (access.has_value() && access.value().update_required
+                    && MessagePack::deserialize<bool>(serialized).has_value())
+                    node->dag()->network_request_legacy_light(responder);
                 break;
+            }
             node->dag()->network_request_light(responder, request.value());
         } else if (status == MessageStatus::Response) {
             node->dag()->network_response_light(serialized, responder);
@@ -3274,7 +3306,12 @@ void NetworkService::socket_error(Network::SocketServiceError error,
         std::erase_if(reconn_, [&](const auto &entry) {
             return entry.first.ip == ip;
         });
-        if (!Utils::vector_contains(first_nodes_, ip) && ip != first_node_) {
+        // A version mismatch can pass with an update, another network never becomes ours
+        if (error == Network::SocketServiceError::IncompatibleNetwork) {
+            if (failed_ips_.insert(ip).second) {
+                eWarning("[Network] {} belongs to another network, it is not dialed again", ip);
+            }
+        } else if (!Utils::vector_contains(first_nodes_, ip) && ip != first_node_) {
             failed_ips_.insert(ip);
         }
         connection_error_event_.publish(error, ip, identifier, error_data);

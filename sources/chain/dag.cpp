@@ -63,10 +63,11 @@ static constexpr std::uint64_t PACK_SYNC_MAX_ID =
 // crash. The range file is a compact startup hint, so do not replace it for
 // every accepted section.
 static constexpr long long RANGE_PERSIST_INTERVAL = 256;
-// Finality follows the highest certificate by a few heights; forks need some more.
+// Finality usually follows the highest certificate by a few heights, and forks need some more. A
+// removed state is built again from its ancestors.
 static constexpr std::size_t CONTRACT_OVERLAYS_LIMIT = 8;
 // The leader stops to run new contract requests after this time and proposes the batch.
-// The first round of the activation documents is 2 s for the leader and the validators.
+// The first view timeout of the activation documents is 2 s for the leader and the validators.
 static constexpr auto CONTRACT_BUILD_TIME = std::chrono::milliseconds(500);
 
 static bool is_contract_intent(const Transaction &transaction) {
@@ -1334,6 +1335,9 @@ std::expected<SectionId, ExtraChain::Consensus::ConsensusError> Dag::prepare_sha
     std::optional<SectionId> requested_boundary) {
     using ExtraChain::Consensus::ConsensusError;
 
+    if (!requested_boundary.has_value() && !state_projection_ready()) {
+        static_cast<void>(reverify_replay_incidents());
+    }
     if (mode_ != DagMode::Full || status_ != DagStatus::Ready
         || (!requested_boundary.has_value() && !state_projection_ready())
         || shadow_transition_sealed_.exchange(true, std::memory_order_acq_rel)) {
@@ -1949,8 +1953,60 @@ bool Dag::replay_repaired_state(const SectionId   &first,
     return true;
 }
 
+// A balance replay of an earlier build may have recorded an incident on history it misjudged.
+// The local data is replayed again first; only a violation that stands asks peers for a repair
+bool Dag::reverify_replay_incidents() {
+    std::lock_guard lock(replay_reverify_mutex_);
+    if (replay_reverified_) {
+        return state_projection_ready();
+    }
+    replay_reverified_ = true;
+    if (!recovery_journal_ || mode_ != DagMode::Full) {
+        return false;
+    }
+    auto incidents = recovery_journal_->pending();
+    std::erase_if(incidents, [](const auto &incident) {
+        return incident.stage == DagRecoveryStage::Failed || incident.source != "balance-cache-replay";
+    });
+    if (incidents.empty()) {
+        return false;
+    }
+    eInfo("[Dag] Replaying balances again for {} incident(s) of an earlier replay", incidents.size());
+    set_state_projection(StateProjectionStatus::Replaying, cache_.section(), incidents.front().reason);
+    cache_.reset_db();
+    if (!cache_.init_db()) {
+        set_state_projection(StateProjectionStatus::RepairPending, SectionId(-1), incidents.front().reason);
+        return false;
+    }
+    cache_.check_and_update_cache_thread(current_section_);
+    if (state_projection().status != StateProjectionStatus::Replaying) {
+        // The replay found the violation again and reported it: the repair goes on
+        return false;
+    }
+    if (const auto violation = cache_.validate_state_to(current_section_); violation.has_value()) {
+        set_state_projection(StateProjectionStatus::RepairPending, cache_.section(), incidents.front().reason);
+        return false;
+    }
+    for (const auto &incident : incidents) {
+        static_cast<void>(recovery_journal_->advance(incident.id, DagRecoveryStage::Resolved));
+    }
+    const auto remaining = recovery_journal_->pending();
+    if (std::ranges::any_of(remaining, [](const auto &incident) {
+            return incident.stage != DagRecoveryStage::Failed;
+        })) {
+        set_state_projection(StateProjectionStatus::RepairPending, cache_.section(), remaining.front().reason);
+        return false;
+    }
+    set_state_projection(StateProjectionStatus::Ready, current_section_);
+    eInfo("[Dag] Balance replay incidents resolved locally through section {}", current_section_);
+    return true;
+}
+
 void Dag::resume_state_recovery() {
     if (!recovery_journal_ || state_projection().status == StateProjectionStatus::Failed) {
+        return;
+    }
+    if (reverify_replay_incidents()) {
         return;
     }
     const auto incidents = recovery_journal_->pending();
@@ -2369,15 +2425,28 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_repair_candidate(
         candidate.value().id = section_id;
 
         candidate.value().control.reset();
-        for (const auto &transaction : candidate->transactions) {
-            if (transaction.section() != section_id) {
-                return std::nullopt;
+        // Each transaction is proven with the rest of its moment already accepted
+        const auto ordered = ExtraChain::Contracts::execution_order(candidate->transactions);
+        for (std::size_t begin = 0; begin < ordered.size();) {
+            const auto end = ExtraChain::Contracts::legacy_moment_end(ordered, begin);
+            for (auto index = begin; index < end; ++index) {
+                if (ordered[index]->section() != section_id) {
+                    return std::nullopt;
+                }
+                accepted_transactions.insert(*ordered[index]);
             }
-            if (!validate_repair_transaction(transaction, accepted_transactions, true, nullptr, true)) {
-                eWarning("[Dag] Reject repair candidate transaction {}", transaction.hash());
-                return std::nullopt;
+            for (auto index = begin; index < end; ++index) {
+                const auto &transaction = *ordered[index];
+                accepted_transactions.erase(transaction);
+                const bool valid =
+                    validate_repair_transaction(transaction, accepted_transactions, true, nullptr, true);
+                accepted_transactions.insert(transaction);
+                if (!valid) {
+                    eWarning("[Dag] Reject repair candidate transaction {}", transaction.hash());
+                    return std::nullopt;
+                }
             }
-            accepted_transactions.insert(transaction);
+            begin = end;
         }
         candidate_sections.insert_or_assign(section_id, std::move(candidate.value()));
     }
@@ -2456,20 +2525,52 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_sync_candidate(
                                           std::less<Transaction> { }))) {
             return std::nullopt;
         }
-        for (const auto *ordered : ExtraChain::Contracts::execution_order(candidate.value().transactions)) {
-            const auto &transaction = *ordered;
-            if (transaction.section() != section_id) {
-                return std::nullopt;
+        // Each transaction is proven with the rest of its moment applied
+        const auto ordered = ExtraChain::Contracts::execution_order(candidate.value().transactions);
+        for (std::size_t begin = 0; begin < ordered.size();) {
+            const auto end = ExtraChain::Contracts::legacy_moment_end(ordered, begin);
+            for (auto index = begin; index < end; ++index) {
+                if (ordered[index]->section() != section_id) {
+                    return std::nullopt;
+                }
             }
-            if (local.has_value() && local.value().transactions.contains(transaction)) {
+            const auto is_local = [&](const Transaction &transaction) {
+                return local.has_value() && local.value().transactions.contains(transaction);
+            };
+            if (end == begin + 1) {
+                const auto &transaction = *ordered[begin];
+                if (!is_local(transaction)) {
+                    if (!validate_repair_transaction(transaction, pending, true, &balances, true)) {
+                        return std::nullopt;
+                    }
+                    pending.insert(transaction);
+                }
                 cache_.process_transaction(transaction, balances);
+                begin = end;
                 continue;
             }
-            if (!validate_repair_transaction(transaction, pending, true, &balances, true)) {
-                return std::nullopt;
+            auto moment = balances;
+            for (auto index = begin; index < end; ++index) {
+                cache_.process_transaction(*ordered[index], moment);
             }
-            cache_.process_transaction(transaction, balances);
-            pending.insert(transaction);
+            for (auto index = begin; index < end; ++index) {
+                const auto &transaction = *ordered[index];
+                if (is_local(transaction)) {
+                    continue;
+                }
+                auto before = moment;
+                cache_.apply_transaction(transaction, before, true);
+                if (!validate_repair_transaction(transaction, pending, true, &before, true)) {
+                    return std::nullopt;
+                }
+            }
+            for (auto index = begin; index < end; ++index) {
+                if (!is_local(*ordered[index])) {
+                    pending.insert(*ordered[index]);
+                }
+            }
+            balances = std::move(moment);
+            begin    = end;
         }
         candidate.value().control.reset();
         result.emplace(section_id, Json::serialize(candidate.value()));
@@ -3083,11 +3184,13 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         save_lock.lock();
     }
     if (chain_index_enabled_ && chain_index_) {
-        for (const auto &[_, bytes] : sections) {
-            const auto section = Json::deserialize<Section>(bytes);
+        for (const auto &[section_id, bytes] : sections) {
+            auto section = Json::deserialize<Section>(bytes);
             if (!section.has_value()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
+            // The section JSON has no number.
+            section.value().id = section_id;
             chain_index_->on_section_written(section.value());
         }
         chain_index_->flush();
@@ -4678,6 +4781,56 @@ void Dag::network_request_light(const Responder                                 
     });
 }
 
+void Dag::network_request_legacy_light(const Responder &responder) {
+    if (mode_ != DagMode::Full || status_ != DagStatus::Ready || responder.identifiers().size() != 1) {
+        return;
+    }
+    auto reservation = file_sync_budget_.reserve(*responder.identifiers().begin(), 1);
+    if (!reservation) {
+        return;
+    }
+    node->post_storage([this, responder, reservation = std::move(reservation)] {
+        if (reservation->stopped()) {
+            return;
+        }
+        auto [cache_section, balances] = cache_.read_cached_balances();
+        if (cache_section < SectionId(0)) {
+            return;
+        }
+        DagLightPackage package { .cache = std::move(balances), .cache_section = cache_section };
+        const auto      collect = [this, &package](const SectionId &section_id) {
+            const auto section = read_section(section_id);
+            if (!section.has_value()) {
+                return;
+            }
+            if (section->control.has_value()) {
+                package.controls.emplace_back(section_id, section->control.value());
+            }
+            package.txs.insert(section->transactions.begin(), section->transactions.end());
+        };
+        collect(SectionId(0));
+        for (auto section_id = cache_section; section_id <= current_section_; section_id++) {
+            collect(section_id);
+        }
+        if (const auto before = read_section(cache_section - CONTROL_INTERVAL);
+            before.has_value() && before->control.has_value()) {
+            package.controls.emplace_back(cache_section - CONTROL_INTERVAL, before->control.value());
+        }
+        if (package.txs.empty()) {
+            return;
+        }
+        eLog("[Dag] Sent legacy light data: cache section {}, {} balances, {} transactions",
+             package.cache_section,
+             package.cache.size(),
+             package.txs.size());
+        node->network()->send_message(package,
+                                      MessageType::DagLightData,
+                                      SendMode::Focused,
+                                      MessageStatus::Response,
+                                      responder);
+    });
+}
+
 void Dag::network_response_light(const std::string &serialized, const Responder &responder) {
     using namespace ExtraChain::Consensus;
     if (mode_ != DagMode::Light || serialized.empty() || serialized.size() > MaximumBalanceSnapshotBytes) {
@@ -5209,8 +5362,8 @@ void Dag::clear_dag() {
     std::lock_guard pack_lock(pack_mutex_);
     auto            max_section = file_section(current_section_);
 
+    // The balance cache is emptied by reset_db below: its file removed under the open connection turns read-only
     std::error_code error;
-    std::filesystem::remove(ChainConst::BALANCE_CACHE, error);
     std::filesystem::remove(ChainConst::DAG_RANGE_PATH, error);
 
     #if defined(__ANDROID__) || defined(__APPLE__)

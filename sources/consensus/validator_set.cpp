@@ -22,6 +22,10 @@
 namespace ExtraChain::Consensus {
     namespace {
         constexpr std::string_view GenesisDomain = "EXC_CONSENSUS_GENESIS_V1";
+        constexpr std::string_view LeaderDomain  = "EXC_CONSENSUS_LEADER_V1";
+        // Three times any sum of weights fits into 64 bits.
+        constexpr std::uint64_t MaximumTotalWeight = std::numeric_limits<std::uint64_t>::max() / 3;
+
         std::optional<ActorId>     actor_id_for(std::string_view encoded_public_key) {
             const auto decoded = ByteArray::fromBase64(encoded_public_key);
             if (!decoded.has_value() || decoded.value().size() != crypto_sign_PUBLICKEYBYTES) {
@@ -58,6 +62,7 @@ namespace ExtraChain::Consensus {
             std::set<std::string>        node_identifiers;
             std::set<std::string>        consensus_keys;
             std::vector<ValidatorRecord> active;
+            std::uint64_t                total_weight = 0;
             for (const auto& validator : validators.validators) {
                 if (!valid_record(validator, validators.network_id, validators.epoch)
                     || !validator_ids.insert(validator.validator_id).second
@@ -74,6 +79,10 @@ namespace ExtraChain::Consensus {
                     || !node_identifiers.insert(validator.node_identifier).second) {
                     return std::unexpected(ConsensusError::InvalidValidatorSet);
                 }
+                if (validator.weight == 0 || validator.weight > MaximumTotalWeight - total_weight) {
+                    return std::unexpected(ConsensusError::InvalidValidatorSet);
+                }
+                total_weight += validator.weight;
                 active.push_back(validator);
             }
             if (active.size() < MinimumCommitteeSize) {
@@ -110,6 +119,9 @@ namespace ExtraChain::Consensus {
         : validators_(std::move(validators))
         , active_(std::move(active))
         , hash_(std::move(hash)) {
+        for (const auto& validator : active_) {
+            total_weight_ += validator.weight;
+        }
     }
 
     std::expected<ValidatorSetView, ConsensusError> ValidatorSetView::create(ValidatorSet validators) {
@@ -221,16 +233,28 @@ namespace ExtraChain::Consensus {
         return static_cast<std::size_t>(std::distance(active_.begin(), found));
     }
 
-    const ValidatorRecord& ValidatorSetView::leader(std::uint64_t height, std::uint64_t round) const {
-        return active_.at(static_cast<std::size_t>((height + round) % active_.size()));
+    const ValidatorRecord& ValidatorSetView::leader(std::uint64_t view) const {
+        const auto hash =
+            Utils::calculate_hash(std::string(LeaderDomain) + MessagePack::serialize(std::tuple { hash_, view }),
+                                  Utils::HashAlgorithm::Blake3);
+        // 128 random bits make the bias of the remainder negligible for any total weight.
+        auto position = static_cast<std::uint64_t>(boost::multiprecision::uint128_t("0x" + hash.substr(0, 32))
+                                                   % total_weight_);
+        for (const auto& validator : active_) {
+            if (position < validator.weight) {
+                return validator;
+            }
+            position -= validator.weight;
+        }
+        return active_.back();
     }
 
-    std::size_t ValidatorSetView::quorum() const noexcept {
-        return (2 * active_.size()) / 3 + 1;
+    std::uint64_t ValidatorSetView::total_weight() const noexcept {
+        return total_weight_;
     }
 
-    std::size_t ValidatorSetView::fault_limit() const noexcept {
-        return (active_.size() - 1) / 3;
+    bool ValidatorSetView::has_quorum(std::uint64_t weight) const noexcept {
+        return 3 * weight > 2 * total_weight_;
     }
 
     const std::string& ValidatorSetView::hash() const noexcept {
@@ -334,7 +358,7 @@ namespace ExtraChain::Consensus {
             .network_id       = validators.document().network_id,
             .epoch            = validators.document().epoch,
             .height           = 0,
-            .round            = 0,
+            .view             = 0,
             .phase            = Phase::Genesis,
             .header_hash      = Utils::calculate_hash(payload, Utils::HashAlgorithm::Blake3),
             .signer_bitmap    = std::vector<std::uint8_t>((validators.active().size() + 7) / 8, 0),
@@ -351,7 +375,7 @@ namespace ExtraChain::Consensus {
             .network_id       = validators.document().network_id,
             .epoch            = validators.document().epoch,
             .height           = bootstrap.activation_height - 1,
-            .round            = 0,
+            .view             = 0,
             .phase            = Phase::Genesis,
             .header_hash      = hash_epoch_bootstrap(bootstrap),
             .signer_bitmap    = std::vector<std::uint8_t>((validators.active().size() + 7) / 8, 0),

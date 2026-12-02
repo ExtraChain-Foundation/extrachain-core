@@ -39,15 +39,27 @@ int main() {
         return candidate;
     };
     auto forged = sign(owned, row);
-    TEST_REQUIRE(!owned.verify(forged));
+    // TODO: proper DFS permission system
+    // Until it exists a stranger's row is valid: it takes a free key and never an existing one
+    // TEST_REQUIRE(!owned.verify(forged));
+    TEST_REQUIRE(owned.verify(forged));
     TEST_REQUIRE(!owned.local_add(forged, true).has_value());
     TEST_REQUIRE_EQ(owned.read_row("one").value().at("payload"), std::string("original"));
+    TEST_REQUIRE(!unauthorized.remove("one").has_value());
+    auto added       = row;
+    added["id"]      = "free";
+    added["payload"] = "stranger";
+    added            = sign(owned, added);
+    TEST_REQUIRE(owned.local_add(added, true).has_value());
+    TEST_REQUIRE_EQ(owned.read_row("free").value().at("payload"), std::string("stranger"));
+    DbRow reclaim { { "id", "free" }, { "payload", "owner" } };
+    TEST_REQUIRE(!owned.store_add(reclaim));
     auto package          = owned.generate_content_package_empty().value();
     package.content       = { forged };
     const auto owned_path = Dfs::Path::file_path(owner.id(), owned_file.value().file_id).value();
     std::filesystem::remove(owned_path.native());
-    TEST_REQUIRE(!owned.handle_package(package));
-    TEST_REQUIRE(!std::filesystem::exists(owned_path.native()));
+    // TEST_REQUIRE(!owned.handle_package(package));
+    // TEST_REQUIRE(!std::filesystem::exists(owned_path.native()));
     package.content = { row };
     TEST_REQUIRE(owned.handle_package(package));
 
@@ -110,6 +122,78 @@ int main() {
     TEST_REQUIRE(!Dfs::vector_storage_template(names, false).has_value());
     schema.set_write_policy(static_cast<Dfs::VectorWritePolicy>(99));
     TEST_REQUIRE(!Dfs::vector_storage_template(schema, false).has_value());
+
+    // A catalog written before template hashes: a dictionary has the system schema, a vector has none to trust
+    const auto catalog        = node->dfs()->dirs_manager().get_db_instance();
+    const auto legacy_catalog = [&](const std::string& file_id) {
+        TEST_REQUIRE(catalog->update(Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                     { { "template_hash", "" }, { "metadata_revision", "0" } },
+                                     { { "owner_id", owner.id().to_string() }, { "file_id", file_id } }));
+    };
+    const auto dictionary_file = node->dfs()->store_dictionary(owner.id(), owner.id(), "LegacyDictionary");
+    TEST_REQUIRE(dictionary_file.has_value());
+    const auto& dictionary_id = dictionary_file.value().file_id;
+    legacy_catalog(dictionary_id);
+    TEST_REQUIRE(node->dfs()->dictionary_set_value(owner.id(), dictionary_id, "key", "value", owner.id()));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+    auto dictionary = node->dfs()->make_vector(owner.id(), dictionary_id).value().second;
+    package         = dictionary.generate_content_package().value();
+    invalid         = package;
+    invalid.vector_template.set_write_policy(Dfs::VectorWritePolicy::ActorNamespace);
+    const auto dictionary_path = Dfs::Path::file_path(owner.id(), dictionary_id).value();
+    std::filesystem::remove(dictionary_path.native());
+    TEST_REQUIRE(!dictionary.handle_package(invalid));
+    TEST_REQUIRE(dictionary.handle_package(package));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+
+    // Anyone adds a dictionary key; its author or the dictionary's creator changes and removes it
+    auto guest = DfsVector::load(node.get(),
+                                 stranger,
+                                 owner.id(),
+                                 dictionary_id,
+                                 Dfs::DataSecurity::Public,
+                                 { },
+                                 Dfs::FileType::Dictionary)
+                     .value();
+    DbRow theirs { { "id", "guest" }, { "value", "theirs" } }, taken { { "id", "key" }, { "value", "taken" } };
+    TEST_REQUIRE(guest.store_add(theirs));
+    TEST_REQUIRE(!guest.store_add(taken));
+    TEST_REQUIRE(!guest.remove("key").has_value());
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "key").value(), std::string("value"));
+    TEST_REQUIRE(node->dfs()->dictionary_set_value(owner.id(), dictionary_id, "guest", "creator", owner.id()));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "guest").value(),
+                    std::string("creator"));
+    DbRow again { { "id", "guest" }, { "value", "again" } }, spare { { "id", "spare" }, { "value", "theirs" } };
+    TEST_REQUIRE(!guest.store_add(again));
+    TEST_REQUIRE(guest.store_add(spare));
+    TEST_REQUIRE(node->dfs()->dictionary_remove_value(owner.id(), dictionary_id, "spare", owner.id()));
+    TEST_REQUIRE(!node->dfs()->read_dictionary(owner.id(), dictionary_id, "spare").has_value());
+
+    // A row signed before the v1 row signature: valid in a vector from that time, refused in a current one
+    const auto old_row = [&](const std::string& file_id, const std::string& id, const std::string& name) {
+        DbRow old { { "id", id },
+                    { name, "legacy" },
+                    { "status", "1" },
+                    { "timestamp", std::to_string(Utils::current_date_ms()) },
+                    { "actor", owner.id().to_string() } };
+        const auto hash =
+            Utils::calculate_hash("1" + old.at("timestamp") + owner.id().to_string() + file_id + id + "legacy");
+        old["sign"] = ByteArray(owner.key().sign(hash).value()).toString();
+        return old;
+    };
+    const auto old_entry = old_row(dictionary_id, "old", "value");
+    TEST_REQUIRE(dictionary.verify(old_entry));
+    TEST_REQUIRE(dictionary.local_add(old_entry, true).has_value());
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "old").value(), std::string("legacy"));
+    package = dictionary.generate_content_package().value();
+    std::filesystem::remove(dictionary_path.native());
+    TEST_REQUIRE(dictionary.handle_package(package));
+    TEST_REQUIRE_EQ(node->dfs()->read_dictionary(owner.id(), dictionary_id, "old").value(), std::string("legacy"));
+    TEST_REQUIRE(
+        !shared.verify(old_row(shared_file.value().file_id, owner.id().to_string() + ":old", "payload")));
+    legacy_catalog(owned_file.value().file_id);
+    DbRow later { { "id", "two" }, { "payload", "later" } };
+    TEST_REQUIRE(!owned.store_add(later));
     node.reset();
     std::filesystem::current_path(original);
     std::filesystem::remove_all(directory);

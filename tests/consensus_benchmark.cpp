@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
         std::chrono::nanoseconds certificate_time {};
         const auto               start = Clock::now();
         for (std::uint64_t height = 1; height <= heights; ++height) {
-            const auto& leader_record = fixture.view.leader(height, 0);
+            const auto& leader_record = fixture.view.leader(height);
             const auto  leader_index  = identity_index(fixture, leader_record.validator_id);
 
             auto before = Clock::now();

@@ -47,9 +47,9 @@ namespace ExtraChain::Consensus {
 using namespace ExtraChain::Consensus;
 using namespace std::chrono_literals;
 
-// The stand stalled at height 932 round 2: validators that had not timed the round out kept
-// receiving the round-1 timeout certificate again from the others, and every copy restarted
-// their 16-second round timer, so it never fired and they were resent the certificate again.
+// The stand stalled at one height: validators that had not timed the view out kept receiving the
+// timeout certificate of the view before it, and every copy restarted their 16-second timer, so it
+// never fired and they were resent the certificate again.
 int main() {
     const auto original = std::filesystem::current_path();
     const auto directory =
@@ -73,7 +73,7 @@ int main() {
     }
     const auto validators = make_validator_set(network.id(), 1, std::move(records), network).value();
     const auto view       = ValidatorSetView::create(validators).value();
-    const auto leader     = view.leader(1, 0).validator_id;
+    const auto leader     = view.leader(1).validator_id;
     const auto key        = std::ranges::find_if(keys, [&](const auto& candidate) {
         return validator_id_for(candidate.public_key()) == leader;
     });
@@ -112,6 +112,7 @@ int main() {
         Vote vote { .network_id   = network.id(),
                     .epoch        = 1,
                     .height       = 1,
+                    .view         = 1,
                     .header_hash  = first.header_hash,
                     .validator_id = validator_id_for(signer.public_key()) };
         vote.signature = sign_payload(signer, vote_signing_payload(vote)).value();
@@ -123,20 +124,19 @@ int main() {
     TEST_REQUIRE(certificate.has_value());
     TEST_REQUIRE(engine.accept_certificate(certificate.value()).has_value());
 
-    // A quorum times height 2 round 0 out.
+    // A quorum times view 2 out.
     std::optional<TimeoutCertificate> timeout;
     for (const auto& signer : keys) {
-        TimeoutVote vote { .network_id               = network.id(),
-                           .epoch                    = 1,
-                           .height                   = 2,
-                           .round                    = 0,
-                           .highest_certificate_hash = hash_certificate(certificate.value()),
-                           .validator_id             = validator_id_for(signer.public_key()) };
+        TimeoutVote vote { .network_id          = network.id(),
+                           .epoch               = 1,
+                           .view                = 2,
+                           .highest_certificate = certificate.value(),
+                           .validator_id        = validator_id_for(signer.public_key()) };
         vote.signature      = sign_payload(signer, timeout_vote_signing_payload(vote)).value();
         const auto accepted = engine.accept_timeout_vote(vote);
         TEST_REQUIRE(accepted.has_value());
-        if (accepted.value().certificate.has_value() && !timeout.has_value())
-            timeout = accepted.value().certificate;
+        if (accepted.value().has_value() && !timeout.has_value())
+            timeout = accepted.value();
     }
     TEST_REQUIRE(timeout.has_value());
 
@@ -150,14 +150,15 @@ int main() {
                                        fired.fetch_add(1);
                                    }));
     TEST_REQUIRE(ConsensusStateTestFixture::apply(service, timeout.value()));
-    TEST_REQUIRE_EQ(engine.safety_state().current_round, std::uint64_t(1));
-    // Round 1 times out after 8 s. Copies of the same certificate keep arriving every second.
+    TEST_REQUIRE_EQ(engine.safety_state().current_view, std::uint64_t(3));
+    TEST_REQUIRE_EQ(engine.timer_doublings(), std::uint64_t(1));
+    // View 3 times out after 8 s. Copies of the same certificate keep arriving every second.
     const auto deadline = std::chrono::steady_clock::now() + 12s;
     while (fired.load() == 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1s);
         static_cast<void>(ConsensusStateTestFixture::apply(service, timeout.value()));
     }
-    std::printf("round timer fired %d time(s) while the certificate was resent\n", fired.load());
+    std::printf("view timer fired %d time(s) while the certificate was resent\n", fired.load());
     std::fflush(stdout);
     const auto timed_out = fired.load() > 0;
 

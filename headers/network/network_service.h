@@ -169,6 +169,7 @@ private:
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             reconnect_timer_;
     std::atomic_bool                                                            offline_ { false };
     std::atomic_bool                                                            first_node_probe_active_ { false };
+    std::atomic_bool                                                            restricted_custom_ { false };
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             clear_network_caches_timer_;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             live_dag_batch_timer_;
     CalculateTraffic*                                                           calculate_traffic_;
@@ -189,7 +190,7 @@ private:
 
     std::string              public_ip_;
     std::vector<std::string> first_nodes_ =
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
         {
             "57.128.191.73", // test node 1
             "57.128.191.74", // test node 2
@@ -336,8 +337,12 @@ public:
     // the first nodes never are
     void set_avoided_peers(const std::set<std::string>& ips);
     bool is_avoided_peer(const std::string& ip) const;
+    // Custom messages are the host's own protocol, so the host decides whether peers awaiting an update keep them
+    void allow_custom_for_restricted_peers(bool allowed);
 
 private:
+    [[nodiscard]] bool restricted_message_allowed(MessageType type, MessageStatus status, bool incoming) const;
+
     void check_port(std::string ip, Network::Protocol protocol, bool request, bool is_constant, bool is_light);
     void connect_node(std::string ip, Network::Protocol protocol, bool request, bool is_constant, bool is_light);
     void connect_to_websocket(std::string   ip,

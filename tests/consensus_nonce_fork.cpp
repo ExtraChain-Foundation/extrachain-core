@@ -123,20 +123,21 @@ int main() {
                                    .mining_state_root         = std::string(64, 'e'),
                                    .validator_set_hash        = view.hash() };
         Proposal          proposal { .header             = { .network_id              = network.id(),
-                                                              .epoch                   = 1,
-                                                              .height                  = height,
-                                                              .dag_section             = batch.manifest.last_section,
-                                                              .parent_certificate_hash = hash_certificate(parent),
-                                                              .section_root            = root,
-                                                              .transaction_root        = batch.manifest.transaction_root,
-                                                              .batch_root              = hash_batch_manifest(batch.manifest),
-                                                              .validator_set_hash      = view.hash(),
-                                                              .state_commitment        = hash_state_commitment(state),
-                                                              .logical_time            = height },
-                                      .state              = state,
-                                      .batch              = batch.manifest,
-                                      .parent_certificate = parent,
-                                      .proposer_id        = view.leader(height, 0).validator_id };
+                                                             .epoch                   = 1,
+                                                             .height                  = height,
+                                                             .view                    = height,
+                                                             .dag_section             = batch.manifest.last_section,
+                                                             .parent_certificate_hash = hash_certificate(parent),
+                                                             .section_root            = root,
+                                                             .transaction_root        = batch.manifest.transaction_root,
+                                                             .batch_root              = hash_batch_manifest(batch.manifest),
+                                                             .validator_set_hash      = view.hash(),
+                                                             .state_commitment        = hash_state_commitment(state),
+                                                             .logical_time            = height },
+                                     .state              = state,
+                                     .batch              = batch.manifest,
+                                     .parent_certificate = parent,
+                                     .proposer_id        = view.leader(height).validator_id };
         const auto        signer = std::ranges::find_if(keys, [&](const auto& key) {
             return validator_id_for(key.public_key()) == proposal.proposer_id;
         });
@@ -147,20 +148,22 @@ int main() {
         if (stage)
             TEST_REQUIRE(engine.stage_batch(batch).has_value());
         QuorumCertificate certificate { .network_id    = network.id(),
-                                         .epoch         = 1,
-                                         .height        = height,
-                                         .header_hash   = batch.header_hash,
-                                         .signer_bitmap = { 0x1f } };
+                                        .epoch         = 1,
+                                        .height        = height,
+                                        .view          = height,
+                                        .header_hash   = batch.header_hash,
+                                        .signer_bitmap = { 0x1f } };
         for (std::size_t index = 0; index < 5; ++index) {
             const auto validator = view.active()[index].validator_id;
             const auto key       = std::ranges::find_if(keys, [&](const auto& candidate) {
                 return validator_id_for(candidate.public_key()) == validator;
             });
             Vote       vote { .network_id   = network.id(),
-                               .epoch        = 1,
-                               .height       = height,
-                               .header_hash  = batch.header_hash,
-                               .validator_id = validator };
+                              .epoch        = 1,
+                              .height       = height,
+                              .view         = height,
+                              .header_hash  = batch.header_hash,
+                              .validator_id = validator };
             certificate.signatures.push_back(sign_payload(*key, vote_signing_payload(vote)).value());
         }
         TEST_REQUIRE(engine.accept_certificate(certificate).has_value());

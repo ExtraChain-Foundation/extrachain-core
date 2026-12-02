@@ -182,6 +182,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/safety_store.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/shadow_consensus.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/validator_set.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_evidence.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_rules.h
     ${EXTRACHAIN_EMBEDDED_CONTRACTS_HEADER}
     ${CMAKE_CURRENT_LIST_DIR}/sources/dfs/dfs_service.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/dfs/dirs_manager.cpp
@@ -291,6 +293,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/safety_store.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/shadow_consensus.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/validator_set.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/voting_evidence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/voting_rules.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/wasm_policy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_codec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_state.cpp
@@ -318,6 +322,12 @@ else()
     PRIVATE EXTRACHAIN_LIBRARY)
 endif()
 add_library(extrachain-runtime ALIAS extrachain-core)
+
+# A Release build for the test network must not fall back to the production addresses
+option(EXTRACHAIN_TEST_NETWORK "Target the test network whatever the build type" OFF)
+if(EXTRACHAIN_TEST_NETWORK)
+  target_compile_definitions(extrachain-core PUBLIC EXTRACHAIN_TEST_NETWORK)
+endif()
 
 # link time optimization
 if(EXTRACHAIN_ENABLE_LTO)
@@ -424,6 +434,7 @@ target_link_libraries(
   msgpack-cxx
   fmt::fmt-header-only
   BLAKE3::blake3
+  unofficial::hash-library
   magic_enum::magic_enum
   Boost::boost
   Boost::system

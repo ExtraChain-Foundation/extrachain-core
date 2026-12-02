@@ -69,17 +69,17 @@ namespace ExtraChain::Consensus {
     }
 
     std::string validator_set_signing_payload(const ValidatorSet& validators) {
-        std::vector<std::string> record_hashes;
-        record_hashes.reserve(validators.validators.size());
+        std::vector<std::pair<std::string, std::uint64_t>> records;
+        records.reserve(validators.validators.size());
         for (const auto& validator : validators.validators) {
-            record_hashes.push_back(hash_validator_record(validator));
+            records.emplace_back(hash_validator_record(validator), validator.weight);
         }
-        std::ranges::sort(record_hashes);
+        std::ranges::sort(records);
         return domain_payload(ValidatorSetDomain,
                               std::tuple { validators.protocol_version,
                                            validators.network_id,
                                            validators.epoch,
-                                           record_hashes,
+                                           records,
                                            validators.governance_public_key });
     }
 
@@ -152,7 +152,7 @@ namespace ExtraChain::Consensus {
                                            vote.network_id,
                                            vote.epoch,
                                            vote.height,
-                                           vote.round,
+                                           vote.view,
                                            vote.phase,
                                            vote.header_hash,
                                            vote.validator_id });
@@ -163,9 +163,8 @@ namespace ExtraChain::Consensus {
                               std::tuple { vote.protocol_version,
                                            vote.network_id,
                                            vote.epoch,
-                                           vote.height,
-                                           vote.round,
-                                           vote.highest_certificate_hash,
+                                           vote.view,
+                                           vote.highest_certificate.view,
                                            vote.validator_id });
     }
 

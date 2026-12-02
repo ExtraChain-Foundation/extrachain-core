@@ -1,0 +1,236 @@
+#include "chain/dag.h"
+#include "consensus/consensus_service.h"
+#include "consensus_cluster.h"
+#include "core/extrachain_node.h"
+
+namespace ExtraChain::Consensus {
+    class ConsensusStateTestFixture {
+    public:
+        static void attach(ConsensusService& service, std::unique_ptr<ShadowConsensus> shadow) {
+            service.consensus_ = std::move(shadow);
+        }
+        static auto respond(ConsensusService& service, const ShadowSyncRequest& request) {
+            std::lock_guard lock(service.mutex_);
+            return service.make_sync_response(request);
+        }
+        // Keeps a batch that came before its parent.
+        static void keep(ConsensusService& service, const Proposal& proposal, const SectionBatchData& batch) {
+            std::lock_guard lock(service.mutex_);
+            service.pending_proposals_.insert_or_assign(batch.header_hash, proposal);
+            service.keep_orphan_batch(batch, "peer");
+        }
+        static void receive(ConsensusService& service, const ShadowSyncResponse& response) {
+            service.receive_sync_response(response, "peer");
+        }
+    };
+} // namespace ExtraChain::Consensus
+using namespace ConsensusCluster;
+
+// A node that lost certified blocks above the last final one must get them from a sync response. It
+// cannot vote for their children without them, and the blocks cannot become final without its vote.
+int main() {
+    const auto original = std::filesystem::current_path();
+    const auto directory =
+        std::filesystem::temp_directory_path() / ("extrachain-certified-sync-" + Utils::generate_random_hex(12));
+    TEST_REQUIRE(std::filesystem::create_directory(directory));
+    std::filesystem::current_path(directory);
+    auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+    node->process();
+    node->dag()->set_mode(DagMode::Full);
+    {
+        const Committee committee(std::vector<std::uint64_t>(4, 1));
+        const auto      load = [&](const std::string& name) {
+            TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / name, committee.document()).has_value());
+            auto shadow = ShadowConsensus::load(directory / name, committee.document().network_id);
+            TEST_REQUIRE(shadow.has_value());
+            return std::move(shadow.value());
+        };
+        Directory                                     stores("certified-sync");
+        std::vector<std::unique_ptr<ConsensusEngine>> validators;
+        for (std::size_t index = 0; index < committee.size(); ++index)
+            validators.push_back(committee.engine(index, stores.file(std::to_string(index))));
+
+        auto  source_shadow = load("source");
+        auto& source        = source_shadow->engine();
+        for (std::uint64_t view = 1; view <= 4; ++view) {
+            auto&      leader = *validators[committee.leader(view)];
+            const auto made   = propose(leader, "A");
+            TEST_REQUIRE(made.has_value());
+            std::optional<QuorumCertificate> certificate;
+            for (auto& engine : validators) {
+                store_block(*engine, made.value().first, made.value().second);
+                const auto vote = engine->accept_proposal(made.value().first);
+                TEST_REQUIRE(vote.has_value());
+                const auto accepted = leader.accept_vote(vote.value());
+                TEST_REQUIRE(accepted.has_value());
+                if (accepted.value().certificate.has_value())
+                    certificate = accepted.value().certificate;
+            }
+            for (auto& engine : validators)
+                TEST_REQUIRE(engine->accept_certificate(certificate.value()).has_value());
+            store_block(source, made.value().first, made.value().second);
+            TEST_REQUIRE(source.accept_certificate(certificate.value()).has_value());
+        }
+        TEST_REQUIRE_EQ(source.safety_state().finalized_height, std::uint64_t(2));
+        const auto tip = source.safety_state().highest_certificate.value();
+
+        ConsensusService source_service(*node, directory / "source");
+        ConsensusStateTestFixture::attach(source_service, std::move(source_shadow));
+        const ShadowSyncRequest request { .network_id       = committee.document().network_id,
+                                          .epoch            = 1,
+                                          .finalized_height = 2 };
+        const auto              response = ConsensusStateTestFixture::respond(source_service, request);
+        TEST_REQUIRE(response.has_value() && response.value().proofs.empty());
+        TEST_REQUIRE_EQ(response.value().certified.size(), std::size_t(2));
+        TEST_REQUIRE_EQ(response.value().certified.front().header.height, std::uint64_t(3));
+        TEST_REQUIRE(hash_certificate(response.value().certified_tip.value()) == hash_certificate(tip));
+
+        // The target has the same final blocks, but it lost the blocks above them.
+        auto       target_shadow = load("target");
+        auto&      target        = target_shadow->engine();
+        const auto proofs        = validators.front()->finality_proofs_after(0, 8);
+        TEST_REQUIRE(proofs.has_value() && proofs.value().size() == 2);
+        ShadowSyncResponse from_start { .network_id    = request.network_id,
+                                        .epoch         = 1,
+                                        .certified     = { proofs.value()[0].finalized_proposal,
+                                                           proofs.value()[1].finalized_proposal },
+                                        .certified_tip = response.value().certified.front().parent_certificate };
+        from_start.certified.insert(from_start.certified.end(),
+                                    response.value().certified.begin(),
+                                    response.value().certified.end());
+        from_start.certified_tip = tip;
+
+        ConsensusService target_service(*node, directory / "target");
+        ConsensusStateTestFixture::attach(target_service, std::move(target_shadow));
+        const auto target_height = [&] {
+            return target.safety_state().highest_certificate.value().height;
+        };
+        // A gap above the final height, a wrong link, or a wrong certificate adds nothing.
+        ConsensusStateTestFixture::receive(target_service, response.value());
+        TEST_REQUIRE_EQ(target_height(), std::uint64_t(0));
+        auto changed                                  = from_start;
+        changed.certified.front().header.section_root = "changed";
+        ConsensusStateTestFixture::receive(target_service, changed);
+        TEST_REQUIRE_EQ(target_height(), std::uint64_t(0));
+        changed = from_start;
+        changed.certified.resize(1);
+        changed.certified_tip = from_start.certified[1].parent_certificate;
+        changed.certified_tip.value().signatures.front()[0] ^= 1;
+        ConsensusStateTestFixture::receive(target_service, changed);
+        TEST_REQUIRE_EQ(target_height(), std::uint64_t(0));
+
+        ConsensusStateTestFixture::receive(target_service, from_start);
+        TEST_REQUIRE_EQ(target_height(), tip.height);
+        TEST_REQUIRE_EQ(target.safety_state().locked_view, tip.view - 1);
+        TEST_REQUIRE_EQ(target.safety_state().current_view, tip.view + 1);
+        // The blocks are final only after their batches arrive.
+        TEST_REQUIRE_EQ(target.safety_state().finalized_height, std::uint64_t(0));
+        source_service.deactivate();
+        target_service.deactivate();
+    }
+    {
+        // After a gap in the views, one certificate makes several blocks final. A node can already have
+        // the batch of one of them, so this block is final before its own proof in the reply. The node
+        // must skip this proof and use the later ones. It stopped here, and it lost the rest.
+        const Committee                               committee(std::vector<std::uint64_t>(4, 1));
+        Directory                                     stores("final-sync");
+        std::vector<std::unique_ptr<ConsensusEngine>> validators;
+        for (std::size_t index = 0; index < committee.size(); ++index)
+            validators.push_back(committee.engine(index, stores.file(std::to_string(index))));
+        std::vector<SectionBatchData> batches;
+        const auto                    add_block = [&] {
+            auto&      leader = *validators[committee.leader(validators.front()->safety_state().current_view)];
+            const auto parent = leader.safety_state().highest_certificate.value();
+            const auto known =
+                parent.phase == Phase::Genesis ? std::nullopt : leader.proposal_for(parent.header_hash);
+            const auto built =
+                known.has_value()
+                                       ? node->dag()->build_shadow_intent_batch(SectionId(known.value().batch.last_section + 1),
+                                                             SectionId(known.value().batch.last_section
+                                                                       + ShadowSectionInterval),
+                                                             known.value().header.logical_time,
+                                                                                {},
+                                                             MaximumShadowBatchBytes,
+                                                                                {},
+                                                             batches.back().sections.back().second,
+                                                             known.value().header.section_root)
+                                       : node->dag()->build_shadow_batch(SectionId(0), SectionId(ShadowSectionInterval - 1), {});
+            TEST_REQUIRE(built.has_value());
+            const StateCommitmentV2 state {
+                                   .network_id = committee.document().network_id,
+                                   .epoch      = 1,
+                                   .height     = parent.height + 1,
+                                   .previous_state_commitment =
+                    known.has_value() ? known.value().header.state_commitment : std::string {},
+                                   .section_root = node->dag()->shadow_batch_section_root(built.value()).value(),
+                                   .account_state_root  = "accounts",
+                                   .contract_state_root = "contracts",
+                                   .token_registry_root = "tokens",
+                                   .validator_set_hash  = committee.view().hash(),
+            };
+            const auto proposal = leader.make_proposal(built.value().manifest, state);
+            TEST_REQUIRE(proposal.has_value());
+            batches.push_back({ .header_hash = hash_header(proposal.value().header),
+                                                   .manifest    = proposal.value().batch,
+                                                   .sections    = built.value().sections });
+            std::optional<QuorumCertificate> certificate;
+            for (auto& engine : validators) {
+                store_block(*engine, proposal.value(), batches.back());
+                const auto vote = engine->accept_proposal(proposal.value());
+                TEST_REQUIRE(vote.has_value());
+                const auto accepted = leader.accept_vote(vote.value());
+                TEST_REQUIRE(accepted.has_value());
+                if (accepted.value().certificate.has_value())
+                    certificate = accepted.value().certificate;
+            }
+            for (auto& engine : validators)
+                TEST_REQUIRE(engine->accept_certificate(certificate.value()).has_value());
+        };
+        add_block();
+        std::optional<TimeoutCertificate> timeout;
+        for (auto& engine : validators) {
+            const auto accepted = validators.front()->accept_timeout_vote(engine->make_timeout_vote().value());
+            TEST_REQUIRE(accepted.has_value());
+            if (accepted.value().has_value())
+                timeout = accepted.value();
+        }
+        for (auto& engine : validators)
+            TEST_REQUIRE(engine->accept_timeout_certificate(timeout.value()).has_value());
+        for (int count = 0; count < 5; ++count)
+            add_block();
+
+        const auto proofs = validators.front()->finality_proofs_after(0, 8);
+        TEST_REQUIRE(proofs.has_value() && proofs.value().size() == 4);
+        // One certificate makes blocks 1 and 2 final.
+        TEST_REQUIRE_EQ(proofs.value()[0].descendants.size(), std::size_t(3));
+        TEST_REQUIRE(hash_certificate(proofs.value()[0].decision_certificate)
+                     == hash_certificate(proofs.value()[1].decision_certificate));
+
+        TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / "behind", committee.document()).has_value());
+        auto shadow = ShadowConsensus::load(directory / "behind", committee.document().network_id);
+        TEST_REQUIRE(shadow.has_value());
+        auto& behind = shadow.value()->engine();
+        store_block(behind, proofs.value()[1].finalized_proposal, batches[1]);
+        const auto held = validators.front()->proposal_for(batches[4].header_hash).value();
+        TEST_REQUIRE(behind.observe_certified_proposal(held).has_value());
+        ConsensusService service(*node, directory / "behind");
+        ConsensusStateTestFixture::attach(service, std::move(shadow.value()));
+        ConsensusStateTestFixture::keep(service, held, batches[4]);
+        ShadowSyncResponse response { .network_id = committee.document().network_id,
+                                      .epoch      = 1,
+                                      .proofs     = proofs.value(),
+                                      .batches    = { batches.begin(), batches.begin() + 4 } };
+        // A node cannot check a final block again, because its requests are already used. This batch
+        // has the same effect: the check of it always fails.
+        response.batches[1].sections.front().second += "x";
+        ConsensusStateTestFixture::receive(service, response);
+        TEST_REQUIRE_EQ(behind.safety_state().finalized_height, std::uint64_t(4));
+        // The parent of the kept batch came in the reply, so no other request is necessary.
+        TEST_REQUIRE(behind.has_batch(batches[4].header_hash));
+        service.deactivate();
+    }
+    node->cleanUp();
+    node.reset();
+    std::filesystem::current_path(original);
+    std::filesystem::remove_all(directory);
+}

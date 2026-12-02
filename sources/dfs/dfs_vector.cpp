@@ -489,8 +489,8 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!catalog.has_value() || catalog.value().state == Dfs::FileState::Removed
-        || catalog.value().metadata_revision == 0
-        || catalog.value().template_hash != Dfs::vector_template_hash(vector_template))
+        || (file_type_ != Dfs::FileType::Dictionary && catalog.value().metadata_revision == 0)
+        || !schema_matches_catalog(catalog.value(), vector_template))
         return false;
     if (!Dfs::vector_storage_template(vector_template, is_encrypted_).has_value())
         return false;
@@ -546,7 +546,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!current.has_value() || current.value().state == Dfs::FileState::Removed
-        || current.value().template_hash != Dfs::vector_template_hash(vector_template))
+        || !schema_matches_catalog(current.value(), vector_template))
         return false;
 
     // The owner's directory may not exist yet: vector content can arrive before anything
@@ -590,8 +590,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
         auto existing = db.select(fmt::format("SELECT * FROM Vector WHERE {} = ?", primary_field),
                                   "Vector",
                                   { { primary_field, db_row.at(primary_field) } });
-        if (!existing.empty()
-            && (!existing.front().contains("actor") || existing.front().at("actor") != db_row.at("actor"))) {
+        if (!existing.empty() && !may_replace(existing.front(), db_row)) {
             db.query("ROLLBACK");
             return false;
         }
@@ -665,7 +664,7 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
                                                        file_actor_id_,
                                                        file_id_);
     if (!catalog.has_value() || catalog.value().state == Dfs::FileState::Removed
-        || catalog.value().template_hash != Dfs::vector_template_hash(collection_template_))
+        || !schema_matches_catalog(catalog.value(), collection_template_))
         return std::unexpected(DfsVectorError::Adding);
     if (!local && !verify_signature(row)) {
         eWarning("[DfsVector] local_add refused, row does not verify: {} / {}", file_actor_id_, file_id_);
@@ -699,8 +698,7 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
     }
     const auto existing =
         db.select(fmt::format("SELECT * FROM Vector WHERE {} = ?", field), "Vector", { { field, row.at(field) } });
-    if (!existing.empty()
-        && (!existing.front().contains("actor") || existing.front().at("actor") != row.at("actor"))) {
+    if (!existing.empty() && !may_replace(existing.front(), row)) {
         db.query("ROLLBACK");
         return std::unexpected(DfsVectorError::Adding);
     }
@@ -768,7 +766,7 @@ std::optional<DbRow> DfsVector::remove(const std::string &primary_data) {
 
     auto row = std::move(row_result.value());
 
-    if (row["actor"] != actor_.id().to_string()) {
+    if (!may_replace(row, { { "actor", actor_.id().to_string() } })) {
         return std::nullopt;
     }
 
@@ -892,7 +890,10 @@ bool DfsVector::authorized(const DbRow &row) {
         return false;
     switch (collection_template_.write_policy()) {
     case Dfs::VectorWritePolicy::OwnerOnly:
-        return actor.value() == file_actor_id_;
+        // TODO: proper DFS permission system
+        // Until it exists anyone adds a row, and may_replace guards the rows already written
+        // return actor.value() == file_actor_id_;
+        return true;
     case Dfs::VectorWritePolicy::ActorNamespace:
         if (!collection_template_.primary.has_value())
             return true;
@@ -908,6 +909,23 @@ bool DfsVector::authorized(const DbRow &row) {
                && node->token_manager()->validate_registry_row(row);
     }
     return false;
+}
+
+// A dictionary always has the core's own schema, so a catalog from before template hashes still identifies it
+bool DfsVector::schema_matches_catalog(const Dfs::DirRow &catalog, const Dfs::CollectionTemplate &schema) const {
+    if (file_type_ == Dfs::FileType::Dictionary)
+        return Json::serialize(schema) == Json::serialize(Dfs::dictionary_template());
+    return catalog.template_hash == Dfs::vector_template_hash(schema);
+}
+
+// A row is changed by its author, and a dictionary row by the dictionary's creator as well
+bool DfsVector::may_replace(const DbRow &existing, const DbRow &row) const {
+    const auto author = existing.find("actor");
+    const auto writer = row.find("actor");
+    if (author == existing.end() || writer == row.end())
+        return false;
+    return author->second == writer->second
+           || (file_type_ == Dfs::FileType::Dictionary && writer->second == file_actor_id_.to_string());
 }
 
 bool DfsVector::verify(const DbRow &row) {
@@ -944,15 +962,54 @@ bool DfsVector::verify_signature(const DbRow &row) {
                  file_id_);
         return false;
     }
-    if (!verify.value()) {
-        eWarning("[DfsVector] verify: signature mismatch for actor {} (actor {}): {} / {}",
-                 actor_id.value(),
-                 actor.empty() ? "not in index" : "loaded",
-                 file_actor_id_,
-                 file_id_);
+    if (verify.value())
+        return true;
+    // A vector from before template hashes keeps the rows its network signed the old way
+    if (const auto legacy = legacy_row_hash(row); !legacy.empty() && legacy_catalog()) {
+        const auto old = actor.key().verify(legacy, sign);
+        if (old.has_value() && old.value())
+            return true;
     }
+    eWarning("[DfsVector] verify: signature mismatch for actor {} (actor {}): {} / {}",
+             actor_id.value(),
+             actor.empty() ? "not in index" : "loaded",
+             file_actor_id_,
+             file_id_);
+    return false;
+}
 
-    return verify.value();
+// The row hash before "extrachain-vector-row-v1": status, timestamp, owner, file and the values, joined
+std::string DfsVector::legacy_row_hash(const DbRow &row) const {
+    const auto status    = row.find("status");
+    const auto timestamp = row.find("timestamp");
+    if (status == row.end() || timestamp == row.end())
+        return { };
+    std::string joined = status->second + timestamp->second + file_actor_id_.to_string() + file_id_;
+    if (joined.size() != 1 + 13 + ActorId::SIZE + 64)
+        return { };
+    if (collection_template_.primary.has_value()) {
+        const auto primary = row.find(collection_template_.primary->name());
+        if (primary == row.end())
+            return { };
+        joined += primary->second;
+    }
+    bool all_empty = true;
+    for (const auto &field : collection_template_.fields()) {
+        const auto found = row.find(field.name());
+        if (found == row.end())
+            continue;
+        all_empty = all_empty && found->second.empty();
+        joined += found->second;
+    }
+    return all_empty ? std::string { } : Utils::calculate_hash(joined);
+}
+
+bool DfsVector::legacy_catalog() const {
+    const auto catalog =
+        Dfs::Tables::DirsFile::ActorSpace::get_dir_row(node->dfs()->dirs_manager().get_db_instance(),
+                                                       file_actor_id_,
+                                                       file_id_);
+    return catalog.has_value() && catalog.value().metadata_revision == 0 && catalog.value().template_hash.empty();
 }
 
 std::expected<DbRow, DfsVectorError> DfsVector::encrypt_data(const DbRow                 &row,

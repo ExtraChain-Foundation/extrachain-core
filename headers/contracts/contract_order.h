@@ -56,6 +56,21 @@ namespace ExtraChain::Contracts {
         return result;
     }
 
+    // Legacy transactions of a section stamped with one moment were made together, and their
+    // order by hash is arbitrary: a reward and the conversion of it share a timestamp. Returns
+    // the end of the moment that starts at begin; a transaction under Shadow stands alone
+    [[nodiscard]] inline std::size_t legacy_moment_end(const std::vector<const Transaction *> &ordered,
+                                                       std::size_t                             begin) {
+        const auto *first = ordered[begin];
+        auto        end   = begin + 1;
+        if (first->consensus_intent().has_value())
+            return end;
+        while (end < ordered.size() && !ordered[end]->consensus_intent().has_value()
+               && ordered[end]->section() == first->section() && ordered[end]->timestamp() == first->timestamp())
+            ++end;
+        return end;
+    }
+
     // The contract transactions in execution order with their metadata. Transactions without
     // an intent have sequence 0 and keep the order of the section.
     template <typename Transactions>

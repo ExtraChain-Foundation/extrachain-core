@@ -134,6 +134,16 @@ namespace {
 
 int main() {
     TEST_REQUIRE(sodium_init() >= 0);
+    // Actors created before 2025-01-06 keep their SHA3-512 ids
+    const auto legacy = Actor<KeyPublic>::fromJson(
+        R"(["46710a2d823c23db9fc2ac01e0f84212a8128373",1,"lwiqDsEnbrfmYWDqshZDVCGpHs6ahbEHYykzCkrSutE"])");
+    TEST_REQUIRE(!legacy.empty() && legacy.has_valid_id());
+    const auto legacy_token = Actor<KeyPublic>::fromJson(
+        R"(["468faf2f1be6504a9a26f7f027f7e43380b0d77d",2,"YSa4cmnQ8NsaZTOe3n3LzBo9LXHVB4PIz2iHcsyH3cI"])");
+    TEST_REQUIRE(!legacy_token.empty() && legacy_token.has_valid_id());
+    const auto foreign_key = Actor<KeyPublic>::fromJson(
+        R"(["46710a2d823c23db9fc2ac01e0f84212a8128373",1,"YSa4cmnQ8NsaZTOe3n3LzBo9LXHVB4PIz2iHcsyH3cI"])");
+    TEST_REQUIRE(foreign_key.empty());
     Context alice, bob, impostor;
     auto    incoming = std::make_shared<Socket>(alice);
     auto    outgoing = std::make_shared<Socket>(bob);
@@ -260,12 +270,14 @@ int main() {
         TEST_REQUIRE(!updated->peer_meta().update_required && updated->peer_meta().authenticated);
         TEST_REQUIRE(updated->peer_meta().supports_shadow_consensus());
         TEST_REQUIRE(updated->identifier() == old.local_node_identifier());
-        // The old v5 and v6 gates must permit their own outgoing file requests to an updated peer.
+        // The old v5, v6, and v7 gates must permit their own outgoing file requests to an updated peer.
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v5"));
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v6"));
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v7"));
+        TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v8"));
         // Signed old protocol versions get the same restricted data access.
-        for (const auto version : { "shadow_consensus_v4", "shadow_consensus_v5", "shadow_consensus_v6" }) {
+        for (const auto version :
+             { "shadow_consensus_v4", "shadow_consensus_v5", "shadow_consensus_v6", "shadow_consensus_v7" }) {
             auto signed_old = full;
             signed_old.capabilities = std::set<std::string> { version, "shadow_relay_v1" };
             signed_old.signature = { };

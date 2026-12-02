@@ -1,8 +1,10 @@
 #include "consensus/consensus_service.h"
 
+#include <array>
 #include <fstream>
 
 #include "chain/dag.h"
+#include "consensus/voting_rules.h"
 #include "core/extrachain_node.h"
 #include "utils/file_io.h"
 #include "utils/msgpack_limits.h"
@@ -94,23 +96,24 @@ namespace ExtraChain::Consensus {
             || consensus_->engine().safety_state().highest_certificate.value().phase == Phase::Genesis)
             return std::unexpected(ConsensusError::NotReady);
         const auto highest  = consensus_->engine().safety_state().highest_certificate.value();
-        auto       state    = mining_state_for(highest);
-        const auto verifier = mining_verifier();
-        const auto parent   = consensus_->engine().proposal_for(highest.header_hash);
-        if (!state.has_value() || !verifier.has_value())
-            return std::unexpected(state.has_value() ? verifier.error() : state.error());
+        const auto certified = mining_state_for(highest);
+        const auto verifier  = mining_verifier();
+        const auto parent    = consensus_->engine().proposal_for(highest.header_hash);
+        if (!certified.has_value() || !verifier.has_value())
+            return std::unexpected(certified.has_value() ? verifier.error() : certified.error());
         if (!parent.has_value())
             return std::unexpected(ConsensusError::DataUnavailable);
-        if (state.value().section == UINT64_MAX)
+        auto state = *certified.value();
+        if (state.section == UINT64_MAX)
             return std::unexpected(ConsensusError::InvalidHeight);
         // The next height's batch carries the time of the highest certified block.
         const auto advanced = advance_mining_state(
-            state.value(),
-            state.value().section + 1,
+            state,
+            state.section + 1,
             parent.value().header.logical_time,
             consensus_->mining_policy(),
-            [this](auto target) {
-                return mining_finality(target);
+            [&](auto target) {
+                return branch_finality(highest, target);
             },
             *verifier.value());
         if (!advanced.has_value())
@@ -317,8 +320,8 @@ namespace ExtraChain::Consensus {
                     snapshot.state,
                     consensus_->mining_policy(),
                     batch.value(),
-                    [this](auto target) {
-                        return mining_finality(target);
+                    [&](auto target) {
+                        return branch_finality(proposal.parent_certificate, target);
                     },
                     *verifier.value());
                 if (!replayed.has_value())
@@ -344,24 +347,28 @@ namespace ExtraChain::Consensus {
         return { };
     }
 
-    std::expected<MiningState, ConsensusError> ConsensusService::mining_state_for(const QuorumCertificate& parent,
-                                                                                  std::size_t depth) const {
+    std::expected<std::shared_ptr<const MiningState>, ConsensusError> ConsensusService::mining_state_for(
+        const QuorumCertificate& parent,
+        std::size_t              depth) const {
         const auto initialized = initialize_mining_state();
         if (!initialized.has_value())
             return std::unexpected(initialized.error());
+        const auto state_of = [](const SharedMiningState& projection) {
+            return std::shared_ptr<const MiningState>(projection, &projection->state);
+        };
         if (parent.phase == Phase::Genesis) {
             const auto& bootstrap = consensus_->engine().epoch_bootstrap();
             const auto  boundary  = bootstrap.has_value() ? bootstrap.value().first_dag_section - 1
                                                           : consensus_->configuration().activation_dag_section;
             if (finalized_mining_.value().state.section != boundary)
                 return std::unexpected(ConsensusError::InvalidParent);
-            return finalized_mining_.value().state;
+            return std::make_shared<const MiningState>(finalized_mining_.value().state);
         }
         if (parent.header_hash == finalized_mining_.value().header_hash)
-            return finalized_mining_.value().state;
+            return std::make_shared<const MiningState>(finalized_mining_.value().state);
         const auto cached = staged_mining_.find(parent.header_hash);
         if (cached != staged_mining_.end())
-            return cached->second;
+            return state_of(cached->second);
         if (depth >= MaximumStagedAncestors)
             return std::unexpected(ConsensusError::InvalidParent);
         const auto proposal = consensus_->engine().proposal_for(parent.header_hash);
@@ -371,75 +378,107 @@ namespace ExtraChain::Consensus {
         if (proposal.value().header.height != parent.height
             || batch.value().manifest.last_section < finalized_mining_.value().state.section)
             return std::unexpected(ConsensusError::InvalidParent);
-        auto state = mining_state_for(proposal.value().parent_certificate, depth + 1);
-        if (!state.has_value())
-            return std::unexpected(state.error());
-        const auto verifier = mining_verifier();
-        if (!verifier.has_value())
-            return std::unexpected(verifier.error());
-        const bool activation =
-            proposal.value().parent_certificate.phase == Phase::Genesis
-            && !consensus_->engine().epoch_bootstrap().has_value()
-            && batch.value().manifest.last_section == consensus_->configuration().activation_dag_section;
-        if (activation && has_mining_records(batch.value()))
-            return std::unexpected(ConsensusError::InvalidIntent);
-        auto projected = activation ? std::move(state)
-                                    : replay_mining_batch(
-                                          std::move(state.value()),
-                                          consensus_->mining_policy(),
-                                          batch.value(),
-                                          [this](auto section) {
-                                              return mining_finality(section);
-                                          },
-                                          *verifier.value());
+        const auto projected = project_mining_state(batch.value(), proposal.value().parent_certificate, depth + 1);
         if (!projected.has_value())
             return std::unexpected(projected.error());
-        if (mining_state_root(projected.value()) != proposal.value().state.mining_state_root)
+        if (projected.value()->root != proposal.value().state.mining_state_root)
             return std::unexpected(ConsensusError::InvalidRoot);
         if (staged_mining_.size() >= MaximumCachedMiningStates)
             staged_mining_.erase(staged_mining_.begin());
         staged_mining_.insert_or_assign(parent.header_hash, projected.value());
-        return projected;
+        return state_of(projected.value());
     }
 
-    std::expected<MiningState, ConsensusError> ConsensusService::project_mining_state(
+    std::expected<ConsensusService::SharedMiningState, ConsensusError> ConsensusService::project_mining_state(
         const SectionBatchData&  batch,
-        const QuorumCertificate& parent) const {
-        auto state = mining_state_for(parent);
+        const QuorumCertificate& parent,
+        std::size_t              depth) const {
+        // A leader and a validator check one batch several times, and each time copied and hashed all
+        // registered files. The manifest is not enough for the key: it does not contain the sections.
+        const auto key = Utils::calculate_hash(hash_certificate(parent) + hash_batch_manifest(batch.manifest)
+                                               + calculate_data_root(batch.sections));
+        if (const auto known = projected_mining_.find(key); known != projected_mining_.end())
+            return known->second;
+        const auto state = mining_state_for(parent, depth);
         if (!state.has_value())
             return std::unexpected(state.error());
+        auto projection = std::make_shared<MiningProjection>();
         if (parent.phase == Phase::Genesis && !consensus_->engine().epoch_bootstrap().has_value()
             && batch.manifest.last_section == consensus_->configuration().activation_dag_section) {
             if (has_mining_records(batch))
                 return std::unexpected(ConsensusError::InvalidIntent);
-            return state;
+            projection->state = *state.value();
+        } else {
+            const auto verifier = mining_verifier();
+            if (!verifier.has_value())
+                return std::unexpected(verifier.error());
+            auto replayed = replay_mining_batch(
+                *state.value(),
+                consensus_->mining_policy(),
+                batch,
+                [&](auto section) {
+                    return branch_finality(parent, section);
+                },
+                *verifier.value());
+            if (!replayed.has_value())
+                return std::unexpected(replayed.error());
+            projection->state = std::move(replayed.value());
         }
-        const auto verifier = mining_verifier();
-        if (!verifier.has_value())
-            return std::unexpected(verifier.error());
-        return replay_mining_batch(
-            std::move(state.value()),
-            consensus_->mining_policy(),
-            batch,
-            [this](auto section) {
-                return mining_finality(section);
-            },
-            *verifier.value());
+        projection->root = mining_state_root(projection->state);
+        if (projected_mining_.size() >= MaximumCachedMiningStates)
+            projected_mining_.erase(std::ranges::min_element(projected_mining_, {}, [](const auto& entry) {
+                return entry.second->state.section;
+            }));
+        projected_mining_.insert_or_assign(key, projection);
+        return projection;
+    }
+
+    std::expected<std::optional<FinalityProof>, ConsensusError> ConsensusService::branch_finality(
+        const QuorumCertificate& parent,
+        std::uint64_t            section) const {
+        std::array<Proposal, 3> blocks;
+        auto                    certificate = parent;
+        for (std::size_t index = blocks.size(); index-- > 0;) {
+            // An earlier epoch can be final here, but its blocks are not on this branch.
+            if (certificate.phase == Phase::Genesis)
+                return std::optional<FinalityProof> {};
+            auto block = consensus_ ? consensus_->engine().proposal_for(certificate.header_hash) : std::nullopt;
+            if (!block.has_value()) {
+                // Old heights are replayed at a start, after the engine has removed them from memory.
+                auto proof = mining_finality(section + index * ShadowSectionInterval);
+                if (!proof.has_value()
+                    || hash_header(proof.value().finalized_proposal.header) != certificate.header_hash)
+                    return std::unexpected(ConsensusError::DataUnavailable);
+                block = std::move(proof.value().finalized_proposal);
+            }
+            certificate   = block.value().parent_certificate;
+            blocks[index] = std::move(block.value());
+        }
+        if (blocks.front().header.dag_section != section)
+            return std::unexpected(ConsensusError::InvalidParent);
+        if (!consecutive_views(blocks[0], blocks[1], blocks[2]))
+            return std::optional<FinalityProof> {};
+        return FinalityProof { .finalized_proposal   = std::move(blocks[0]),
+                               .descendants          = { std::move(blocks[1]), std::move(blocks[2]) },
+                               .decision_certificate = parent };
     }
 
     std::expected<std::optional<Transaction>, ConsensusError> ConsensusService::next_mining_settlement(
-        const MiningState& parent,
-        std::uint64_t      first_section) const {
-        for (const auto& [epoch, frozen] : parent.epochs) {
+        const MiningState&       state,
+        const QuorumCertificate& parent,
+        std::uint64_t            first_section) const {
+        for (const auto& [epoch, frozen] : state.epochs) {
             const auto settlement = mining_settlement_section(frozen);
             if (!settlement.has_value() || settlement.value() != first_section)
                 continue;
             const auto verifier = mining_verifier();
-            const auto closure  = mining_finality(frozen.proof_last_section);
+            const auto closure  = branch_finality(parent, frozen.proof_last_section);
             if (!verifier.has_value() || !closure.has_value())
                 return std::unexpected(ConsensusError::DataUnavailable);
+            if (!closure.value().has_value())
+                continue;
             auto       settled = frozen;
-            const auto valid   = settle_mining_epoch(settled, closure.value(), *verifier.value());
+            const auto valid   = settle_mining_epoch(settled, closure.value().value(), *verifier.value());
             if (!valid.has_value())
                 return std::unexpected(valid.error());
             if (settled.rewards.empty())
@@ -450,7 +489,8 @@ namespace ExtraChain::Consensus {
             const auto witness = make_mining_epoch_witness(finalized_mining_.value().state, epoch);
             if (!witness.has_value())
                 return std::unexpected(witness.error());
-            const auto transaction = make_mining_settlement_transaction({ witness.value(), closure.value() });
+            const auto transaction =
+                make_mining_settlement_transaction({ witness.value(), closure.value().value() });
             if (!transaction.has_value())
                 return std::unexpected(transaction.error());
             return std::optional<Transaction> { transaction.value() };
@@ -481,13 +521,14 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::StorageFailure);
         }
         finalized_mining_ = std::move(snapshot);
-        // A staged state is keyed by a certified header and depends only on its ancestry,
-        // so projections above the finalized section stay valid. Clearing them all made
+        // Each kept state depends only on its batch and ancestry, so states above the
+        // finalized section stay valid. Clearing them all made
         // the next mining_state_for() replay a batch this node had just projected.
-        const auto finalized_section = finalized_mining_.value().state.section;
-        std::erase_if(staged_mining_, [finalized_section](const auto& entry) {
-            return entry.second.section <= finalized_section;
-        });
+        const auto old = [section = finalized_mining_.value().state.section](const auto& entry) {
+            return entry.second->state.section <= section;
+        };
+        std::erase_if(staged_mining_, old);
+        std::erase_if(projected_mining_, old);
         return { };
     }
 } // namespace ExtraChain::Consensus

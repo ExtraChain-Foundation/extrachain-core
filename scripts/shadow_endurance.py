@@ -11,10 +11,9 @@ import subprocess
 import sys
 import time
 
-import msgpack
-
 from shadow_fault_cycle import Cycle
 from shadow_live_join import DOCUMENTS
+from shadow_mining import mining_progress as read_mining_progress
 from shadow_receipts import audit
 from shadow_wave_audit import audit_waves
 from shadow_verify import capture_checkpoint, node_dirs
@@ -206,27 +205,10 @@ class Endurance(Cycle):
             (self.work / 'live-wave-files.json').write_text(json.dumps(files, indent=2))
             if not receipts['complete'] or not files['complete']:
                 return False
-            mining_progress.clear()
-            for index in range(nodes):
-                try:
-                    with (self.home(index) / 'data/consensus/mining-state.msgpack').open('rb') as stream:
-                        data = stream.read(16 * 1024 * 1024 + 1)
-                except FileNotFoundError:
-                    return False
-                if len(data) > 16 * 1024 * 1024:
-                    raise RuntimeError('Mining snapshot exceeds its byte limit')
-                snapshot = msgpack.unpackb(data, raw=False, strict_map_key=False,
-                                           max_array_len=8192, max_map_len=8192,
-                                           max_str_len=1048576, max_bin_len=1048576)
-                if not isinstance(snapshot, list) or len(snapshot) != 2:
-                    raise RuntimeError('Invalid mining snapshot')
-                state = snapshot[1]
-                if (not isinstance(state, list) or len(state) != 8
-                        or not all(type(value) is int for value in state[1:4])
-                        or not 0 <= state[3] <= state[2] <= 10000 * 100000000):
-                    raise RuntimeError('Invalid mining counters')
-                mining_progress.append(dict(node=index, section=state[1], reserved_units=state[2],
-                                            minted_units=state[3]))
+            progress = read_mining_progress([self.home(index) / 'data' for index in range(nodes)])
+            if progress is None:
+                return False
+            mining_progress[:] = progress
             if min(item['minted_units'] for item in mining_progress) <= self.last_minted:
                 return False
             if shutdown:

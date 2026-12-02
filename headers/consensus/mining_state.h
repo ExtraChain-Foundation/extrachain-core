@@ -33,7 +33,11 @@ namespace ExtraChain::Consensus {
                        next_epoch)
     };
 
-    using MiningFinalityReader = std::function<std::expected<FinalityProof, ConsensusError>(std::uint64_t)>;
+    // Reads the finality proof that the branch of the next height gives for a section. No proof means
+    // that its last three blocks do not make that section final. Each node must get the same answer, so
+    // the reader must not use what the node itself knows to be final.
+    using MiningFinalityReader =
+        std::function<std::expected<std::optional<FinalityProof>, ConsensusError>(std::uint64_t)>;
     using MiningPayouts        = std::map<std::string, std::uint64_t>;
 
     struct MiningEpochWitness {

@@ -1023,17 +1023,17 @@ int main() {
                                     "state-700"));
 
     EpochBootstrapV1 recovery_bootstrap {
-        .network_id                         = network.id(),
-        .previous_epoch                     = 4,
-        .epoch                              = 5,
-        .activation_height                  = 701,
-        .previous_finalized_height          = 700,
-        .first_dag_section                  = 14'001,
-        .previous_section_root              = "section-700",
-        .previous_state_commitment          = "state-700",
-        .previous_decision_certificate_hash = "certificate-700",
-        .epoch_change_hash                  = recovery_action_hash(recovery_v2),
-        .validator_set_hash                 = hash_validator_set(recovery_set),
+        .network_id                = network.id(),
+        .previous_epoch            = 4,
+        .epoch                     = 5,
+        .activation_height         = 701,
+        .previous_finalized_height = 700,
+        .first_dag_section         = 14'001,
+        .previous_section_root     = "section-700",
+        .previous_state_commitment = "state-700",
+        .previous_header_hash      = "header-700",
+        .epoch_change_hash         = recovery_action_hash(recovery_v2),
+        .validator_set_hash        = hash_validator_set(recovery_set),
     };
     EpochStartV1 recovery_start {
         .kind       = EpochStartKind::Recovery,
@@ -1058,6 +1058,12 @@ int main() {
           partial_light.has_value() && !partial_light.value().apply_history_page(invalid_page).has_value()
               && partial_light.value().active_validators().document().epoch == 4
               && partial_light.value().snapshot().epoch_history.empty());
+    auto changed_start                           = recovery_start;
+    changed_start.bootstrap.previous_header_hash = "another-header";
+    auto changed_page                            = recovery_page;
+    changed_page.entries                         = { changed_start };
+    check("light client rejects a recovery that starts from another block",
+          !partial_light.value().apply_history_page(changed_page).has_value());
     check("light client applies the signed recovery history",
           light.has_value() && light.value().apply_history_page(recovery_page).has_value());
     check("one peer cannot declare the bootstrap current",

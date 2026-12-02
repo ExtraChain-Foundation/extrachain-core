@@ -96,8 +96,8 @@ namespace ExtraChain::Consensus {
         const auto opening = mining_window_opening_section(state);
         if (!opening.has_value() || checkpoint.finalized_proposal.header.network_id != state.network
             || checkpoint.finalized_proposal.header.dag_section != state.challenge_section
-            || checkpoint.child_proposal.header.dag_section != state.challenge_section + ShadowSectionInterval
-            || checkpoint.grandchild_proposal.header.dag_section != opening.value() - 1
+            || checkpoint.descendants.size() != 2
+            || checkpoint.descendants.back().header.dag_section != opening.value() - 1
             || !verifier.verify_finality_proof(checkpoint))
             return std::unexpected(ConsensusError::InvalidProof);
         return open_mining_proof_window(state,
@@ -114,8 +114,8 @@ namespace ExtraChain::Consensus {
         const auto settlement = mining_settlement_section(state);
         if (!settlement.has_value() || checkpoint.finalized_proposal.header.network_id != state.network
             || checkpoint.finalized_proposal.header.dag_section != state.proof_last_section
-            || checkpoint.child_proposal.header.dag_section != state.proof_last_section + ShadowSectionInterval
-            || checkpoint.grandchild_proposal.header.dag_section != settlement.value() - 1
+            || checkpoint.descendants.size() != 2
+            || checkpoint.descendants.back().header.dag_section != settlement.value() - 1
             || !verifier.verify_finality_proof(checkpoint))
             return std::unexpected(ConsensusError::InvalidProof);
         return settle_mining_epoch(state, checkpoint.finalized_proposal.header.dag_section);

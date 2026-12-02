@@ -5,8 +5,13 @@
 #include <vector>
 
 #include <fmt/ranges.h>
+#include <hash-library/sha3.h>
 
 std::string Utils::calculate_hash_bytes(const char *data, std::size_t size, HashAlgorithm hash_algorithm) {
+    if (hash_algorithm == HashAlgorithm::Sha3_512) {
+        SHA3 sha3(SHA3::Bits512);
+        return sha3(data, size);
+    }
     if (hash_algorithm != HashAlgorithm::Blake3) {
         return {};
     }
