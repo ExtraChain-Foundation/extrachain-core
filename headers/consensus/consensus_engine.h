@@ -22,6 +22,7 @@
 #include "consensus/consensus_protocol.h"
 #include "consensus/safety_store.h"
 #include "consensus/validator_set.h"
+#include "consensus/voting_evidence.h"
 
 namespace ExtraChain::Consensus {
 
@@ -30,9 +31,16 @@ namespace ExtraChain::Consensus {
         KeyPrivate  key;
     };
 
+    struct CertificateAcceptance {
+        // The checkpoints that became final, oldest first. A block makes its ancestors final too.
+        std::vector<FinalizedCheckpoint> finalized;
+        // More checkpoints are final, but data for them is missing. See resume_deferred_finalization.
+        bool deferred = false;
+    };
+
     struct VoteAcceptance {
         std::optional<QuorumCertificate> certificate;
-        std::optional<EquivocationProof> equivocation;
+        std::optional<DoubleVote>        double_vote;
     };
 
     class EXTRACHAIN_EXPORT ConsensusEngine {
@@ -46,10 +54,12 @@ namespace ExtraChain::Consensus {
                         std::optional<EpochBootstrapV1>  epoch_bootstrap    = std::nullopt);
 
         std::expected<void, ConsensusError>           initialize();
-        std::expected<Proposal, ConsensusError>       make_proposal(SectionBatchManifest batch,
-                                                                    StateCommitmentV2    state,
-                                                                    std::uint64_t        round = 0);
-        std::expected<TimeoutVote, ConsensusError>    make_timeout_vote(std::uint64_t height, std::uint64_t round);
+        // Proposes a block of the current view. `ends_epoch` makes it the last block of the epoch.
+        std::expected<Proposal, ConsensusError> make_proposal(SectionBatchManifest batch,
+                                                              StateCommitmentV2    state,
+                                                              bool                 ends_epoch = false);
+        // Times out the current view. After this call, no new vote is possible in that view.
+        std::expected<TimeoutVote, ConsensusError>    make_timeout_vote();
         std::expected<void, ConsensusError>           observe_proposal(const Proposal& proposal);
         /// A proposal carried by a verified finality proof: checked structurally and
         /// stored, without the live-proposal validator (its batch is validated by the
@@ -59,9 +69,12 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError>           stage_batch_for_vote(SectionBatchData batch);
         std::expected<Vote, ConsensusError>           accept_proposal(const Proposal& proposal);
         std::expected<VoteAcceptance, ConsensusError> accept_vote(const Vote& vote);
-        std::expected<TimeoutAcceptance, ConsensusError> accept_timeout_vote(const TimeoutVote& vote);
+        // Returns a certificate when the votes of a view that is not over yet reach a quorum.
+        std::expected<std::optional<TimeoutCertificate>, ConsensusError> accept_timeout_vote(
+            const TimeoutVote& vote);
         std::expected<void, ConsensusError> accept_timeout_certificate(const TimeoutCertificate& certificate);
-        std::expected<std::optional<FinalizedCheckpoint>, ConsensusError> accept_certificate(
+        // ConflictingFinality means that a quorum certified a chain without this node's final block.
+        std::expected<CertificateAcceptance, ConsensusError> accept_certificate(
             const QuorumCertificate& certificate);
         /// Finalize checkpoints that were held back earlier because their payload or
         /// a lower height was still missing. Returns them oldest first; empty when
@@ -86,7 +99,12 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] const SafetyState&                      safety_state() const noexcept;
         [[nodiscard]] const std::optional<ValidatorIdentity>& identity() const noexcept;
         [[nodiscard]] const std::optional<EpochBootstrapV1>&  epoch_bootstrap() const noexcept;
-        [[nodiscard]] bool                    is_local_leader(std::uint64_t height, std::uint64_t round) const;
+        // How many times the view timer must double: the failed views after the highest certificate, and
+        // one for each gap between the certified blocks above the last final one. Without the gaps,
+        // each second view could fail for a short timer, and no three views would be consecutive.
+        [[nodiscard]] std::uint64_t timer_doublings() const;
+        // Whether this validator leads the current view.
+        [[nodiscard]] bool                            is_local_leader() const;
         [[nodiscard]] std::optional<Proposal> proposal_for(std::string_view header_hash) const;
         [[nodiscard]] std::optional<SectionBatchData> batch_for(std::string_view header_hash) const;
         // Whether batch_for would return the batch, without copying it out of memory.
@@ -96,19 +114,27 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] ConsensusMetricsSnapshot        metrics() const noexcept;
 
     private:
-        [[nodiscard]] bool        verify_proposal(const Proposal& proposal) const;
-        [[nodiscard]] bool        verify_vote(const Vote& vote) const;
-        [[nodiscard]] bool        verify_timeout_vote(const TimeoutVote& vote) const;
-        [[nodiscard]] bool        safe_to_vote(const Proposal& proposal) const;
-        [[nodiscard]] static bool newer(const QuorumCertificate& left, const QuorumCertificate& right) noexcept;
-        // Whether a timeout vote for the same slot may move from one known highest certificate
-        // to another: only to a strictly newer one.
-        [[nodiscard]] bool supersedes(const std::string& certificate_hash, const std::string& previous_hash) const;
-        [[nodiscard]] std::optional<FinalizedCheckpoint> finalization_for(
+        // New final blocks, oldest first. `deferred` means that data for more of them is missing.
+        struct Finalization {
+            std::vector<FinalityProof> proofs;
+            bool                       deferred = false;
+        };
+
+        [[nodiscard]] const EpochBootstrapV1* bootstrap() const noexcept;
+        [[nodiscard]] bool                    verify_known_proposal(const Proposal& proposal) const;
+        [[nodiscard]] bool                    safe_to_vote(const Proposal& proposal) const;
+        [[nodiscard]] std::expected<Finalization, ConsensusError> finalization_for(
             const QuorumCertificate& certificate) const;
-        [[nodiscard]] std::optional<FinalityProof> finality_proof_for(const QuorumCertificate& certificate) const;
-        std::expected<void, ConsensusError>        stage_batch_unlocked(SectionBatchData batch, bool persist);
-        void                                       prune_memory(std::uint64_t finalized_height);
+        // Signs the vote. The signature is deterministic, so a repeated vote is identical.
+        [[nodiscard]] std::expected<Vote, ConsensusError> sign_vote(const Proposal& proposal) const;
+        std::expected<void, ConsensusError> stage_batch_unlocked(SectionBatchData batch, bool persist);
+        std::expected<std::vector<FinalizedCheckpoint>, ConsensusError> commit_certificate(
+            const QuorumCertificate&   certificate,
+            const Proposal&            proposal,
+            SafetyState                state,
+            std::vector<FinalityProof> proofs);
+        void remember_certificate(const QuorumCertificate& certificate);
+        void prune_memory(std::uint64_t finalized_height);
 
         ValidatorSetView                                          validators_;
         std::optional<ValidatorIdentity>                          identity_;
@@ -124,10 +150,8 @@ namespace ExtraChain::Consensus {
         std::map<std::string, QuorumCertificate>                  certificates_;
         std::map<std::string, std::map<std::string, Vote>>        votes_;
         std::map<std::string, Vote>                               observed_vote_slots_;
-        std::map<std::string, std::map<std::string, TimeoutVote>> timeout_votes_;
-        std::map<std::string, TimeoutVote>                        observed_timeout_slots_;
-        std::map<std::string, TimeoutCertificate>                 timeout_certificates_;
-        std::map<std::uint64_t, FinalityProof>                    finality_proofs_;
+        // The newest timeout vote of each validator.
+        std::map<std::string, TimeoutVote>                        timeout_votes_;
         std::unordered_set<std::string>                           certified_headers_;
         mutable std::recursive_mutex                              mutex_;
         bool                                                      initialized_ = false;

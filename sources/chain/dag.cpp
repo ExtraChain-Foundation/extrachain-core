@@ -63,10 +63,11 @@ static constexpr std::uint64_t PACK_SYNC_MAX_ID =
 // crash. The range file is a compact startup hint, so do not replace it for
 // every accepted section.
 static constexpr long long RANGE_PERSIST_INTERVAL = 256;
-// Finality follows the highest certificate by a few heights; forks need some more.
+// Finality usually follows the highest certificate by a few heights, and forks need some more. A
+// removed state is built again from its ancestors.
 static constexpr std::size_t CONTRACT_OVERLAYS_LIMIT = 8;
 // The leader stops to run new contract requests after this time and proposes the batch.
-// The first round of the activation documents is 2 s for the leader and the validators.
+// The first view timeout of the activation documents is 2 s for the leader and the validators.
 static constexpr auto CONTRACT_BUILD_TIME = std::chrono::milliseconds(500);
 
 static bool is_contract_intent(const Transaction &transaction) {
@@ -3183,11 +3184,13 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         save_lock.lock();
     }
     if (chain_index_enabled_ && chain_index_) {
-        for (const auto &[_, bytes] : sections) {
-            const auto section = Json::deserialize<Section>(bytes);
+        for (const auto &[section_id, bytes] : sections) {
+            auto section = Json::deserialize<Section>(bytes);
             if (!section.has_value()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
+            // The section JSON has no number.
+            section.value().id = section_id;
             chain_index_->on_section_written(section.value());
         }
         chain_index_->flush();

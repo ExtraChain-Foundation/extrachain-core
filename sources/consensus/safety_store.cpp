@@ -40,13 +40,10 @@ namespace ExtraChain::Consensus {
         constexpr std::string_view CreateCertificateTable =
             "CREATE TABLE IF NOT EXISTS consensus_certificates (hash TEXT PRIMARY KEY, height INTEGER NOT NULL, "
             "payload TEXT NOT NULL)";
-        constexpr std::string_view CreateTimeoutCertificateTable =
-            "CREATE TABLE IF NOT EXISTS consensus_timeout_certificates (hash TEXT PRIMARY KEY, "
-            "height INTEGER NOT NULL, payload TEXT NOT NULL)";
         constexpr std::string_view CreateFinalityProofTable =
             "CREATE TABLE IF NOT EXISTS consensus_finality_proofs (height INTEGER PRIMARY KEY, "
             "first_section INTEGER NOT NULL, last_section INTEGER NOT NULL, "
-            "finalized_hash TEXT NOT NULL, child_hash TEXT NOT NULL, grandchild_hash TEXT NOT NULL, "
+            "finalized_hash TEXT NOT NULL, descendant_hashes TEXT NOT NULL, "
             "decision_certificate_hash TEXT NOT NULL)";
         constexpr std::string_view CreateProposalHeightIndex =
             "CREATE INDEX IF NOT EXISTS consensus_proposals_height ON consensus_proposals(height)";
@@ -54,9 +51,6 @@ namespace ExtraChain::Consensus {
             "CREATE INDEX IF NOT EXISTS consensus_batches_height ON consensus_batches(height)";
         constexpr std::string_view CreateCertificateHeightIndex =
             "CREATE INDEX IF NOT EXISTS consensus_certificates_height ON consensus_certificates(height)";
-        constexpr std::string_view CreateTimeoutCertificateHeightIndex =
-            "CREATE INDEX IF NOT EXISTS consensus_timeout_certificates_height "
-            "ON consensus_timeout_certificates(height)";
         constexpr std::string_view CreateFinalitySectionIndex =
             "CREATE INDEX IF NOT EXISTS consensus_finality_proofs_sections "
             "ON consensus_finality_proofs(first_section, last_section)";
@@ -114,31 +108,63 @@ namespace ExtraChain::Consensus {
             DbConnector&                                        database,
             const std::unordered_map<std::string, std::string>& row) {
             const auto finalized_hash   = row.find("finalized_hash");
-            const auto child_hash       = row.find("child_hash");
-            const auto grandchild_hash  = row.find("grandchild_hash");
+            const auto descendants      = row.find("descendant_hashes");
             const auto certificate_hash = row.find("decision_certificate_hash");
-            if (finalized_hash == row.end() || child_hash == row.end() || grandchild_hash == row.end()
-                || certificate_hash == row.end()) {
+            if (finalized_hash == row.end() || descendants == row.end() || certificate_hash == row.end()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
-            auto finalized =
+            const auto descendant_hashes = decode<std::vector<std::string>>(descendants->second);
+            auto       finalized =
                 load_hashed_payload<Proposal>(database, "consensus_proposals", finalized_hash->second);
-            auto child = load_hashed_payload<Proposal>(database, "consensus_proposals", child_hash->second);
-            auto grandchild =
-                load_hashed_payload<Proposal>(database, "consensus_proposals", grandchild_hash->second);
             auto certificate = load_hashed_payload<QuorumCertificate>(database,
                                                                       "consensus_certificates",
                                                                       certificate_hash->second);
-            if (!finalized.has_value() || !child.has_value() || !grandchild.has_value()
-                || !certificate.has_value()) {
+            if (!descendant_hashes.has_value() || !finalized.has_value() || !certificate.has_value()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
-            return FinalityProof {
+            FinalityProof proof {
                 .finalized_proposal   = std::move(finalized.value()),
-                .child_proposal       = std::move(child.value()),
-                .grandchild_proposal  = std::move(grandchild.value()),
                 .decision_certificate = std::move(certificate.value()),
             };
+            for (const auto& hash : descendant_hashes.value()) {
+                auto descendant = load_hashed_payload<Proposal>(database, "consensus_proposals", hash);
+                if (!descendant.has_value()) {
+                    return std::unexpected(ConsensusError::StorageFailure);
+                }
+                proof.descendants.push_back(std::move(descendant.value()));
+            }
+            return proof;
+        }
+
+        // Keeps the stored copy: the first one is the one that this node checked and voted for.
+        bool store_missing_proposal(DbConnector& database, const Proposal& proposal) {
+            const auto hash = hash_header(proposal.header);
+            const auto rows = database.select("SELECT hash FROM consensus_proposals WHERE hash = ?",
+                                              "consensus_proposals",
+                                              { { "hash", hash } });
+            return !rows.empty()
+                   || database.replace("consensus_proposals",
+                                       stored_row(hash, proposal.header.height, encode(proposal)));
+        }
+
+        bool store_finality_proof(DbConnector& database, const FinalityProof& proof) {
+            std::vector<std::string> descendants;
+            for (const auto& proposal : proof.descendants) {
+                if (!store_missing_proposal(database, proposal)) {
+                    return false;
+                }
+                descendants.push_back(hash_header(proposal.header));
+            }
+            const auto& batch = proof.finalized_proposal.batch;
+            return store_missing_proposal(database, proof.finalized_proposal)
+                   && database.replace("consensus_finality_proofs",
+                                       { { "height", std::to_string(proof.finalized_proposal.header.height) },
+                                         { "first_section", std::to_string(batch.first_section) },
+                                         { "last_section", std::to_string(batch.last_section) },
+                                         { "finalized_hash", hash_header(proof.finalized_proposal.header) },
+                                         { "descendant_hashes", encode(descendants) },
+                                         { "decision_certificate_hash",
+                                           hash_certificate(proof.decision_certificate) } });
         }
 
         bool index_finalized_transactions(DbConnector& database, const Proposal& finalized) {
@@ -219,12 +245,10 @@ namespace ExtraChain::Consensus {
             || !database_->query(std::string(CreateBatchTable))
             || !database_->query(std::string(CreateBatchManifestTable))
             || !database_->query(std::string(CreateCertificateTable))
-            || !database_->query(std::string(CreateTimeoutCertificateTable))
             || !database_->query(std::string(CreateFinalityProofTable))
             || !database_->query(std::string(CreateProposalHeightIndex))
             || !database_->query(std::string(CreateBatchHeightIndex))
             || !database_->query(std::string(CreateCertificateHeightIndex))
-            || !database_->query(std::string(CreateTimeoutCertificateHeightIndex))
             || !database_->query(std::string(CreateFinalitySectionIndex))
             || !database_->query(std::string(CreateFinalizedTransactionTable))) {
             database_.reset();
@@ -255,12 +279,10 @@ namespace ExtraChain::Consensus {
             const auto proposals     = database_->select("SELECT hash FROM consensus_proposals LIMIT 1");
             const auto certificates  = database_->select("SELECT hash FROM consensus_certificates LIMIT 1");
             const auto batches       = database_->select("SELECT hash FROM consensus_batches LIMIT 1");
-            const auto timeout_votes = database_->select("SELECT vote_key FROM safety_timeout_votes LIMIT 1");
-            const auto timeout_certificates =
-                database_->select("SELECT hash FROM consensus_timeout_certificates LIMIT 1");
+            const auto timeout_votes   = database_->select("SELECT vote_key FROM safety_timeout_votes LIMIT 1");
             const auto finality_proofs = database_->select("SELECT height FROM consensus_finality_proofs LIMIT 1");
             if (!votes.empty() || !timeout_votes.empty() || !proposals.empty() || !batches.empty()
-                || !certificates.empty() || !timeout_certificates.empty() || !finality_proofs.empty()) {
+                || !certificates.empty() || !finality_proofs.empty()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
             return std::optional<SafetyState> {};
@@ -332,10 +354,8 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
-    std::expected<bool, ConsensusError> SafetyStore::persist_timeout_vote(
-        const TimeoutVote&                                vote,
-        const SafetyState&                                state,
-        const std::function<bool(const std::string&)>& supersedes) {
+    std::expected<bool, ConsensusError> SafetyStore::persist_timeout_vote(const TimeoutVote& vote,
+                                                                          const SafetyState& state) {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {
             return std::unexpected(ConsensusError::StorageUnavailable);
@@ -354,12 +374,10 @@ namespace ExtraChain::Consensus {
             if (!stored.has_value()) {
                 return std::unexpected(stored.error());
             }
-            if (stored.value().highest_certificate_hash == vote.highest_certificate_hash
-                && stored.value().signature == vote.signature) {
+            if (stored.value().signature == vote.signature) {
                 return false;
             }
-            if (stored.value().highest_certificate_hash == vote.highest_certificate_hash || !supersedes
-                || !supersedes(stored.value().highest_certificate_hash)) {
+            if (stored.value().highest_certificate.view >= vote.highest_certificate.view) {
                 return std::unexpected(ConsensusError::ConflictingVote);
             }
         }
@@ -480,10 +498,10 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<void, ConsensusError> SafetyStore::persist_certificate_state(
-        const QuorumCertificate&            certificate,
-        const Proposal&                     proposal,
-        const SafetyState&                  state,
-        const std::optional<FinalityProof>& proof) {
+        const QuorumCertificate&          certificate,
+        const Proposal&                   proposal,
+        const SafetyState&                state,
+        const std::vector<FinalityProof>& proofs) {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open() || certificate.header_hash != hash_header(proposal.header)) {
             return std::unexpected(ConsensusError::StorageFailure);
@@ -513,47 +531,14 @@ namespace ExtraChain::Consensus {
                                                               { { "hash", hash_certificate(certificate) },
                                                                 { "height", std::to_string(certificate.height) },
                                                                 { "payload", encode(certificate) } });
-        bool proof_stored = true;
-        if (certificate_stored && proof.has_value()) {
-            const auto& value = proof.value();
-            proof_stored =
-                database_
-                    ->replace("consensus_finality_proofs",
-                              { { "height", std::to_string(value.finalized_proposal.header.height) },
-                                { "first_section", std::to_string(value.finalized_proposal.batch.first_section) },
-                                { "last_section", std::to_string(value.finalized_proposal.batch.last_section) },
-                                { "finalized_hash", hash_header(value.finalized_proposal.header) },
-                                { "child_hash", hash_header(value.child_proposal.header) },
-                                { "grandchild_hash", hash_header(value.grandchild_proposal.header) },
-                                { "decision_certificate_hash", hash_certificate(value.decision_certificate) } })
-                && index_finalized_transactions(*database_, value.finalized_proposal);
-        }
+        const bool proofs_stored =
+            certificate_stored && std::ranges::all_of(proofs, [&](const auto& proof) {
+                return store_finality_proof(*database_, proof)
+                       && index_finalized_transactions(*database_, proof.finalized_proposal);
+            });
         const auto state_stored =
-            certificate_stored && proof_stored
-                ? persist_state_unlocked(state)
-                : std::expected<void, ConsensusError>(std::unexpected(ConsensusError::StorageFailure));
-        if (!state_stored.has_value() || !database_->query("COMMIT")) {
-            database_->query("ROLLBACK");
-            return std::unexpected(ConsensusError::StorageFailure);
-        }
-        return {};
-    }
-
-    std::expected<void, ConsensusError> SafetyStore::persist_timeout_certificate_state(
-        const TimeoutCertificate& certificate,
-        const SafetyState&        state) {
-        std::lock_guard lock(mutex_);
-        if (!database_ || !database_->is_open() || !database_->query("BEGIN IMMEDIATE TRANSACTION")) {
-            return std::unexpected(ConsensusError::StorageFailure);
-        }
-        const bool certificate_stored = database_->replace("consensus_timeout_certificates",
-                                                           { { "hash", hash_timeout_certificate(certificate) },
-                                                             { "height", std::to_string(certificate.height) },
-                                                             { "payload", encode(certificate) } });
-        const auto state_stored =
-            certificate_stored
-                ? persist_state_unlocked(state)
-                : std::expected<void, ConsensusError>(std::unexpected(ConsensusError::StorageFailure));
+            proofs_stored ? persist_state_unlocked(state)
+                          : std::expected<void, ConsensusError>(std::unexpected(ConsensusError::StorageFailure));
         if (!state_stored.has_value() || !database_->query("COMMIT")) {
             database_->query("ROLLBACK");
             return std::unexpected(ConsensusError::StorageFailure);
@@ -581,6 +566,29 @@ namespace ExtraChain::Consensus {
             result.push_back(value.value());
         }
         return result;
+    }
+
+    std::expected<std::optional<Proposal>, ConsensusError> SafetyStore::load_proposal(
+        std::string_view header_hash) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open()) {
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        }
+        const auto rows = database_->select("SELECT payload FROM consensus_proposals WHERE hash = ?",
+                                            "consensus_proposals",
+                                            { { "hash", std::string(header_hash) } });
+        if (rows.empty()) {
+            return std::optional<Proposal> {};
+        }
+        const auto payload = rows.front().find("payload");
+        if (payload == rows.front().end()) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        auto value = decode<Proposal>(payload->second);
+        if (!value.has_value()) {
+            return std::unexpected(value.error());
+        }
+        return std::optional<Proposal>(std::move(value.value()));
     }
 
     std::expected<std::optional<SectionBatchData>, ConsensusError> SafetyStore::load_batch(
@@ -697,29 +705,6 @@ namespace ExtraChain::Consensus {
         return result;
     }
 
-    std::expected<std::vector<TimeoutCertificate>, ConsensusError> SafetyStore::load_timeout_certificates(
-        std::uint64_t minimum_height) {
-        std::lock_guard lock(mutex_);
-        if (!database_ || !database_->is_open()) {
-            return std::unexpected(ConsensusError::StorageUnavailable);
-        }
-        std::vector<TimeoutCertificate> result;
-        for (const auto& row :
-             database_->select(fmt::format("SELECT payload FROM consensus_timeout_certificates WHERE height >= {}",
-                                           minimum_height))) {
-            const auto payload = row.find("payload");
-            if (payload == row.end()) {
-                return std::unexpected(ConsensusError::StorageFailure);
-            }
-            const auto value = decode<TimeoutCertificate>(payload->second);
-            if (!value.has_value()) {
-                return std::unexpected(value.error());
-            }
-            result.push_back(value.value());
-        }
-        return result;
-    }
-
     std::expected<std::vector<FinalityProof>, ConsensusError> SafetyStore::load_finality_proofs_after(
         std::uint64_t height,
         std::size_t   limit) {
@@ -729,7 +714,7 @@ namespace ExtraChain::Consensus {
         }
         std::vector<FinalityProof> result;
         const auto                 rows = database_->select(
-            fmt::format("SELECT finalized_hash, child_hash, grandchild_hash, decision_certificate_hash "
+            fmt::format("SELECT finalized_hash, descendant_hashes, decision_certificate_hash "
                                         "FROM consensus_finality_proofs WHERE height > {} ORDER BY height ASC LIMIT {}",
                         height,
                         limit));
@@ -751,7 +736,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
         const auto rows = database_->select(
-            fmt::format("SELECT finalized_hash, child_hash, grandchild_hash, decision_certificate_hash "
+            fmt::format("SELECT finalized_hash, descendant_hashes, decision_certificate_hash "
                         "FROM consensus_finality_proofs WHERE first_section <= {} AND last_section >= {} "
                         "ORDER BY height DESC LIMIT 1",
                         section,
@@ -783,10 +768,10 @@ namespace ExtraChain::Consensus {
         if (height == heights.front().end()) {
             return std::unexpected(ConsensusError::StorageFailure);
         }
-        const auto rows = database_->select(
-            fmt::format("SELECT finalized_hash, child_hash, grandchild_hash, decision_certificate_hash "
-                        "FROM consensus_finality_proofs WHERE height = {}",
-                        height->second));
+        const auto rows =
+            database_->select(fmt::format("SELECT finalized_hash, descendant_hashes, decision_certificate_hash "
+                                          "FROM consensus_finality_proofs WHERE height = {}",
+                                          height->second));
         if (rows.size() != 1) {
             return std::unexpected(ConsensusError::StorageFailure);
         }
@@ -798,16 +783,11 @@ namespace ExtraChain::Consensus {
     }
 
     std::string SafetyStore::vote_key(const Vote& vote) {
-        return fmt::format("{}:{}:{}:{}:{}",
-                           vote.epoch,
-                           vote.height,
-                           vote.round,
-                           std::to_underlying(vote.phase),
-                           vote.validator_id);
+        return fmt::format("{}:{}:{}", vote.epoch, vote.view, vote.validator_id);
     }
 
     std::string SafetyStore::timeout_vote_key(const TimeoutVote& vote) {
-        return fmt::format("{}:{}:{}:{}", vote.epoch, vote.height, vote.round, vote.validator_id);
+        return fmt::format("{}:{}:{}", vote.epoch, vote.view, vote.validator_id);
     }
 
     std::expected<void, ConsensusError> SafetyStore::persist_state_unlocked(const SafetyState& state) {

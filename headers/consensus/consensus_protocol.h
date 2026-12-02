@@ -217,7 +217,7 @@ namespace ExtraChain::Consensus {
         std::uint64_t first_dag_section         = 0;
         std::string   previous_section_root;
         std::string   previous_state_commitment;
-        std::string   previous_decision_certificate_hash;
+        std::string   previous_header_hash;
         std::string   epoch_change_hash;
         std::string   validator_set_hash;
 
@@ -230,7 +230,7 @@ namespace ExtraChain::Consensus {
                        first_dag_section,
                        previous_section_root,
                        previous_state_commitment,
-                       previous_decision_certificate_hash,
+                       previous_header_hash,
                        epoch_change_hash,
                        validator_set_hash)
     };

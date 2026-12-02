@@ -17,6 +17,7 @@
 
 #include "chain/actor_index.h"
 #include "chain/dag.h"
+#include "consensus/voting_rules.h"
 #include "contracts/contract_transaction.h"
 #include "contracts/contract_order.h"
 #include "contracts/standard_token.h"
@@ -39,9 +40,9 @@ namespace ExtraChain::Consensus {
         // batch whole duplicated the chain there (5 GB per node per hour with mining proofs).
         constexpr std::uint64_t RetainedStoredBatches = 64;
 
-        // Upper bound of the pacemaker delay in a round, without the per-node jitter.
-        std::uint64_t round_timeout_ms(const ShadowConfiguration& configuration, std::uint64_t round) {
-            const auto multiplier = std::uint64_t(1) << std::min<std::uint64_t>(round, 10);
+        // Upper bound of the pacemaker delay in a view, without the per-node jitter.
+        std::uint64_t view_timeout_ms(const ShadowConfiguration& configuration, std::uint64_t doublings) {
+            const auto multiplier = std::uint64_t(1) << std::min<std::uint64_t>(doublings, 10);
             return configuration.proposal_timeout_ms > configuration.maximum_timeout_ms / multiplier
                        ? configuration.maximum_timeout_ms
                        : configuration.proposal_timeout_ms * multiplier;
@@ -52,15 +53,15 @@ namespace ExtraChain::Consensus {
         // it can no longer postpone that validator's next timeout vote.
         constexpr std::uint64_t QuietValidatorMarginMs = 1'250;
 
-        // Where the pacemaker stands. A certificate that leaves it in place must not restart the
-        // round timer: at height 932 round 2 on the stand, copies of the round-1 timeout
-        // certificate resent to quiet validators restarted their 16-second timer every few
-        // seconds, so they never timed the round out and stayed quiet for good.
-        std::tuple<std::uint64_t, std::uint64_t, std::uint64_t> pacemaker_position(const SafetyState& state) {
-            const auto& highest = state.highest_certificate;
-            return { highest.has_value() ? highest->height : 0,
-                     highest.has_value() ? highest->round : 0,
-                     state.current_round };
+        bool contains_epoch_change(const SectionBatchData& batch) {
+            WireFormat::Scope canonical_scope(WireFormat::Mode::Canonical);
+            return std::ranges::any_of(batch.sections, [](const auto& entry) {
+                const auto section = Json::deserialize<Section>(entry.second);
+                return section.has_value()
+                       && std::ranges::any_of(section.value().transactions, [](const auto& transaction) {
+                              return transaction.type() == TransactionType::EpochChange;
+                          });
+            });
         }
 
         template <typename Map>
@@ -387,10 +388,12 @@ namespace ExtraChain::Consensus {
         applied_checkpoint_.reset();
         finalized_mining_.reset();
         staged_mining_.clear();
+        projected_mining_.clear();
         mining_verifier_.reset();
         latest_proposal_.reset();
         latest_certificate_.reset();
         latest_timeout_certificate_.reset();
+        observed_timeouts_.clear();
         pending_checkpoints_.clear();
         pending_batches_.clear();
         pending_proposals_.clear();
@@ -617,25 +620,11 @@ namespace ExtraChain::Consensus {
         // the proposal channel is the one delivery path such a node demonstrably
         // still has. apply_certificate validates quorum and signatures itself, so
         // nothing is trusted beyond what the certificate proves.
-        {
-            const auto& state = consensus_->engine().safety_state();
-            const bool  parent_is_news =
-                !state.highest_certificate.has_value()
-                || proposal.parent_certificate.height > state.highest_certificate.value().height
-                // Same height but a different header is a quorum on a competing
-                // branch — exactly the state a bootstrap round race locks a node
-                // into. The engine decides which certificate wins; we only make
-                // sure it gets to see it.
-                || (proposal.parent_certificate.height == state.highest_certificate.value().height
-                    && proposal.parent_certificate.header_hash != state.highest_certificate.value().header_hash);
-            if (proposal.parent_certificate.height > 0 && parent_is_news) {
-                eWarning(
-                    "[Shadow] Proposal at height {} carries an unseen parent certificate at height {}; "
-                    "applying it first",
-                    proposal.header.height,
-                    proposal.parent_certificate.height);
-                apply_certificate(proposal.parent_certificate);
-            }
+        learn_certificate(proposal.parent_certificate, peer_identifier);
+        // A node that cannot vote for this proposal must still follow its view.
+        if (proposal.timeout_certificate.has_value()
+            && proposal.timeout_certificate.value().view >= consensus_->engine().safety_state().current_view) {
+            apply_timeout_certificate(proposal.timeout_certificate.value());
         }
         const auto observed = consensus_->engine().observe_proposal(proposal);
         if (!observed.has_value()) {
@@ -690,11 +679,11 @@ namespace ExtraChain::Consensus {
         if (!accepted.has_value()) {
             return;
         }
-        if (accepted.value().equivocation.has_value()) {
-            eCritical("[Consensus] Double vote detected for validator {} at height {} round {}",
+        if (accepted.value().double_vote.has_value()) {
+            eCritical("[Consensus] Double vote detected for validator {} at height {} view {}",
                       vote.validator_id,
                       vote.height,
-                      vote.round);
+                      vote.view);
         }
         if (accepted.value().certificate.has_value()) {
             const auto& certificate = accepted.value().certificate.value();
@@ -726,56 +715,21 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || !authenticator_ || !(authenticated_sender(peer_identifier) == vote.validator_id)) {
             return;
         }
-        if (auto& observed = observed_timeouts_[vote.validator_id];
-            std::tie(vote.height, vote.round) >= std::tie(observed.height, observed.round)) {
-            observed = ObservedTimeout { .height = vote.height,
-                                         .round  = vote.round,
-                                         .seen   = std::chrono::steady_clock::now() };
-        }
-        // A validator still timing out a round of this height that we already left missed the
-        // timeout certificate that moved us on, and nothing else sends it again. Validators
-        // split across two rounds of one height can then each hold less than a quorum of
-        // timeout votes and stop for good (Ubuntu stand, 6-hour run: rounds 0 and 1 of one
-        // height, 4 and 3 validators, after a partition and a restarted validator).
-        if (const auto& current = consensus_->engine().safety_state();
-            current.highest_certificate.has_value() && current.highest_timeout_certificate.has_value()
-            && vote.height == current.highest_certificate.value().height + 1
-            && vote.height == current.highest_timeout_certificate.value().height
-            && vote.round < current.current_round) {
-            send_to_peer(current.highest_timeout_certificate.value(),
-                         MessageType::ConsensusTimeoutCertificate,
-                         std::string(peer_identifier),
-                         MessageStatus::NoStatus);
-        }
         const auto accepted = consensus_->receive_timeout_vote(vote, peer_identifier);
-        if (!accepted.has_value() && accepted.error() != ConsensusError::InvalidParent)
+        if (!accepted.has_value())
             return;
-        if (accepted.has_value() && accepted.value().equivocation.has_value()) {
-            eCritical("[Shadow] Conflicting timeout votes from validator {} at height {} round {}",
-                      vote.validator_id,
-                      vote.height,
-                      vote.round);
-            return;
+        if (auto& observed = observed_timeouts_[vote.validator_id]; vote.view >= observed.view) {
+            observed = ObservedTimeout { .view = vote.view, .seen = std::chrono::steady_clock::now() };
         }
-        const auto& state = consensus_->engine().safety_state();
-        if (state.highest_certificate.has_value() && vote.height <= state.highest_certificate.value().height) {
-            send_to_peer(state.highest_certificate.value(),
-                         MessageType::ConsensusCertificate,
-                         std::string(peer_identifier),
-                         MessageStatus::NoStatus);
-            return;
+        // Validators split across two views can each hold less than a quorum of timeout votes and stop
+        // for good (Ubuntu stand, 6-hour run: 4 and 3 validators, after a partition and a restart).
+        if (vote.view < consensus_->engine().safety_state().current_view) {
+            send_view_end(vote.view, std::string(peer_identifier));
         }
-        // InvalidParent follows signature verification: the peer has named a certificate we lack.
-        if (!accepted.has_value()
-            || (state.highest_certificate.has_value()
-                && vote.height - 1 > state.highest_certificate.value().height)) {
-            request_sync_from(peer_identifier);
-            return;
+        if (accepted.value().has_value() && apply_timeout_certificate(accepted.value().value())) {
+            send_to_validators(accepted.value().value(), MessageType::ConsensusTimeoutCertificate);
         }
-        if (accepted.value().certificate.has_value()
-            && apply_timeout_certificate(accepted.value().certificate.value())) {
-            send_to_validators(accepted.value().certificate.value(), MessageType::ConsensusTimeoutCertificate);
-        }
+        learn_certificate(vote.highest_certificate, peer_identifier);
     }
 
     void ConsensusService::receive_timeout_certificate(const TimeoutCertificate& certificate,
@@ -784,27 +738,34 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || !authenticator_ || !authenticated_sender(peer_identifier).has_value()) {
             return;
         }
-        if (!apply_timeout_certificate(certificate)
-            && consensus_->engine().verify_timeout_certificate(certificate)) {
-            const auto& state = consensus_->engine().safety_state();
-            if (state.highest_certificate.has_value()
-                && certificate.height <= state.highest_certificate.value().height) {
-                // A timeout certificate below our certified height means its whole
-                // quorum is stuck behind us (the F stall: endless TC rounds for a
-                // height the rest of the committee already passed). Hand the sender
-                // our verified tip — the same cheap push that unsticks a lagging
-                // proposer.
-                send_to_peer(state.highest_certificate.value(),
+        if (apply_timeout_certificate(certificate)) {
+            // A certificate newer than this timeout means that its whole quorum is behind us. Do not
+            // answer with a timeout certificate: the peer could answer it in the same way, forever.
+            const auto& highest = consensus_->engine().safety_state().highest_certificate;
+            if (highest.has_value() && highest.value().view > certificate.view) {
+                send_to_peer(highest.value(),
                              MessageType::ConsensusCertificate,
                              std::string(peer_identifier),
                              MessageStatus::NoStatus);
-            } else if (!state.highest_certificate.has_value()
-                       || certificate.height > state.highest_certificate.value().height + 1) {
-                // A timeout certificate for a height we have not even certified
-                // means we are the ones behind.
-                request_sync_from({ });
             }
+            learn_certificate(certificate.highest_certificate, peer_identifier);
         }
+    }
+
+    void ConsensusService::learn_certificate(const QuorumCertificate& certificate,
+                                             std::string_view         peer_identifier) {
+        const auto& engine = consensus_->engine();
+        if (certificate.phase == Phase::Genesis || certificate.height <= engine.safety_state().finalized_height
+            || engine.certified(certificate.header_hash)) {
+            return;
+        }
+        if (!engine.proposal_for(certificate.header_hash).has_value()) {
+            if (engine.verify_certificate(certificate)) {
+                request_sync_from(peer_identifier);
+            }
+            return;
+        }
+        apply_certificate(certificate);
     }
 
     void ConsensusService::receive_batch_request(const SectionBatchRequest& request,
@@ -869,6 +830,10 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || !authenticator_ || !authenticated_sender(peer_identifier).has_value()) {
             return;
         }
+        accept_batch_data(batch, peer_identifier);
+    }
+
+    void ConsensusService::accept_batch_data(const SectionBatchData& batch, std::string_view peer_identifier) {
         // Batch requests go to the whole committee, so one payload comes back from
         // every validator that holds it. Staging the same bytes again changes
         // nothing, but each copy still pays a full deserialize-and-validate pass
@@ -973,14 +938,12 @@ namespace ExtraChain::Consensus {
         queue_next_checkpoint();
     }
 
-    void ConsensusService::receive_sync_request(const ShadowSyncRequest& request,
-                                                const Responder&         responder,
-                                                std::string_view         peer_identifier) {
-        std::lock_guard lock(mutex_);
+    std::optional<ShadowSyncResponse> ConsensusService::make_sync_response(
+        const ShadowSyncRequest& request) const {
         if (!consensus_ || request.protocol_version != ProtocolVersion
             || request.network_id != consensus_->engine().validators().document().network_id
             || request.epoch != consensus_->engine().validators().document().epoch) {
-            return;
+            return std::nullopt;
         }
 
         ShadowSyncResponse response {
@@ -991,8 +954,8 @@ namespace ExtraChain::Consensus {
         const auto proofs =
             consensus_->engine().finality_proofs_after(request.finalized_height, MaximumShadowSyncProofs);
         if (!proofs.has_value()) {
-            eWarning("[Shadow] Cannot load finality proofs for peer {}", peer_identifier);
-            return;
+            eWarning("[Shadow] Cannot load finality proofs for a sync response");
+            return std::nullopt;
         }
         std::uint64_t total_bytes = 0;
         for (const auto& proof : proofs.value()) {
@@ -1003,17 +966,52 @@ namespace ExtraChain::Consensus {
                 || total_bytes > MaximumShadowSyncBytes - batch.value().manifest.payload_bytes) {
                 break;
             }
+            // A proof can contain many blocks. The first one is always sent, so the peer can continue.
+            const auto proof_bytes = MessagePack::serialize(proof).size();
             total_bytes += batch.value().manifest.payload_bytes;
+            if (!response.proofs.empty()
+                && (proof_bytes > MaximumShadowSyncBytes || total_bytes > MaximumShadowSyncBytes - proof_bytes)) {
+                break;
+            }
+            total_bytes = std::min<std::uint64_t>(total_bytes + proof_bytes, MaximumShadowSyncBytes);
             response.proofs.push_back(proof);
             response.batches.push_back(batch.value());
         }
+        const auto& state = consensus_->engine().safety_state();
+        const auto  last  = response.proofs.empty() ? request.finalized_height
+                                                    : response.proofs.back().finalized_proposal.header.height;
+        if (last >= state.finalized_height && state.highest_certificate.has_value()) {
+            response.certified_tip = state.highest_certificate;
+            for (auto certificate = state.highest_certificate.value();
+                 certificate.phase != Phase::Genesis && certificate.height > state.finalized_height
+                 && response.certified.size() < MaximumStagedAncestors;) {
+                const auto proposal = consensus_->engine().proposal_for(certificate.header_hash);
+                if (!proposal.has_value()) {
+                    break;
+                }
+                certificate = proposal.value().parent_certificate;
+                response.certified.push_back(proposal.value());
+            }
+            std::ranges::reverse(response.certified);
+        }
+        return response;
+    }
+
+    void ConsensusService::receive_sync_request(const ShadowSyncRequest& request,
+                                                const Responder&         responder,
+                                                std::string_view         peer_identifier) {
+        std::lock_guard lock(mutex_);
+        const auto      response = make_sync_response(request);
+        if (!response.has_value()) {
+            return;
+        }
         if (relay_context_.has_value()) {
-            send_to_peer(response,
+            send_to_peer(response.value(),
                          MessageType::ConsensusSyncResponse,
                          std::string(peer_identifier),
                          MessageStatus::Response);
         } else {
-            responder.send_response(response,
+            responder.send_response(response.value(),
                                     MessageType::ConsensusSyncResponse,
                                     SendMode::Focused,
                                     MessageStatus::Response);
@@ -1062,6 +1060,7 @@ namespace ExtraChain::Consensus {
             || response.network_id != consensus_->engine().validators().document().network_id
             || response.epoch != consensus_->engine().validators().document().epoch
             || response.proofs.size() > MaximumShadowSyncProofs
+            || response.certified.size() > MaximumStagedAncestors
             || response.batches.size() != response.proofs.size()) {
             return;
         }
@@ -1090,6 +1089,9 @@ namespace ExtraChain::Consensus {
             // processed we may have moved on, so proofs we no longer need are the
             // normal case, not a malformed answer: skip that prefix and keep the
             // rest instead of discarding a response that carries what we still lack.
+            // One certificate can also make later blocks of this reply final, if we
+            // have their batches. A final block cannot pass the checks again.
+            expected_height = std::max(expected_height, consensus_->engine().safety_state().finalized_height + 1);
             if (proof.finalized_proposal.header.height < expected_height) {
                 continue;
             }
@@ -1101,21 +1103,23 @@ namespace ExtraChain::Consensus {
                 eWarning("[Shadow] Invalid finality proof from {}", peer_identifier);
                 return;
             }
-            for (const auto* proposal :
-                 { &proof.finalized_proposal, &proof.child_proposal, &proof.grandchild_proposal }) {
-                // The live validator ran these proposals through the same checks as
-                // a fresh proposal, which a node that is behind cannot pass: it
-                // lacks the sections and the staged ancestors those checks need.
-                // The proof already verified the certificates over these headers;
-                // store them, and let the batch validation below judge the payload.
-                const auto observed = consensus_->engine().observe_certified_proposal(*proposal);
-                if (!observed.has_value()) {
-                    eWarning("[Shadow] Invalid proposal at height {} in a finality proof from {}: {}",
-                             proposal->header.height,
-                             peer_identifier,
-                             std::to_underlying(observed.error()));
-                    return;
+            // The live validator ran these proposals through the same checks as
+            // a fresh proposal, which a node that is behind cannot pass: it
+            // lacks the sections and the staged ancestors those checks need.
+            // The proof already verified the certificates over these headers;
+            // store them, and let the batch validation below judge the payload.
+            auto observed = consensus_->engine().observe_certified_proposal(proof.finalized_proposal);
+            for (const auto& descendant : proof.descendants) {
+                if (observed.has_value()) {
+                    observed = consensus_->engine().observe_certified_proposal(descendant);
                 }
+            }
+            if (!observed.has_value()) {
+                eWarning("[Shadow] Invalid proposal in the finality proof of height {} from {}: {}",
+                         proof.finalized_proposal.header.height,
+                         peer_identifier,
+                         std::to_underlying(observed.error()));
+                return;
             }
 
             const auto finalized_hash = hash_header(proof.finalized_proposal.header);
@@ -1138,14 +1142,18 @@ namespace ExtraChain::Consensus {
                 return;
             }
 
-            for (const auto* certificate :
-                 { &proof.child_proposal.parent_certificate, &proof.grandchild_proposal.parent_certificate }) {
-                const auto accepted = consensus_->receive_certificate(*certificate);
-                if (!accepted.has_value()) {
+            // An earlier certificate can make this block final, and it can also decide later blocks whose
+            // batches come with the next proofs. The last block of an epoch starts a new engine, which
+            // does not accept the other certificates.
+            const auto is_final = [&] {
+                return consensus_->engine().safety_state().finalized_height >= expected_height;
+            };
+            for (const auto& descendant : proof.descendants) {
+                if (!is_final() && !apply_certificate(descendant.parent_certificate)) {
                     return;
                 }
             }
-            if (!apply_certificate(proof.decision_certificate)) {
+            if (!is_final() && (!apply_certificate(proof.decision_certificate) || !is_final())) {
                 return;
             }
             ++expected_height;
@@ -1157,11 +1165,44 @@ namespace ExtraChain::Consensus {
             pause_voting("synchronized finality could not be applied");
             return;
         }
+        learn_certified_blocks(response, peer_identifier);
+        // The parents of kept batches can come in a reply too.
+        for (const auto& batch : response.batches)
+            retry_orphan_children(batch.header_hash);
         reset_timeout();
         const auto finalized_height = consensus_->engine().safety_state().finalized_height;
         if (!response.proofs.empty() && peer_identifier == last_sync_peer_ && finalized_height > initial_height
             && pipelined != finalized_height) {
             request_sync_from(peer_identifier, true);
+        }
+    }
+
+    void ConsensusService::learn_certified_blocks(const ShadowSyncResponse& response,
+                                                  std::string_view          peer_identifier) {
+        auto& engine = consensus_->engine();
+        if (!response.certified_tip.has_value() || response.certified.empty()
+            || response.epoch != engine.validators().document().epoch
+            || response.certified.front().header.height > engine.safety_state().finalized_height + 1) {
+            return;
+        }
+        for (std::size_t index = 0; index < response.certified.size(); ++index) {
+            const auto& proposal    = response.certified[index];
+            const auto& certificate = index + 1 < response.certified.size()
+                                          ? response.certified[index + 1].parent_certificate
+                                          : response.certified_tip.value();
+            // The quorum checked the content of this block, so a node that is behind can store it. Its
+            // batch comes separately, and this node checks it before its own votes.
+            if (certificate.header_hash != hash_header(proposal.header) || !engine.verify_certificate(certificate)
+                || !engine.observe_certified_proposal(proposal).has_value()) {
+                eWarning("[Shadow] Invalid certified block at height {} from {}",
+                         proposal.header.height,
+                         peer_identifier);
+                return;
+            }
+            learn_certificate(certificate, peer_identifier);
+            if (response.epoch != consensus_->engine().validators().document().epoch) {
+                return;
+            }
         }
     }
 
@@ -1474,6 +1515,7 @@ namespace ExtraChain::Consensus {
         latest_proposal_.reset();
         latest_certificate_.reset();
         latest_timeout_certificate_.reset();
+        observed_timeouts_.clear();
         pending_checkpoints_.clear();
         pending_batches_.clear();
         pending_proposals_.clear();
@@ -1556,20 +1598,23 @@ namespace ExtraChain::Consensus {
     }
 
     bool ConsensusService::apply_certificate(const QuorumCertificate& certificate, bool announce) {
-        const auto before    = pacemaker_position(consensus_->engine().safety_state());
-        const auto finalized = consensus_->receive_certificate(certificate);
-        if (!finalized.has_value()) {
+        const auto view     = consensus_->engine().safety_state().current_view;
+        const auto accepted = consensus_->receive_certificate(certificate);
+        if (!accepted.has_value()) {
+            if (accepted.error() == ConsensusError::ConflictingFinality) {
+                eCritical(
+                    "[Shadow] Certificate {} at height {} makes a chain final without our final block at "
+                    "height {}; voting halted",
+                    hash_certificate(certificate),
+                    certificate.height,
+                    consensus_->engine().safety_state().finalized_height);
+                halt_voting();
+                return false;
+            }
             eWarning("[Consensus] Certificate {} at height {} was rejected with error {}",
                      hash_certificate(certificate),
                      certificate.height,
-                     std::to_underlying(finalized.error()));
-            if (finalized.error() == ConsensusError::DataUnavailable) {
-                // The certificate itself may well have been kept, with only its
-                // checkpoint deferred for a gap below it — so try to close that gap
-                // locally before asking the committee for a replay.
-                catch_up_deferred_finalization();
-                request_sync_from({ });
-            }
+                     std::to_underlying(accepted.error()));
             return false;
         }
         latest_certificate_ = certificate;
@@ -1581,14 +1626,21 @@ namespace ExtraChain::Consensus {
             pending_batches_.erase(latest_proposal_.value().batch.last_section);
             pending_checkpoints_.erase(latest_proposal_.value().batch.last_section);
         }
-        if (pacemaker_position(consensus_->engine().safety_state()) != before) {
-            round_opened_ = std::chrono::steady_clock::now();
+        // A certificate that does not change the view must not restart its timer. On the stand, copies
+        // of one certificate restarted a 16-second timer every few seconds, and it never fired.
+        if (consensus_->engine().safety_state().current_view != view) {
+            view_opened_ = std::chrono::steady_clock::now();
             reset_timeout();
         }
-        if (finalized.value().has_value() && !apply_finalized_checkpoint(finalized.value().value())) {
-            return false;
+        for (const auto& checkpoint : accepted.value().finalized) {
+            if (!apply_finalized_checkpoint(checkpoint)) {
+                return false;
+            }
         }
         catch_up_deferred_finalization();
+        if (accepted.value().deferred) {
+            request_sync_from({});
+        }
         const auto finalized_height = consensus_->engine().safety_state().finalized_height;
         const auto applied_height =
             consensus_->configuration().mode == ShadowMode::Finality
@@ -1668,14 +1720,20 @@ namespace ExtraChain::Consensus {
             return std::unexpected(initialized_mining.error());
         // The certified proposal's state is usually staged already: the node projected
         // it when that certificate became its highest. The signed root is checked below.
-        const auto staged = staged_mining_.find(checkpoint.header_hash);
-        auto       mining = finalized_mining_.value().header_hash == checkpoint.header_hash
-                                ? std::expected<MiningState, ConsensusError> { finalized_mining_.value().state }
-                            : staged != staged_mining_.end()
-                                ? std::expected<MiningState, ConsensusError> { staged->second }
-                                : project_mining_state(batch.value(), proposal.parent_certificate);
-        if (!mining.has_value() || mining_state_root(mining.value()) != proposal.state.mining_state_root)
-            return std::unexpected(mining.has_value() ? ConsensusError::InvalidRoot : mining.error());
+        const bool        already_final = finalized_mining_.value().header_hash == checkpoint.header_hash;
+        SharedMiningState mining;
+        if (!already_final) {
+            const auto staged    = staged_mining_.find(checkpoint.header_hash);
+            const auto projected = staged != staged_mining_.end()
+                                       ? std::expected<SharedMiningState, ConsensusError> { staged->second }
+                                       : project_mining_state(batch.value(), proposal.parent_certificate);
+            if (!projected.has_value())
+                return std::unexpected(projected.error());
+            mining = projected.value();
+        }
+        if ((already_final ? mining_state_root(finalized_mining_.value().state) : mining->root)
+            != proposal.state.mining_state_root)
+            return std::unexpected(ConsensusError::InvalidRoot);
         const auto installed = node_.dag()->install_shadow_batch(proposal,
                                                                  batch.value(),
                                                                  consensus_->configuration().maximum_batch_bytes,
@@ -1691,9 +1749,11 @@ namespace ExtraChain::Consensus {
         if (!epoch_changes.has_value()) {
             return std::unexpected(epoch_changes.error());
         }
-        const auto mining_committed = persist_mining_state(proof, std::move(mining.value()));
-        if (!mining_committed.has_value())
-            return std::unexpected(mining_committed.error());
+        if (!already_final) {
+            const auto mining_committed = persist_mining_state(proof, mining->state);
+            if (!mining_committed.has_value())
+                return std::unexpected(mining_committed.error());
+        }
         const auto intents_committed = finalize_intents(finalized.value(), checkpoint);
         if (!intents_committed.has_value()) {
             return std::unexpected(intents_committed.error());
@@ -1768,24 +1828,21 @@ namespace ExtraChain::Consensus {
     }
 
     bool ConsensusService::apply_timeout_certificate(const TimeoutCertificate& certificate) {
-        const auto before   = pacemaker_position(consensus_->engine().safety_state());
+        const auto view     = consensus_->engine().safety_state().current_view;
         const auto accepted = consensus_->receive_timeout_certificate(certificate);
         if (!accepted.has_value()) {
-            eWarning("[Shadow] Timeout certificate at height {} round {} was rejected with error {}",
-                     certificate.height,
-                     certificate.round,
+            eWarning("[Shadow] Timeout certificate for view {} was rejected with error {}",
+                     certificate.view,
                      std::to_underlying(accepted.error()));
             return false;
         }
-        latest_timeout_certificate_ = certificate;
-        if (pacemaker_position(consensus_->engine().safety_state()) != before) {
-            round_opened_ = std::chrono::steady_clock::now();
-            eInfo("[Shadow] Timeout certificate opens height {} round {}",
-                  certificate.height,
-                  consensus_->engine().safety_state().current_round);
+        latest_timeout_certificate_ = consensus_->engine().safety_state().highest_timeout_certificate;
+        if (consensus_->engine().safety_state().current_view != view) {
+            view_opened_ = std::chrono::steady_clock::now();
+            eInfo("[Shadow] Timeout certificate opens view {}", consensus_->engine().safety_state().current_view);
             reset_timeout();
         }
-        // A new leader must materialize a checkpoint for the engine's current round.
+        // A new leader must materialize a checkpoint for the engine's current view.
         queue_next_checkpoint();
         return true;
     }
@@ -2084,7 +2141,7 @@ namespace ExtraChain::Consensus {
                                                   .state = state.value(),
                                               });
         pending_batches_.insert_or_assign(section, batch.value());
-        propose_checkpoint(consensus_->engine().safety_state().current_round);
+        propose_checkpoint();
     }
 
     void ConsensusService::queue_next_checkpoint() {
@@ -2131,12 +2188,12 @@ namespace ExtraChain::Consensus {
             target = highest_proposal.value().batch.last_section + ShadowSectionInterval;
         }
         if (requires_intent_v2()) {
-            if (!consensus_->engine().is_local_leader(highest.height + 1,
-                                                      consensus_->engine().safety_state().current_round)) {
+            const auto& safety = consensus_->engine().safety_state();
+            if (!consensus_->engine().is_local_leader() || safety.last_voted_view >= safety.current_view) {
                 return;
             }
             if (pending_checkpoints_.contains(target)) {
-                propose_checkpoint(consensus_->engine().safety_state().current_round);
+                propose_checkpoint();
                 return;
             }
             const auto parent_mining = mining_state_for(highest);
@@ -2146,7 +2203,7 @@ namespace ExtraChain::Consensus {
                 return;
             }
             const auto settlement =
-                next_mining_settlement(parent_mining.value(), target - ShadowSectionInterval + 1);
+                next_mining_settlement(*parent_mining.value(), highest, target - ShadowSectionInterval + 1);
             if (!settlement.has_value()) {
                 eWarning("[Shadow] Mining settlement is unavailable: {}", std::to_underlying(settlement.error()));
                 return;
@@ -2154,9 +2211,9 @@ namespace ExtraChain::Consensus {
             const auto scheduled_total = consensus_->mining_policy().has_value()
                                              ? mining_policy_total(consensus_->mining_policy().value()).value_or(0)
                                              : 0;
-            const bool mining_pending  = !parent_mining.value().epochs.empty()
-                                         || (!parent_mining.value().registrations.empty()
-                                             && parent_mining.value().reserved_units < scheduled_total);
+            const bool mining_pending  = !parent_mining.value()->epochs.empty()
+                                        || (!parent_mining.value()->registrations.empty()
+                                            && parent_mining.value()->reserved_units < scheduled_total);
             const auto projected_nonces = staged_nonces_for(highest, target - ShadowSectionInterval + 1);
             if (!projected_nonces.has_value()) {
                 eWarning("[Shadow] Certified account nonces are unavailable: {}",
@@ -2164,6 +2221,9 @@ namespace ExtraChain::Consensus {
                 return;
             }
             const auto flush_pipeline = has_unfinalized_intents();
+            // The blocks after the last block of an epoch are never final, so they carry no requests.
+            const bool epoch_ended =
+                highest_proposal.has_value() && highest_proposal.value().header.last_height != 0;
             const auto            now_retry      = std::chrono::steady_clock::now();
             std::set<std::string> deferred_requests;
             for (auto iterator = deferred_contract_intents_.begin();
@@ -2179,7 +2239,7 @@ namespace ExtraChain::Consensus {
                 }
             }
             const auto intents =
-                flush_pipeline && !consensus_->mining_policy().has_value()
+                epoch_ended || (flush_pipeline && !consensus_->mining_policy().has_value())
                     ? std::vector<IntentEnvelope> {}
                     : intent_pool_.ready(projected_nonces.value(),
                                          intent_height(),
@@ -2233,7 +2293,7 @@ namespace ExtraChain::Consensus {
                 previous_section_root  = parent.header.section_root;
             }
             // A request takes the time of the block it was collected after: the batch is built before
-            // the proposal and may be proposed again in a later round.
+            // the proposal and may be proposed again in a later view.
             const auto parent_time = highest.phase == Phase::Genesis ? 0 : highest_proposal.value().header.logical_time;
             const auto ancestors   = unapplied_ancestor_transactions(highest, target - ShadowSectionInterval + 1);
             if (!ancestors.has_value()) {
@@ -2293,11 +2353,11 @@ namespace ExtraChain::Consensus {
                 const auto  verifier = mining_verifier();
                 if (verifier.has_value())
                     static_cast<void>(replay_mining_batch(
-                        parent_mining.value(),
+                        *parent_mining.value(),
                         consensus_->mining_policy(),
                         batch.value(),
-                        [this](auto section) {
-                            return mining_finality(section);
+                        [&](auto section) {
+                            return branch_finality(highest, section);
                         },
                         *verifier.value(),
                         &invalid_request));
@@ -2315,13 +2375,20 @@ namespace ExtraChain::Consensus {
                          std::to_underlying(state.error()));
                 return;
             }
+            const bool ends_epoch =
+                std::ranges::any_of(intents,
+                                    [](const auto& envelope) {
+                                        return envelope.intent.operation == IntentOperation::EpochChange;
+                                    })
+                && contains_epoch_change(batch.value());
             pending_checkpoints_.insert_or_assign(target,
                                                   ShadowCheckpoint {
-                                                      .batch = batch.value().manifest,
-                                                      .state = state.value(),
+                                                      .batch      = batch.value().manifest,
+                                                      .state      = state.value(),
+                                                      .ends_epoch = ends_epoch,
                                                   });
             pending_batches_.insert_or_assign(target, std::move(batch.value()));
-            propose_checkpoint(consensus_->engine().safety_state().current_round);
+            propose_checkpoint();
             return;
         }
         if (node_.dag()->read_control(SectionId(target)).has_value()) {
@@ -2347,19 +2414,18 @@ namespace ExtraChain::Consensus {
         rebuilding_checkpoints_ = false;
     }
 
-    void ConsensusService::propose_checkpoint(std::uint64_t round) {
+    void ConsensusService::propose_checkpoint() {
         if (!consensus_ || !voting_enabled_ || pending_checkpoints_.empty()) {
             return;
         }
+        const auto view    = consensus_->engine().safety_state().current_view;
         const auto highest = consensus_->engine().safety_state().highest_certificate;
         if (!highest.has_value()) {
             return;
         }
         // The vote and batch are already durable. New intents must not repeat
         // that work or reset the pacemaker for the same proposal.
-        if (latest_proposal_.has_value() && latest_proposal_.value().header.height == highest.value().height + 1
-            && latest_proposal_.value().header.round == round
-            && latest_proposal_.value().header.parent_certificate_hash == hash_certificate(highest.value())) {
+        if (latest_proposal_.has_value() && latest_proposal_.value().header.view == view) {
             return;
         }
         std::uint64_t next_section = 0;
@@ -2382,7 +2448,7 @@ namespace ExtraChain::Consensus {
         if (next_section != 0 && pending_checkpoints_.begin()->second.batch.first_section != next_section) {
             // The pending checkpoint was built against a certificate we have since
             // moved past. Keeping it means proposing a batch that no longer extends
-            // our parent, which every future round rejects the same way, so drop it
+            // our parent, which every future view rejects the same way, so drop it
             // and let the rebuild below produce one for the current parent.
             eWarning("[Shadow] Pending checkpoint {}..{} does not start at expected section {}; rebuilding",
                      pending_checkpoints_.begin()->second.batch.first_section,
@@ -2391,18 +2457,25 @@ namespace ExtraChain::Consensus {
             discard_stale_checkpoints(next_section);
             return;
         }
-        const auto proposal = consensus_->make_checkpoint_proposal(pending_checkpoints_.begin()->second, round);
+        const auto proposal = consensus_->make_checkpoint_proposal(pending_checkpoints_.begin()->second);
         if (!proposal.has_value()) {
-            eWarning("[Shadow] Cannot create proposal for round {}: {}",
-                     round,
+            eWarning("[Shadow] Cannot create proposal for view {}: {}",
+                     view,
                      std::to_underlying(proposal.error()));
             // InvalidParent means this checkpoint cannot extend our highest
             // certificate at all: a leader that keeps it proposes nothing for the
-            // rest of the run while the pacemaker burns rounds (measured: a whole
+            // rest of the run while the pacemaker burns views (measured: a whole
             // committee frozen at height 3 for seven minutes after its leader was
-            // killed mid-proposal). Rebuild against the parent we actually hold.
+            // killed mid-proposal). Rebuild against the parent we actually hold. A
+            // checkpoint of a competing parent can also start at the right section.
             if (proposal.error() == ConsensusError::InvalidParent) {
+                pending_batches_.erase(pending_checkpoints_.begin()->first);
+                pending_checkpoints_.erase(pending_checkpoints_.begin());
                 discard_stale_checkpoints(next_section);
+            }
+            // The newest certificate of the last timeout is for a block that this node does not have.
+            if (proposal.error() == ConsensusError::DataUnavailable) {
+                request_sync_from({});
             }
             return;
         }
@@ -2472,10 +2545,10 @@ namespace ExtraChain::Consensus {
             apply_certificate(accepted.value().certificate.value(), true);
         send_to_validators(proposal_value, MessageType::ConsensusProposal);
         const auto now = std::chrono::steady_clock::now();
-        eInfo("[Shadow] Proposed height {} round {} at +{} ms (leader checks {} ms, {} intents, {} bytes)",
+        eInfo("[Shadow] Proposed height {} view {} at +{} ms (leader checks {} ms, {} intents, {} bytes)",
               proposal_value.header.height,
-              proposal_value.header.round,
-              std::chrono::duration_cast<std::chrono::milliseconds>(now - round_opened_).count(),
+              proposal_value.header.view,
+              std::chrono::duration_cast<std::chrono::milliseconds>(now - view_opened_).count(),
               std::chrono::duration_cast<std::chrono::milliseconds>(now - validation_started).count(),
               batch.manifest.transaction_hashes.size(),
               batch.manifest.payload_bytes);
@@ -2545,7 +2618,7 @@ namespace ExtraChain::Consensus {
             auto held = std::move(orphan->second);
             orphan_batches_.erase(orphan);
             ancestor_requests_[header_hash] = AncestorRequest { now, held.peer };
-            receive_batch_data(held.batch, held.peer);
+            accept_batch_data(held.batch, held.peer);
             return;
         }
         std::vector<std::string> peers;
@@ -2553,7 +2626,7 @@ namespace ExtraChain::Consensus {
             if (validator.node_identifier != node_.node_identifier())
                 peers.push_back(validator.node_identifier);
         // An observer is connected to some validators only. A request to another one was
-        // dropped as "reached no connected target" and cost a whole timeout round.
+        // dropped as "reached no connected target" and cost a whole view timeout.
         const auto connected = node_.network() != nullptr ? node_.network()->active_connection_identifiers()
                                                           : std::vector<std::string> {};
         if (std::ranges::any_of(peers, [&](const auto& peer) {
@@ -2631,7 +2704,7 @@ namespace ExtraChain::Consensus {
                 continue;
             auto held = std::move(orphan->second);
             orphan_batches_.erase(orphan);
-            receive_batch_data(held.batch, held.peer);
+            accept_batch_data(held.batch, held.peer);
         }
     }
 
@@ -2667,19 +2740,20 @@ namespace ExtraChain::Consensus {
             }
             const auto& st = consensus_->engine().safety_state();
             eWarning(
-                "[Shadow] Proposal {} at height {} round {} was not voted for: {} "
-                "(my: last_voted h{} r{}, current_round {}, highest {}, locked {}, finalized {}) at +{} ms",
+                "[Shadow] Proposal {} at height {} view {} was not voted for: {} "
+                "(my: last voted view {}, current view {}, highest view {}, locked view {}, finalized {}) "
+                "at +{} ms",
                 hash_header(proposal.header),
                 proposal.header.height,
-                proposal.header.round,
+                proposal.header.view,
                 std::to_underlying(vote.error()),
-                st.last_voted_height,
-                st.last_voted_round,
-                st.current_round,
-                st.highest_certificate.has_value() ? st.highest_certificate.value().height : 0,
-                st.locked_certificate.has_value() ? st.locked_certificate.value().height : 0,
+                st.last_voted_view,
+                st.current_view,
+                st.highest_certificate.has_value() ? st.highest_certificate.value().view : 0,
+                st.locked_view,
                 st.finalized_height,
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - round_opened_)
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                                                                      - view_opened_)
                     .count());
             return;
         }
@@ -2687,10 +2761,11 @@ namespace ExtraChain::Consensus {
                      MessageType::ConsensusVote,
                      std::string(peer_identifier),
                      MessageStatus::NoStatus);
-        eInfo("[Shadow] Voted height {} round {} at +{} ms",
+        eInfo("[Shadow] Voted height {} view {} at +{} ms",
               proposal.header.height,
-              proposal.header.round,
-              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - round_opened_)
+              proposal.header.view,
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                                                                    - view_opened_)
                   .count());
         pending_proposals_.erase(header_hash);
         reset_timeout();
@@ -2723,56 +2798,62 @@ namespace ExtraChain::Consensus {
             return;
         }
         refresh_peer_authentication();
-        const auto height = consensus_->engine().safety_state().highest_certificate.value().height + 1;
-        const auto round  = consensus_->engine().safety_state().current_round;
-        const auto vote   = consensus_->make_timeout_vote(height, round);
+        const auto view = consensus_->engine().safety_state().current_view;
+        const auto vote = consensus_->make_timeout_vote();
         if (!vote.has_value()) {
-            const auto failure = std::tuple { height, round, vote.error() };
+            const auto failure = std::pair { view, vote.error() };
             if (last_timeout_failure_ != failure) {
                 last_timeout_failure_ = failure;
-                const auto& state     = consensus_->engine().safety_state();
-                eWarning("[Shadow] Cannot create a timeout vote at height {} round {}: {} (last timeout h{} r{})",
-                         height,
-                         round,
-                         std::to_underlying(vote.error()),
-                         state.last_timeout_height,
-                         state.last_timeout_round);
+                eWarning("[Shadow] Cannot create a timeout vote for view {}: {}",
+                         view,
+                         std::to_underlying(vote.error()));
             }
             reset_timeout();
             return;
         }
         last_timeout_failure_.reset();
         const auto accepted = consensus_->engine().accept_timeout_vote(vote.value());
-        if (accepted.has_value() && accepted.value().certificate.has_value()
-            && apply_timeout_certificate(accepted.value().certificate.value())) {
-            send_to_validators(accepted.value().certificate.value(), MessageType::ConsensusTimeoutCertificate);
+        if (accepted.has_value() && accepted.value().has_value()
+            && apply_timeout_certificate(accepted.value().value())) {
+            send_to_validators(accepted.value().value(), MessageType::ConsensusTimeoutCertificate);
         }
         send_to_validators(vote.value(), MessageType::ConsensusTimeoutVote);
-        resend_missed_timeout_certificate(height, std::chrono::steady_clock::now());
+        resend_missed_view_ends(std::chrono::steady_clock::now());
         queue_next_checkpoint();
         reset_timeout();
     }
 
-    void ConsensusService::resend_missed_timeout_certificate(std::uint64_t                         height,
-                                                             std::chrono::steady_clock::time_point now) {
+    void ConsensusService::send_view_end(std::uint64_t view, const std::string& identifier) {
         const auto& state = consensus_->engine().safety_state();
-        if (!state.highest_timeout_certificate.has_value()
-            || state.highest_timeout_certificate.value().height != height)
-            return;
+        if (state.highest_certificate.has_value() && state.highest_certificate.value().view >= view) {
+            send_to_peer(state.highest_certificate.value(),
+                         MessageType::ConsensusCertificate,
+                         identifier,
+                         MessageStatus::NoStatus);
+        }
+        if (state.highest_timeout_certificate.has_value()
+            && state.highest_timeout_certificate.value().view >= view) {
+            send_to_peer(state.highest_timeout_certificate.value(),
+                         MessageType::ConsensusTimeoutCertificate,
+                         identifier,
+                         MessageStatus::NoStatus);
+        }
+    }
+
+    void ConsensusService::resend_missed_view_ends(std::chrono::steady_clock::time_point now) {
+        const auto view  = consensus_->engine().safety_state().current_view;
         const auto quiet = std::chrono::milliseconds(
-            round_timeout_ms(consensus_->configuration(), state.current_round) + QuietValidatorMarginMs);
+            view_timeout_ms(consensus_->configuration(), consensus_->engine().timer_doublings())
+            + QuietValidatorMarginMs);
         for (const auto& validator : consensus_->engine().validators().active()) {
             const auto observed = observed_timeouts_.find(validator.validator_id);
             if (validator.node_identifier == node_.node_identifier() || observed == observed_timeouts_.end()
-                || observed->second.height != height || observed->second.round >= state.current_round
+                || observed->second.view >= view
                 || now - observed->second.resent.value_or(observed->second.seen) < quiet) {
                 continue;
             }
             observed->second.resent = now;
-            send_to_peer(state.highest_timeout_certificate.value(),
-                         MessageType::ConsensusTimeoutCertificate,
-                         validator.node_identifier,
-                         MessageStatus::NoStatus);
+            send_view_end(observed->second.view, validator.node_identifier);
         }
     }
 
@@ -2781,7 +2862,7 @@ namespace ExtraChain::Consensus {
             return;
         }
         const auto& configuration = consensus_->configuration();
-        const auto  base   = round_timeout_ms(configuration, consensus_->engine().safety_state().current_round);
+        const auto  base          = view_timeout_ms(configuration, consensus_->engine().timer_doublings());
         const auto  jitter = std::hash<std::string> {}(node_.node_identifier()) % 251;
         timeout_task_->schedule_after(
             std::chrono::milliseconds(std::min(configuration.maximum_timeout_ms, base + jitter)));
@@ -2979,7 +3060,7 @@ namespace ExtraChain::Consensus {
             const auto mining = project_mining_state(batch, parent);
             if (!mining.has_value())
                 return std::unexpected(mining.error());
-            mining_root = mining_state_root(mining.value());
+            mining_root = mining.value()->root;
         }
 
         auto ancestry = staged_ancestor_transactions(parent, batch.manifest.first_section);
@@ -3023,7 +3104,7 @@ namespace ExtraChain::Consensus {
             const auto deltas = mining_settlement_deltas(transaction);
             if (!deltas.has_value())
                 return std::unexpected(deltas.error());
-            for (const auto& [provider, _] : deltas.value())
+            for (const auto& [provider, _] : *deltas.value())
                 actors.push_back(provider);
         }
         std::ranges::sort(actors, {}, &ActorId::to_string);
@@ -3242,6 +3323,11 @@ namespace ExtraChain::Consensus {
         if (!admitted.has_value()) {
             return admitted;
         }
+        // The engine also calls this check before it keeps a new proposal, and it cannot store the batch
+        // of an unknown proposal. A received proposal is checked again after that.
+        if (!consensus_->engine().proposal_for(local.value().header_hash).has_value()) {
+            return {};
+        }
         if (voting_enabled_) {
             return consensus_->engine().stage_batch_for_vote(std::move(local.value()));
         }
@@ -3360,7 +3446,7 @@ namespace ExtraChain::Consensus {
             }
             return {};
         }
-        // A certified batch can lose to another one certified at the same height in a later round, and
+        // A certified batch can lose to another one certified at the same height in a later view, and
         // either may be finalized. Expiring a request by the highest certificate freed its nonce for a new
         // request while the other batch, which carried it, was finalized, so the new one was rejected.
         // With finality, a request expires only once its last height is applied.
@@ -3610,6 +3696,12 @@ namespace ExtraChain::Consensus {
             if (!verify_intent(envelope, Utils::to_base64(actor.value().key().public_key())))
                 return std::unexpected(ConsensusError::InvalidIntent);
         }
+        // The epoch ends exactly at the block with the change. Later blocks of the epoch are never
+        // final, so a request in them would be lost.
+        const bool is_last = proposal.header.last_height == proposal.header.height;
+        if (epoch_change_seen != is_last || (!belongs_to_ledger(proposal) && !finalized.value().empty())) {
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        }
         return {};
     }
 
@@ -3673,6 +3765,7 @@ namespace ExtraChain::Consensus {
         latest_proposal_.reset();
         latest_certificate_.reset();
         latest_timeout_certificate_.reset();
+        observed_timeouts_.clear();
         pending_checkpoints_.clear();
         pending_batches_.clear();
         pending_proposals_.clear();

@@ -12,7 +12,6 @@
 
 #include <expected>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -36,12 +35,10 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError>                       open();
         std::expected<std::optional<SafetyState>, ConsensusError> load_state();
         std::expected<bool, ConsensusError> persist_vote(const Vote& vote, const SafetyState& state);
-        // A stored vote for the same slot is replaced only when `supersedes` accepts its
-        // highest certificate as older than the new vote's; otherwise it is a conflict.
-        std::expected<bool, ConsensusError> persist_timeout_vote(
-            const TimeoutVote&                                vote,
-            const SafetyState&                                state,
-            const std::function<bool(const std::string&)>& supersedes = {});
+        // A vote with a newer highest certificate replaces the stored vote of the same view. One with
+        // an older certificate is a conflict.
+        std::expected<bool, ConsensusError> persist_timeout_vote(const TimeoutVote& vote,
+                                                                 const SafetyState& state);
         std::expected<void, ConsensusError> persist_state(const SafetyState& state);
         std::expected<void, ConsensusError> persist_proposal(const Proposal& proposal);
         std::expected<void, ConsensusError> persist_batch(const SectionBatchData& batch, std::uint64_t height);
@@ -54,11 +51,9 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError> persist_certificate_state(const QuorumCertificate& certificate,
                                                                       const Proposal&          proposal,
                                                                       const SafetyState&       state,
-                                                                      const std::optional<FinalityProof>& proof);
-        std::expected<void, ConsensusError> persist_timeout_certificate_state(
-            const TimeoutCertificate& certificate,
-            const SafetyState&        state);
+                                                                      const std::vector<FinalityProof>& proofs);
         std::expected<std::vector<Proposal>, ConsensusError> load_proposals(std::uint64_t minimum_height);
+        std::expected<std::optional<Proposal>, ConsensusError>         load_proposal(std::string_view header_hash);
         std::expected<std::optional<SectionBatchData>, ConsensusError> load_batch(std::string_view header_hash);
         // Replaces stored batches below the height by their manifests, a bounded number per
         // call. The sections stay in the DAG; the manifest keeps what the DAG cannot give back
@@ -66,9 +61,7 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError> archive_batches_below(std::uint64_t height);
         std::expected<std::optional<SectionBatchManifest>, ConsensusError> load_batch_manifest(
             std::string_view header_hash);
-        std::expected<std::vector<QuorumCertificate>, ConsensusError>  load_certificates(
-             std::uint64_t minimum_height);
-        std::expected<std::vector<TimeoutCertificate>, ConsensusError> load_timeout_certificates(
+        std::expected<std::vector<QuorumCertificate>, ConsensusError> load_certificates(
             std::uint64_t minimum_height);
         std::expected<std::vector<FinalityProof>, ConsensusError> load_finality_proofs_after(std::uint64_t height,
                                                                                              std::size_t   limit);

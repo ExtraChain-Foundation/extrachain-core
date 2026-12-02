@@ -31,6 +31,7 @@ namespace ExtraChain::Consensus {
     struct ShadowCheckpoint {
         SectionBatchManifest batch;
         StateCommitmentV2    state;
+        bool                 ends_epoch = false;
     };
 
     struct PendingRecoveryV1 {
@@ -69,17 +70,17 @@ namespace ExtraChain::Consensus {
                                                                         const IdentityDocument&      identity);
 
         std::expected<std::optional<Proposal>, ConsensusError> make_checkpoint_proposal(
-            ShadowCheckpoint checkpoint,
-            std::uint64_t    round = 0);
+            ShadowCheckpoint checkpoint);
         std::expected<std::optional<Vote>, ConsensusError> receive_proposal(const Proposal&  proposal,
                                                                             std::string_view peer_identifier);
         std::expected<VoteAcceptance, ConsensusError>      receive_vote(const Vote&      vote,
                                                                         std::string_view peer_identifier);
-        std::expected<TimeoutVote, ConsensusError> make_timeout_vote(std::uint64_t height, std::uint64_t round);
-        std::expected<TimeoutAcceptance, ConsensusError> receive_timeout_vote(const TimeoutVote& vote,
-                                                                              std::string_view   peer_identifier);
+        std::expected<TimeoutVote, ConsensusError>                       make_timeout_vote();
+        std::expected<std::optional<TimeoutCertificate>, ConsensusError> receive_timeout_vote(
+            const TimeoutVote& vote,
+            std::string_view   peer_identifier);
         std::expected<void, ConsensusError> receive_timeout_certificate(const TimeoutCertificate& certificate);
-        std::expected<std::optional<FinalizedCheckpoint>, ConsensusError> receive_certificate(
+        std::expected<CertificateAcceptance, ConsensusError> receive_certificate(
             const QuorumCertificate& certificate);
         std::expected<void, ConsensusError>               schedule_epoch(const EpochChangeV1&               change,
                                                                          ValidatorSet                       next_validators,

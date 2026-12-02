@@ -175,6 +175,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/safety_store.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/shadow_consensus.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/validator_set.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_evidence.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_rules.h
     ${EXTRACHAIN_EMBEDDED_CONTRACTS_HEADER}
     ${CMAKE_CURRENT_LIST_DIR}/sources/dfs/dfs_service.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/dfs/dirs_manager.cpp
@@ -276,6 +278,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/safety_store.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/shadow_consensus.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/validator_set.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/voting_evidence.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/voting_rules.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/wasm_policy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_codec.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/contract_state.cpp

@@ -46,8 +46,8 @@ namespace ExtraChain::Consensus {
         // Last section of the height that started the next epoch; its header is the challenge.
         // Zero while this epoch is the newest.
         std::uint64_t challenge_section = 0;
-        // Parent block time that closes the proof window; zero until the window opens. The height whose
-        // parent time reaches it is the window's last one and sets proof_last_section.
+        // Parent block time that closes the proof window; zero until the window opens. The first height
+        // with such a parent time that ends no other window sets proof_last_section.
         std::uint64_t proof_closes_ms = 0;
 
     private:

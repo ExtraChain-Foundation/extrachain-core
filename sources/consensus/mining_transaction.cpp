@@ -4,7 +4,33 @@
 #include "utils/serialization.h"
 #include "utils/msgpack_limits.h"
 
+#include <deque>
+#include <mutex>
+
 namespace ExtraChain::Consensus {
+    namespace {
+        constexpr std::size_t MaximumCachedSettlements = 8;
+
+        // All fields without the record itself.
+        bool valid_settlement_fields(const Transaction& transaction) {
+            return transaction.type() == TransactionType::MiningSettlement && transaction.sender().is_zero()
+                   && !transaction.receiver().is_zero() && transaction.token().is_zero()
+                   && transaction.amount() == 0 && transaction.timestamp() == 0 && transaction.prev_hashs().empty()
+                   && !transaction.consensus_intent().has_value()
+                   && Utils::is_container_empty(transaction.signature()) && transaction.meta().has_value()
+                   && transaction.meta().value().size() <= 4 * ((MaximumMiningSettlementBytes + 2) / 3)
+                   && transaction.hash()
+                          == mining_settlement_identity(transaction.receiver(), transaction.section());
+        }
+
+        struct SettlementDeltas {
+            std::string                         record;
+            ActorId                             network;
+            SectionId                           section;
+            std::shared_ptr<const MiningDeltas> deltas;
+        };
+    } // namespace
+
     std::string mining_settlement_identity(const ActorId& network, const SectionId& section) {
         const auto value = section.to_int();
         if (network.is_zero() || !value.has_value() || value.value() < 0)
@@ -33,13 +59,7 @@ namespace ExtraChain::Consensus {
 
     std::expected<MiningSettlementRecord, ConsensusError> decode_mining_settlement_transaction(
         const Transaction& transaction) {
-        if (transaction.type() != TransactionType::MiningSettlement || !transaction.sender().is_zero()
-            || transaction.receiver().is_zero() || !transaction.token().is_zero() || transaction.amount() != 0
-            || transaction.timestamp() != 0 || !transaction.prev_hashs().empty()
-            || transaction.consensus_intent().has_value() || !Utils::is_container_empty(transaction.signature())
-            || !transaction.meta().has_value()
-            || transaction.meta().value().size() > 4 * ((MaximumMiningSettlementBytes + 2) / 3)
-            || transaction.hash() != mining_settlement_identity(transaction.receiver(), transaction.section()))
+        if (!valid_settlement_fields(transaction))
             return std::unexpected(ConsensusError::InvalidIntent);
         const auto bytes = Utils::from_base64(transaction.meta().value());
         if (!bytes.has_value() || bytes.value().size() > MaximumMiningSettlementBytes
@@ -75,8 +95,22 @@ namespace ExtraChain::Consensus {
         return verify_mining_settlement(record.value(), settlement.value(), verifier);
     }
 
-    std::expected<std::map<ActorId, BigNumberFloat>, ConsensusError> mining_settlement_deltas(
+    std::expected<std::shared_ptr<const MiningDeltas>, ConsensusError> mining_settlement_deltas(
         const Transaction& transaction) {
+        static std::mutex                   mutex;
+        static std::deque<SettlementDeltas> known;
+        if (!valid_settlement_fields(transaction))
+            return std::unexpected(ConsensusError::InvalidIntent);
+        // The transaction hash contains only the network and the section. Two different records can have
+        // the same one, so the key is the hash of the record.
+        const auto key = Utils::calculate_hash(transaction.meta().value());
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& entry : known)
+                if (entry.record == key && entry.network == transaction.receiver()
+                    && entry.section == transaction.section())
+                    return entry.deltas;
+        }
         const auto record = decode_mining_settlement_transaction(transaction);
         if (!record.has_value())
             return std::unexpected(record.error());
@@ -88,7 +122,7 @@ namespace ExtraChain::Consensus {
         const auto settled = settle_mining_epoch(epoch, proposal.header.dag_section);
         if (!settled.has_value())
             return std::unexpected(settled.error());
-        std::map<ActorId, BigNumberFloat> deltas;
+        MiningDeltas deltas;
         for (const auto& [provider, units] : epoch.rewards) {
             const auto actor = ActorId::create(provider);
             const auto amount =
@@ -97,6 +131,11 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::InvalidIntent);
             deltas.emplace(actor.value(), amount.value());
         }
-        return deltas;
+        auto            result = std::make_shared<const MiningDeltas>(std::move(deltas));
+        std::lock_guard lock(mutex);
+        if (known.size() >= MaximumCachedSettlements)
+            known.pop_front();
+        known.push_back({ key, transaction.receiver(), transaction.section(), result });
+        return result;
     }
 } // namespace ExtraChain::Consensus

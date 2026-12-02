@@ -19,6 +19,7 @@
 #include <memory>
 
 namespace ExtraChain::Consensus {
+    // Private service functions need the service lock. The mining worker uses the same data in its thread.
     class ConsensusStateTestFixture {
     public:
         static void attach(ConsensusService&                service,
@@ -53,6 +54,17 @@ namespace ExtraChain::Consensus {
             service.voting_enabled_ = true;
             service.receive_batch_data(batch, peer);
             service.voting_enabled_ = voting;
+        }
+        // The sender has no connection to this node. Only its relayed message proves who it is.
+        static void receive_relayed_batch(ConsensusService&       service,
+                                          const SectionBatchData& batch,
+                                          const ValidatorRecord&  sender) {
+            std::lock_guard lock(service.mutex_);
+            TEST_REQUIRE(!service.authenticated_sender(sender.node_identifier).has_value());
+            service.relay_context_ =
+                ConsensusService::RelayContext { sender.validator_id, sender.node_identifier, {} };
+            receive_voting_batch(service, batch, sender.node_identifier);
+            service.relay_context_.reset();
         }
         static void receive_observer_proposal(ConsensusService&       service,
                                               const Proposal&         proposal,
@@ -91,18 +103,42 @@ namespace ExtraChain::Consensus {
         static auto project(ConsensusService&        service,
                             const SectionBatchData&  batch,
                             const QuorumCertificate& parent) {
+            std::lock_guard lock(service.mutex_);
             return service.project_mining_state(batch, parent);
         }
-        static auto parent(ConsensusService& service, const QuorumCertificate& parent) {
-            return service.mining_state_for(parent);
+        static std::expected<MiningState, ConsensusError> parent(ConsensusService&        service,
+                                                                 const QuorumCertificate& parent) {
+            std::lock_guard lock(service.mutex_);
+            const auto      state = service.mining_state_for(parent);
+            if (!state.has_value())
+                return std::unexpected(state.error());
+            return *state.value();
         }
-        static auto settlement(ConsensusService& service, const MiningState& parent, std::uint64_t section) {
-            return service.next_mining_settlement(parent, section);
+        static bool kept_states_bounded(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
+            return service.staged_mining_.size() <= 8 && service.projected_mining_.size() <= 8;
+        }
+        // After a block is stored, only the states above it are kept.
+        static bool kept_states_new(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
+            const auto      newer = [&](const auto& entry) {
+                return entry.second->state.section > service.finalized_mining_.value().state.section;
+            };
+            return std::ranges::all_of(service.staged_mining_, newer)
+                   && std::ranges::all_of(service.projected_mining_, newer);
+        }
+        static auto settlement(ConsensusService&        service,
+                               const MiningState&       state,
+                               const QuorumCertificate& parent,
+                               std::uint64_t            section) {
+            std::lock_guard lock(service.mutex_);
+            return service.next_mining_settlement(state, parent, section);
         }
         // Mirrors apply_finalized_checkpoint: project and check the signed root, then persist.
         static std::expected<void, ConsensusError> persist(ConsensusService&       service,
                                                            const FinalityProof&    proof,
                                                            const SectionBatchData& batch) {
+            std::lock_guard lock(service.mutex_);
             const auto initialized = service.initialize_mining_state();
             if (!initialized.has_value())
                 return std::unexpected(initialized.error());
@@ -112,9 +148,9 @@ namespace ExtraChain::Consensus {
             auto state = service.project_mining_state(batch, proposal.parent_certificate);
             if (!state.has_value())
                 return std::unexpected(state.error());
-            if (mining_state_root(state.value()) != proposal.state.mining_state_root)
+            if (state.value()->root != proposal.state.mining_state_root)
                 return std::unexpected(ConsensusError::InvalidRoot);
-            return service.persist_mining_state(proof, std::move(state.value()));
+            return service.persist_mining_state(proof, state.value()->state);
         }
         static ConsensusEngine& engine_of(ConsensusService& service) {
             return service.consensus_->engine();
@@ -123,20 +159,22 @@ namespace ExtraChain::Consensus {
             return service.finalized_batch(proposal);
         }
         static bool apply_timeout(ConsensusService& service, const TimeoutCertificate& certificate) {
+            std::lock_guard lock(service.mutex_);
             return service.apply_timeout_certificate(certificate);
         }
-        static std::uint64_t current_round(ConsensusService& service) {
-            return service.consensus_->engine().safety_state().current_round;
+        static std::uint64_t current_view(ConsensusService& service) {
+            return service.consensus_->engine().safety_state().current_view;
         }
-        static void resend_missed(ConsensusService&                     service,
-                                  std::uint64_t                         height,
-                                  std::chrono::steady_clock::time_point now) {
-            service.resend_missed_timeout_certificate(height, now);
+        static void resend_missed(ConsensusService& service, std::chrono::steady_clock::time_point now) {
+            std::lock_guard lock(service.mutex_);
+            service.resend_missed_view_ends(now);
         }
         static auto next_nonce(ConsensusService& service, const ActorId& sender) {
+            std::lock_guard lock(service.mutex_);
             return service.next_local_nonce(sender);
         }
         static std::uint64_t certified_nonce(ConsensusService& service, const ActorId& sender) {
+            std::lock_guard lock(service.mutex_);
             const auto frontier = service.local_nonce_frontier();
             TEST_REQUIRE(frontier.has_value());
             const auto found = frontier.value().find(sender);
@@ -207,36 +245,46 @@ namespace ExtraChain::Consensus {
             service.last_sync_request_ = { };
         }
         static void expire(ConsensusService& service, const std::string& hash) {
+            std::lock_guard lock(service.mutex_);
             TEST_REQUIRE(service.intent_store_->expire({ hash }).has_value());
             service.intent_pool_.erase({ hash });
         }
         static auto ready(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
             return service.has_unfinalized_intents() ? std::vector<IntentEnvelope> { }
                                                      : service.ready_intents(64, 8 * 1024 * 1024);
         }
         static auto admit(ConsensusService& service, const Proposal& proposal, const SectionBatchData& batch) {
+            std::lock_guard lock(service.mutex_);
             return service.admit_batch_intents(proposal, batch);
         }
         static auto apply(ConsensusService& service, const FinalityProof& proof) {
+            std::lock_guard lock(service.mutex_);
             return service.apply_finality_proof(proof);
         }
         static bool announce(ConsensusService& service, const QuorumCertificate& certificate) {
+            std::lock_guard lock(service.mutex_);
             return service.apply_certificate(certificate, true);
         }
         static void forget(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
             service.finalized_mining_.reset();
             service.staged_mining_.clear();
+            service.projected_mining_.clear();
         }
         static void write_snapshot(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
             TEST_REQUIRE(FileIo::write_atomic(service.directory_ / "mining-state.msgpack",
                                               MessagePack::serialize(service.finalized_mining_.value()))
                              .has_value());
         }
         static bool snapshot_current(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
             return FileIo::read_all(service.directory_ / "mining-state.msgpack").value()
                    == MessagePack::serialize(service.finalized_mining_.value());
         }
         static std::string finalized_root(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
             TEST_REQUIRE(service.initialize_mining_state().has_value());
             return mining_state_root(service.finalized_mining_.value().state);
         }
@@ -508,7 +556,8 @@ int main() {
             transactions.push_back(materialize_intent(envelope, first, height - 1, { }).value());
         const auto parent_state = ConsensusStateTestFixture::parent(service, parent);
         TEST_REQUIRE(parent_state.has_value());
-        const auto settlement = ConsensusStateTestFixture::settlement(service, parent_state.value(), first);
+        const auto settlement =
+            ConsensusStateTestFixture::settlement(service, parent_state.value(), parent, first);
         TEST_REQUIRE(settlement.has_value());
         if (height == 11) {
             TEST_REQUIRE(settlement.value().has_value());
@@ -562,7 +611,26 @@ int main() {
         batch.manifest.data_root        = calculate_data_root(batch.sections);
         const auto projected            = ConsensusStateTestFixture::project(service, batch, parent);
         TEST_REQUIRE(projected.has_value());
-        TEST_REQUIRE_EQ(projected.value().minted_units, height < 11 ? 0 : 10);
+        TEST_REQUIRE_EQ(projected.value()->state.minted_units, height < 11 ? 0 : 10);
+        TEST_REQUIRE_EQ(projected.value()->root, mining_state_root(projected.value()->state));
+        // All checks of one batch share its state. Other sections or another parent do not get it.
+        TEST_REQUIRE(ConsensusStateTestFixture::project(service, batch, parent).value() == projected.value());
+        auto changed_batch                    = batch;
+        changed_batch.sections.front().second = "invalid";
+        const auto changed                    = ConsensusStateTestFixture::project(service, changed_batch, parent);
+        TEST_REQUIRE(!changed.has_value() || changed.value() != projected.value());
+        if (parent.phase != Phase::Genesis) {
+            auto other_parent        = parent;
+            other_parent.header_hash = std::string(64, '0');
+            TEST_REQUIRE(!ConsensusStateTestFixture::project(service, batch, other_parent).has_value());
+        }
+        // Different manifests give different keys, so this makes more states than the limit.
+        for (std::uint64_t number = 1; number <= 9; ++number) {
+            auto variant = batch;
+            variant.manifest.payload_bytes += number;
+            TEST_REQUIRE(ConsensusStateTestFixture::project(service, variant, parent).has_value());
+        }
+        TEST_REQUIRE(ConsensusStateTestFixture::kept_states_bounded(service));
         const auto        root = node->dag()->shadow_batch_section_root(batch).value();
         StateCommitmentV2 state { .network_id                = network.id(),
                                   .epoch                     = 1,
@@ -572,11 +640,12 @@ int main() {
                                   .account_state_root        = std::string(64, 'b'),
                                   .contract_state_root       = std::string(64, 'c'),
                                   .token_registry_root       = std::string(64, 'd'),
-                                  .mining_state_root         = mining_state_root(projected.value()),
+                                  .mining_state_root         = projected.value()->root,
                                   .validator_set_hash        = view.hash() };
         Proposal          proposal { .header             = { .network_id              = network.id(),
                                                              .epoch                   = 1,
                                                              .height                  = height,
+                                                             .view                    = height,
                                                              .dag_section             = batch.manifest.last_section,
                                                              .parent_certificate_hash = hash_certificate(parent),
                                                              .section_root            = root,
@@ -588,7 +657,7 @@ int main() {
                                      .state              = state,
                                      .batch              = batch.manifest,
                                      .parent_certificate = parent,
-                                     .proposer_id        = view.leader(height, 0).validator_id };
+                                     .proposer_id        = view.leader(height).validator_id };
         const auto        signer = std::ranges::find_if(keys, [&](const auto& key) {
             return validator_id_for(key.public_key()) == proposal.proposer_id;
         });
@@ -633,6 +702,7 @@ int main() {
         QuorumCertificate certificate { .network_id    = network.id(),
                                         .epoch         = 1,
                                         .height        = height,
+                                        .view          = height,
                                         .header_hash   = batch.header_hash,
                                         .signer_bitmap = { 0x1f } };
         for (std::size_t index = 0; index < 5; ++index) {
@@ -643,6 +713,7 @@ int main() {
             Vote       vote { .network_id   = network.id(),
                               .epoch        = 1,
                               .height       = height,
+                              .view         = height,
                               .header_hash  = batch.header_hash,
                               .validator_id = validator };
             certificate.signatures.push_back(sign_payload(*key, vote_signing_payload(vote)).value());
@@ -786,6 +857,7 @@ int main() {
             // Restore the snapshot before the applied marker advances: interrupted commit is idempotent.
             ConsensusStateTestFixture::forget(service);
             TEST_REQUIRE(ConsensusStateTestFixture::persist(service, proof, batches.at(height - 2)).has_value());
+            TEST_REQUIRE(ConsensusStateTestFixture::kept_states_new(service));
             if (height != 13) {
                 const auto applied = ConsensusStateTestFixture::apply(service, proof);
                 if (!applied.has_value())
@@ -836,7 +908,7 @@ int main() {
     const auto last_applied  = engine->finality_proof_for_section(220).value().value();
     const auto expected_root = mining_state_root(before);
     service.deactivate();
-    const auto next_leader = view.leader(14, 0).validator_id;
+    const auto next_leader = view.leader(14).validator_id;
     const auto next_key    = std::ranges::find_if(keys, [&](const auto& candidate) {
         return validator_id_for(candidate.public_key()) == next_leader;
     });
@@ -999,27 +1071,26 @@ int main() {
         connections->insert(socket);
     }
     ConsensusStateTestFixture::authenticate(service, view, keys[0], peer);
-    TimeoutVote stale { .network_id = network.id(),
-                        .epoch      = 1,
-                        .height     = tip.height,
-                        .highest_certificate_hash =
-                            hash_certificate(ConsensusStateTestFixture::certified_parent(service)),
-                        .validator_id = peer_id };
+    TimeoutVote stale { .network_id          = network.id(),
+                        .epoch               = 1,
+                        .view                = tip.view,
+                        .highest_certificate = ConsensusStateTestFixture::certified_parent(service),
+                        .validator_id        = peer_id };
     stale.signature = sign_payload(keys[0], timeout_vote_signing_payload(stale)).value();
     service.receive_timeout_vote(stale, peer);
     TEST_REQUIRE_EQ(socket->certificates.load(), 1U);
     TEST_REQUIRE_EQ(socket->certified_height.load(), tip.height);
     {
-        // A validator that missed the timeout certificate of a round we left gets it back.
+        // A validator that missed the timeout certificate of a view we left gets it back.
         // The certificate comes from other validators, as on the stand: this node holds none
         // of its votes, so the lagging vote cannot complete a quorum and re-form it here.
         TimeoutCertificate received { .network_id          = network.id(),
                                       .epoch               = 1,
-                                      .height              = tip.height + 1,
-                                      .round               = 0,
+                                      .view                = tip.view + 1,
                                       .highest_certificate = tip,
-                                      .signer_bitmap = std::vector<std::uint8_t>((view.active().size() + 7) / 8, 0) };
-        for (std::size_t index = 0; index < view.active().size() && received.signatures.size() < view.quorum();
+                                      .signer_bitmap =
+                                          std::vector<std::uint8_t>((view.active().size() + 7) / 8, 0) };
+        for (std::size_t index = 0; index < view.active().size() && !view.has_quorum(received.signatures.size());
              ++index) {
             const auto signer = view.active()[index].validator_id;
             if (signer == peer_id)
@@ -1027,61 +1098,77 @@ int main() {
             const auto key = std::ranges::find_if(keys, [&](const auto& candidate) {
                 return validator_id_for(candidate.public_key()) == signer;
             });
-            TimeoutVote vote { .network_id               = network.id(),
-                               .epoch                    = 1,
-                               .height                   = tip.height + 1,
-                               .round                    = 0,
-                               .highest_certificate_hash = hash_certificate(tip),
-                               .validator_id             = signer };
+            TimeoutVote vote { .network_id          = network.id(),
+                               .epoch               = 1,
+                               .view                = tip.view + 1,
+                               .highest_certificate = tip,
+                               .validator_id        = signer };
+            received.highest_views.push_back(tip.view);
             received.signer_bitmap[index / 8] |= static_cast<std::uint8_t>(1U << (index % 8));
             received.signatures.push_back(sign_payload(*key, timeout_vote_signing_payload(vote)).value());
         }
         TEST_REQUIRE(ConsensusStateTestFixture::apply_timeout(service, received));
-        TEST_REQUIRE_EQ(ConsensusStateTestFixture::current_round(service), 1U);
-        TimeoutVote lagging { .network_id               = network.id(),
-                              .epoch                    = 1,
-                              .height                   = tip.height + 1,
-                              .round                    = 0,
-                              .highest_certificate_hash = hash_certificate(tip),
-                              .validator_id             = peer_id };
+        TEST_REQUIRE_EQ(ConsensusStateTestFixture::current_view(service), tip.view + 2);
+        TimeoutVote lagging { .network_id          = network.id(),
+                              .epoch               = 1,
+                              .view                = tip.view + 1,
+                              .highest_certificate = tip,
+                              .validator_id        = peer_id };
         lagging.signature  = sign_payload(keys[0], timeout_vote_signing_payload(lagging)).value();
         const auto sent    = socket->timeout_certificates.load();
         service.receive_timeout_vote(lagging, peer);
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 1);
         // A validator that goes quiet after that vote gets the certificate again from the timer,
-        // once per round timeout (round 1: 8 s + 1.25 s), and never while it may still vote.
+        // once per view timeout (one failed view: 8 s + 1.25 s), and never while it may still vote.
         const auto voted = std::chrono::steady_clock::now();
-        ConsensusStateTestFixture::resend_missed(service, tip.height + 1, voted + std::chrono::seconds(5));
+        ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(5));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 1);
-        ConsensusStateTestFixture::resend_missed(service, tip.height + 1, voted + std::chrono::seconds(10));
+        ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(10));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 2);
-        ConsensusStateTestFixture::resend_missed(service, tip.height + 1, voted + std::chrono::seconds(15));
+        ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(15));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 2);
-        ConsensusStateTestFixture::resend_missed(service, tip.height + 1, voted + std::chrono::seconds(20));
+        ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(20));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 3);
         TimeoutVote current = lagging;
-        current.round       = 1;
+        current.view        = tip.view + 2;
         current.signature   = sign_payload(keys[0], timeout_vote_signing_payload(current)).value();
         service.receive_timeout_vote(current, peer);
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 3);
-        ConsensusStateTestFixture::resend_missed(service, tip.height + 1, voted + std::chrono::seconds(60));
+        ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(60));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 3);
     }
-    TimeoutVote future              = stale;
-    future.height                   = tip.height + 2;
-    future.highest_certificate_hash = std::string(64, 'f');
-    future.signature                = sign_payload(keys[0], timeout_vote_signing_payload(future)).value();
-    auto invalid                    = future;
-    invalid.signature[0]            = invalid.signature[0] == 'A' ? 'B' : 'A';
-    ConsensusStateTestFixture::reset_sync_timer(service);
-    service.receive_timeout_vote(invalid, peer);
-    TEST_REQUIRE_EQ(socket->syncs.load(), 0U);
-    service.receive_timeout_vote(future, peer);
-    TEST_REQUIRE_EQ(socket->syncs.load(), 1U);
-    TEST_REQUIRE_EQ(socket->sync_height.load(), tip.height - 2);
+    {
+        // Two validators that answer a timeout certificate with another one would never stop.
+        TimeoutCertificate old { .network_id = network.id(),
+                                 .epoch      = 1,
+                                 .view       = tip.view - 1,
+                                 .highest_certificate =
+                                     ConsensusStateTestFixture::engine_of(service).genesis_certificate(),
+                                 .signer_bitmap = std::vector<std::uint8_t>((view.active().size() + 7) / 8, 0) };
+        for (std::size_t index = 0; index < view.active().size(); ++index) {
+            const auto  signer = view.active()[index].validator_id;
+            const auto  key    = std::ranges::find_if(keys, [&](const auto& candidate) {
+                return validator_id_for(candidate.public_key()) == signer;
+            });
+            TimeoutVote vote { .network_id          = network.id(),
+                               .epoch               = 1,
+                               .view                = old.view,
+                               .highest_certificate = old.highest_certificate,
+                               .validator_id        = signer };
+            old.highest_views.push_back(0);
+            old.signer_bitmap[index / 8] |= static_cast<std::uint8_t>(1U << (index % 8));
+            old.signatures.push_back(sign_payload(*key, timeout_vote_signing_payload(vote)).value());
+        }
+        const auto certificates = socket->certificates.load();
+        const auto timeouts     = socket->timeout_certificates.load();
+        service.receive_timeout_certificate(old, peer);
+        TEST_REQUIRE_EQ(socket->certificates.load(), certificates + 1);
+        TEST_REQUIRE_EQ(socket->timeout_certificates.load(), timeouts);
+    }
     QuorumCertificate unknown { .network_id    = network.id(),
                                 .epoch         = 1,
                                 .height        = tip.height + 1,
+                                .view          = tip.view + 1,
                                 .header_hash   = std::string(64, 'e'),
                                 .signer_bitmap = { 0x1f } };
     for (std::size_t index = 0; index < 5; ++index) {
@@ -1092,10 +1179,24 @@ int main() {
         Vote       vote { .network_id   = network.id(),
                           .epoch        = 1,
                           .height       = unknown.height,
+                          .view         = unknown.view,
                           .header_hash  = unknown.header_hash,
                           .validator_id = signer };
         unknown.signatures.push_back(sign_payload(*key, vote_signing_payload(vote)).value());
     }
+    // A timeout vote with a certificate of a block that this node does not have starts a sync.
+    TimeoutVote future         = stale;
+    future.view                = tip.view + 3;
+    future.highest_certificate = unknown;
+    future.signature           = sign_payload(keys[0], timeout_vote_signing_payload(future)).value();
+    auto invalid               = future;
+    invalid.signature[0]       = invalid.signature[0] == 'A' ? 'B' : 'A';
+    ConsensusStateTestFixture::reset_sync_timer(service);
+    service.receive_timeout_vote(invalid, peer);
+    TEST_REQUIRE_EQ(socket->syncs.load(), 0U);
+    service.receive_timeout_vote(future, peer);
+    TEST_REQUIRE_EQ(socket->syncs.load(), 1U);
+    TEST_REQUIRE_EQ(socket->sync_height.load(), tip.height - 2);
     auto invalid_certificate                       = unknown;
     invalid_certificate.signatures.front().front() = '?';
     ConsensusStateTestFixture::reset_sync_timer(service);
@@ -1106,13 +1207,13 @@ int main() {
     TEST_REQUIRE_EQ(ConsensusStateTestFixture::highest(service).header_hash, tip.header_hash);
     TimeoutCertificate invalid_timeout { .network_id          = network.id(),
                                          .epoch               = 1,
-                                         .height              = tip.height + 3,
+                                         .view                = tip.view + 3,
                                          .highest_certificate = unknown };
     ConsensusStateTestFixture::reset_sync_timer(service);
     const auto before_invalid_timeout = socket->syncs.load();
     service.receive_timeout_certificate(invalid_timeout, peer);
     TEST_REQUIRE_EQ(socket->syncs.load(), before_invalid_timeout);
-    invalid_timeout.height        = tip.height;
+    invalid_timeout.view          = tip.view;
     const auto before_invalid_tip = socket->certificates.load();
     service.receive_timeout_certificate(invalid_timeout, peer);
     TEST_REQUIRE_EQ(socket->certificates.load(), before_invalid_tip);
@@ -1201,6 +1302,31 @@ int main() {
     TEST_REQUIRE(!ConsensusStateTestFixture::holds_batch(service, thirteen));
     TEST_REQUIRE(ConsensusStateTestFixture::holds_orphan(service, thirteen));
     TEST_REQUIRE(ConsensusStateTestFixture::ancestor_peer(service, twelve) == std::optional<std::string>(peer));
+    ConsensusStateTestFixture::receive_voting_batch(service, batches.at(12), peer);
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_batch(service, twelve));
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_batch(service, thirteen));
+    TEST_REQUIRE(!ConsensusStateTestFixture::holds_orphan(service, thirteen));
+    // The same is true for a batch from a validator without a connection to this node. Its relayed
+    // message proved the sender only when it came. The kept batch was lost when it was tried again, so
+    // the nodes at the end of a chain fell behind by seconds.
+    service.deactivate();
+    {
+        DbConnector database("consensus/safety.sqlite");
+        TEST_REQUIRE(database.open());
+        TEST_REQUIRE(database.query("DELETE FROM consensus_batches WHERE height > 11"));
+    }
+    TEST_REQUIRE(service.activate(network.id()).value());
+    ConsensusStateTestFixture::authenticate(service, view, keys[0], peer);
+    ConsensusStateTestFixture::forget_ancestor_request(service, twelve);
+    ConsensusStateTestFixture::forget_ancestor_request(service, thirteen);
+    ConsensusStateTestFixture::request_ancestor(service, thirteen, peer);
+    const auto& relayed_sender = *view.find(validator_id_for(keys[1].public_key()));
+    ConsensusStateTestFixture::receive_relayed_batch(service, batches.at(13), relayed_sender);
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_orphan(service, thirteen));
+    // A new try without the parent must keep the batch.
+    ConsensusStateTestFixture::age_ancestor_request(service, thirteen);
+    ConsensusStateTestFixture::request_ancestor(service, thirteen, peer);
+    TEST_REQUIRE(ConsensusStateTestFixture::holds_orphan(service, thirteen));
     ConsensusStateTestFixture::receive_voting_batch(service, batches.at(12), peer);
     TEST_REQUIRE(ConsensusStateTestFixture::holds_batch(service, twelve));
     TEST_REQUIRE(ConsensusStateTestFixture::holds_batch(service, thirteen));

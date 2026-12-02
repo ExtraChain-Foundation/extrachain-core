@@ -174,7 +174,8 @@ int main() {
                 const auto view =
                     ValidatorSetView::create_recovery_transition(sized.document, operator_attestations(sized));
                 accepted = view.has_value();
-                quorum   = !accepted || view.value().quorum() == 2 * size / 3 + 1;
+                quorum   = !accepted
+                         || (view.value().has_quorum(2 * size / 3 + 1) && !view.value().has_quorum(2 * size / 3));
             } catch (const std::runtime_error&) {
                 // Fewer than four records do not form a validator set at all.
             }
@@ -267,7 +268,7 @@ int main() {
         };
 
         for (std::uint64_t height = 1; height <= 3; ++height) {
-            const auto leader_index = current.index_for(current.view.leader(height, 0).validator_id);
+            const auto leader_index = current.index_for(current.view.leader(height).validator_id);
             auto       proposal =
                 engine_at(leader_index)
                     .make_proposal(batch_manifest(height), state_commitment(engine_at(leader_index), height));

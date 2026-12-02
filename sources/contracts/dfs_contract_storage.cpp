@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
@@ -303,10 +304,14 @@ namespace ExtraChain::Contracts {
             return record;
         }
 
-        std::optional<std::vector<SectionId>> indexed_contract_sections(Dag             *dag,
-                                                                        const ActorId   &contract_id,
-                                                                        const SectionId &first,
-                                                                        const SectionId &last) {
+        // Tells if a section after the last indexed one can name the contract. Without it, each section is read.
+        using SectionFilter = std::function<bool(const SectionId &)>;
+
+        std::optional<std::vector<SectionId>> indexed_contract_sections(Dag                 *dag,
+                                                                        const ActorId       &contract_id,
+                                                                        const SectionId     &first,
+                                                                        const SectionId     &last,
+                                                                        const SectionFilter &names) {
             if (dag != nullptr && dag->mode() == DagMode::Full && dag->chain_index_enabled()) {
                 auto *index = dag->chain_index();
                 if (index != nullptr && index->derived_index_ready()) {
@@ -319,7 +324,8 @@ namespace ExtraChain::Contracts {
                     // uncovered tail instead of repeating the complete history.
                     for (auto section = std::max(first, indexed_through + SectionId(1)); section <= last;
                          ++section) {
-                        sections.push_back(section);
+                        if (!names || names(section))
+                            sections.push_back(section);
                     }
                     std::ranges::sort(sections);
                     const auto duplicates = std::ranges::unique(sections);
@@ -331,12 +337,13 @@ namespace ExtraChain::Contracts {
         }
 
         template <typename Visitor>
-        std::optional<ContractFailure> visit_contract_sections(Dag             *dag,
-                                                               const ActorId   &contract_id,
-                                                               const SectionId &first,
-                                                               const SectionId &last,
-                                                               Visitor        &&visitor) {
-            if (const auto indexed = indexed_contract_sections(dag, contract_id, first, last);
+        std::optional<ContractFailure> visit_contract_sections(Dag                 *dag,
+                                                               const ActorId       &contract_id,
+                                                               const SectionId     &first,
+                                                               const SectionId     &last,
+                                                               Visitor            &&visitor,
+                                                               const SectionFilter &names = {}) {
+            if (const auto indexed = indexed_contract_sections(dag, contract_id, first, last, names);
                 indexed.has_value()) {
                 for (const auto &section : *indexed) {
                     if (auto error = visitor(section); error.has_value())
@@ -673,9 +680,10 @@ namespace ExtraChain::Contracts {
             return record;
         }
 
-        std::expected<ContractRecord, ContractFailure> load_checkpoint_from_dag(DfsService    *dfs,
-                                                                                Dag           *dag,
-                                                                                const ActorId &contract_id) {
+        std::expected<ContractRecord, ContractFailure> load_checkpoint_from_dag(DfsService          *dfs,
+                                                                                Dag                 *dag,
+                                                                                const ActorId       &contract_id,
+                                                                                const SectionFilter &names) {
             if (dag == nullptr) {
                 return std::unexpected(failure(ContractError::NotFound, "Contract checkpoint does not exist"));
             }
@@ -877,27 +885,27 @@ namespace ExtraChain::Contracts {
             return head;
         }
         const auto revision = dag_ == nullptr ? 0 : dag_->history_revision();
-        // A ready index is cheap to query and can change independently during
-        // rebuild. Negative entries are only for the unindexed DAG fallback.
-        const bool cache_absence = dag_ == nullptr || dag_->mode() != DagMode::Full || !dag_->chain_index_enabled()
-                                   || dag_->chain_index() == nullptr
-                                   || !dag_->chain_index()->derived_index_ready();
-        const auto range =
-            dag_ == nullptr ? std::string()
-                            : dag_->first_saved_section().to_string() + ":" + dag_->current_section().to_string();
+        // The search also reads each section after the last indexed one, so keep its result with a ready
+        // index too. The index can change without the history, so its state is a part of the key.
+        const bool indexed = dag_ != nullptr && dag_->mode() == DagMode::Full && dag_->chain_index_enabled()
+                             && dag_->chain_index() != nullptr && dag_->chain_index()->derived_index_ready();
+        const auto range = dag_ == nullptr
+                               ? std::string()
+                               : dag_->first_saved_section().to_string() + ":"
+                                     + dag_->current_section().to_string() + (indexed ? ":indexed" : "");
         if (absence_revision_ != revision || absence_range_ != range) {
             absent_contracts_.clear();
             absence_revision_ = revision;
             absence_range_    = range;
         }
-        if (cache_absence && absent_contracts_.contains(contract_id.value().to_string())) {
+        if (absent_contracts_.contains(contract_id.value().to_string())) {
             return std::unexpected(failure(ContractError::NotFound, "Contract checkpoint does not exist"));
         }
         auto loaded = load_from_dag(contract_id.value());
         if (!loaded.has_value()) {
             // Missing DFS artifacts are retryable and must not become negative
             // entries. Bound entries supplied by otherwise valid remote actors.
-            if (cache_absence && loaded.error().error == ContractError::NotFound
+            if (loaded.error().error == ContractError::NotFound
                 && (dag_ == nullptr || dag_->history_revision() == revision)) {
                 if (absent_contracts_.size() >= 1024) {
                     absent_contracts_.erase(absent_contracts_.begin());
@@ -908,9 +916,42 @@ namespace ExtraChain::Contracts {
         return loaded;
     }
 
+    bool DfsContractStorage::names_contract(const SectionId &section, const std::string &contract_id) const {
+        // A changed history can change any section. A section is named by the same transactions that the
+        // search reads: contract records of schema 4, by their receiver and by each nested transition.
+        constexpr std::size_t MaximumKeptSections = 4096;
+        if (dag_ == nullptr)
+            return true;
+        if (section_revision_ != dag_->history_revision()) {
+            section_contracts_.clear();
+            section_revision_ = dag_->history_revision();
+        }
+        auto known = section_contracts_.find(section);
+        if (known == section_contracts_.end()) {
+            const auto read = dag_->read_section(section);
+            if (!read.has_value())
+                return true;
+            std::unordered_set<std::string> names;
+            for (const auto &ordered : contract_execution_order(read->transactions)) {
+                if (ordered.metadata.schema != 4)
+                    continue;
+                names.insert(ordered.transaction->receiver().to_string());
+                for (const auto &transition : ordered.metadata.transitions)
+                    names.insert(transition.contract_id);
+            }
+            if (section_contracts_.size() >= MaximumKeptSections)
+                section_contracts_.erase(section_contracts_.begin());
+            known = section_contracts_.emplace(section, std::move(names)).first;
+        }
+        return known->second.contains(contract_id);
+    }
+
     std::expected<ContractRecord, ContractFailure> DfsContractStorage::load_from_dag(
         const ActorId &contract_id) const {
-        auto checkpoint = load_checkpoint_from_dag(dfs_, dag_, contract_id);
+        const auto names = [this, contract = contract_id.to_string()](const SectionId &section) {
+            return names_contract(section, contract);
+        };
+        auto checkpoint = load_checkpoint_from_dag(dfs_, dag_, contract_id, names);
         if (!checkpoint.has_value()) {
             return checkpoint;
         }

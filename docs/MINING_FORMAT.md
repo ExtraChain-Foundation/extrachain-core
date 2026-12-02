@@ -21,8 +21,17 @@ An epoch records its own schedule as block time passes:
 - The window opens on the first section after two certified descendants of that height
   (`challenge_section + 41`) and stores `proof_closes_ms`, the opening parent time plus the policy's
   `proof_window_ms` (10 s by default).
-- The height whose parent time reaches `proof_closes_ms` is the window's last one and sets
+- The first height whose parent time reaches `proof_closes_ms` is the window's last one and sets
   `proof_last_section`. Settlement follows two heights later (`proof_last_section + 41`).
+- A height has room for one settlement, so it can be the last one of only one window. If more windows
+  are ready, the one with the lowest epoch number takes this height. The others wait for later heights.
+- Opening and settlement need the challenge or last height and its two descendants to have
+  consecutive views on the same branch. After a gap, the current height becomes the new challenge, or
+  the window is open again until a height can end it. The step then follows two heights later. No
+  node waits for finality here: that finality can need more blocks. All nodes read only the branch,
+  so they make the same decision. A block of an earlier validator epoch is not on the branch, so it
+  also moves the step.
+- Each move or wait keeps an epoch in flight for longer, so more new epochs can be skipped.
 
 Epoch ids in the policy are these periods, so `first_epoch` is a point in time and emission no longer
 depends on the block rate. A policy with one-millisecond periods starts an epoch at every height.
@@ -74,14 +83,14 @@ reserialization and a matching authenticated finality proof.
 
 ## Peer update
 
-The handshake requires `shadow_consensus_v7` for current Shadow access. v6 builds count
-mining epochs in heights and their batches have no parent time; intermediate builds
-advertised `shadow_consensus_v5` with two different mining layouts. They must update
-before participating. This capability revision does not change the existing consensus
-document protocol version or rewrite signed historical documents.
+The handshake requires `shadow_consensus_v8` for current Shadow access. v7 builds have the
+old voting rules and consensus documents. v6 builds count mining epochs in heights and their
+batches have no parent time; intermediate builds advertised `shadow_consensus_v5` with two
+different mining layouts. They must update before participating. Protocol 8 does not rewrite
+signed documents of older protocols.
 
-Current nodes also advertise `shadow_consensus_v5` and `shadow_consensus_v6` so an old
-node does not block its own outgoing file requests to them. These advertisements permit
+Current nodes also advertise `shadow_consensus_v5`, `shadow_consensus_v6`, and
+`shadow_consensus_v7` so an old node does not block its own outgoing file requests to them. These advertisements permit
 the old data path; only v7 grants Shadow access at the current node. Do not use v5 or v6
 for current peer selection or admission. Test both directions with an actual old executable.
 

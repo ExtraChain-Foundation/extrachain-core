@@ -11,226 +11,14 @@
 #include "consensus/light_client.h"
 
 #include <algorithm>
-#include <bit>
 #include <limits>
 #include <set>
 
+#include "consensus/voting_rules.h"
 #include "utils/file_io.h"
 #include "utils/serialization.h"
 
 namespace ExtraChain::Consensus {
-    namespace {
-        bool bit_is_set(const std::vector<std::uint8_t>& bitmap, std::size_t index) {
-            return (bitmap[index / 8] & static_cast<std::uint8_t>(1U << (index % 8))) != 0;
-        }
-
-        std::size_t bit_count(const std::vector<std::uint8_t>& bitmap) {
-            std::size_t count = 0;
-            for (const auto byte : bitmap) {
-                count += std::popcount(byte);
-            }
-            return count;
-        }
-
-        bool active_at(const ValidatorRecord& validator, std::uint64_t height) {
-            return validator.status == ValidatorStatus::Active && validator.valid_from <= height
-                   && (validator.valid_until == 0 || height < validator.valid_until);
-        }
-
-        bool verify_certificate(const QuorumCertificate& certificate,
-                                const ValidatorSetView&  validators,
-                                const EpochBootstrapV1*  bootstrap = nullptr) {
-            if (certificate.protocol_version != ProtocolVersion
-                || certificate.network_id != validators.document().network_id
-                || certificate.epoch != validators.document().epoch || certificate.header_hash.empty()) {
-                return false;
-            }
-            if (certificate.phase == Phase::Genesis) {
-                const auto expected = bootstrap == nullptr
-                                          ? make_genesis_certificate(validators)
-                                          : make_epoch_genesis_certificate(validators, *bootstrap);
-                return certificate.height == expected.height && certificate.round == 0
-                       && certificate.signatures.empty()
-                       && certificate.signer_bitmap
-                              == std::vector<std::uint8_t>((validators.active().size() + 7) / 8, 0)
-                       && certificate.header_hash == expected.header_hash;
-            }
-            if (certificate.phase != Phase::Prepare
-                || certificate.signer_bitmap.size() != (validators.active().size() + 7) / 8
-                || bit_count(certificate.signer_bitmap) != certificate.signatures.size()
-                || certificate.signatures.size() < validators.quorum()) {
-                return false;
-            }
-            if (validators.active().size() % 8 != 0) {
-                const auto valid_bits = static_cast<std::uint8_t>((1U << (validators.active().size() % 8)) - 1U);
-                if ((certificate.signer_bitmap.back() & static_cast<std::uint8_t>(~valid_bits)) != 0) {
-                    return false;
-                }
-            }
-            std::size_t signature_index = 0;
-            for (std::size_t index = 0; index < validators.active().size(); ++index) {
-                if (!bit_is_set(certificate.signer_bitmap, index)) {
-                    continue;
-                }
-                const auto& validator = validators.active()[index];
-                const Vote  vote {
-                     .protocol_version = certificate.protocol_version,
-                     .network_id       = certificate.network_id,
-                     .epoch            = certificate.epoch,
-                     .height           = certificate.height,
-                     .round            = certificate.round,
-                     .phase            = certificate.phase,
-                     .header_hash      = certificate.header_hash,
-                     .validator_id     = validator.validator_id,
-                     .signature        = certificate.signatures[signature_index++],
-                };
-                if (!active_at(validator, vote.height)
-                    || !verify_payload(validator.consensus_public_key,
-                                       vote_signing_payload(vote),
-                                       vote.signature)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        bool verify_timeout_certificate(const TimeoutCertificate& certificate,
-                                        const ValidatorSetView&   validators,
-                                        const EpochBootstrapV1*   bootstrap) {
-            if (certificate.protocol_version != ProtocolVersion
-                || certificate.network_id != validators.document().network_id
-                || certificate.epoch != validators.document().epoch || certificate.height == 0
-                || certificate.height != certificate.highest_certificate.height + 1
-                || !verify_certificate(certificate.highest_certificate, validators, bootstrap)
-                || certificate.signer_bitmap.size() != (validators.active().size() + 7) / 8
-                || bit_count(certificate.signer_bitmap) != certificate.signatures.size()
-                || certificate.signatures.size() < validators.quorum()) {
-                return false;
-            }
-            if (validators.active().size() % 8 != 0) {
-                const auto valid_bits = static_cast<std::uint8_t>((1U << (validators.active().size() % 8)) - 1U);
-                if ((certificate.signer_bitmap.back() & static_cast<std::uint8_t>(~valid_bits)) != 0) {
-                    return false;
-                }
-            }
-            std::size_t signature_index = 0;
-            for (std::size_t index = 0; index < validators.active().size(); ++index) {
-                if (!bit_is_set(certificate.signer_bitmap, index)) {
-                    continue;
-                }
-                const auto&       validator = validators.active()[index];
-                const TimeoutVote vote {
-                    .protocol_version         = certificate.protocol_version,
-                    .network_id               = certificate.network_id,
-                    .epoch                    = certificate.epoch,
-                    .height                   = certificate.height,
-                    .round                    = certificate.round,
-                    .highest_certificate_hash = hash_certificate(certificate.highest_certificate),
-                    .validator_id             = validator.validator_id,
-                    .signature                = certificate.signatures[signature_index++],
-                };
-                if (!active_at(validator, vote.height)
-                    || !verify_payload(validator.consensus_public_key,
-                                       timeout_vote_signing_payload(vote),
-                                       vote.signature)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        bool verify_proposal(const Proposal&         proposal,
-                             const ValidatorSetView& validators,
-                             const EpochBootstrapV1* bootstrap) {
-            if (proposal.header.protocol_version != ProtocolVersion
-                || proposal.header.network_id != validators.document().network_id
-                || proposal.header.epoch != validators.document().epoch || proposal.header.height == 0
-                || proposal.header.validator_set_hash != validators.hash()
-                || proposal.header.parent_certificate_hash != hash_certificate(proposal.parent_certificate)
-                || proposal.header.height != proposal.parent_certificate.height + 1
-                || proposal.header.section_root.empty() || proposal.header.transaction_root.empty()
-                || proposal.batch.first_section > proposal.batch.last_section
-                || proposal.batch.last_section != proposal.header.dag_section
-                || proposal.batch.transaction_root != proposal.header.transaction_root
-                || proposal.batch.transaction_root != calculate_transaction_root(proposal.batch.transaction_hashes)
-                || proposal.header.batch_root != hash_batch_manifest(proposal.batch)
-                || proposal.batch.data_root.empty() || proposal.batch.payload_bytes == 0
-                || proposal.state.protocol_version != ProtocolVersion
-                || proposal.state.network_id != proposal.header.network_id
-                || proposal.state.epoch != proposal.header.epoch || proposal.state.height != proposal.header.height
-                || proposal.state.section_root != proposal.header.section_root
-                || proposal.state.validator_set_hash != validators.hash()
-                || proposal.state.account_state_root.empty() || proposal.state.contract_state_root.empty()
-                || proposal.state.token_registry_root.empty()
-                || proposal.header.state_commitment != hash_state_commitment(proposal.state)
-                || !verify_certificate(proposal.parent_certificate, validators, bootstrap)) {
-                return false;
-            }
-            if ((proposal.header.round == 0 && proposal.timeout_certificate.has_value())
-                || (proposal.header.round != 0
-                    && (!proposal.timeout_certificate.has_value()
-                        || !verify_timeout_certificate(proposal.timeout_certificate.value(), validators, bootstrap)
-                        || proposal.timeout_certificate.value().height != proposal.header.height
-                        || proposal.timeout_certificate.value().round + 1 != proposal.header.round
-                        || hash_certificate(proposal.timeout_certificate.value().highest_certificate)
-                               != hash_certificate(proposal.parent_certificate)))) {
-                return false;
-            }
-            if (proposal.parent_certificate.phase == Phase::Genesis) {
-                if (bootstrap != nullptr
-                    && (proposal.batch.first_section != bootstrap->first_dag_section
-                        || proposal.batch.previous_section_root != bootstrap->previous_section_root)) {
-                    return false;
-                }
-                if (bootstrap == nullptr && proposal.batch.first_section == 0
-                    && !proposal.batch.previous_section_root.empty()) {
-                    return false;
-                }
-                const auto expected_previous =
-                    bootstrap == nullptr ? std::string {} : bootstrap->previous_state_commitment;
-                if (proposal.state.previous_state_commitment != expected_previous) {
-                    return false;
-                }
-            }
-            const auto* proposer = validators.find(proposal.proposer_id);
-            return proposer != nullptr && active_at(*proposer, proposal.header.height)
-                   && validators.leader(proposal.header.height, proposal.header.round).validator_id
-                          == proposal.proposer_id
-                   && verify_payload(proposer->consensus_public_key,
-                                     proposal_signing_payload(proposal),
-                                     proposal.signature);
-        }
-
-        bool extends_batch(const Proposal& parent, const Proposal& child) {
-            return parent.batch.last_section != std::numeric_limits<std::uint64_t>::max()
-                   && parent.batch.last_section + 1 == child.batch.first_section
-                   && parent.header.section_root == child.batch.previous_section_root;
-        }
-
-        bool verify_finality(const FinalityProof&    proof,
-                             const ValidatorSetView& validators,
-                             const EpochBootstrapV1* bootstrap) {
-            const auto& first  = proof.finalized_proposal;
-            const auto& second = proof.child_proposal;
-            const auto& third  = proof.grandchild_proposal;
-            return verify_proposal(first, validators, bootstrap) && verify_proposal(second, validators, bootstrap)
-                   && verify_proposal(third, validators, bootstrap)
-                   && first.header.height + 1 == second.header.height
-                   && second.header.height + 1 == third.header.height
-                   && second.parent_certificate.height == first.header.height
-                   && third.parent_certificate.height == second.header.height
-                   && proof.decision_certificate.height == third.header.height
-                   && second.parent_certificate.header_hash == hash_header(first.header)
-                   && third.parent_certificate.header_hash == hash_header(second.header)
-                   && proof.decision_certificate.header_hash == hash_header(third.header)
-                   && second.state.previous_state_commitment == first.header.state_commitment
-                   && third.state.previous_state_commitment == second.header.state_commitment
-                   && extends_batch(first, second) && extends_batch(second, third)
-                   && verify_certificate(second.parent_certificate, validators, bootstrap)
-                   && verify_certificate(third.parent_certificate, validators, bootstrap)
-                   && verify_certificate(proof.decision_certificate, validators, bootstrap);
-        }
-    } // namespace
 
     LightClientVerifier::LightClientVerifier(ValidatorSetView                trusted_set,
                                              std::optional<EpochBootstrapV1> bootstrap)
@@ -366,7 +154,9 @@ namespace ExtraChain::Consensus {
         const auto* validators =
             validators_for(proof.finalized_proposal.header.epoch, proof.finalized_proposal.header.height);
         return validators != nullptr
-               && verify_finality(proof, *validators, bootstrap_for(proof.finalized_proposal.header.epoch));
+               && Consensus::verify_finality_proof(proof,
+                                                   *validators,
+                                                   bootstrap_for(proof.finalized_proposal.header.epoch));
     }
 
     std::expected<void, ConsensusError> LightClientVerifier::advance(const FinalityProof& proof) {
@@ -413,7 +203,7 @@ namespace ExtraChain::Consensus {
                && proof.network_id == validators->document().network_id
                && proof.epoch == validators->document().epoch && proof.height == proposal.header.height
                && !proof.transaction_hash.empty()
-               && verify_finality(proof.finality_proof, *validators, bootstrap_for(proof.epoch))
+               && Consensus::verify_finality_proof(proof.finality_proof, *validators, bootstrap_for(proof.epoch))
                && proposal.header.transaction_root == proposal.batch.transaction_root
                && verify_merkle_proof(proof.transaction_hash, proof.merkle_proof, proposal.batch.transaction_root);
     }
@@ -585,6 +375,7 @@ namespace ExtraChain::Consensus {
                                                  recovery.finalized_header_hash,
                                                  recovery.finalized_state_commitment)
                     || start.bootstrap.previous_finalized_height != recovery.finalized_height
+                    || start.bootstrap.previous_header_hash != recovery.finalized_header_hash
                     || start.bootstrap.previous_state_commitment != recovery.finalized_state_commitment
                     || start.bootstrap.epoch_change_hash != recovery_action_hash(recovery)) {
                     return std::unexpected(ConsensusError::InvalidGovernance);

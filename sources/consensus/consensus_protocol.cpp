@@ -1004,30 +1004,27 @@ namespace ExtraChain::Consensus {
         const EpochChangeV1&               change,
         const ValidatorSet&                next_validators,
         const TransactionInclusionProofV1& proof) {
-        const auto& finalized  = proof.finality_proof.finalized_proposal;
-        const auto& grandchild = proof.finality_proof.grandchild_proposal;
+        const auto& finalized = proof.finality_proof.finalized_proposal;
         if (proof.transaction_hash != epoch_change_action_hash(change) || proof.height != finalized.header.height
             || proof.epoch != change.current_epoch || proof.network_id != change.network_id
-            || change.activation_height != proof.height + 3
-            || proof.finality_proof.decision_certificate.height + 1 != change.activation_height
-            || proof.finality_proof.decision_certificate.header_hash != hash_header(grandchild.header)
+            || finalized.header.last_height != proof.height || change.activation_height != proof.height + 1
             || finalized.batch.last_section == std::numeric_limits<std::uint64_t>::max()
             || next_validators.network_id != change.network_id || next_validators.epoch != change.activation_epoch
             || hash_validator_set(next_validators) != change.next_validator_set_hash) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
         return EpochBootstrapV1 {
-            .network_id                         = change.network_id,
-            .previous_epoch                     = change.current_epoch,
-            .epoch                              = change.activation_epoch,
-            .activation_height                  = change.activation_height,
-            .previous_finalized_height          = proof.height,
-            .first_dag_section                  = finalized.batch.last_section + 1,
-            .previous_section_root              = finalized.header.section_root,
-            .previous_state_commitment          = finalized.header.state_commitment,
-            .previous_decision_certificate_hash = hash_certificate(proof.finality_proof.decision_certificate),
-            .epoch_change_hash                  = epoch_change_action_hash(change),
-            .validator_set_hash                 = hash_validator_set(next_validators),
+            .network_id                = change.network_id,
+            .previous_epoch            = change.current_epoch,
+            .epoch                     = change.activation_epoch,
+            .activation_height         = change.activation_height,
+            .previous_finalized_height = proof.height,
+            .first_dag_section         = finalized.batch.last_section + 1,
+            .previous_section_root     = finalized.header.section_root,
+            .previous_state_commitment = finalized.header.state_commitment,
+            .previous_header_hash      = hash_header(finalized.header),
+            .epoch_change_hash         = epoch_change_action_hash(change),
+            .validator_set_hash        = hash_validator_set(next_validators),
         };
     }
 
@@ -1036,22 +1033,15 @@ namespace ExtraChain::Consensus {
     }
 
     bool verify_epoch_bootstrap(const EpochBootstrapV1& bootstrap, const ValidatorSet& next_validators) {
-        const bool normal_transition =
-            bootstrap.previous_epoch <= std::numeric_limits<std::uint64_t>::max() - 2
-            && bootstrap.previous_finalized_height <= std::numeric_limits<std::uint64_t>::max() - 3
-            && bootstrap.previous_epoch + 2 == bootstrap.epoch
-            && bootstrap.previous_finalized_height + 3 == bootstrap.activation_height;
-        const bool recovery_transition =
-            bootstrap.previous_epoch != std::numeric_limits<std::uint64_t>::max()
-            && bootstrap.previous_finalized_height != std::numeric_limits<std::uint64_t>::max()
-            && bootstrap.previous_epoch + 1 == bootstrap.epoch
-            && bootstrap.previous_finalized_height + 1 == bootstrap.activation_height;
-        return bootstrap.protocol_version == ProtocolVersion && !bootstrap.network_id.is_zero()
-               && (normal_transition || recovery_transition) && bootstrap.activation_height != 0
+        // A normal transition adds two to the epoch, and a recovery adds one.
+        const bool next_epoch =
+            bootstrap.previous_epoch < bootstrap.epoch && bootstrap.epoch - bootstrap.previous_epoch <= 2;
+        return bootstrap.protocol_version == ProtocolVersion && !bootstrap.network_id.is_zero() && next_epoch
+               && bootstrap.previous_finalized_height < bootstrap.activation_height
+               && bootstrap.activation_height - bootstrap.previous_finalized_height == 1
                && bootstrap.first_dag_section != 0 && !bootstrap.previous_section_root.empty()
-               && !bootstrap.previous_state_commitment.empty()
-               && !bootstrap.previous_decision_certificate_hash.empty() && !bootstrap.epoch_change_hash.empty()
-               && next_validators.protocol_version == ProtocolVersion
+               && !bootstrap.previous_state_commitment.empty() && !bootstrap.previous_header_hash.empty()
+               && !bootstrap.epoch_change_hash.empty() && next_validators.protocol_version == ProtocolVersion
                && next_validators.network_id == bootstrap.network_id && next_validators.epoch == bootstrap.epoch
                && bootstrap.validator_set_hash == hash_validator_set(next_validators);
     }

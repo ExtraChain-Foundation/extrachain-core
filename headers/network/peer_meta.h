@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <set>
 #include <string>
@@ -29,12 +30,14 @@ inline constexpr std::string_view TOKEN_MIGRATION_CAPABILITY  = "contract_token_
 inline constexpr std::string_view DAG_REPAIR_CAPABILITY       = "dag_repair_v1";
 inline constexpr std::string_view SHADOW_RELAY_CAPABILITY     = "shadow_relay_v1";
 // v5 also shipped a nine-field mining epoch; v6 kept ten fields and counted mining epochs in heights.
-// v7 batches carry their parent block time and mining epochs follow it.
-inline constexpr std::string_view SHADOW_CONSENSUS_CAPABILITY = "shadow_consensus_v7";
-// Old v5 and v6 peers require these advertisements before they can request update files.
+// v7 batches carry their parent block time and mining epochs follow it. v8 votes have a weight and one
+// view number for the whole epoch, and a block is final after three consecutive views.
+inline constexpr std::string_view SHADOW_CONSENSUS_CAPABILITY = "shadow_consensus_v8";
+// Old v5, v6, and v7 peers require these advertisements before they can request update files.
 // They never grant Shadow access in a current node.
-inline constexpr std::string_view SHADOW_LEGACY_DATA_CAPABILITY   = "shadow_consensus_v5";
-inline constexpr std::string_view SHADOW_PREVIOUS_DATA_CAPABILITY = "shadow_consensus_v6";
+inline constexpr std::array<std::string_view, 3> SHADOW_OLD_DATA_CAPABILITIES { "shadow_consensus_v5",
+                                                                                "shadow_consensus_v6",
+                                                                                "shadow_consensus_v7" };
 
 #include "core/types.h"
 

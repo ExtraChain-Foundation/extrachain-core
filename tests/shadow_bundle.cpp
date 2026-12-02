@@ -22,8 +22,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -326,6 +328,18 @@ int main(int argc, char* argv[]) {
 
     const auto activation_section = current_section.value() + ShadowSectionInterval;
 
+    std::vector<std::uint64_t> weights(node_count, 1);
+    if (const char* text = std::getenv("EXC_SHADOW_WEIGHTS"); text != nullptr) {
+        std::istringstream input(text);
+        weights.assign(std::istream_iterator<std::uint64_t>(input), {});
+        if (!input.eof() || weights.size() != node_count) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] EXC_SHADOW_WEIGHTS must have one weight for each of %zu nodes\n",
+                         node_count);
+            return 64;
+        }
+    }
+
     std::vector<Actor<KeyPrivate>> validator_actors(node_count);
     std::vector<KeyPrivate>        consensus_keys(node_count);
     std::vector<ValidatorRecord>   records;
@@ -343,6 +357,7 @@ int main(int argc, char* argv[]) {
             std::fprintf(stderr, "[shadow-bundle] validator record creation failed\n");
             return 3;
         }
+        record.value().weight = weights[index];
         records.push_back(std::move(record.value()));
     }
     const auto validators = make_validator_set(network_id, 1, std::move(records), network_actor);
@@ -366,7 +381,7 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "[shadow-bundle] validator view creation failed\n");
         return 3;
     }
-    const auto& first_leader       = validator_view.value().leader(1, 0);
+    const auto& first_leader       = validator_view.value().leader(1);
     std::size_t first_leader_index = node_count;
     for (std::size_t index = 0; index < node_count; ++index) {
         if (validator_id_for(consensus_keys[index].public_key()) == first_leader.validator_id) {

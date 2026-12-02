@@ -310,6 +310,8 @@ set(EXTRACHAIN_HEADER_CHECKS
     consensus/safety_store.h
     consensus/shadow_consensus.h
     consensus/validator_set.h
+    consensus/voting_evidence.h
+    consensus/voting_rules.h
     core/extrachain_node.h
     dfs/dfs_service.h
     network/message_body.h
@@ -449,6 +451,18 @@ set_tests_properties(consensus-pacemaker PROPERTIES TIMEOUT 60)
 add_core_test_executable(extrachain-consensus-nonce-fork consensus_nonce_fork.cpp)
 add_test(NAME consensus-nonce-fork COMMAND extrachain-consensus-nonce-fork)
 set_tests_properties(consensus-nonce-fork PROPERTIES TIMEOUT 60)
+add_core_test_executable(extrachain-consensus-fork consensus_fork.cpp)
+add_test(NAME consensus-fork COMMAND extrachain-consensus-fork)
+set_tests_properties(consensus-fork PROPERTIES TIMEOUT 120)
+add_core_test_executable(extrachain-consensus-certified-sync consensus_certified_sync.cpp)
+add_test(NAME consensus-certified-sync COMMAND extrachain-consensus-certified-sync)
+set_tests_properties(consensus-certified-sync PROPERTIES TIMEOUT 60)
+add_core_test_executable(extrachain-consensus-first-block consensus_first_block.cpp)
+add_test(NAME consensus-first-block COMMAND extrachain-consensus-first-block)
+set_tests_properties(consensus-first-block PROPERTIES TIMEOUT 60)
+add_core_test_executable(extrachain-consensus-simulation consensus_simulation.cpp)
+add_test(NAME consensus-simulation COMMAND extrachain-consensus-simulation)
+set_tests_properties(consensus-simulation PROPERTIES TIMEOUT 300)
 add_core_test_executable(extrachain-contract-queue contract_queue.cpp)
 add_test(NAME contract-queue COMMAND extrachain-contract-queue)
 set_tests_properties(contract-queue PROPERTIES TIMEOUT 120)

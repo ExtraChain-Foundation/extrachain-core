@@ -91,7 +91,8 @@ def node_dirs(work):
     """Committee homes, in node order: server is node 0, clients follow."""
     boot = os.path.join(work, "bootstrap")
     homes = [("node-0", os.path.join(boot, "server", "data"))]
-    for index in range(1, 8):
+    # A committee has up to 19 nodes, and one more node can observe.
+    for index in range(1, 20):
         homes.append((f"node-{index}", os.path.join(boot, f"client{index}", "data")))
     # Nodes the harness saw die (chaos kills) are behind by design; skip them.
     skipped = {f"node-{index}" for index in os.environ.get("EXC_VERIFY_SKIP", "").split()}

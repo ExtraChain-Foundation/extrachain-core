@@ -6,6 +6,7 @@
 
 #include <fmt/format.h>
 
+#include "chain/chain_index.h"
 #include "chain/dag.h"
 #include "chain/actor_index.h"
 #include "contracts/dfs_contract_storage.h"
@@ -21,6 +22,25 @@
 #include "test_support.h"
 #include "utils/exc_utils_base64.h"
 #include "../sources/contracts/contract_replay.h"
+
+namespace ExtraChain::Contracts {
+    class ContractStorageTestFixture {
+    public:
+        static bool absent(const DfsContractStorage& storage, const std::string& contract) {
+            return storage.absent_contracts_.contains(contract);
+        }
+        static void keep_absent(const DfsContractStorage& storage, const std::string& contract) {
+            storage.absent_contracts_.insert(contract);
+        }
+        static std::size_t read_sections(const DfsContractStorage& storage) {
+            return storage.section_contracts_.size();
+        }
+        static bool names(const DfsContractStorage& storage, std::uint64_t section, const std::string& contract) {
+            std::scoped_lock lock(storage.mutex_);
+            return storage.names_contract(SectionId(section), contract);
+        }
+    };
+} // namespace ExtraChain::Contracts
 
 using namespace ExtraChain::Contracts;
 
@@ -141,6 +161,39 @@ int main() {
     {
         using namespace ExtraChain::Consensus;
         node->dag()->set_mode(DagMode::Full);
+        {
+            // Each transfer of a token without a contract makes this search. With a ready index, the
+            // search also reads all sections after the last indexed one, so its result must be kept.
+            auto* index = node->dag()->chain_index();
+            TEST_REQUIRE(index != nullptr);
+            index->rebuild_from_disk({});
+            TEST_REQUIRE(index->derived_index_ready());
+            DfsContractStorage indexed(node->dfs(), node->dag());
+            const std::string  first(40, '2');
+            const std::string  second(40, '3');
+            TEST_REQUIRE(!indexed.load(first).has_value());
+            TEST_REQUIRE(ContractStorageTestFixture::absent(indexed, first));
+            // A section after the last indexed one is read one time for all searches. It names the
+            // contracts of its records, and no other ones.
+            const auto existing_id = contract.value().to_string();
+            TEST_REQUIRE(ContractStorageTestFixture::names(indexed, 1, existing_id));
+            TEST_REQUIRE(!ContractStorageTestFixture::names(indexed, 1, std::string(40, '4')));
+            TEST_REQUIRE_EQ(ContractStorageTestFixture::read_sections(indexed), std::size_t(1));
+            TEST_REQUIRE(!ContractStorageTestFixture::names(indexed, 1, std::string(40, '5')));
+            TEST_REQUIRE_EQ(ContractStorageTestFixture::read_sections(indexed), std::size_t(1));
+            // This contract exists in the history, so only a kept entry can hide it.
+            const auto existing = contract.value().to_string();
+            TEST_REQUIRE_EQ(indexed.load(existing).error().error, ContractError::StorageError);
+            ContractStorageTestFixture::keep_absent(indexed, existing);
+            TEST_REQUIRE_EQ(indexed.load(existing).error().error, ContractError::NotFound);
+            // The index can change without a change of the history, so its state is a part of the key.
+            TEST_REQUIRE(index->invalidate_derived_index());
+            TEST_REQUIRE(!indexed.load(second).has_value());
+            TEST_REQUIRE(!ContractStorageTestFixture::absent(indexed, first));
+            TEST_REQUIRE(ContractStorageTestFixture::absent(indexed, second));
+            index->rebuild_from_disk({});
+            TEST_REQUIRE(index->derived_index_ready());
+        }
         Actor<KeyPrivate> deployed_actor;
         deployed_actor.create(ActorType::Service);
         node->account_controller()->create_service({}, deployed_actor);

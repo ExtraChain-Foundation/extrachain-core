@@ -57,6 +57,7 @@
 #include "utils/exc_logs.h"
 #include "utils/exc_utils.h"
 #include "utils/file_io.h"
+#include "utils/serialization.h"
 
 #include "exco_control.h"
 
@@ -86,12 +87,30 @@ int main(int argc, char* argv[]) {
             "join <home> <peer-ip> <target-section> [listen-port] [peer-port] "
             "[dfs-owner] [dfs-name] [dfs-payload-bytes] | "
             "committee <home> <seed|joiner> <index> <listen-port> <first-port> "
-            "<node-count> [intent-count] [run-seconds] [barrier-directory]\n",
+            "<node-count> [intent-count] [run-seconds] [barrier-directory] | "
+            "leader <validator-set> <view>\n",
             argv[0]);
         return 64;
     }
     const std::string mode        = argv[1];
     const std::string home        = argv[2];
+    if (mode == "leader" && argc == 4) {
+        using namespace ExtraChain::Consensus;
+        const auto bytes = FileIo::read_all(home);
+        if (bytes.has_value()) {
+            const auto document = MessagePack::deserialize<ValidatorSet>(bytes.value());
+            if (document.has_value()) {
+                const auto validators = ValidatorSetView::create(document.value());
+                if (validators.has_value()) {
+                    const auto view = std::strtoull(argv[3], nullptr, 10);
+                    std::printf("%s\n", validators.value().leader(view).node_identifier.c_str());
+                    return 0;
+                }
+            }
+        }
+        std::fprintf(stderr, "[node-run] cannot read the validator set %s\n", home.c_str());
+        return 66;
+    }
     std::uint16_t     listen_port = 17593;
     if ((mode == "serve" || mode == "serve-light") && argc > 3) {
         listen_port = static_cast<std::uint16_t>(std::atoi(argv[3]));

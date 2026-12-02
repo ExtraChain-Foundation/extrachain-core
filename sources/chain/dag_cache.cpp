@@ -1033,7 +1033,7 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
     if (tx.type() == TransactionType::MiningSettlement) {
         const auto deltas = ExtraChain::Consensus::mining_settlement_deltas(tx);
         if (deltas.has_value())
-            for (const auto& [provider, amount] : deltas.value())
+            for (const auto& [provider, amount] : *deltas.value())
                 credit({ provider, TokenId { } }, amount);
         return;
     }

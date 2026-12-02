@@ -80,7 +80,7 @@ int main() {
             return validator_id_for(candidate.public_key()) == validator;
         });
     };
-    const auto leader = view.leader(1, 0).validator_id;
+    const auto leader = view.leader(1).validator_id;
     TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / "time-consensus", validators).has_value());
     TEST_REQUIRE(
         ShadowConsensus::write_identity(directory / "time-consensus",
@@ -143,6 +143,7 @@ int main() {
         Vote vote { .network_id   = network.id(),
                     .epoch        = 1,
                     .height       = 1,
+                    .view         = 1,
                     .header_hash  = first.header_hash,
                     .validator_id = validator_id_for(signer.public_key()) };
         vote.signature      = sign_payload(signer, vote_signing_payload(vote)).value();
@@ -158,6 +159,7 @@ int main() {
     TEST_REQUIRE(second_state.has_value());
     auto next                           = accepted;
     next.header.height                  = 2;
+    next.header.view                    = 2;
     next.header.dag_section             = second.manifest.last_section;
     next.header.parent_certificate_hash = hash_certificate(certificate.value());
     next.header.batch_root              = hash_batch_manifest(second.manifest);
@@ -166,7 +168,7 @@ int main() {
     next.state                          = second_state.value();
     next.batch                          = second.manifest;
     next.parent_certificate             = certificate.value();
-    next.proposer_id                    = view.leader(2, 0).validator_id;
+    next.proposer_id                    = view.leader(2).validator_id;
     // Time must move forward from the parent block.
     const auto parent_time       = accepted.header.logical_time;
     auto       observed          = next;

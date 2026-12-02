@@ -2,10 +2,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <thread>
 #include <vector>
 
 #include "chain/actor.h"
+#include "chain/chain_index.h"
 #include "chain/dag.h"
 #include "chain/dag_recovery.h"
 #include "consensus/consensus_protocol.h"
@@ -314,6 +316,15 @@ int main(int argc, char *argv[]) {
     TEST_REQUIRE(installed_control_20.has_value());
     TEST_REQUIRE_EQ(installed_control_20.value().control, control_20_before);
     TEST_REQUIRE(!invalidated_control_40.has_value());
+    // The batch has no transaction in section 5, so the index must lose the row of that section. The
+    // section JSON has no number, and the index needs it for each section of the batch.
+    const auto *index = node->dag()->chain_index();
+    TEST_REQUIRE(index != nullptr);
+    std::set<SectionId> indexed_sections;
+    for (const auto &entry : index->find_sent_by(bank.id().to_string()))
+        indexed_sections.insert(entry.section_id);
+    TEST_REQUIRE(indexed_sections.contains(SectionId(1)));
+    TEST_REQUIRE(!indexed_sections.contains(SectionId(5)));
     const auto rebuilt_shadow_batch =
         node->dag()->build_shadow_batch(SectionId(1), SectionId(20), shadow_batch.value().header_hash);
     TEST_REQUIRE(rebuilt_shadow_batch.has_value());

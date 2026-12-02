@@ -136,13 +136,12 @@ int main() {
     };
 
     Fixture fixture;
-    check("four-validator quorum is three", fixture.view.quorum() == 3);
-    check("four-validator fault limit is one", fixture.view.fault_limit() == 1);
+    check("four-validator quorum is three", fixture.view.has_quorum(3) && !fixture.view.has_quorum(2));
     for (const auto [size, quorum] :
          std::vector<std::pair<std::size_t, std::size_t>> { { 7, 5 }, { 10, 7 }, { 13, 9 } }) {
         Fixture boundary(size);
-        check("larger validator set has the specified quorum", boundary.view.quorum() == quorum);
-        check("validator set uses the one-third fault limit", boundary.view.fault_limit() == (size - 1) / 3);
+        check("larger validator set has the specified quorum",
+              boundary.view.has_quorum(quorum) && !boundary.view.has_quorum(quorum - 1));
     }
 
     auto reordered = fixture.validator_set;
@@ -307,7 +306,7 @@ int main() {
     std::optional<TimeoutCertificate> timeout_certificate;
     std::size_t                       timeout_vote_count = 0;
     for (auto& engine : engines) {
-        const auto timeout_vote = engine->make_timeout_vote(1, 0);
+        const auto timeout_vote = engine->make_timeout_vote();
         check("validator persists a timeout vote", timeout_vote.has_value());
         if (!timeout_vote.has_value()) {
             continue;
@@ -316,11 +315,11 @@ int main() {
         check("timeout vote is accepted", accepted.has_value());
         ++timeout_vote_count;
         if (timeout_vote_count == 2) {
-            check("a two-validator partition cannot change the round",
-                  accepted.has_value() && !accepted.value().certificate.has_value());
+            check("a two-validator partition cannot change the view",
+                  accepted.has_value() && !accepted.value().has_value());
         }
-        if (accepted.has_value() && accepted.value().certificate.has_value()) {
-            timeout_certificate = accepted.value().certificate;
+        if (accepted.has_value() && accepted.value().has_value()) {
+            timeout_certificate = accepted.value();
         }
     }
     check("timeout quorum forms a certificate", timeout_certificate.has_value());
@@ -331,9 +330,9 @@ int main() {
         check("timeout certificate with a changed signature is rejected",
               !engines.front()->verify_timeout_certificate(invalid_timeout_certificate));
         for (auto& engine : engines) {
-            check("timeout certificate advances the round",
+            check("timeout certificate advances the view",
                   engine->accept_timeout_certificate(timeout_certificate.value()).has_value()
-                      && engine->safety_state().current_round == 1);
+                      && engine->safety_state().current_view == 2);
         }
     }
 
@@ -342,15 +341,14 @@ int main() {
     std::vector<Proposal>              chain_proposals;
     std::vector<QuorumCertificate>     chain_certificates;
     for (std::uint64_t height = 1; height <= 4; ++height) {
-        const auto  round         = height == 1 ? std::uint64_t(1) : std::uint64_t(0);
-        const auto& leader_record = fixture.view.leader(height, round);
+        // View 1 timed out, so each block has a view one above its height.
+        const auto& leader_record = fixture.view.leader(height + 1);
         const auto  leader_index  = identity_index(fixture, leader_record.validator_id);
         auto        proposal =
             engines[leader_index]->make_proposal(batch_manifest(height),
                                                  state_commitment(*engines[leader_index],
                                                                   height,
-                                                                  "section-root-" + std::to_string(height)),
-                                                 round);
+                                                                  "section-root-" + std::to_string(height)));
         check("scheduled leader creates proposal", proposal.has_value());
         if (!proposal.has_value()) {
             break;
@@ -394,8 +392,8 @@ int main() {
         for (auto& engine : engines) {
             const auto result = engine->accept_certificate(certificate.value());
             check("validator accepts quorum certificate", result.has_value());
-            if (!finalized.has_value() && result.has_value() && result.value().has_value()) {
-                finalized = result.value();
+            if (!finalized.has_value() && result.has_value() && !result.value().finalized.empty()) {
+                finalized = result.value().finalized.front();
             }
         }
     }
@@ -412,10 +410,10 @@ int main() {
               lagging_engine->observe_proposal(chain_proposals[index]).has_value());
         const auto accepted = lagging_engine->accept_certificate(chain_certificates[index]);
         if (index >= 2) {
-            lagging_rejected_finality =
-                !accepted.has_value() && accepted.error() == ConsensusError::DataUnavailable;
+            lagging_rejected_finality = accepted.has_value() && accepted.value().deferred;
         } else {
-            check("certificate before finality does not require batch data", accepted.has_value());
+            check("certificate before finality does not require batch data",
+                  accepted.has_value() && !accepted.value().deferred);
         }
     }
     check("finality waits for the finalized batch", lagging_rejected_finality);
@@ -502,19 +500,22 @@ int main() {
               .has_value());
     const auto skipped_finality = reordered_observer->accept_certificate(chain_certificates[3]);
     check("out-of-order certificate cannot skip a finalized height",
-          !skipped_finality.has_value() && skipped_finality.error() == ConsensusError::DataUnavailable
+          skipped_finality.has_value() && skipped_finality.value().deferred
+              && skipped_finality.value().finalized.empty()
               && reordered_observer->safety_state().finalized_height == 0);
     check("reordered observer stores the first finalized batch",
           reordered_observer
               ->stage_batch(batch_data(chain_proposals[0]))
               .has_value());
-    const auto first_recovered  = reordered_observer->accept_certificate(chain_certificates[2]);
-    const auto second_recovered = reordered_observer->accept_certificate(chain_certificates[3]);
-    check("ordered certificate replay closes the finality gap",
-          first_recovered.has_value() && first_recovered.value().has_value()
-              && first_recovered.value().value().height == 1 && second_recovered.has_value()
-              && second_recovered.value().has_value() && second_recovered.value().value().height == 2
+    const auto recovered = reordered_observer->resume_deferred_finalization();
+    check("one certificate closes the finality gap when the missing batch arrives",
+          recovered.size() == 2 && recovered[0].height == 1 && recovered[1].height == 2
               && reordered_observer->safety_state().finalized_height == 2);
+    const auto recovered_proofs = reordered_observer->finality_proofs_after(0, 8);
+    check("the first block of the gap is final through its descendants",
+          recovered_proofs.has_value() && recovered_proofs.value().size() == 2
+              && recovered_proofs.value()[0].descendants.size() == 3
+              && recovered_proofs.value()[1].descendants.size() == 2);
     reordered_observer.reset();
 
     check("finalized checkpoint keeps the DAG section",
@@ -667,7 +668,7 @@ int main() {
         .network_id       = fixture.actors.front().id(),
         .epoch            = fixture.view.document().epoch,
         .height           = last_proposal.header.height,
-        .round            = last_proposal.header.round,
+        .view             = last_proposal.header.view,
         .phase            = Phase::Prepare,
         .header_hash      = hash_header(last_proposal.header),
         .validator_id     = validator_id_for(fixture.keys.front().public_key()),
@@ -706,7 +707,7 @@ int main() {
               .network_id       = fixture.view.document().network_id,
               .epoch            = fixture.view.document().epoch,
               .height           = last_proposal.header.height + 1,
-              .round            = 0,
+              .view             = last_proposal.header.view + 1,
               .phase            = Phase::Prepare,
               .header_hash      = "branch-a",
               .validator_id     = validator_id_for(fixture.keys[voter_index].public_key()),
@@ -719,7 +720,7 @@ int main() {
     const auto second_observation = engines[leader_index]->accept_vote(second_vote);
     check("unknown proposal vote is not accepted", !first_observation.has_value());
     check("two signed votes in one slot produce equivocation evidence",
-          second_observation.has_value() && second_observation.value().equivocation.has_value());
+          second_observation.has_value() && second_observation.value().double_vote.has_value());
 
     const auto restart_index = std::size_t(0);
     const auto restart_state = engines[restart_index]->safety_state();
@@ -731,8 +732,10 @@ int main() {
                                                               .key = fixture.keys[restart_index] },
                                           std::make_unique<SafetyStore>(root / "validator-0.sqlite"));
     check("validator restarts from durable safety state", restarted->initialize().has_value());
-    check("restart restores the last vote height",
-          restarted->safety_state().last_voted_height == restart_state.last_voted_height);
+    check("restart restores the last vote view and the lock",
+          restarted->safety_state().last_voted_view == restart_state.last_voted_view
+              && restarted->safety_state().locked_view == restart_state.locked_view
+              && restart_state.locked_view != 0);
     check("restart restores finality height",
           restarted->safety_state().finalized_height == restart_state.finalized_height);
     check("restart restores durable proposal data",
@@ -741,8 +744,7 @@ int main() {
     check("restart restores the finality proof index",
           restarted_proofs.has_value() && restarted_proofs.value().size() == 2
               && restarted->verify_finality_proof(restarted_proofs.value().front()));
-    const auto restarted_timeout =
-        restarted->make_timeout_vote(restart_state.highest_certificate.value().height + 1, 0);
+    const auto restarted_timeout = restarted->make_timeout_vote();
     check("restart restores the high certificate used by timeout votes",
           restarted_timeout.has_value() && restarted->accept_timeout_vote(restarted_timeout.value()).has_value());
 
@@ -750,9 +752,8 @@ int main() {
     engines.clear();
 
     {
-        // Two certificates of one height: validators that saw only the round-0 certificate time
-        // out height 2 with it; once they learn the round-1 certificate their timeout must move
-        // to it, or the timeout votes of the height split between the two and never reach a quorum.
+        // Validators that know different highest certificates must still end a view together. They
+        // once had to name the same certificate, so their timeout votes could stay split for good.
         std::vector<std::unique_ptr<ConsensusEngine>> split;
         for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
             split.push_back(std::make_unique<ConsensusEngine>(
@@ -762,195 +763,92 @@ int main() {
                 std::make_unique<SafetyStore>(root / ("split-" + std::to_string(index) + ".sqlite"))));
             check("split validator initializes", split.back()->initialize().has_value());
         }
-        const auto certify = [&](std::uint64_t round, const std::vector<std::size_t>& voters) {
-            const auto leader = identity_index(fixture, fixture.view.leader(1, round).validator_id);
-            auto       proposal =
-                split[leader]->make_proposal(batch_manifest(1),
-                                             state_commitment(*split[leader], 1, "split-root-" + std::to_string(round)),
-                                             round);
-            check("split leader proposes", proposal.has_value());
-            std::optional<QuorumCertificate> certificate;
-            for (const auto index : voters) {
-                if (index != leader)
-                    check("split validator observes", split[index]->observe_proposal(proposal.value()).has_value());
-                check("split validator stores data",
-                      split[index]
-                          ->stage_batch(batch_data(proposal.value()))
-                          .has_value());
-                const auto vote = split[index]->accept_proposal(proposal.value());
-                check("split validator votes", vote.has_value());
-                const auto accepted = split[leader]->accept_vote(vote.value());
-                if (accepted.has_value() && accepted.value().certificate.has_value())
-                    certificate = accepted.value().certificate;
-            }
-            check("split round is certified", certificate.has_value());
-            return std::pair { proposal.value(), certificate.value() };
-        };
-        // A sees the round-0 certificate; the other three time round 0 out and certify round 1.
-        const auto round1_leader = identity_index(fixture, fixture.view.leader(1, 1).validator_id);
-        const auto a             = round1_leader == 0 ? std::size_t(1) : std::size_t(0);
+        const auto first = identity_index(fixture, fixture.view.leader(1).validator_id);
+        const auto made =
+            split[first]->make_proposal(batch_manifest(1), state_commitment(*split[first], 1, "split-root"));
+        check("split leader proposes", made.has_value());
+        std::optional<QuorumCertificate> certificate;
+        for (std::size_t index = 0; index < split.size(); ++index) {
+            if (index != first)
+                check("split validator observes", split[index]->observe_proposal(made.value()).has_value());
+            check("split validator stores data", split[index]->stage_batch(batch_data(made.value())).has_value());
+            const auto vote = split[index]->accept_proposal(made.value());
+            check("split validator votes", vote.has_value());
+            const auto accepted = split[first]->accept_vote(vote.value());
+            if (accepted.has_value() && accepted.value().certificate.has_value())
+                certificate = accepted.value().certificate;
+        }
+        check("only the leader takes the certificate of view 1",
+              certificate.has_value() && split[first]->accept_certificate(certificate.value()).has_value()
+                  && split[first]->safety_state().current_view == 2);
         std::vector<std::size_t> others;
         for (std::size_t index = 0; index < split.size(); ++index)
-            if (index != a)
+            if (index != first)
                 others.push_back(index);
-        const auto [proposal0, certificate0] = certify(0, { 0, 1, 2, 3 });
-        check("A takes the round-0 certificate", split[a]->accept_certificate(certificate0).has_value());
-        std::optional<TimeoutCertificate> round0_timeout;
-        for (const auto index : others) {
-            const auto vote = split[index]->make_timeout_vote(1, 0);
-            check("partitioned validator times out round 0", vote.has_value());
-            const auto accepted = split[others.front()]->accept_timeout_vote(vote.value());
-            if (accepted.has_value() && accepted.value().certificate.has_value())
-                round0_timeout = accepted.value().certificate;
-        }
-        check("round 0 times out without A", round0_timeout.has_value());
-        for (const auto index : others)
-            check("round 1 opens", split[index]->accept_timeout_certificate(round0_timeout.value()).has_value());
-        const auto [proposal1, certificate1] = certify(1, others);
-        check("two certificates share one height",
-              certificate0.height == certificate1.height && certificate1.round == 1);
-
         const auto receiver = others.back();
-        check("receiver knows both certificates",
-              split[receiver]->observe_proposal(proposal0).has_value()
-                  && split[receiver]->accept_certificate(certificate0).has_value()
-                  && split[receiver]->accept_certificate(certificate1).has_value());
-        const auto first = split[a]->make_timeout_vote(2, 0);
-        check("A times out height 2 with the round-0 certificate",
-              first.has_value() && first.value().highest_certificate_hash == hash_certificate(certificate0));
-        check("receiver counts A's first timeout", split[receiver]->accept_timeout_vote(first.value()).has_value());
-
-        check("A learns the round-1 certificate",
-              split[a]->observe_proposal(proposal1).has_value()
-                  && split[a]->accept_certificate(certificate1).has_value());
-        const auto second = split[a]->make_timeout_vote(2, 0);
-        check("A re-sends its timeout with the newer certificate",
-              second.has_value() && second.value().highest_certificate_hash == hash_certificate(certificate1));
-        const auto moved = split[receiver]->accept_timeout_vote(second.value());
-        check("the newer timeout replaces the older one without equivocation",
-              moved.has_value() && !moved.value().equivocation.has_value());
-        const auto back = split[receiver]->accept_timeout_vote(first.value());
-        check("going back to the older certificate is still equivocation",
-              back.has_value() && back.value().equivocation.has_value());
-
-        for (const auto index : others)
-            if (index != receiver)
-                check("validator takes the round-1 certificate", split[index]->accept_certificate(certificate1).has_value());
-        std::optional<TimeoutCertificate> height2_timeout;
+        std::optional<TimeoutCertificate> view1;
         for (const auto index : others) {
-            if (index == receiver)
-                continue;
-            const auto vote = split[index]->make_timeout_vote(2, 0);
-            check("validator times out height 2 with the newer certificate", vote.has_value());
-            const auto accepted = split[receiver]->accept_timeout_vote(vote.value());
-            if (accepted.has_value() && accepted.value().certificate.has_value())
-                height2_timeout = accepted.value().certificate;
+            const auto accepted = split[receiver]->accept_timeout_vote(split[index]->make_timeout_vote().value());
+            if (accepted.has_value() && accepted.value().has_value())
+                view1 = accepted.value();
         }
-        check("the moved vote counts toward one timeout quorum",
-              height2_timeout.has_value()
-                  && height2_timeout.value().highest_certificate.round == certificate1.round);
-        split.clear();
-    }
+        check("the other validators end view 1 with the genesis certificate",
+              view1.has_value() && view1.value().highest_certificate.phase == Phase::Genesis);
+        for (const auto index : others)
+            check("view 2 opens", split[index]->accept_timeout_certificate(view1.value()).has_value());
 
-    {
-        // The stand stalled at height 836: validators that had already timed out the next height in
-        // round 1 learned a newer certificate of the current height, their round fell back to 0,
-        // and they could neither time out round 0 again nor re-send round 1 with that certificate.
-        std::vector<std::unique_ptr<ConsensusEngine>> late;
-        for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
-            late.push_back(std::make_unique<ConsensusEngine>(
-                fixture.view,
-                ValidatorIdentity { .validator_id = validator_id_for(fixture.keys[index].public_key()),
-                                    .key          = fixture.keys[index] },
-                std::make_unique<SafetyStore>(root / ("late-" + std::to_string(index) + ".sqlite"))));
-            check("late validator initializes", late.back()->initialize().has_value());
-        }
-        const auto certify = [&](std::uint64_t round, const std::vector<std::size_t>& voters) {
-            const auto leader   = identity_index(fixture, fixture.view.leader(1, round).validator_id);
-            auto       proposal = late[leader]->make_proposal(
-                batch_manifest(1), state_commitment(*late[leader], 1, "late-root-" + std::to_string(round)), round);
-            check("late leader proposes", proposal.has_value());
-            std::optional<QuorumCertificate> certificate;
-            for (const auto index : voters) {
-                if (index != leader)
-                    check("late validator observes", late[index]->observe_proposal(proposal.value()).has_value());
-                check("late validator stores data",
-                      late[index]->stage_batch(batch_data(proposal.value())).has_value());
-                const auto vote = late[index]->accept_proposal(proposal.value());
-                check("late validator votes", vote.has_value());
-                const auto accepted = late[leader]->accept_vote(vote.value());
-                if (accepted.has_value() && accepted.value().certificate.has_value())
-                    certificate = accepted.value().certificate;
-            }
-            check("late round is certified", certificate.has_value());
-            return std::pair { proposal.value(), certificate.value() };
-        };
-        const auto timeout_quorum = [&](std::uint64_t height,
-                                        std::uint64_t round,
-                                        const std::vector<std::size_t>& voters) {
-            std::optional<TimeoutCertificate> certificate;
-            for (const auto index : voters) {
-                const auto vote = late[index]->make_timeout_vote(height, round);
-                check("late validator times out", vote.has_value());
-                const auto accepted = late[voters.front()]->accept_timeout_vote(vote.value());
-                if (accepted.has_value() && accepted.value().certificate.has_value())
-                    certificate = accepted.value().certificate;
-            }
-            check("late timeout reaches a quorum", certificate.has_value());
-            for (const auto index : voters)
-                check("late validator opens the next round",
-                      late[index]->accept_timeout_certificate(certificate.value()).has_value());
-            return certificate.value();
-        };
-        // Everyone votes round 0 of height 1; the round-1 leader's side times it out and
-        // certifies round 1 as well, but only that leader holds the round-1 certificate.
-        const auto round1_leader = identity_index(fixture, fixture.view.leader(1, 1).validator_id);
-        std::vector<std::size_t> rest;
-        for (std::size_t index = 0; index < late.size(); ++index)
-            if (index != round1_leader)
-                rest.push_back(index);
-        const auto [proposal0, certificate0] = certify(0, { 0, 1, 2, 3 });
-        const auto height1_timeout = timeout_quorum(1, 0, rest);
-        check("round-1 leader opens round 1",
-              late[round1_leader]->accept_timeout_certificate(height1_timeout).has_value());
-        const auto [proposal1, certificate1] = certify(1, { round1_leader, rest[0], rest[1] });
-        check("round-1 leader takes its certificate",
-              late[round1_leader]->accept_certificate(certificate1).has_value());
-        // The other three only see the round-0 certificate and time height 2 out twice with it.
-        for (const auto index : rest)
-            check("validator takes the round-0 certificate", late[index]->accept_certificate(certificate0).has_value());
-        const auto height2_round0 = timeout_quorum(2, 0, rest);
-        check("round-1 leader opens round 1 of height 2",
-              late[round1_leader]->accept_timeout_certificate(height2_round0).has_value());
-        for (const auto index : rest) {
-            const auto vote = late[index]->make_timeout_vote(2, 1);
-            check("validator times out height 2 round 1 with the round-0 certificate",
-                  vote.has_value() && vote.value().highest_certificate_hash == hash_certificate(certificate0));
-        }
-        // The round-1 certificate of height 1 reaches them now.
-        for (const auto index : rest) {
-            check("validator learns the round-1 certificate",
-                  late[index]->observe_proposal(proposal1).has_value()
-                      && late[index]->accept_certificate(certificate1).has_value());
-            check("the round already reached at height 2 is kept", late[index]->safety_state().current_round == 1);
-        }
-        std::optional<TimeoutCertificate> moved;
-        for (const auto index : { rest[0], rest[1], round1_leader }) {
-            const auto vote = late[index]->make_timeout_vote(2, 1);
-            check("round-1 timeout is re-sent with the newer certificate",
-                  vote.has_value() && vote.value().round == 1
-                      && vote.value().highest_certificate_hash == hash_certificate(certificate1));
-            if (!vote.has_value())
-                continue;
-            const auto accepted = late[rest[2]]->accept_timeout_vote(vote.value());
-            check("the re-sent timeout is not equivocation",
-                  accepted.has_value() && !accepted.value().equivocation.has_value());
-            if (accepted.has_value() && accepted.value().certificate.has_value())
-                moved = accepted.value().certificate;
-        }
-        check("height 2 round 1 times out on the newer certificate",
-              moved.has_value() && moved.value().highest_certificate.round == certificate1.round);
-        late.clear();
+        const auto old_vote = split[others[0]]->make_timeout_vote().value();
+        const auto own_vote = split[receiver]->make_timeout_vote().value();
+        const auto new_vote = split[first]->make_timeout_vote().value();
+        check("the votes name different highest certificates",
+              old_vote.view == 2 && new_vote.view == 2 && old_vote.highest_certificate.view == 0
+                  && new_vote.highest_certificate.view == 1);
+        auto hidden                = new_vote;
+        hidden.highest_certificate = old_vote.highest_certificate;
+        check("a timeout vote cannot name another certificate view",
+              !split[receiver]->accept_timeout_vote(hidden).has_value());
+        check("two timeout votes do not end a view",
+              !split[receiver]->accept_timeout_vote(old_vote).value().has_value()
+                  && !split[receiver]->accept_timeout_vote(own_vote).value().has_value());
+        const auto view2 = split[receiver]->accept_timeout_vote(new_vote).value();
+        check("different highest certificates form one timeout certificate",
+              view2.has_value() && split[receiver]->verify_timeout_certificate(view2.value())
+                  && std::ranges::count(view2.value().highest_views, std::uint64_t(0)) == 2
+                  && std::ranges::count(view2.value().highest_views, std::uint64_t(1)) == 1
+                  && hash_certificate(view2.value().highest_certificate) == hash_certificate(certificate.value()));
+        for (auto& engine : split)
+            check("the timeout certificate also delivers the newest certificate",
+                  engine->accept_timeout_certificate(view2.value()).has_value()
+                      && engine->safety_state().current_view == 3
+                      && engine->safety_state().highest_certificate.value().view == 1);
+
+        // A validator can send its timeout vote again with a newer certificate. The older copy must
+        // not replace it.
+        auto renewed                 = old_vote;
+        renewed.view                 = 3;
+        renewed.highest_certificate  = certificate.value();
+        const auto& signer           = fixture.keys[others[0]];
+        renewed.signature            = sign_payload(signer, timeout_vote_signing_payload(renewed)).value();
+        auto outdated                = renewed;
+        outdated.highest_certificate = old_vote.highest_certificate;
+        outdated.signature           = sign_payload(signer, timeout_vote_signing_payload(outdated)).value();
+        check("a validator can repeat a timeout vote with a newer certificate",
+              split[receiver]->accept_timeout_vote(outdated).has_value()
+                  && split[receiver]->accept_timeout_vote(renewed).has_value()
+                  && split[receiver]->accept_timeout_vote(outdated).has_value());
+        static_cast<void>(split[receiver]->accept_timeout_vote(split[receiver]->make_timeout_vote().value()));
+        const auto view3 =
+            split[receiver]->accept_timeout_vote(split[others[1]]->make_timeout_vote().value()).value();
+        check("the newest copy of each timeout vote counts",
+              view3.has_value() && std::ranges::count(view3.value().highest_views, std::uint64_t(1)) == 3);
+
+        SafetyStore store(root / "timeout-order.sqlite");
+        check("a timeout store opens", store.open().has_value());
+        check("the store replaces a timeout vote only with a newer certificate",
+              store.persist_timeout_vote(outdated, {}).value() && store.persist_timeout_vote(renewed, {}).value()
+                  && !store.persist_timeout_vote(renewed, {}).value()
+                  && store.persist_timeout_vote(outdated, {}).error() == ConsensusError::ConflictingVote);
+        split.clear();
     }
     std::filesystem::remove_all(root);
     std::printf("CONSENSUS: %d pass, %d fail\n", passed, failed);

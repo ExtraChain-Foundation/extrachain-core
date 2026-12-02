@@ -25,7 +25,7 @@
 
 namespace ExtraChain::Consensus {
 
-    inline constexpr std::uint16_t ProtocolVersion         = 7;
+    inline constexpr std::uint16_t ProtocolVersion         = 8;
     inline constexpr std::uint64_t ShadowSectionInterval   = 20;
     inline constexpr std::uint64_t MaximumShadowBatchBytes = 64ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t MaximumShadowSyncBytes  = 32ULL * 1024ULL * 1024ULL;
@@ -60,7 +60,7 @@ namespace ExtraChain::Consensus {
         InvalidNetwork,
         InvalidEpoch,
         InvalidHeight,
-        InvalidRound,
+        InvalidView,
         InvalidValidatorSet,
         InvalidValidator,
         InvalidLeader,
@@ -88,7 +88,8 @@ namespace ExtraChain::Consensus {
         InvalidGovernance,
         RecoveryConflict,
         BootstrapIncomplete,
-        InvalidProposalTime
+        InvalidProposalTime,
+        ConflictingFinality
     };
 
     struct SectionBatchManifest {
@@ -135,6 +136,8 @@ namespace ExtraChain::Consensus {
         ValidatorStatus status      = ValidatorStatus::Active;
         std::string     actor_signature;
         std::string     consensus_signature;
+        // The network sets the weight, so the validator's own signatures do not cover it.
+        std::uint64_t weight = 1;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -148,7 +151,8 @@ namespace ExtraChain::Consensus {
                        valid_until,
                        status,
                        actor_signature,
-                       consensus_signature)
+                       consensus_signature,
+                       weight)
     };
 
     struct ValidatorSet {
@@ -172,7 +176,8 @@ namespace ExtraChain::Consensus {
         ActorId       network_id;
         std::uint64_t epoch       = 0;
         std::uint64_t height      = 0;
-        std::uint64_t round       = 0;
+        // Views increase through the whole epoch and never start again at a new height.
+        std::uint64_t view        = 0;
         std::uint64_t dag_section = 0;
         std::string   parent_certificate_hash;
         std::string   section_root;
@@ -183,12 +188,15 @@ namespace ExtraChain::Consensus {
         // Block time in milliseconds since the Unix epoch: set by the leader, later than the parent's,
         // and within MaximumBlockClockDriftMs of every voter's clock.
         std::uint64_t logical_time = 0;
+        // Height of the epoch's last block, once the epoch has one. Later blocks of the epoch carry the
+        // same value: they only make that block final and are never final themselves.
+        std::uint64_t last_height = 0;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
                        epoch,
                        height,
-                       round,
+                       view,
                        dag_section,
                        parent_certificate_hash,
                        section_root,
@@ -196,7 +204,8 @@ namespace ExtraChain::Consensus {
                        batch_root,
                        validator_set_hash,
                        state_commitment,
-                       logical_time)
+                       logical_time,
+                       last_height)
     };
 
     struct StateCommitmentV2 {
@@ -230,7 +239,7 @@ namespace ExtraChain::Consensus {
         ActorId                   network_id;
         std::uint64_t             epoch  = 0;
         std::uint64_t             height = 0;
-        std::uint64_t             round  = 0;
+        std::uint64_t             view   = 0;
         Phase                     phase  = Phase::Prepare;
         std::string               header_hash;
         std::vector<std::uint8_t> signer_bitmap;
@@ -240,7 +249,7 @@ namespace ExtraChain::Consensus {
                        network_id,
                        epoch,
                        height,
-                       round,
+                       view,
                        phase,
                        header_hash,
                        signer_bitmap,
@@ -252,7 +261,7 @@ namespace ExtraChain::Consensus {
         ActorId       network_id;
         std::uint64_t epoch  = 0;
         std::uint64_t height = 0;
-        std::uint64_t round  = 0;
+        std::uint64_t view   = 0;
         Phase         phase  = Phase::Prepare;
         std::string   header_hash;
         std::string   validator_id;
@@ -262,57 +271,45 @@ namespace ExtraChain::Consensus {
                        network_id,
                        epoch,
                        height,
-                       round,
+                       view,
                        phase,
                        header_hash,
                        validator_id,
                        signature)
     };
 
-    struct EquivocationProof {
-        Vote first;
-        Vote second;
-
-        MSGPACK_DEFINE(first, second)
-    };
-
+    // The signature covers the view of the highest certificate and not its signers, so validators
+    // that know different certificates can still form one timeout certificate.
     struct TimeoutVote {
-        std::uint16_t protocol_version = ProtocolVersion;
-        ActorId       network_id;
-        std::uint64_t epoch  = 0;
-        std::uint64_t height = 0;
-        std::uint64_t round  = 0;
-        std::string   highest_certificate_hash;
-        std::string   validator_id;
-        std::string   signature;
+        std::uint16_t     protocol_version = ProtocolVersion;
+        ActorId           network_id;
+        std::uint64_t     epoch = 0;
+        std::uint64_t     view  = 0;
+        QuorumCertificate highest_certificate;
+        std::string       validator_id;
+        std::string       signature;
 
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       epoch,
-                       height,
-                       round,
-                       highest_certificate_hash,
-                       validator_id,
-                       signature)
+        MSGPACK_DEFINE(protocol_version, network_id, epoch, view, highest_certificate, validator_id, signature)
     };
 
     struct TimeoutCertificate {
-        std::uint16_t             protocol_version = ProtocolVersion;
-        ActorId                   network_id;
-        std::uint64_t             epoch  = 0;
-        std::uint64_t             height = 0;
-        std::uint64_t             round  = 0;
-        QuorumCertificate         highest_certificate;
-        std::vector<std::uint8_t> signer_bitmap;
-        std::vector<std::string>  signatures;
+        std::uint16_t protocol_version = ProtocolVersion;
+        ActorId       network_id;
+        std::uint64_t epoch = 0;
+        std::uint64_t view  = 0;
+        // The newest certificate of all signers. The next leader must extend it or a newer one.
+        QuorumCertificate          highest_certificate;
+        std::vector<std::uint8_t>  signer_bitmap;
+        std::vector<std::uint64_t> highest_views;
+        std::vector<std::string>   signatures;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
                        epoch,
-                       height,
-                       round,
+                       view,
                        highest_certificate,
                        signer_bitmap,
+                       highest_views,
                        signatures)
     };
 
@@ -328,43 +325,32 @@ namespace ExtraChain::Consensus {
         MSGPACK_DEFINE(header, state, batch, parent_certificate, timeout_certificate, proposer_id, signature)
     };
 
-    struct TimeoutAcceptance {
-        std::optional<TimeoutCertificate>                  certificate;
-        std::optional<std::pair<TimeoutVote, TimeoutVote>> equivocation;
-    };
-
     struct SafetyState {
         std::uint16_t                     protocol_version = ProtocolVersion;
         ActorId                           network_id;
-        std::uint64_t                     epoch             = 0;
-        std::uint64_t                     last_voted_height = 0;
-        std::uint64_t                     last_voted_round  = 0;
-        Phase                             last_voted_phase  = Phase::Genesis;
+        std::uint64_t                     epoch = 0;
+        // Last view with a vote or a timeout vote. No new vote is safe in it or before it.
+        std::uint64_t last_voted_view = 0;
+        // Empty when the last action was a timeout without a vote.
         std::string                       last_voted_hash;
+        std::uint64_t                     locked_view = 0;
         std::optional<QuorumCertificate>  highest_certificate;
-        std::optional<QuorumCertificate>  locked_certificate;
-        std::uint64_t                     finalized_height    = 0;
-        std::uint64_t                     current_round       = 0;
-        std::uint64_t                     last_timeout_height = 0;
-        std::uint64_t                     last_timeout_round  = 0;
-        std::string                       last_timeout_certificate_hash;
+        std::uint64_t                     finalized_height = 0;
+        std::string                       finalized_hash;
+        std::uint64_t                     current_view = 1;
         std::optional<TimeoutCertificate> highest_timeout_certificate;
         std::string                       validator_set_hash;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
                        epoch,
-                       last_voted_height,
-                       last_voted_round,
-                       last_voted_phase,
+                       last_voted_view,
                        last_voted_hash,
+                       locked_view,
                        highest_certificate,
-                       locked_certificate,
                        finalized_height,
-                       current_round,
-                       last_timeout_height,
-                       last_timeout_round,
-                       last_timeout_certificate_hash,
+                       finalized_hash,
+                       current_view,
                        highest_timeout_certificate,
                        validator_set_hash)
     };
@@ -389,13 +375,14 @@ namespace ExtraChain::Consensus {
                        certificate_hash)
     };
 
+    // The chain from the final block to the block of the decision certificate. Its last three blocks
+    // have consecutive views. A block that is final only with a descendant needs a longer chain.
     struct FinalityProof {
-        Proposal          finalized_proposal;
-        Proposal          child_proposal;
-        Proposal          grandchild_proposal;
-        QuorumCertificate decision_certificate;
+        Proposal              finalized_proposal;
+        std::vector<Proposal> descendants;
+        QuorumCertificate     decision_certificate;
 
-        MSGPACK_DEFINE(finalized_proposal, child_proposal, grandchild_proposal, decision_certificate)
+        MSGPACK_DEFINE(finalized_proposal, descendants, decision_certificate)
     };
 
     struct ConsensusMetricsSnapshot {
@@ -450,8 +437,13 @@ namespace ExtraChain::Consensus {
         std::uint64_t                 epoch = 0;
         std::vector<FinalityProof>    proofs;
         std::vector<SectionBatchData> batches;
+        // Certified blocks above the last final one, oldest first, and the certificate of the newest.
+        // Without them, a node that lost such a block could never vote for its children, and the block
+        // could not become final without those votes.
+        std::vector<Proposal>            certified;
+        std::optional<QuorumCertificate> certified_tip;
 
-        MSGPACK_DEFINE(protocol_version, network_id, epoch, proofs, batches)
+        MSGPACK_DEFINE(protocol_version, network_id, epoch, proofs, batches, certified, certified_tip)
     };
 
     struct ShadowBootstrapRequest {
