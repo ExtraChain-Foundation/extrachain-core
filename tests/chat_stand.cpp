@@ -30,6 +30,9 @@ namespace {
 } // namespace
 
 int main(int argc, char *argv[]) {
+    if (std::getenv("EXC_DEBUG_LOG") != nullptr) {
+        Logger::instance().set_debug(true);
+    }
     if (argc < 2) {
         std::printf("usage: %s <home> [listen-port]\n", argv[0]);
         return 64;
