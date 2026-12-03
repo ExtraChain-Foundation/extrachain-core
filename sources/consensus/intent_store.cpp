@@ -319,6 +319,22 @@ namespace ExtraChain::Consensus {
         return result;
     }
 
+    std::expected<void, ConsensusError> IntentStore::reset_finalized_state() {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open()) {
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        }
+        if (!database_->query("BEGIN IMMEDIATE TRANSACTION")) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        if (!database_->query("DELETE FROM consensus_intent_nonces")
+            || !database_->query("DELETE FROM consensus_applied_checkpoint") || !database_->query("COMMIT")) {
+            database_->query("ROLLBACK");
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        return {};
+    }
+
     std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> IntentStore::load_committed_nonces() {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {

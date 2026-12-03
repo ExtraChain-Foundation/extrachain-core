@@ -405,6 +405,36 @@ namespace ExtraChain::Consensus {
         voting_paused_  = false;
     }
 
+    std::expected<void, ConsensusError> ConsensusService::reset_full_state() {
+        std::lock_guard lock(mutex_);
+        if (consensus_ || intent_store_) {
+            return std::unexpected(ConsensusError::NotReady);
+        }
+        // A validator never gets here: its safety state is what keeps it from signing twice
+        if (std::filesystem::exists(directory_ / "identity.msgpack")) {
+            return std::unexpected(ConsensusError::InvalidValidator);
+        }
+        std::error_code error;
+        for (const auto& entry : std::filesystem::directory_iterator(directory_, error)) {
+            const auto name = entry.path().filename().string();
+            if (name.starts_with("safety") || name.starts_with("mining-state")) {
+                std::filesystem::remove(entry.path(), error);
+                if (error) {
+                    return std::unexpected(ConsensusError::StorageFailure);
+                }
+            }
+        }
+        if (error) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        IntentStore store(directory_ / "intent-pool.sqlite");
+        const auto  opened = store.open();
+        if (!opened.has_value()) {
+            return opened;
+        }
+        return store.reset_finalized_state();
+    }
+
     void ConsensusService::receive_network_message(MessageType        type,
                                                    MessageStatus      status,
                                                    const std::string& serialized,

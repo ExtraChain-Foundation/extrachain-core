@@ -676,6 +676,15 @@ int main() {
         const auto terminal_replay = restarted.put(rejected_envelope);
         check("rejected intent cannot be resubmitted after restart",
               !terminal_replay.has_value() && terminal_replay.error() == ConsensusError::DuplicateIntent);
+        // A client that starts its full DAG again replays the finalized state from the activation
+        check("finalized state resets", restarted.reset_finalized_state().has_value());
+        const auto nonces_after_reset     = restarted.load_committed_nonces();
+        const auto checkpoint_after_reset = restarted.load_applied_checkpoint();
+        const auto receipt_after_reset    = restarted.receipt(rejected_hash);
+        check("a reset drops the committed nonces and the applied checkpoint but keeps receipts",
+              nonces_after_reset.has_value() && nonces_after_reset.value().empty()
+                  && checkpoint_after_reset.has_value() && !checkpoint_after_reset.value().has_value()
+                  && receipt_after_reset.has_value() && receipt_after_reset.value().has_value());
     }
     {
         IntentStore historical(store_root / "historical.sqlite");

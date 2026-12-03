@@ -59,6 +59,9 @@ namespace ExtraChain::Consensus {
         std::expected<bool, ConsensusError> activate(const ActorId& network_id);
         std::expected<void, ConsensusError> prepare_observer_bootstrap(const ActorId& network_id);
         void                                deactivate();
+        // While deactivated: a client whose DAG starts again from nothing drops the full state derived before,
+        // its own and the one the light client wrote; the documents and the light state stay
+        std::expected<void, ConsensusError> reset_full_state();
 
         void receive_network_message(MessageType        type,
                                      MessageStatus      status,

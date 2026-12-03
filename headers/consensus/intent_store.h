@@ -64,6 +64,8 @@ namespace ExtraChain::Consensus {
             const std::vector<TransactionInclusionProofV1>& receipts);
         std::expected<std::optional<TransactionInclusionProofV1>, ConsensusError> receipt_proof(
             std::string_view intent_hash);
+        // A full state replayed again from the activation: committed nonces and the applied checkpoint go
+        std::expected<void, ConsensusError> reset_finalized_state();
 
     private:
         std::filesystem::path        database_path_;
