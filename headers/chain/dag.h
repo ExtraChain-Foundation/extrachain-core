@@ -1185,6 +1185,16 @@ private:
      */
     std::optional<SectionId> pending_activation_boundary() const;
 
+    /** @brief The first section that installed Finality documents govern, pending or active */
+    std::optional<SectionId> shadow_activation() const;
+
+    /**
+     * @brief A mining settlement from synced history below the activation, whose committee may be replaced
+     *
+     * Its finality proof is not checked, the record still has to hold together. Live admission never uses this.
+     */
+    bool legacy_settlement(const Transaction &transaction, const std::optional<SectionId> &activation) const;
+
     /**
      * @brief Write a section to storage
      *

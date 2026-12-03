@@ -21,6 +21,7 @@
 #include "chain/dag_recovery.h"
 #include "consensus/consensus_service.h"
 #include "consensus/consensus_protocol.h"
+#include "consensus/mining_transaction.h"
 #include "contracts/contract_manager.h"
 #include "contracts/contract_order.h"
 #include "contracts/contract_transaction.h"
@@ -2330,7 +2331,10 @@ bool Dag::validate_repair_transaction(const Transaction                        &
     if (transaction.type() == TransactionType::MiningSettlement) {
         const std::set<Transaction> empty;
         const auto                  frontier = transaction.section();
-        return prove_transaction(transaction, empty, &pending, &frontier) == TransactionProveError::NoError;
+        const auto                  prove    = prove_transaction(transaction, empty, &pending, &frontier);
+        return prove == TransactionProveError::NoError
+               || (historical && prove == TransactionProveError::MiningProofRequired
+                   && legacy_settlement(transaction, shadow_activation()));
     }
     if (Utils::is_container_empty(transaction.signature())) {
         if (report_failure) {
@@ -2349,6 +2353,12 @@ bool Dag::validate_repair_transaction(const Transaction                        &
     }
     const auto signature_valid = [&] {
         if (transaction.consensus_intent().has_value()) {
+            // History below the activation was finalized under earlier protocols too
+            const auto activation = historical ? shadow_activation() : std::nullopt;
+            if (activation.has_value() && transaction.section() < activation.value()) {
+                return ExtraChain::Consensus::verify_materialized_intent(
+                    transaction, Utils::to_base64(sender.key().public_key()), true);
+            }
             return transaction.verify(sender);
         }
         const auto verified = sender.key().verify(hash, transaction.signature());
@@ -4994,6 +5004,21 @@ std::optional<SectionId> Dag::pending_activation_boundary() const {
     return SectionId(boundary.value());
 }
 
+std::optional<SectionId> Dag::shadow_activation() const {
+    if (node->consensus() == nullptr) {
+        return std::nullopt;
+    }
+    const auto activation = node->consensus()->activation_section();
+    return activation.has_value() ? std::optional<SectionId>(SectionId(activation.value())) : std::nullopt;
+}
+
+bool Dag::legacy_settlement(const Transaction &transaction, const std::optional<SectionId> &activation) const {
+    return transaction.type() == TransactionType::MiningSettlement && activation.has_value()
+           && transaction.section() < activation.value() && !node->network_id().is_zero()
+           && transaction.receiver() == node->network_id()
+           && ExtraChain::Consensus::mining_settlement_deltas(transaction).has_value();
+}
+
 void Dag::handle_sync_request() {
     timer_stop_event_.publish();
 
@@ -5902,9 +5927,8 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
 
     // The old core left some legacy controls off their intervals: below the activation, one per pack is
     // taken as stored and the chain goes on from it; the transactions themselves are verified anyway
-    const auto activation =
-        node->consensus() != nullptr ? node->consensus()->activation_section() : std::optional<std::uint64_t>();
-    bool legacy_break = false;
+    const auto activation   = shadow_activation();
+    bool       legacy_break = false;
 
     SectionId  control_id = expected_first;
     const auto remainder  = control_id % CONTROL_INTERVAL;
@@ -5937,7 +5961,7 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
             expected_control = Utils::calculate_hash(previous.value().control.value() + expected_control);
         }
         if (control_section.value().control.value() != expected_control) {
-            if (legacy_break || !activation.has_value() || control_id >= SectionId(activation.value())) {
+            if (legacy_break || !activation.has_value() || control_id >= activation.value()) {
                 return reject("control hash mismatch");
             }
             legacy_break = true;
@@ -5965,8 +5989,7 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
     }
 
     std::unordered_map<std::string, Actor<KeyPublic>> actor_cache;
-    const auto activation =
-        node->consensus() != nullptr ? node->consensus()->activation_section() : std::optional<std::uint64_t>();
+    const auto                                        activation = shadow_activation();
 
     const auto valid_control = [](const std::optional<std::string> &control) {
         if (!control.has_value())
@@ -6005,8 +6028,10 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                     continue;
                 }
                 if (tx.type() == TransactionType::MiningSettlement) {
-                    if (node->consensus() == nullptr || !node->consensus()->verify_mining_transaction(tx))
+                    if ((node->consensus() == nullptr || !node->consensus()->verify_mining_transaction(tx))
+                        && !legacy_settlement(tx, activation)) {
                         return reject("invalid mining settlement proof");
+                    }
                     continue;
                 }
                 if ((tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected)
@@ -6026,7 +6051,7 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
 
                 // History below the activation was finalized under earlier protocols too
                 if (tx.consensus_intent().has_value() && activation.has_value()
-                    && section_id < SectionId(activation.value())) {
+                    && section_id < activation.value()) {
                     if (!ExtraChain::Consensus::verify_materialized_intent(
                             tx, Utils::to_base64(sender->second.key().public_key()), true)) {
                         return reject("invalid transaction signature");
