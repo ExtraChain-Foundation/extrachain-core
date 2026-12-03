@@ -2885,8 +2885,23 @@ namespace ExtraChain::Core {
         data_mining_manager()->request_reward();
     }
 
+    void ExtraChainNode::restart_consensus() {
+        boost::asio::post(serial_executor(), [this] {
+            if (!consensus_service_) {
+                return;
+            }
+            consensus_service_->deactivate();
+            activation_wait_logged_.reset();
+            activation_error_logged_.reset();
+            activate_consensus();
+        });
+    }
+
     void ExtraChainNode::start_mining() {
-        dag_->force_full_mode();
+        if (dag_->mode() != DagMode::Full) {
+            dag_->force_full_mode();
+            restart_consensus();
+        }
         data_mining_manager()->set_enabled(true);
         if (reward_timer_) {
             reward_timer_->start();
@@ -2899,7 +2914,10 @@ namespace ExtraChain::Core {
         if (reward_timer_) {
             reward_timer_->stop();
         }
-        dag_->force_light_mode();
+        if (dag_->mode() != DagMode::Light) {
+            dag_->force_light_mode();
+            restart_consensus();
+        }
         eLog("[Mining] Stopped");
     }
 
