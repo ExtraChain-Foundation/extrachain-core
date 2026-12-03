@@ -3,6 +3,8 @@
 #include "utils/exc_utils.h"
 #include "utils/serialization.h"
 
+#include <algorithm>
+
 namespace ExtraChain::Consensus {
     std::string mining_policy_hash(const std::optional<MiningEmissionPolicy>& policy) {
         return Utils::calculate_hash("EXC_MINING_POLICY_V1:" + MessagePack::serialize(policy));
@@ -39,5 +41,22 @@ namespace ExtraChain::Consensus {
             offset -= segment.epochs;
         }
         return 0;
+    }
+
+    std::expected<std::uint64_t, ConsensusError> mining_policy_remaining(const MiningEmissionPolicy& policy,
+                                                                         std::uint64_t               epoch) {
+        const auto total = mining_policy_total(policy);
+        if (!total.has_value())
+            return std::unexpected(total.error());
+        // mining_policy_total has bounded every segment end and every product below
+        std::uint64_t start     = policy.first_epoch;
+        std::uint64_t remaining = 0;
+        for (const auto& segment : policy.segments) {
+            const auto end = start + segment.epochs;
+            if (epoch < end)
+                remaining += (end - std::max(epoch, start)) * segment.units_per_epoch;
+            start = end;
+        }
+        return remaining;
     }
 } // namespace ExtraChain::Consensus

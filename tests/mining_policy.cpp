@@ -14,6 +14,11 @@ int main() {
     for (const auto epoch : { 15, 16, 17, 18 })
         TEST_REQUIRE_EQ(mining_policy_budget(policy, epoch).value(), std::uint64_t(3));
     TEST_REQUIRE_EQ(mining_policy_budget(policy, UINT64_MAX).value(), std::uint64_t(0));
+    // What the schedule still holds from an epoch on, the zero-budget segment included
+    for (const auto& [epoch, units] : std::vector<std::pair<std::uint64_t, std::uint64_t>> {
+             { 0, 26 }, { 10, 26 }, { 11, 19 }, { 12, 12 }, { 15, 12 }, { 16, 9 }, { 18, 3 }, { 19, 0 },
+             { UINT64_MAX, 0 } })
+        TEST_REQUIRE_EQ(mining_policy_remaining(policy, epoch).value(), units);
     const auto restored = MessagePack::deserialize<MiningEmissionPolicy>(MessagePack::serialize(policy));
     TEST_REQUIRE(restored.has_value());
     TEST_REQUIRE_EQ(mining_policy_total(restored.value()).value(), std::uint64_t(26));
@@ -32,6 +37,7 @@ int main() {
                std::vector<MiningEmissionSegment>(MaximumMiningEmissionSegments + 1, { 1, 1 }) } }) {
         TEST_REQUIRE(!mining_policy_total(invalid).has_value());
         TEST_REQUIRE(!mining_policy_budget(invalid, 0).has_value());
+        TEST_REQUIRE(!mining_policy_remaining(invalid, 0).has_value());
     }
     TEST_REQUIRE(
         mining_policy_total({ 0, std::vector<MiningEmissionSegment>(MaximumMiningEmissionSegments, { 1, 1 }) })

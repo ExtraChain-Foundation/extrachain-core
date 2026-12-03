@@ -2209,12 +2209,15 @@ namespace ExtraChain::Consensus {
                 eWarning("[Shadow] Mining settlement is unavailable: {}", std::to_underlying(settlement.error()));
                 return;
             }
-            const auto scheduled_total = consensus_->mining_policy().has_value()
-                                             ? mining_policy_total(consensus_->mining_policy().value()).value_or(0)
-                                             : 0;
-            const bool mining_pending  = !parent_mining.value()->epochs.empty()
-                                        || (!parent_mining.value()->registrations.empty()
-                                            && parent_mining.value()->reserved_units < scheduled_total);
+            // The budget of a period no height reached is never reserved, so the reserved total can stay short
+            // for good: registered storage keeps empty heights going only while later periods have budget.
+            const auto schedule_left = consensus_->mining_policy().has_value()
+                                           ? mining_policy_remaining(consensus_->mining_policy().value(),
+                                                                     parent_mining.value()->next_epoch)
+                                                 .value_or(0)
+                                           : 0;
+            const bool mining_pending = !parent_mining.value()->epochs.empty()
+                                        || (!parent_mining.value()->registrations.empty() && schedule_left != 0);
             const auto projected_nonces = staged_nonces_for(highest, target - ShadowSectionInterval + 1);
             if (!projected_nonces.has_value()) {
                 eWarning("[Shadow] Certified account nonces are unavailable: {}",

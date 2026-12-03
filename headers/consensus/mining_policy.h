@@ -32,4 +32,7 @@ namespace ExtraChain::Consensus {
     std::string mining_policy_hash(const std::optional<MiningEmissionPolicy>& policy);
     std::expected<std::uint64_t, ConsensusError> mining_policy_budget(const MiningEmissionPolicy& policy,
                                                                       std::uint64_t               epoch);
+    // Units the schedule assigns to this epoch and all later ones
+    std::expected<std::uint64_t, ConsensusError> mining_policy_remaining(const MiningEmissionPolicy& policy,
+                                                                         std::uint64_t               epoch);
 } // namespace ExtraChain::Consensus
