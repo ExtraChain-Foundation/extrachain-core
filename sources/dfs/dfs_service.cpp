@@ -2333,20 +2333,18 @@ void DfsService::network_response_file_state(const Dfs::Packets::FileState &data
     if (responder.identifiers().size() != 1) {
         return;
     }
-    auto dir_row = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(dirs_manager_.get_db_instance(),
-                                                                  data.owner_id,
-                                                                  data.file_id);
-
-    eLog("[Dfs] File state response: {}/{} state={}", data.owner_id, data.file_id, data.state);
-
     const auto file_link = Dfs::FileLink { .owner_id = data.owner_id, .file_id = data.file_id };
     const auto source    = *responder.identifiers().begin();
     if (data.state != Dfs::FileState::Ready) {
-        // Not a holder (or not a whole one): stop asking it for this file.
+        // Not a holder (or not a whole one): stop asking it for this file. Most answers are so: not logged
         load_manager_.drop_source(file_link, source);
         return;
     }
+    eLog("[Dfs] File state response: {}/{} state={}", data.owner_id, data.file_id, data.state);
 
+    auto dir_row = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(dirs_manager_.get_db_instance(),
+                                                                  data.owner_id,
+                                                                  data.file_id);
     if (!dir_row.has_value() || dir_row.value().state == Dfs::FileState::Removed) {
         return;
     }
