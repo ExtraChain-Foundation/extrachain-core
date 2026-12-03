@@ -460,8 +460,10 @@ namespace ExtraChain::Consensus {
         const std::set<std::string>& previous_hashes);
     EXTRACHAIN_EXPORT std::expected<IntentEnvelope, ConsensusError> intent_from_transaction(
         const Transaction& transaction);
+    // History finalized under an earlier protocol keeps its intents: they verify under the version they signed
     EXTRACHAIN_EXPORT bool verify_materialized_intent(const Transaction& transaction,
-                                                      std::string_view   sender_public_key);
+                                                      std::string_view   sender_public_key,
+                                                      bool               earlier_protocols = false);
     EXTRACHAIN_EXPORT std::string consensus_transaction_hash(const Transaction& transaction);
 
     EXTRACHAIN_EXPORT std::string merkle_root(const std::vector<std::string>& values);

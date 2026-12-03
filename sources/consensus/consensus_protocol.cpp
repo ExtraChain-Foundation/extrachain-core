@@ -314,10 +314,16 @@ namespace ExtraChain::Consensus {
         return intent;
     }
 
-    bool verify_intent(const IntentEnvelope& envelope, std::string_view sender_public_key) {
+    static bool verify_intent_of(const IntentEnvelope& envelope,
+                                 std::string_view      sender_public_key,
+                                 bool                  earlier_protocols) {
         const auto& intent   = envelope.intent;
         const auto  actor_id = actor_id_for(sender_public_key);
-        return intent.protocol_version == ProtocolVersion && !intent.network_id.is_zero() && actor_id.has_value()
+        // The signed payload carries the version, so an earlier one cannot pass for the current one
+        const bool version = intent.protocol_version == ProtocolVersion
+                             || (earlier_protocols && intent.protocol_version != 0
+                                 && intent.protocol_version < ProtocolVersion);
+        return version && !intent.network_id.is_zero() && actor_id.has_value()
                && actor_id.value() == intent.sender && !intent.receiver.is_zero() && valid_amount(intent.amount)
                && valid_operation(intent.operation) && valid_cancel(intent, envelope.metadata)
                && (intent.operation != IntentOperation::Transfer || positive_amount(intent.amount))
@@ -326,6 +332,10 @@ namespace ExtraChain::Consensus {
                && intent.expires_after_height <= MaximumStoredHeight && !intent.metadata_hash.empty()
                && intent.metadata_hash == intent_metadata_hash(envelope.metadata, intent.operation)
                && verify_payload(std::string(sender_public_key), intent_signing_payload(intent), intent.signature);
+    }
+
+    bool verify_intent(const IntentEnvelope& envelope, std::string_view sender_public_key) {
+        return verify_intent_of(envelope, sender_public_key, false);
     }
 
     std::expected<Transaction, ConsensusError> materialize_intent(const IntentEnvelope&        envelope,
@@ -378,9 +388,11 @@ namespace ExtraChain::Consensus {
         return envelope.value();
     }
 
-    bool verify_materialized_intent(const Transaction& transaction, std::string_view sender_public_key) {
+    bool verify_materialized_intent(const Transaction& transaction,
+                                    std::string_view   sender_public_key,
+                                    bool               earlier_protocols) {
         const auto envelope = intent_from_transaction(transaction);
-        if (!envelope.has_value() || !verify_intent(envelope.value(), sender_public_key)) {
+        if (!envelope.has_value() || !verify_intent_of(envelope.value(), sender_public_key, earlier_protocols)) {
             return false;
         }
         const auto type      = transaction_type(envelope.value().intent.operation);

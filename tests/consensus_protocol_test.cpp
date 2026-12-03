@@ -137,6 +137,25 @@ int main() {
     forged_meta.update_hash();
     check("meta outside the signed metadata hash is rejected",
           !verify_materialized_intent(forged_meta, sender_public_key));
+    // An intent signed under the previous protocol: valid only for history finalized under it
+    auto earlier_intent             = signed_first.value();
+    earlier_intent.protocol_version = ProtocolVersion - 1;
+    earlier_intent.signature        = sign_payload(sender.key(), intent_signing_payload(earlier_intent)).value();
+    const auto earlier = materialize_intent(IntentEnvelope { .intent = earlier_intent, .metadata = "memo-one" },
+                                            220,
+                                            14,
+                                            { "previous-hash" });
+    check("an earlier protocol intent verifies only as finalized history",
+          earlier.has_value() && !verify_materialized_intent(earlier.value(), sender_public_key)
+              && verify_materialized_intent(earlier.value(), sender_public_key, true));
+    auto relabeled             = earlier_intent;
+    relabeled.protocol_version = ProtocolVersion - 2;
+    const auto relabeled_tx    = materialize_intent(IntentEnvelope { .intent = relabeled, .metadata = "memo-one" },
+                                                 220,
+                                                 14,
+                                                 { "previous-hash" });
+    check("an intent cannot claim another earlier protocol than it signed",
+          relabeled_tx.has_value() && !verify_materialized_intent(relabeled_tx.value(), sender_public_key, true));
     auto changed_materialization = materialized.value();
     changed_materialization.set_amount(BigNumberFloat("2"));
     changed_materialization.update_hash();

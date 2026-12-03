@@ -5965,6 +5965,8 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
     }
 
     std::unordered_map<std::string, Actor<KeyPublic>> actor_cache;
+    const auto activation =
+        node->consensus() != nullptr ? node->consensus()->activation_section() : std::optional<std::uint64_t>();
 
     const auto valid_control = [](const std::optional<std::string> &control) {
         if (!control.has_value())
@@ -6022,6 +6024,15 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                     sender = actor_cache.emplace(sender_id, std::move(loaded)).first;
                 }
 
+                // History below the activation was finalized under earlier protocols too
+                if (tx.consensus_intent().has_value() && activation.has_value()
+                    && section_id < SectionId(activation.value())) {
+                    if (!ExtraChain::Consensus::verify_materialized_intent(
+                            tx, Utils::to_base64(sender->second.key().public_key()), true)) {
+                        return reject("invalid transaction signature");
+                    }
+                    continue;
+                }
                 // The content hash was checked above. Verify the signature against
                 // that exact stored hash, instead of recalculating and checking both
                 // canonical and legacy preimages for every transaction.
