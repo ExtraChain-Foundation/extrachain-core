@@ -1960,6 +1960,14 @@ namespace ExtraChain::Consensus {
         return pending_activation_section_.value() - ShadowSectionInterval;
     }
 
+    std::optional<std::uint64_t> ConsensusService::activation_section() const noexcept {
+        std::lock_guard lock(mutex_);
+        if (consensus_ && consensus_->configuration().mode == ShadowMode::Finality) {
+            return consensus_->configuration().activation_dag_section;
+        }
+        return pending_activation_section_;
+    }
+
     bool ConsensusService::controls_section(std::uint64_t section) const {
         std::lock_guard lock(mutex_);
         if (!consensus_) {

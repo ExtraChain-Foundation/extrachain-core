@@ -5900,6 +5900,12 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
         return read_section(section_id);
     };
 
+    // The old core left some legacy controls off their intervals: below the activation, one per pack is
+    // taken as stored and the chain goes on from it; the transactions themselves are verified anyway
+    const auto activation =
+        node->consensus() != nullptr ? node->consensus()->activation_section() : std::optional<std::uint64_t>();
+    bool legacy_break = false;
+
     SectionId  control_id = expected_first;
     const auto remainder  = control_id % CONTROL_INTERVAL;
     if (remainder != 0)
@@ -5930,8 +5936,14 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
                 return reject("missing previous control");
             expected_control = Utils::calculate_hash(previous.value().control.value() + expected_control);
         }
-        if (control_section.value().control.value() != expected_control)
-            return reject("control hash mismatch");
+        if (control_section.value().control.value() != expected_control) {
+            if (legacy_break || !activation.has_value() || control_id >= SectionId(activation.value())) {
+                return reject("control hash mismatch");
+            }
+            legacy_break = true;
+            eWarning("[Dag] Pack {}: legacy control {} is off its interval, the chain goes on from it", id,
+                     control_id);
+        }
     }
 
     return true;

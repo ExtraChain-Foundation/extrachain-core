@@ -151,6 +151,8 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] bool activation_pending() const noexcept;
         /** @brief The last legacy section that a pending activation needs, if one is pending. */
         [[nodiscard]] std::optional<std::uint64_t> pending_activation_boundary() const noexcept;
+        /** @brief The first section that installed Finality documents govern, pending or active */
+        [[nodiscard]] std::optional<std::uint64_t> activation_section() const noexcept;
         /**
          * @brief Send again the pending intents that this process submitted.
          *
