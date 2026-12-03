@@ -117,6 +117,8 @@ namespace ExtraChain::Consensus {
         bool                                 accept_balance_snapshot(const BalanceSnapshotV2& snapshot);
         [[nodiscard]] LightSnapshotRequestV1 light_snapshot_request() const;
         [[nodiscard]] std::optional<std::uint64_t> verified_light_section() const;
+        // A light client gets no balances pushed: whether it should ask for a snapshot now
+        [[nodiscard]] bool light_refresh_due();
         bool                                 watch_light_contract(const ActorId& contract);
         std::expected<Contracts::ContractRecord, Contracts::ContractFailure> light_contract(
             std::string_view contract_id) const;
@@ -340,6 +342,8 @@ namespace ExtraChain::Consensus {
         std::optional<LightClientVerifier>                            light_verifier_;
         std::optional<BalanceSnapshotV2>                              light_snapshot_;
         std::optional<std::chrono::steady_clock::time_point>          light_snapshot_received_;
+        std::optional<std::chrono::steady_clock::time_point>          light_refresh_asked_;
+        std::optional<std::chrono::steady_clock::time_point>          local_intent_sent_;
         std::set<ActorId>                                             watched_light_contracts_;
         std::filesystem::path                                         directory_;
         std::unique_ptr<ShadowConsensus>                              consensus_;

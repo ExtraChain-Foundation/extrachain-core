@@ -1347,6 +1347,7 @@ namespace ExtraChain::Consensus {
         if (!accepted.has_value())
             return std::unexpected(accepted.error());
         local_senders_.insert(sender.id());
+        local_intent_sent_ = std::chrono::steady_clock::now();
         return envelope;
     }
 

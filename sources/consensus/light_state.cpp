@@ -233,6 +233,29 @@ namespace ExtraChain::Consensus {
         return light_snapshot_.value().proof.finalized_proposal.header.dag_section;
     }
 
+    // Until a snapshot arrives the client asks every half a minute, since an answer can be lost while a fresh
+    // node is busy with its first sync; for some minutes after its own intent, until it is final; otherwise
+    // rarely, as a snapshot carries every balance of the network
+    bool ConsensusService::light_refresh_due() {
+        std::lock_guard lock(mutex_);
+        if (node_.dag()->mode() != DagMode::Light || !light_verifier_.has_value() || !intent_store_)
+            return false;
+        const auto now      = std::chrono::steady_clock::now();
+        const auto since    = [&](const std::optional<std::chrono::steady_clock::time_point>& moment) {
+            return moment.has_value() ? now - moment.value() : std::chrono::steady_clock::duration::max();
+        };
+        const auto pending  = intent_store_->load_pending();
+        const bool waiting  = since(local_intent_sent_) < std::chrono::minutes(5) && pending.has_value()
+                              && !pending.value().empty();
+        const auto interval = !light_snapshot_received_.has_value() ? std::chrono::seconds(30)
+                              : waiting                             ? std::chrono::seconds(15)
+                                                                    : std::chrono::seconds(30 * 60);
+        if (since(light_snapshot_received_) < interval || since(light_refresh_asked_) < interval)
+            return false;
+        light_refresh_asked_ = now;
+        return true;
+    }
+
     LightSnapshotRequestV1 ConsensusService::light_snapshot_request() const {
         std::lock_guard        lock(mutex_);
         LightSnapshotRequestV1 request;

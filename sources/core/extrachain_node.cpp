@@ -354,6 +354,7 @@ namespace ExtraChain::Core {
         reward_timer_ =
             periodic_task(std::chrono::milliseconds(MINING_TIMER_TICK), &ExtraChainNode::timer_reward_request);
         info_timer_       = periodic_task(std::chrono::seconds(10), &ExtraChainNode::timer_info_print);
+        light_timer_      = periodic_task(std::chrono::seconds(10), &ExtraChainNode::timer_light_refresh);
         luminance_timer_  = periodic_task(std::chrono::seconds(30), &ExtraChainNode::timer_luminance_autoremove);
         // An import of many holders goes in hundreds of parts, one after the other.
         migration_timer_  = periodic_task(std::chrono::seconds(2), &ExtraChainNode::timer_legacy_migrations);
@@ -433,6 +434,8 @@ namespace ExtraChain::Core {
             info_timer_->start();
             luminance_timer_->start();
             migration_timer_->start();
+        } else {
+            light_timer_->start();
         }
 
         connect_signals();
@@ -487,6 +490,9 @@ namespace ExtraChain::Core {
         if (migration_timer_) {
             migration_timer_->stop();
         }
+        if (light_timer_) {
+            light_timer_->stop();
+        }
     }
 
     void ExtraChainNode::release_core() {
@@ -503,6 +509,7 @@ namespace ExtraChain::Core {
         info_timer_.reset();
         luminance_timer_.reset();
         migration_timer_.reset();
+        light_timer_.reset();
         if (dmm_)
             dmm_->prepare_shutdown();
         if (consensus_service_) {
@@ -1448,6 +1455,13 @@ namespace ExtraChain::Core {
                 }
             } else if (info_timer_ && !info_timer_->active()) {
                 info_timer_->start();
+            }
+        } else if (light_timer_) {
+            // In the background the client asks for nothing: a snapshot carries every balance of the network
+            if (activity == RuntimeActivity::Background) {
+                light_timer_->stop();
+            } else if (!light_timer_->active()) {
+                light_timer_->start();
             }
         }
         if (activity == RuntimeActivity::Background) {
@@ -2899,6 +2913,13 @@ namespace ExtraChain::Core {
             token_manager_->process_legacy_migrations();
         }
 #endif
+    }
+
+    void ExtraChainNode::timer_light_refresh() {
+        if (dag_ != nullptr && dag_->mode() == DagMode::Light && consensus_service_
+            && consensus_service_->light_refresh_due()) {
+            dag_->start_check();
+        }
     }
 
     void ExtraChainNode::timer_info_print() {
