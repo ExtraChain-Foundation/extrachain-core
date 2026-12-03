@@ -657,6 +657,9 @@ public:
     // External interfaces
     std::expected<Dfs::CatalogUpdate, std::string> accept_catalog_row(const ActorId     &owner_id,
                                                                       const Dfs::DirRow &row);
+    // Rows of a catalog page under one transaction; each result answers the row at its index
+    std::vector<std::expected<Dfs::CatalogUpdate, std::string>> accept_catalog_rows(
+        const std::vector<Dfs::DirRow> &rows);
     bool                                           network_store_file(const ActorId        &owner_id,
                                                                       const Dfs::DirRow    &row,
                                                                       Dfs::NetworkStoreFile origin,

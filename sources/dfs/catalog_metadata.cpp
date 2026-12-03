@@ -106,11 +106,52 @@ Dfs::DirRow Dfs::catalog_tombstone(const ActorId     &owner,
     return row;
 }
 
-std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_catalog_metadata(
-    const std::shared_ptr<DbConnector> &database,
-    const DirRow                       &received,
-    const Actor<KeyPublic>             &signer,
-    bool                                local_payload) {
+Dfs::CatalogTransaction::CatalogTransaction(std::shared_ptr<DbConnector> database)
+    : database_(std::move(database)) { }
+
+Dfs::CatalogTransaction::~CatalogTransaction() {
+    if (active_) {
+        connection_->query("ROLLBACK");
+    }
+}
+
+bool Dfs::CatalogTransaction::begin() {
+    if (failed_) {
+        return false;
+    }
+    if (active_) {
+        return true;
+    }
+    // Serialize catalog writers before SQLite's busy timeout starts. Keep the
+    // separate connection so the transaction cannot include shared-connection work.
+    lock_       = database_->transaction_lock();
+    connection_ = std::make_shared<DbConnector>(database_->file());
+    active_     = connection_->open(false) && connection_->query("BEGIN IMMEDIATE");
+    failed_     = !active_;
+    return active_;
+}
+
+bool Dfs::CatalogTransaction::commit() {
+    if (failed_) {
+        return false;
+    }
+    if (!active_) {
+        return true;
+    }
+    if (!connection_->query("COMMIT")) {
+        failed_ = true;
+        return false;
+    }
+    // Other catalog writers wait on this lock: what follows a commit must not hold it
+    active_ = false;
+    connection_.reset();
+    lock_.unlock();
+    return true;
+}
+
+std::expected<Dfs::CatalogUpdate, std::string> Dfs::CatalogTransaction::store(const DirRow           &received,
+                                                                             const Actor<KeyPublic> &signer,
+                                                                             bool local_payload) {
     if (!valid_catalog_metadata(received, signer)) {
         return std::unexpected("Invalid catalog signature or fields");
     }
@@ -118,22 +159,10 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_catalog_metadata(
         received.state == FileState::Removed
             ? catalog_tombstone(received.owner_id, received.file_id, received.metadata_revision, received.sign)
             : received;
-    // Serialize catalog writers before SQLite's busy timeout starts. Keep the
-    // separate connection so the transaction cannot include shared-connection work.
-    const auto catalog_lock = database->transaction_lock();
-    auto transaction = std::make_shared<DbConnector>(database->file());
-    if (!transaction->open(false) || !transaction->query("BEGIN IMMEDIATE")) {
+    if (!begin()) {
         return std::unexpected("Catalog transaction unavailable");
     }
-    struct Rollback {
-        DbConnector &database;
-        bool         active = true;
-        ~Rollback() {
-            if (active)
-                database.query("ROLLBACK");
-        }
-    } rollback { *transaction };
-    const auto    found = Tables::DirsFile::ActorSpace::get_dir_row(transaction, row.owner_id, row.file_id);
+    const auto    found = Tables::DirsFile::ActorSpace::get_dir_row(connection_, row.owner_id, row.file_id);
     CatalogUpdate result { found.has_value() ? std::optional(found.value()) : std::nullopt, row, false };
     if (found.has_value()) {
         const auto &previous = found.value();
@@ -172,19 +201,18 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_catalog_metadata(
     } else if (row.state != FileState::Removed) {
         row.state = local_payload || row.type == FileType::Folder ? FileState::Ready : FileState::Known;
     }
-    if (!write_catalog_row(*transaction, row) || !transaction->query("COMMIT")) {
+    if (!write_catalog_row(*connection_, row)) {
+        failed_ = true;
         return std::unexpected("Catalog update failed");
     }
-    rollback.active = false;
-    result.current  = std::move(row);
-    result.changed  = true;
+    result.current = std::move(row);
+    result.changed = true;
     return result;
 }
 
-std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_legacy_catalog_row(
-    const std::shared_ptr<DbConnector> &database,
-    const DirRow                       &received,
-    const Actor<KeyPublic>             &owner) {
+std::expected<Dfs::CatalogUpdate, std::string> Dfs::CatalogTransaction::store_legacy(
+    const DirRow           &received,
+    const Actor<KeyPublic> &owner) {
     if (!valid_catalog_fields(received)) {
         return std::unexpected("Invalid legacy catalog fields");
     }
@@ -192,23 +220,13 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_legacy_catalog_row(
     if (!row.has_value()) {
         return std::unexpected("Invalid legacy catalog signature");
     }
-    const auto catalog_lock = database->transaction_lock();
-    auto       transaction  = std::make_shared<DbConnector>(database->file());
-    if (!transaction->open(false) || !transaction->query("BEGIN IMMEDIATE")) {
+    if (!begin()) {
         return std::unexpected("Catalog transaction unavailable");
     }
-    struct Rollback {
-        DbConnector &database;
-        bool         active = true;
-        ~Rollback() {
-            if (active)
-                database.query("ROLLBACK");
-        }
-    } rollback { *transaction };
     // A row from the old network never changes: the copy this node holds, and its local state, stay. Only a
     // copy whose hash the rows replaced takes back the hash its owner signed, so it is served and counted again
     const auto found =
-        Tables::DirsFile::ActorSpace::get_dir_row(transaction, row.value().owner_id, row.value().file_id);
+        Tables::DirsFile::ActorSpace::get_dir_row(connection_, row.value().owner_id, row.value().file_id);
     if (found.has_value()) {
         auto       current  = found.value();
         const auto verified = owner.key().verify(current.calculate_legacy_hash(owner.id()), current.sign);
@@ -217,16 +235,41 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_legacy_catalog_row(
             return CatalogUpdate { found.value(), found.value(), false };
         }
         current.hash = row.value().hash;
-        if (!write_catalog_row(*transaction, current) || !transaction->query("COMMIT")) {
+        if (!write_catalog_row(*connection_, current)) {
+            failed_ = true;
             return std::unexpected("Catalog update failed");
         }
-        rollback.active = false;
         return CatalogUpdate { found.value(), std::move(current), false };
     }
     row.value().state = row.value().type == FileType::Folder ? FileState::Ready : FileState::Known;
-    if (!write_catalog_row(*transaction, row.value()) || !transaction->query("COMMIT")) {
+    if (!write_catalog_row(*connection_, row.value())) {
+        failed_ = true;
         return std::unexpected("Catalog update failed");
     }
-    rollback.active = false;
     return CatalogUpdate { std::nullopt, std::move(row.value()), true };
+}
+
+std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_catalog_metadata(
+    const std::shared_ptr<DbConnector> &database,
+    const DirRow                       &received,
+    const Actor<KeyPublic>             &signer,
+    bool                                local_payload) {
+    CatalogTransaction transaction(database);
+    auto               result = transaction.store(received, signer, local_payload);
+    if (result.has_value() && !transaction.commit()) {
+        return std::unexpected("Catalog update failed");
+    }
+    return result;
+}
+
+std::expected<Dfs::CatalogUpdate, std::string> Dfs::store_legacy_catalog_row(
+    const std::shared_ptr<DbConnector> &database,
+    const DirRow                       &received,
+    const Actor<KeyPublic>             &owner) {
+    CatalogTransaction transaction(database);
+    auto               result = transaction.store_legacy(received, owner);
+    if (result.has_value() && !transaction.commit()) {
+        return std::unexpected("Catalog update failed");
+    }
+    return result;
 }

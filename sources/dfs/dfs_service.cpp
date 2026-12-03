@@ -2459,39 +2459,71 @@ std::expected<Dfs::CatalogUpdate, std::string> DfsService::accept_catalog_row(co
                                                                               const Dfs::DirRow &row) {
     if (owner_id != row.owner_id)
         return std::unexpected("Catalog owner differs");
-    auto       signer = node->actor_index()->read_actor(owner_id);
-    const bool legacy = Dfs::legacy_catalog_row(row);
-    if (legacy) {
-        if (!signer.has_value())
-            return std::unexpected("Catalog owner unavailable");
-    } else if (!signer.has_value() || !Dfs::valid_catalog_metadata(row, signer.value())) {
-        if (row.state == Dfs::FileState::Removed || row.type != Dfs::FileType::File || !row.encryption
-            || row.folder != ":DApp:Chat:Invite" || row.size > 1024 * 1024)
-            return std::unexpected("Catalog owner signature unavailable or invalid");
-        signer = node->actor_index()->read_actor(row.actor_id);
-        if (!signer.has_value() || !Dfs::valid_catalog_metadata(row, signer.value()))
-            return std::unexpected("Invite author signature unavailable or invalid");
+    return std::move(accept_catalog_rows({ row }).front());
+}
+
+std::vector<std::expected<Dfs::CatalogUpdate, std::string>> DfsService::accept_catalog_rows(
+    const std::vector<Dfs::DirRow> &rows) {
+    // A page carries the rows of few owners: each is read once
+    std::map<ActorId, std::optional<Actor<KeyPublic>>> actors;
+    const auto actor = [&](const ActorId &id) -> const Actor<KeyPublic> * {
+        auto found = actors.find(id);
+        if (found == actors.end()) {
+            auto                            read = node->actor_index()->read_actor(id);
+            std::optional<Actor<KeyPublic>> known;
+            if (read.has_value())
+                known = std::move(read.value());
+            found = actors.emplace(id, std::move(known)).first;
+        }
+        return found->second.has_value() ? &found->second.value() : nullptr;
+    };
+    struct Signed {
+        const Actor<KeyPublic> *signer = nullptr;
+        bool                    legacy = false;
+        std::string             error;
+    };
+    std::vector<Signed> signers;
+    signers.reserve(rows.size());
+    for (const auto &row : rows) {
+        Signed item { .signer = actor(row.owner_id), .legacy = Dfs::legacy_catalog_row(row) };
+        if (item.legacy) {
+            if (item.signer == nullptr)
+                item.error = "Catalog owner unavailable";
+        } else if (item.signer == nullptr || !Dfs::valid_catalog_metadata(row, *item.signer)) {
+            item.signer = nullptr;
+            if (row.state == Dfs::FileState::Removed || row.type != Dfs::FileType::File || !row.encryption
+                || row.folder != ":DApp:Chat:Invite" || row.size > 1024 * 1024) {
+                item.error = "Catalog owner signature unavailable or invalid";
+            } else {
+                item.signer = actor(row.actor_id);
+                if (item.signer == nullptr || !Dfs::valid_catalog_metadata(row, *item.signer)) {
+                    item.signer = nullptr;
+                    item.error  = "Invite author signature unavailable or invalid";
+                }
+            }
+        }
+        signers.push_back(std::move(item));
     }
-    std::unique_lock lock(size_state_mutex_);
-    const auto       catalog = dirs_manager_.get_db_instance();
-    auto             result  = legacy ? Dfs::store_legacy_catalog_row(catalog, row, signer.value())
-                                      : Dfs::store_catalog_metadata(catalog, row, signer.value());
-    if (!result.has_value())
-        return result;
-    if (!result.value().changed) {
-        lock.unlock();
-        if (result.value().current.state == Dfs::FileState::Removed)
-            remove_local_file(owner_id, row.file_id);
-        return result;
+
+    std::vector<std::expected<Dfs::CatalogUpdate, std::string>> results;
+    results.reserve(rows.size());
+    std::unique_lock         lock(size_state_mutex_);
+    Dfs::CatalogTransaction transaction(dirs_manager_.get_db_instance());
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        const auto &item = signers[index];
+        if (item.signer == nullptr)
+            results.emplace_back(std::unexpected(item.error));
+        else
+            results.push_back(item.legacy ? transaction.store_legacy(rows[index], *item.signer)
+                                          : transaction.store(rows[index], *item.signer));
     }
-    const auto &update         = result.value();
-    const auto  previous_total = update.previous.has_value() ? update.previous.value().size : 0;
-    const auto  previous_local =
-        update.previous.has_value() && update.previous.value().state == Dfs::FileState::Ready
-            ? update.previous.value().size
-            : 0;
-    const auto current_local = update.current.state == Dfs::FileState::Ready ? update.current.size : 0;
-    const auto adjust        = [](std::atomic_uint64_t &counter, std::uint64_t before, std::uint64_t after) {
+    if (!transaction.commit()) {
+        for (auto &result : results)
+            if (result.has_value())
+                result = std::unexpected("Catalog update failed");
+        return results;
+    }
+    const auto adjust = [](std::atomic_uint64_t &counter, std::uint64_t before, std::uint64_t after) {
         auto old = counter.load();
         for (;;) {
             const auto base  = old >= before ? old - before : 0;
@@ -2502,19 +2534,41 @@ std::expected<Dfs::CatalogUpdate, std::string> DfsService::accept_catalog_row(co
                 break;
         }
     };
-    adjust(m_totalDfsSize, previous_total, update.current.size);
-    adjust(m_sizeTaken, previous_local, current_local);
-    lock.unlock();
-    if (update.current.state == Dfs::FileState::Removed) {
-        // Persist the signed deletion before touching the payload. A delayed
-        // download cannot change this terminal catalog state.
-        if (!remove_local_file(owner_id, row.file_id).has_value())
-            eWarning("[Dfs] Removed catalog entry still has a local payload: {} / {}", owner_id, row.file_id);
-        notify_removed(owner_id, row.file_id);
-    } else {
-        notify_added(owner_id, update.current);
+    for (const auto &result : results) {
+        if (!result.has_value() || !result.value().changed)
+            continue;
+        const auto &update         = result.value();
+        const auto  previous_total = update.previous.has_value() ? update.previous.value().size : 0;
+        const auto  previous_local =
+            update.previous.has_value() && update.previous.value().state == Dfs::FileState::Ready
+                ? update.previous.value().size
+                : 0;
+        const auto current_local = update.current.state == Dfs::FileState::Ready ? update.current.size : 0;
+        adjust(m_totalDfsSize, previous_total, update.current.size);
+        adjust(m_sizeTaken, previous_local, current_local);
     }
-    return result;
+    lock.unlock();
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        if (!results[index].has_value())
+            continue;
+        const auto &update   = results[index].value();
+        const auto &owner_id = rows[index].owner_id;
+        if (!update.changed) {
+            if (update.current.state == Dfs::FileState::Removed)
+                remove_local_file(owner_id, rows[index].file_id);
+        } else if (update.current.state == Dfs::FileState::Removed) {
+            // Persist the signed deletion before touching the payload. A delayed
+            // download cannot change this terminal catalog state.
+            if (!remove_local_file(owner_id, rows[index].file_id).has_value())
+                eWarning("[Dfs] Removed catalog entry still has a local payload: {} / {}",
+                         owner_id,
+                         rows[index].file_id);
+            notify_removed(owner_id, rows[index].file_id);
+        } else {
+            notify_added(owner_id, update.current);
+        }
+    }
+    return results;
 }
 
 bool DfsService::network_store_file(const ActorId        &owner_id,

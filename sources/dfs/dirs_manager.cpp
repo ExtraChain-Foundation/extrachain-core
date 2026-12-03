@@ -570,20 +570,26 @@ void DirsManager::network_request_legacy_files(const std::vector<ActorId> &owner
 }
 
 void DirsManager::merge_catalog_rows(const std::vector<Dfs::DirRow> &rows, const Responder &responder) {
-    std::map<ActorId, std::vector<Dfs::DirRow>> downloads;
-    const bool                                  selective = node->dfs()->mode() == DfsMode::Selective;
+    if (!node_enabled.load())
+        return;
+    const bool              selective = node->dfs()->mode() == DfsMode::Selective;
     const auto              allowed = selective ? node->dfs()->startup_sync_actors() : std::vector<ActorId> { };
     const std::set<ActorId> filter(allowed.begin(), allowed.end());
-    for (const auto &row : rows) {
-        if (!node_enabled.load())
-            return;
-        if (selective && !filter.contains(row.owner_id))
+    std::vector<Dfs::DirRow> wanted;
+    wanted.reserve(rows.size());
+    for (const auto &row : rows)
+        if (!selective || filter.contains(row.owner_id))
+            wanted.push_back(row);
+    const auto results = node->dfs()->accept_catalog_rows(wanted);
+    if (!node_enabled.load())
+        return;
+    std::map<ActorId, std::vector<Dfs::DirRow>> downloads;
+    for (std::size_t index = 0; index < wanted.size(); ++index) {
+        if (!results[index].has_value())
             continue;
-        const auto accepted = node->dfs()->accept_catalog_row(row.owner_id, row);
-        if (!accepted.has_value())
-            continue;
+        const auto &row    = wanted[index];
         auto       &todo   = downloads[row.owner_id];
-        const auto &stored = accepted.value().current;
+        const auto &stored = results[index].value().current;
         if (stored.state == Dfs::FileState::Removed)
             continue;
         const bool vector = stored.type == Dfs::FileType::Vector || stored.type == Dfs::FileType::Dictionary;
@@ -592,7 +598,7 @@ void DirsManager::merge_catalog_rows(const std::vector<Dfs::DirRow> &rows, const
             if (!node->dfs()->is_file_already_downloaded(row.owner_id, stored.file_id, target.hash))
                 todo.push_back(target);
         }
-        if (accepted.value().changed && node->dfs()->mode() == DfsMode::Full)
+        if (results[index].value().changed && node->dfs()->mode() == DfsMode::Full)
             node->dfs()->broadcast_stored(row.owner_id, stored);
     }
     for (const auto &[owner, todo] : downloads) {

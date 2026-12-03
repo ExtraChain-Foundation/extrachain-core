@@ -1,9 +1,12 @@
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "dfs/catalog_metadata.h"
 #include "dfs/legacy_catalog.h"
@@ -205,6 +208,53 @@ int main() {
         TEST_REQUIRE_EQ(stored.value().name, expected.name);
         TEST_REQUIRE(Dfs::valid_catalog_metadata(stored.value(), signer));
     }
+
+    // A page under one transaction: a refused row keeps its place, and nothing stays without the commit
+    const auto page_rows = [&](const std::string &prefix) {
+        std::vector<Dfs::DirRow> rows;
+        for (unsigned index = 0; index < 256; ++index) {
+            auto row    = first;
+            row.file_id = Utils::calculate_hash(prefix + std::to_string(index));
+            row.name    = prefix + std::to_string(index);
+            sign(row);
+            if (index % 50 == 7)
+                row.name += " forged";
+            rows.push_back(row);
+        }
+        return rows;
+    };
+    const auto page = page_rows("page-");
+    {
+        Dfs::CatalogTransaction abandoned(database);
+        TEST_REQUIRE(abandoned.store(page.front(), owner.to_public()).has_value());
+    }
+    TEST_REQUIRE(!Dfs::Tables::DirsFile::ActorSpace::get_dir_row(database, owner.id(), page.front().file_id)
+                      .has_value());
+    const auto milliseconds = [](auto since) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since)
+            .count();
+    };
+    auto                    started = std::chrono::steady_clock::now();
+    Dfs::CatalogTransaction transaction(database);
+    for (std::size_t index = 0; index < page.size(); ++index) {
+        const auto stored = transaction.store(page[index], owner.to_public());
+        TEST_REQUIRE_EQ(stored.has_value(), index % 50 != 7);
+        TEST_REQUIRE(!stored.has_value() || stored.value().changed);
+    }
+    TEST_REQUIRE(transaction.commit());
+    const auto batched = milliseconds(started);
+    for (std::size_t index = 0; index < page.size(); ++index)
+        TEST_REQUIRE_EQ(
+            Dfs::Tables::DirsFile::ActorSpace::get_dir_row(database, owner.id(), page[index].file_id).has_value(),
+            index % 50 != 7);
+    // The same page a row at a time, as a first sync stored it before
+    const auto single_rows = page_rows("single-");
+    started                = std::chrono::steady_clock::now();
+    for (const auto &row : single_rows)
+        static_cast<void>(Dfs::store_catalog_metadata(database, row, owner.to_public()));
+    std::cout << "catalog page of " << page.size() << " rows: one transaction " << batched
+              << " ms, a transaction per row " << milliseconds(started) << " ms\n";
+
     TEST_REQUIRE(database->close());
     database.reset();
     std::filesystem::current_path(original);
