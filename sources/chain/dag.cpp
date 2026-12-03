@@ -1419,6 +1419,9 @@ std::expected<SectionId, ExtraChain::Consensus::ConsensusError> Dag::prepare_sha
 
     set_state_projection(StateProjectionStatus::Ready, boundary);
     eInfo("[Shadow] Sealed legacy DAG transition at section {}", boundary);
+    // A node synced from nothing stops file sync at the activation: the sync never completes to rebuild the index
+    if (chain_index_enabled_ && chain_index_ && !chain_index_->derived_index_ready())
+        schedule_index_rebuild();
     return boundary;
 }
 
