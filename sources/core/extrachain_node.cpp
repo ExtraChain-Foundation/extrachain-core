@@ -2941,9 +2941,22 @@ namespace ExtraChain::Core {
     }
 
     void ExtraChainNode::timer_light_refresh() {
-        if (dag_ != nullptr && dag_->mode() == DagMode::Light && consensus_service_
-            && consensus_service_->light_refresh_due()) {
-            dag_->start_check();
+        if (dag_ == nullptr || !consensus_service_) {
+            return;
+        }
+        if (dag_->mode() == DagMode::Light) {
+            if (consensus_service_->light_refresh_due()) {
+                dag_->start_check();
+            }
+            return;
+        }
+        // A client that mines runs the full DAG without the node watchdog: it retries the waiting documents here
+        if (consensus_service_->activation_pending()) {
+            boost::asio::post(serial_executor(), [this] {
+                if (consensus_service_ && consensus_service_->activation_pending()) {
+                    activate_consensus();
+                }
+            });
         }
     }
 
