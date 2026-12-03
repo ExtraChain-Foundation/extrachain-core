@@ -71,6 +71,29 @@ static constexpr std::size_t CONTRACT_OVERLAYS_LIMIT = 8;
 // The first view timeout of the activation documents is 2 s for the leader and the validators.
 static constexpr auto CONTRACT_BUILD_TIME = std::chrono::milliseconds(500);
 
+// The old network sealed this control off its interval, and all later history, on the main network and the test
+// one, goes on from the sealed value. Whoever computes the interval from the same sections gets `computed`
+struct LegacyControl {
+    std::uint64_t    section;
+    std::string_view computed;
+    std::string_view sealed;
+};
+static constexpr LegacyControl LEGACY_CONTROLS[] = {
+    { 95280,
+      "77003a2d1dd652458f51afb0a6292db190aa685a9805b7ba419fcd7f5b9eaea7",
+      "2e5edd43fbf4d07cfeee8ca80b49d441801aaaffcfc211c3d1c7b39fc828c559" },
+};
+
+// The control the network holds for an interval computed as `computed`
+static std::string network_control(const SectionId &section, const std::string &computed) {
+    for (const auto &legacy : LEGACY_CONTROLS) {
+        if (computed == legacy.computed && section == SectionId(legacy.section)) {
+            return std::string(legacy.sealed);
+        }
+    }
+    return computed;
+}
+
 static bool is_contract_intent(const Transaction &transaction) {
     return transaction.consensus_intent().has_value()
            && (is_contract_transaction(transaction.type())
@@ -2201,7 +2224,7 @@ std::optional<SectionId> Dag::invalid_control_in_window(const SectionId &from, c
             }
             expected = Utils::calculate_hash(previous->control + expected);
         }
-        if (stored->control != expected) {
+        if (stored->control != network_control(control_id, expected)) {
             return interval_from;
         }
     }
@@ -5925,11 +5948,6 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
         return read_section(section_id);
     };
 
-    // The old core left some legacy controls off their intervals: below the activation, one per pack is
-    // taken as stored and the chain goes on from it; the transactions themselves are verified anyway
-    const auto activation   = shadow_activation();
-    bool       legacy_break = false;
-
     SectionId  control_id = expected_first;
     const auto remainder  = control_id % CONTROL_INTERVAL;
     if (remainder != 0)
@@ -5960,14 +5978,8 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
                 return reject("missing previous control");
             expected_control = Utils::calculate_hash(previous.value().control.value() + expected_control);
         }
-        if (control_section.value().control.value() != expected_control) {
-            if (legacy_break || !activation.has_value() || control_id >= activation.value()) {
-                return reject("control hash mismatch");
-            }
-            legacy_break = true;
-            eWarning("[Dag] Pack {}: legacy control {} is off its interval, the chain goes on from it", id,
-                     control_id);
-        }
+        if (control_section.value().control.value() != network_control(control_id, expected_control))
+            return reject("control hash mismatch");
     }
 
     return true;
@@ -7055,6 +7067,7 @@ std::optional<std::string> Dag::generate_hash_for_interval(const SectionId &star
     if (last_hash.empty()) {
         return std::nullopt;
     }
+    last_hash = network_control(interval_end, last_hash);
 
     auto res = this->write_control(interval_end, last_hash);
     if (!res.has_value()) {
