@@ -2472,7 +2472,8 @@ TransactionProveError Dag::validate_initial_transaction(const Transaction &trans
     if (node->network_id().is_zero() || transaction.sender() != node->network_id()) {
         return TransactionProveError::InvalidSignature;
     }
-    if (transaction.receiver().is_zero()) {
+    // The first section of an existing network holds an empty balance of the zero actor: it credits nobody
+    if (transaction.receiver().is_zero() && transaction.amount() != 0) {
         return TransactionProveError::ReceiverZero;
     }
     if (transaction.hash() != transaction.calculate_hash()

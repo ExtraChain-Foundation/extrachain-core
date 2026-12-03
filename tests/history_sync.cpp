@@ -426,6 +426,15 @@ int main(int argc, char** argv) {
     forged_genesis.set_amount(BigNumberFloat(0));
     TEST_REQUIRE(forged_genesis.sign(token));
     TEST_REQUIRE(dag.prove_transaction(forged_genesis, { }) == TransactionProveError::InvalidSignature);
+    // An existing network's first section holds an empty balance of the zero actor; a credit to it stays invalid
+    auto zero_balance = initial;
+    zero_balance.set_receiver(ActorId());
+    zero_balance.set_amount(BigNumberFloat(0));
+    TEST_REQUIRE(zero_balance.sign(owner));
+    TEST_REQUIRE(dag.prove_transaction(zero_balance, { }) == TransactionProveError::NoError);
+    zero_balance.set_amount(BigNumberFloat(1));
+    TEST_REQUIRE(zero_balance.sign(owner));
+    TEST_REQUIRE(dag.prove_transaction(zero_balance, { }) == TransactionProveError::ReceiverZero);
     deliver({ Section { .id = SectionId(0), .transactions = { forged_genesis } },
               Section { .id = SectionId(21), .transactions = { valid } } });
     TEST_REQUIRE(!dag.read_section(SectionId(0)).has_value());
