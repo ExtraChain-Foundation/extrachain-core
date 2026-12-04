@@ -315,8 +315,10 @@ namespace Dfs {
         }
 
         std::string calculate_hash(const ActorId& owner_id) const;
-        // Local migration only. Network admission never accepts this signature format.
+        // The hash the old network signed from 23.04.2025 until template hashes
         std::string calculate_legacy_hash(const ActorId& owner_id) const;
+        // The hash it signed before that: neither the owner nor the content hash is in it
+        std::string calculate_original_hash() const;
     };
 
     BOOST_DESCRIBE_STRUCT(DirRow,

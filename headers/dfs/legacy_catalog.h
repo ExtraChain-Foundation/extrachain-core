@@ -53,12 +53,44 @@ namespace Dfs {
         return json;
     }
 
+    // The size the old network gave a vector as it created it: the names of its table and of its columns
+    inline std::size_t legacy_created_size(const std::vector<std::string> &columns) {
+        std::size_t size = std::string_view("Vector").size();
+        for (const auto &column : columns)
+            size += column.size();
+        return size;
+    }
+
+    // Before 23.04.2025 the owner signed who created a file, its names, size and times, but not its content
+    // hash, and no dictionary existed yet. Such a row only stands in its creator's own space
+    inline bool legacy_original_row(const DirRow &row, const Actor<KeyPublic> &owner) {
+        if (!legacy_catalog_row(row) || row.owner_id != owner.id() || row.actor_id != owner.id()
+            || (row.type != FileType::File && row.type != FileType::Vector))
+            return false;
+        const auto verified = owner.key().verify(row.calculate_original_hash(), row.sign);
+        return verified.has_value() && verified.value();
+    }
+
+    // A vector's row was signed as the vector was created, without a row in it: its size was the size of its
+    // names and its last change was its creation. This returns the row as signed then, or nothing
+    inline std::optional<DirRow> legacy_original_vector(DirRow                  row,
+                                                        const Actor<KeyPublic> &owner,
+                                                        std::size_t             created_size) {
+        if (row.type != FileType::Vector)
+            return std::nullopt;
+        row.size          = created_size;
+        row.last_modified = row.created;
+        return legacy_original_row(row, owner) ? std::optional<DirRow>(std::move(row)) : std::nullopt;
+    }
+
     // The old network signed a vector's row with the hash of its template, then every node wrote the hash of
     // its rows there and kept the signature. The owner's signature still says who created the vector and with
-    // what template: this returns the row as the owner signed it, or nothing
-    inline std::optional<DirRow> legacy_signed_row(DirRow                  row,
-                                                   const Actor<KeyPublic> &owner,
-                                                   std::string_view        template_text = { }) {
+    // what template: this returns the row as the owner signed it, or nothing. created_size is the size of the
+    // names of the vector this node holds, for a row of the original format
+    inline std::optional<DirRow> legacy_signed_row(DirRow                     row,
+                                                   const Actor<KeyPublic>    &owner,
+                                                   std::string_view           template_text = { },
+                                                   std::optional<std::size_t> created_size  = std::nullopt) {
         if (!legacy_catalog_row(row) || row.owner_id != owner.id())
             return std::nullopt;
         const auto signed_by_owner = [&](const DirRow &candidate) {
@@ -68,6 +100,15 @@ namespace Dfs {
         };
         if (signed_by_owner(row))
             return row;
+        auto original = legacy_original_row(row, owner) ? std::optional<DirRow>(row) : std::nullopt;
+        if (!original.has_value() && created_size.has_value())
+            original = legacy_original_vector(row, owner, created_size.value());
+        if (original.has_value()) {
+            // A vector's hash was never signed then: every node sends the hash of its template, as later
+            if (original.value().type == FileType::Vector && !template_text.empty())
+                original.value().hash = Utils::calculate_hash(std::string(template_text));
+            return original;
+        }
         if (row.type == FileType::Dictionary)
             row.hash = Utils::calculate_hash(legacy_dictionary_template());
         else if (row.type == FileType::Vector && !template_text.empty())

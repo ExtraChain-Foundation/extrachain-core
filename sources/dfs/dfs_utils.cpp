@@ -108,6 +108,32 @@ std::string Dfs::DirRow::calculate_legacy_hash(const ActorId &owner_id) const {
     return fmt::format("{:02x}", fmt::join(std::span(output, BLAKE3_OUT_LEN), ""));
 }
 
+// Every described field of the row of that time in its order, without the hash and the signature. The creator
+// signed the row with the file in place, so the state is always Ready
+std::string Dfs::DirRow::calculate_original_hash() const {
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    const auto append = [&hasher](std::string_view value) {
+        blake3_hasher_update(&hasher, value.data(), value.size());
+    };
+    append(actor_id.to_string());
+    append(file_id);
+    if (prev_file_id.has_value())
+        append(prev_file_id.value());
+    if (folder.has_value())
+        append(folder.value());
+    append(name);
+    append(std::to_string(size));
+    append(std::to_string(created));
+    append(std::to_string(last_modified));
+    append(std::to_string(std::to_underlying(type)));
+    append(std::to_string(int(encryption)));
+    append(std::to_string(std::to_underlying(FileState::Ready)));
+    uint8_t output[BLAKE3_OUT_LEN];
+    blake3_hasher_finalize(&hasher, output, BLAKE3_OUT_LEN);
+    return fmt::format("{:02x}", fmt::join(std::span(output, BLAKE3_OUT_LEN), ""));
+}
+
 std::vector<DbRow> Dfs::Tables::DirsFile::ActorSpace::getFileDataByName(const std::shared_ptr<DbConnector> db,
                                                                         const ActorId &owner_id,
                                                                         std::string    name) {

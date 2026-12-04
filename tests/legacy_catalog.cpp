@@ -58,6 +58,62 @@ int main() {
     TEST_REQUIRE(Dfs::legacy_template_signed(vector, owner_key, template_text));
     TEST_REQUIRE(!Dfs::legacy_template_signed(vector, owner_key, R"({"name":"Names","fields":[]})"));
 
+    // Before 23.04.2025: the described fields without the hash, always in the state Ready
+    const auto original_row = [&](const std::string& name, Dfs::FileType type, std::size_t size) {
+        Dfs::DirRow row;
+        row.owner_id      = owner.id();
+        row.actor_id      = owner.id();
+        row.file_id       = Utils::calculate_hash("original-" + name);
+        row.name          = name;
+        row.type          = type;
+        row.hash          = Utils::calculate_hash("content-" + name);
+        row.size          = size;
+        row.created       = 1741032824871;
+        row.last_modified = row.created;
+        row.state         = Dfs::FileState::Ready;
+        row.sign          = owner.key().sign(row.calculate_original_hash()).value();
+        return row;
+    };
+    auto old_file = original_row("usernames-template", Dfs::FileType::File, 70);
+    TEST_REQUIRE(Dfs::legacy_original_row(old_file, owner_key));
+    TEST_REQUIRE(Dfs::legacy_signed_row(old_file, owner_key).has_value());
+    auto elsewhere  = old_file;
+    elsewhere.state = Dfs::FileState::Known;
+    TEST_REQUIRE(Dfs::legacy_signed_row(elsewhere, owner_key).has_value());
+    auto resized = old_file;
+    resized.size = 71;
+    TEST_REQUIRE(!Dfs::legacy_signed_row(resized, owner_key).has_value());
+    auto foreign     = old_file;
+    foreign.actor_id = stranger.id();
+    foreign.sign     = stranger.key().sign(foreign.calculate_original_hash()).value();
+    TEST_REQUIRE(!Dfs::legacy_signed_row(foreign, owner_key).has_value());
+    TEST_REQUIRE(!Dfs::legacy_signed_row(foreign, stranger.to_public()).has_value());
+    auto later              = old_file;
+    later.metadata_revision = 1;
+    TEST_REQUIRE(!Dfs::legacy_signed_row(later, owner_key).has_value());
+    auto old_dictionary = original_row("never-existed", Dfs::FileType::Dictionary, 0);
+    TEST_REQUIRE(!Dfs::legacy_original_row(old_dictionary, owner_key));
+
+    // A vector of that time was signed as it was created: with the size of its names and no later change
+    const std::vector<std::string> columns { "actor", "sign", "timestamp", "status", "name" };
+    TEST_REQUIRE_EQ(Dfs::legacy_created_size(columns), std::size_t(34));
+    const std::string link = R"({"owner_id":"e4aaea28702b62c44d06c380d7fe112ea918f117","file_id":"template"})";
+    auto old_vector = original_row("Usernames", Dfs::FileType::Vector, 34);
+    TEST_REQUIRE(Dfs::legacy_signed_row(old_vector, owner_key).has_value());
+    auto grown          = old_vector;
+    grown.size          = 13980;
+    grown.last_modified = old_vector.created + 1000;
+    grown.hash          = rows_hash;
+    TEST_REQUIRE(!Dfs::legacy_signed_row(grown, owner_key).has_value());
+    TEST_REQUIRE(!Dfs::legacy_signed_row(grown, owner_key, link, 35).has_value());
+    const auto as_created = Dfs::legacy_signed_row(grown, owner_key, link, 34);
+    TEST_REQUIRE(as_created.has_value() && as_created.value().size == 34
+                 && as_created.value().last_modified == old_vector.created
+                 && as_created.value().hash == Utils::calculate_hash(link));
+    TEST_REQUIRE(Dfs::legacy_signed_row(as_created.value(), owner_key).has_value());
+    TEST_REQUIRE(Dfs::legacy_original_vector(grown, owner_key, 34).has_value());
+    TEST_REQUIRE(!Dfs::legacy_original_vector(old_file, owner_key, 70).has_value());
+
     // A node keeps the first copy it holds; a copy with a replaced hash takes back the signed one
     auto database = std::make_shared<DbConnector>(home / "catalog.sqlite");
     TEST_REQUIRE(database->open());
@@ -74,6 +130,17 @@ int main() {
     TEST_REQUIRE(again.has_value() && !again.value().changed);
     local = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(database, owner.id(), dictionary.file_id).value();
     TEST_REQUIRE(local.hash == dictionary.hash);
+    // The original format signed no hash: the copy held keeps its own, whatever a later copy says
+    TEST_REQUIRE(Dfs::store_legacy_catalog_row(database, old_file, owner_key).value().changed);
+    auto another = old_file;
+    another.hash = rows_hash;
+    const auto kept = Dfs::store_legacy_catalog_row(database, another, owner_key);
+    TEST_REQUIRE(kept.has_value() && !kept.value().changed);
+    local = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(database, owner.id(), old_file.file_id).value();
+    TEST_REQUIRE(local.hash == old_file.hash);
+    TEST_REQUIRE(!Dfs::store_legacy_catalog_row(database, resized, owner_key).has_value());
+    TEST_REQUIRE(Dfs::store_legacy_catalog_row(database, as_created.value(), owner_key).value().changed);
+    TEST_REQUIRE(!Dfs::store_legacy_catalog_row(database, grown, owner_key).has_value());
 
     // Pages carry only rows that verify, and a refused row neither travels nor breaks the cursor
     auto pages = std::make_shared<DbConnector>(home / "pages.sqlite");

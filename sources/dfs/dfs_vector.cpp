@@ -922,6 +922,17 @@ bool DfsVector::schema_matches_catalog(const Dfs::DirRow            &catalog,
         return Json::serialize(schema) == Json::serialize(Dfs::dictionary_template());
     if (!Dfs::legacy_catalog_row(catalog))
         return catalog.template_hash == Dfs::vector_template_hash(schema);
+    const auto owner = node->actor_index()->read_actor(file_actor_id_);
+    if (!owner.has_value())
+        return false;
+    // Before 23.04.2025 the owner signed no template, only the size of the names of the columns
+    if (const auto storage = Dfs::vector_storage_template(schema, is_encrypted_); storage.has_value()) {
+        std::vector<std::string> names;
+        for (const auto &field : storage.value().fields())
+            names.push_back(field.name());
+        if (Dfs::legacy_original_vector(catalog, owner.value(), Dfs::legacy_created_size(names)).has_value())
+            return true;
+    }
     std::string text(companion);
     if (text.empty()) {
         const auto descriptor = load_descriptor();
@@ -930,8 +941,7 @@ bool DfsVector::schema_matches_catalog(const Dfs::DirRow            &catalog,
         text = descriptor.value().companion;
     }
     const auto parsed = Json::deserialize<Dfs::CollectionTemplate>(text);
-    const auto owner  = node->actor_index()->read_actor(file_actor_id_);
-    return parsed.has_value() && Json::serialize(parsed.value()) == Json::serialize(schema) && owner.has_value()
+    return parsed.has_value() && Json::serialize(parsed.value()) == Json::serialize(schema)
            && Dfs::legacy_template_signed(catalog, owner.value(), text);
 }
 
@@ -986,6 +996,11 @@ bool DfsVector::verify_signature(const DbRow &row) {
         const auto old = actor.key().verify(legacy, sign);
         if (old.has_value() && old.value())
             return true;
+        if (const auto original = original_row_hash(row); !original.empty()) {
+            const auto first = actor.key().verify(original, sign);
+            if (first.has_value() && first.value())
+                return true;
+        }
     }
     eWarning("[DfsVector] verify: signature mismatch for actor {} (actor {}): {} / {}",
              actor_id.value(),
@@ -1010,6 +1025,29 @@ std::string DfsVector::legacy_row_hash(const DbRow &row) const {
             return { };
         joined += primary->second;
     }
+    bool all_empty = true;
+    for (const auto &field : collection_template_.fields()) {
+        const auto found = row.find(field.name());
+        if (found == row.end())
+            continue;
+        all_empty = all_empty && found->second.empty();
+        joined += found->second;
+    }
+    return all_empty ? std::string { } : Utils::calculate_hash(joined);
+}
+
+// The first vectors, until 05.03.2025, signed a row without its vector: status, timestamp and the values. Such
+// a row would stand in any vector with the same fields, so only rows of that time, before 23.04.2025, pass
+std::string DfsVector::original_row_hash(const DbRow &row) const {
+    constexpr std::uint64_t OriginalFormatEnd = 1745452800000;
+    const auto              status            = row.find("status");
+    const auto              timestamp         = row_timestamp(row);
+    if (status == row.end() || !timestamp.has_value() || timestamp.value() >= OriginalFormatEnd
+        || collection_template_.primary.has_value())
+        return { };
+    std::string joined = status->second + row.at("timestamp");
+    if (joined.size() != 1 + 13)
+        return { };
     bool all_empty = true;
     for (const auto &field : collection_template_.fields()) {
         const auto found = row.find(field.name());

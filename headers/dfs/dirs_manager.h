@@ -85,6 +85,7 @@ private:
     struct LegacySignature {
         Signature                  sign;
         std::optional<std::string> hash;
+        std::optional<std::size_t> created_size;
     };
     std::mutex                                                     legacy_mutex_;
     std::map<std::pair<ActorId, std::string>, LegacySignature> legacy_signed_;

@@ -73,6 +73,21 @@ namespace {
                                                                         : std::string { };
     }
 
+    // The size of the names of the table a vector of the old network keeps here
+    std::optional<std::size_t> local_created_size(const ActorId &owner, const std::string &file_id) {
+        const auto      path = Dfs::Path::file_path(owner, file_id);
+        std::error_code absent;
+        if (!path.has_value() || !std::filesystem::exists(path.value().native(), absent))
+            return std::nullopt;
+        DbConnector database(path.value());
+        if (!database.open(false))
+            return std::nullopt;
+        std::vector<std::string> names;
+        for (const auto &column : database.table_columns("Vector"))
+            names.push_back(column.name);
+        return names.empty() ? std::nullopt : std::optional(Dfs::legacy_created_size(names));
+    }
+
     void use_local_vector_content(const ActorId &owner, Dfs::DirRow &row) {
         if (row.state == Dfs::FileState::Removed
             || (row.type != Dfs::FileType::Vector && row.type != Dfs::FileType::Dictionary))
@@ -357,28 +372,41 @@ bool DirsManager::legacy_row(Dfs::DirRow &row) {
             if (!found->second.hash.has_value())
                 return false;
             row.hash = found->second.hash.value();
+            if (found->second.created_size.has_value()) {
+                row.size          = found->second.created_size.value();
+                row.last_modified = row.created;
+            }
             return true;
         }
     }
     const auto owner = node->actor_index()->read_actor(row.owner_id);
     if (!owner.has_value())
         return false;
-    const auto text   = row.type == Dfs::FileType::Vector ? legacy_template_text(row.owner_id, row.file_id)
-                                                          : std::string { };
-    const auto signed_row = Dfs::legacy_signed_row(row, owner.value(), text);
-    // The owner's actor or the template can still arrive: only a settled answer is kept
-    if (!signed_row.has_value() && row.type == Dfs::FileType::Vector && text.empty())
+    const bool vector  = row.type == Dfs::FileType::Vector;
+    const auto text    = vector ? legacy_template_text(row.owner_id, row.file_id) : std::string { };
+    const auto created = vector ? local_created_size(row.owner_id, row.file_id) : std::nullopt;
+    const auto signed_row = Dfs::legacy_signed_row(row, owner.value(), text, created);
+    // The owner's actor, the template or the vector itself can still arrive: only a settled answer is kept
+    if (!signed_row.has_value() && vector && (text.empty() || !created.has_value()))
         return false;
+    // A vector of the original format travels as it was created: that is all its owner signed
+    const bool as_created =
+        signed_row.has_value() && vector && Dfs::legacy_original_row(signed_row.value(), owner.value());
     {
         std::lock_guard lock(legacy_mutex_);
         if (legacy_signed_.size() >= 65536)
             legacy_signed_.clear();
         legacy_signed_[key] = { row.sign,
-                                signed_row.has_value() ? std::optional(signed_row.value().hash) : std::nullopt };
+                                signed_row.has_value() ? std::optional(signed_row.value().hash) : std::nullopt,
+                                as_created ? std::optional(signed_row.value().size) : std::nullopt };
     }
     if (!signed_row.has_value())
         return false;
     row.hash = signed_row.value().hash;
+    if (as_created) {
+        row.size          = signed_row.value().size;
+        row.last_modified = row.created;
+    }
     return true;
 }
 

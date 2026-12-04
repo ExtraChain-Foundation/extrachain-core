@@ -224,14 +224,15 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::CatalogTransaction::store_le
         return std::unexpected("Catalog transaction unavailable");
     }
     // A row from the old network never changes: the copy this node holds, and its local state, stay. Only a
-    // copy whose hash the rows replaced takes back the hash its owner signed, so it is served and counted again
+    // copy whose hash the rows replaced takes back the hash its owner signed, so it is served and counted again.
+    // The original format signed no hash, so there is none to take back
     const auto found =
         Tables::DirsFile::ActorSpace::get_dir_row(connection_, row.value().owner_id, row.value().file_id);
     if (found.has_value()) {
         auto       current  = found.value();
         const auto verified = owner.key().verify(current.calculate_legacy_hash(owner.id()), current.sign);
         if (!legacy_catalog_row(current) || current.sign != row.value().sign
-            || (verified.has_value() && verified.value())) {
+            || (verified.has_value() && verified.value()) || legacy_original_row(row.value(), owner)) {
             return CatalogUpdate { found.value(), found.value(), false };
         }
         current.hash = row.value().hash;
