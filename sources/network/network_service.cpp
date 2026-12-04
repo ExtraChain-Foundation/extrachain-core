@@ -118,6 +118,15 @@ std::optional<PeerMeta> NetworkService::peer_meta_for(const std::string &identif
     return std::nullopt;
 }
 
+std::optional<SocketDirection> NetworkService::peer_direction(const std::string &identifier) const {
+    for (const auto &service : connection_snapshot()) {
+        if (service->identifier() == identifier) {
+            return service->direction();
+        }
+    }
+    return std::nullopt;
+}
+
 bool NetworkService::server_status(Network::Protocol protocol) const {
     switch (protocol) {
     case Network::Protocol::Udp:
@@ -1044,6 +1053,10 @@ void NetworkService::request_endpoint(std::string   ip,
     });
 }
 
+namespace {
+    constexpr std::uint64_t HandshakeGraceMs = 15000;
+} // namespace
+
 void NetworkService::connect_to_websocket(std::string   ip,
                                           std::uint16_t port,
                                           bool          request_list_nodes,
@@ -1066,6 +1079,12 @@ void NetworkService::connect_to_websocket(std::string   ip,
                 return;
             }
             if (!connection->is_closed()) {
+                // A link still shaking hands: a second dial used to cut it off in the middle of the key exchange.
+                // Only one that has hung there is replaced
+                const auto now = static_cast<std::uint64_t>(Utils::current_date_ms());
+                if (connection->timestamp() <= now && now < connection->timestamp() + HandshakeGraceMs) {
+                    return;
+                }
                 to_close.push_back(connection);
             }
         }
