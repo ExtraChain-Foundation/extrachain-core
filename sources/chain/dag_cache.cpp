@@ -348,6 +348,7 @@ bool DagCache::write_cached_balances(const Balances& balances, const SectionId& 
         return false;
     }
 
+    pass_balances_.reset();
     if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION") || !cache_db_->query("DELETE FROM balance_cache")) {
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return false;
@@ -415,6 +416,7 @@ bool DagCache::write_cache_section(const SectionId& section_id) {
 }
 
 bool DagCache::clear_balance_snapshot() {
+    pass_balances_.reset();
     if (cache_db_ == nullptr || !cache_db_->query("BEGIN IMMEDIATE TRANSACTION")
         || !cache_db_->query("DELETE FROM balance_cache") || !cache_db_->query("DELETE FROM balance_cache_meta")
         || !write_cache_section(SectionId(-1)) || !cache_db_->query("COMMIT")) {
@@ -874,9 +876,10 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
     // one of those transactions twice — the table can still hold rows from an
     // earlier run whose section marker did not survive.
     Balances balances;
+    auto     carried = std::exchange(pass_balances_, std::nullopt);
     if (cached_section_ != BigNumber(-1)) {
-        auto cache_res = read_cached_balances();
-        balances       = std::move(cache_res.second);
+        balances = carried.has_value() && carried->first == cached_section_ ? std::move(carried->second)
+                                                                             : read_cached_balances().second;
     } else if (!cache_db_->query("DELETE FROM balance_cache")) {
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return { false, start_section };
@@ -958,6 +961,11 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
     }
     cached_section_ = genesis_section;
     legacy_tokens_  = std::move(legacy_tokens);
+    // As the table holds them: a zero balance has no row
+    std::erase_if(balances, [](const auto& entry) {
+        return entry.second == 0;
+    });
+    pass_balances_.emplace(genesis_section, std::move(balances));
     return { true, start_section };
 }
 
@@ -1118,6 +1126,7 @@ bool DagCache::init_db() {
 
     std::string db_path = ChainConst::BALANCE_CACHE;
     cache_db_           = std::make_unique<DbConnector>(db_path);
+    pass_balances_.reset();
 
     if (!cache_db_->open()) {
         eLog("[DagCache] Failed to open cache database");
@@ -1161,6 +1170,7 @@ bool DagCache::init_db() {
 bool DagCache::reset_db() {
     invalidate_live_balances();
     std::unique_lock<std::recursive_mutex> lock(mutex_);
+    pass_balances_.reset();
     std::unique_lock<std::mutex>           catalog_lock(contract_catalog_mutex_);
     if (!init_db() || !cache_db_->query("BEGIN IMMEDIATE TRANSACTION")
         || !cache_db_->query("DELETE FROM balance_cache") || !cache_db_->query("DELETE FROM balance_cache_meta")
@@ -1210,6 +1220,7 @@ bool DagCache::ensure_balance_cache_schema() {
         return clear_balance_snapshot();
     }
     cached_section_ = section.value();
+    pass_balances_.reset();
     return true;
 }
 
