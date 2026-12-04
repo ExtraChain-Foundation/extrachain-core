@@ -1329,16 +1329,20 @@ std::optional<Section> Dag::read_section_unlocked(const SectionId &section_id, b
         }
     }
 
-    // Migration fallback: section files written by earlier storage code.
-    auto p    = this->file_path(section_id);
-    auto path = FsPath::create(p);
-    if (path.has_value()) {
-        auto content = Utils::read_file_content(path.value());
-        if (content.has_value()) {
-            auto section = Json::deserialize<Section>(content.value());
-            if (section.has_value()) {
-                section.value().id = section_id;
-                return section.value();
+    // Migration fallback: section files written by earlier storage code. A history that came in packs has
+    // none, so the file is looked for before its path is resolved
+    auto            p = this->file_path(section_id);
+    std::error_code absent;
+    if (std::filesystem::exists(p, absent)) {
+        auto path = FsPath::create(p);
+        if (path.has_value()) {
+            auto content = Utils::read_file_content(path.value());
+            if (content.has_value()) {
+                auto section = Json::deserialize<Section>(content.value());
+                if (section.has_value()) {
+                    section.value().id = section_id;
+                    return section.value();
+                }
             }
         }
     }

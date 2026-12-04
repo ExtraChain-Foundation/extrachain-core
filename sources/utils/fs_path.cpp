@@ -260,12 +260,14 @@ std::expected<std::string, FsError> FsPath::extension() const {
 }
 
 std::expected<std::uintmax_t, FsError> FsPath::file_size() const {
-    try {
-        return std::filesystem::file_size(m_path);
-    } catch (const std::exception& e) {
-        // eCritical("Failed to get file size: {}", e.what());
+    // A missing file is an ordinary answer here. The throwing form unwound the stack for each one, and a
+    // history read section by section spent most of its time doing that
+    std::error_code error;
+    const auto      size = std::filesystem::file_size(m_path, error);
+    if (error) {
         return std::unexpected(FsError::IoError);
     }
+    return size;
 }
 
 std::expected<std::uintmax_t, FsError> FsPath::directory_size() const {
