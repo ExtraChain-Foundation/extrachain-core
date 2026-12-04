@@ -3285,6 +3285,21 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
             });
         }
     }
+    // Legacy admission told the wallet of its transactions through check_self; a finalized batch tells it here.
+    // Only a block of the last minutes counts: a node that catches up passes thousands of old heights, and the
+    // wallet reads those from the index
+    constexpr std::uint64_t recent_block_ms = 2 * 60 * 1000;
+    if (proposal.header.logical_time + recent_block_ms >= Utils::current_date_ms()) {
+        const auto accounts = node->account_controller()->accounts_ids();
+        for (const auto &transaction : installed) {
+            const bool own = std::ranges::any_of(accounts, [&](const ActorId &actor) {
+                return transaction.sender() == actor || transaction.receiver() == actor;
+            });
+            if (own) {
+                transaction_cache_.add(transaction);
+            }
+        }
+    }
     update_range(true);
     return {};
 }
