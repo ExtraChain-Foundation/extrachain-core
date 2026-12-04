@@ -1880,6 +1880,16 @@ std::vector<std::string> NetworkService::active_full_peer_identifiers() const {
     return identifiers;
 }
 
+std::vector<std::string> NetworkService::restricted_peers() const {
+    std::vector<std::string> identifiers;
+    for (const auto &service : connection_snapshot()) {
+        if (service != nullptr && service->is_active() && service->peer_meta().update_required
+            && !service->identifier().empty())
+            identifiers.push_back(service->identifier());
+    }
+    return identifiers;
+}
+
 std::vector<std::string> NetworkService::active_full_peers_with_capability(std::string_view capability) const {
     std::vector<std::string> identifiers;
     const auto               connections_snapshot = connection_snapshot();

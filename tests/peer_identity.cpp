@@ -306,7 +306,6 @@ int main() {
                              MessageType::DagTransactionBatch,
                              MessageType::DfsStoreFile,
                              MessageType::DfsFileRemove,
-                             MessageType::DfsVectorAdd,
                              MessageType::DfsDictionaryAdd,
                              MessageType::DfsCollectionRowChange,
                              MessageType::TokenMigrationReadiness,
@@ -315,6 +314,12 @@ int main() {
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(type, status, true));
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(type, status, false));
         }
+    }
+    // A vector row only leaves for an old peer: it follows a service vector and writes nothing here
+    for (const auto status : { MessageStatus::NoStatus, MessageStatus::Request, MessageStatus::Response }) {
+        TEST_REQUIRE(!Network::restricted_peer_message_allowed(MessageType::DfsVectorAdd, status, true));
+        TEST_REQUIRE(Network::restricted_peer_message_allowed(MessageType::DfsVectorAdd, status, false)
+                     == (status == MessageStatus::NoStatus));
     }
     TEST_REQUIRE(
         Network::restricted_peer_message_allowed(MessageType::DfsFileRequest, MessageStatus::NoStatus, true));

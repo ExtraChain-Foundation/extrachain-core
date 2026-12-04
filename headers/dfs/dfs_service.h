@@ -233,6 +233,10 @@ public:
         return priority_actors_;
     }
 
+    const std::set<ActorId> &startup_metadata_actors() const {
+        return startup_metadata_actors_;
+    }
+
     void add_priority_actor(const ActorId &actor_id) {
         priority_actors_.insert(actor_id);
     }
@@ -622,6 +626,11 @@ public:
         const Dfs::DataSecurityData &security_data = Dfs::DataSecurityData());
 
     void network_request_vector(const ActorId &owner_id, const std::string &file_id, const Responder &responder);
+    // A client of the old network takes a service vector whole and follows it row by row
+    void network_request_legacy_vector(const ActorId     &owner_id,
+                                       const std::string &file_id,
+                                       const Responder   &responder);
+    void forward_legacy_vector_row(const Dfs::DirRow &dir_row, const DbRow &row);
     void network_response_content_vector(const Dfs::Packets::DfsVectorContentPackage &dfs_vector_content);
     bool network_vector_add(const ActorId        &owner_id,
                             const std::string    &file_id,

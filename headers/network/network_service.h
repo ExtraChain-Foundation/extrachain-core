@@ -374,6 +374,8 @@ public:
     std::vector<std::string> active_connection_identifiers() const;
     std::vector<std::string> active_full_peer_identifiers() const;
     std::vector<std::string> active_full_peers_with_capability(std::string_view capability) const;
+    // Connected peers of the old network: they obtain data and updates, and change nothing
+    std::vector<std::string> restricted_peers() const;
     std::int64_t             connection_pending_bytes(const std::string& identifier) const;
 
     std::optional<Actor<KeyPublic>> envelope_actor(const ActorId& actor_id);

@@ -87,6 +87,16 @@ namespace Dfs {
         return verified.has_value() && verified.value();
     }
 
+    // A public vector or dictionary the old network created, as its clients store it: the row was never rewritten
+    inline std::optional<LegacyFileRow> legacy_public_vector(const DirRow &row) {
+        if (!legacy_catalog_row(row) || row.actor_id != row.owner_id || row.encryption || row.hash.empty()
+            || row.state != FileState::Ready || (row.type != FileType::Vector && row.type != FileType::Dictionary))
+            return std::nullopt;
+        return LegacyFileRow { row.actor_id, row.owner_id,   row.file_id, row.prev_file_id, row.hash,
+                               row.folder,   row.name,       row.size,    row.created,      row.last_modified,
+                               row.type,     row.encryption, row.state,   row.sign };
+    }
+
     inline std::optional<LegacyFileRow> legacy_public_file(const DirRow &row, const Actor<KeyPrivate> &owner) {
         if (row.owner_id != owner.id() || row.actor_id != owner.id() || row.type != FileType::File
             || row.encryption || row.state != FileState::Ready || row.metadata_revision == 0)

@@ -48,6 +48,8 @@ namespace Network {
             return status == (incoming ? MessageStatus::Request : MessageStatus::Response);
         case MessageType::DfsFileFragment:
             return !incoming && (status == MessageStatus::NoStatus || status == MessageStatus::Response);
+        case MessageType::DfsVectorAdd:
+            return !incoming && status == MessageStatus::NoStatus; // Only rows the node addresses to it itself
         default:
             return false;
         }

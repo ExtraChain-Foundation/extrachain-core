@@ -1118,6 +1118,7 @@ bool DfsService::add_vector_row(const ActorId               &owner_id,
     auto package =
         Dfs::Packets::VectorRowAdd { .owner_id = owner_id, .file_id = file_id, .row = row, .thothed = thothed };
     node->network()->send_broadcast(package, MessageType::DfsVectorAdd);
+    forward_legacy_vector_row(dir_row, row);
 
     return operation_res;
 }
@@ -1211,6 +1212,7 @@ bool DfsService::remove_vector_row(const ActorId     &owner_id,
 
     auto package = Dfs::Packets::VectorRowAdd { .owner_id = owner_id, .file_id = file_id, .row = row.value() };
     node->network()->send_broadcast(package, MessageType::DfsVectorAdd);
+    forward_legacy_vector_row(dir_row, row.value());
 
     // emit vectorRowRemoved(owner_id, dir_row, row);
 
@@ -2032,8 +2034,78 @@ void DfsService::network_change_collection(const ActorId                 &owner,
 void DfsService::network_request_vector(const ActorId     &owner_id,
                                         const std::string &file_id,
                                         const Responder   &responder) {
+    if (responder.identifiers().size() == 1) {
+        const auto access = node->network()->peer_meta_for(*responder.identifiers().begin());
+        if (access.has_value() && access.value().update_required) {
+            network_request_legacy_vector(owner_id, file_id, responder);
+            return;
+        }
+    }
     vector_sync_->receive_request(MessagePack::serialize(Dfs::VectorSyncRequest { .link = { owner_id, file_id } }),
                                   responder);
+}
+
+// The old client checks no row of a package, and its app trusts any row of a dictionary. So it gets only a public
+// vector the old network created for a service actor, and of a dictionary only the rows its owner wrote
+void DfsService::network_request_legacy_vector(const ActorId     &owner_id,
+                                               const std::string &file_id,
+                                               const Responder   &responder) {
+    if (responder.identifiers().size() != 1 || !startup_metadata_actors_.contains(owner_id)
+        || !Dfs::Path::file_path(owner_id, file_id).has_value())
+        return;
+    const auto ticket = vector_write_budget_->budget.reserve(*responder.identifiers().begin(), 256 * 1024);
+    if (!ticket)
+        return;
+    auto work = [this, owner_id, file_id, responder, ticket] {
+        if (ticket->stopped())
+            return;
+        auto vector = make_vector(owner_id, file_id);
+        if (!vector.has_value() || !Dfs::legacy_public_vector(vector.value().first).has_value())
+            return;
+        const auto owned   = vector.value().first.type == Dfs::FileType::Dictionary
+                                 ? fmt::format("WHERE actor = '{}'", owner_id.to_string())
+                                 : std::string { };
+        const auto package = vector.value().second.generate_content_package(owned);
+        if (!package.has_value())
+            return;
+        std::size_t bytes = package.value().vector_file.size();
+        for (const auto &row : package.value().content)
+            for (const auto &[name, value] : row)
+                bytes += name.size() + value.size();
+        if (bytes > Dfs::CatalogPageBytes) {
+            eWarning("[Dfs] Vector {} / {} is too large for a client of the old network: {} bytes",
+                     owner_id,
+                     file_id,
+                     bytes);
+            return;
+        }
+        responder.send_response(package.value(),
+                                MessageType::DfsVectorContent,
+                                SendMode::Focused,
+                                MessageStatus::Response);
+    };
+    boost::asio::post(vector_write_budget_->strand,
+                      ExtraChain::Core::Runtime::guard_handler("legacy vector content", std::move(work)));
+}
+
+// Broadcasts never reach a client of the old network, so the node addresses these rows to it itself
+void DfsService::forward_legacy_vector_row(const Dfs::DirRow &dir_row, const DbRow &row) {
+    const auto author = row.find("actor");
+    if (!startup_metadata_actors_.contains(dir_row.owner_id) || !Dfs::legacy_public_vector(dir_row).has_value()
+        || author == row.end()
+        || (dir_row.type == Dfs::FileType::Dictionary && author->second != dir_row.owner_id.to_string()))
+        return;
+    const auto package =
+        Dfs::Packets::VectorRowAdd { .owner_id = dir_row.owner_id, .file_id = dir_row.file_id, .row = row };
+    for (const auto &peer : node->network()->restricted_peers()) {
+        Responder target(node->network());
+        target.add_identifier(peer);
+        node->network()->send_message(package,
+                                      MessageType::DfsVectorAdd,
+                                      SendMode::Focused,
+                                      MessageStatus::NoStatus,
+                                      target);
+    }
 }
 
 std::expected<std::pair<Dfs::DirRow, DfsVector>, DfsVectorError> DfsService::make_vector(
@@ -2254,6 +2326,7 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         else
             notify_vector_row_removed(owner_id, dir_row, row);
         node->thoth_manager()->dfs_vector_add_check(owner_id, file_id, row);
+        forward_legacy_vector_row(dir_row, row);
         if (on_accepted) {
             auto accepted = [ticket, on_accepted = std::move(on_accepted)] {
                 if (!ticket->stopped())

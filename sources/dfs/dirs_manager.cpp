@@ -528,42 +528,73 @@ void DirsManager::network_request_legacy_files(const std::vector<ActorId> &owner
     const auto access = node->network()->peer_meta_for(peer);
     if (!access.has_value() || !access.value().update_required)
         return;
-    const auto owner = node->account_controller()->system_actor();
-    if (!owners.empty() && std::ranges::find(owners, owner.id()) == owners.end())
+    const auto owner  = node->account_controller()->system_actor();
+    const auto wanted = [&owners](const ActorId &actor) {
+        return owners.empty() || std::ranges::find(owners, actor) != owners.end();
+    };
+    std::vector<ActorId> services;
+    for (const auto &service : node->dfs()->startup_metadata_actors())
+        if (wanted(service))
+            services.push_back(service);
+    const bool own = wanted(owner.id());
+    if (!own && services.empty())
         return;
     const auto ticket = work_->budget.reserve(peer, Dfs::CatalogPageBytes);
     if (!ticket)
         return;
-    auto work = [this, owner, peer, responder, ticket] {
+    auto work = [this, owner, own, services, peer, responder, ticket] {
         if (ticket->stopped())
             return;
-        Dfs::CatalogRowsRequest request { .owners = { owner.id() } };
-        {
-            std::lock_guard lock(work_->mutex);
-            if (work_->legacy_cursor.size() >= 128 && !work_->legacy_cursor.contains(peer))
-                work_->legacy_cursor.clear();
-            request.after = work_->legacy_cursor[peer];
-        }
-        const auto page = Dfs::read_catalog_page(db_, request);
-        if (!page.has_value())
-            return;
-        std::vector<Dfs::LegacyFileRow> files;
-        for (const auto &row : page.value().rows) {
-            if (ticket->stopped())
-                return;
-            const auto converted = Dfs::legacy_public_file(row, owner);
-            if (converted.has_value())
-                files.push_back(converted.value());
-        }
         std::vector<std::pair<ActorId, std::vector<Dfs::LegacyFileRow>>> response;
-        if (!files.empty())
-            response.emplace_back(owner.id(), std::move(files));
+        // An old client finds a service dictionary by its catalog row and asks for the content after
+        for (const auto &service : services) {
+            const auto rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db_, service);
+            if (!rows.has_value())
+                continue;
+            std::vector<Dfs::LegacyFileRow> vectors;
+            for (const auto &row : rows.value()) {
+                if (ticket->stopped())
+                    return;
+                if (vectors.size() >= Dfs::CatalogPageRows)
+                    break;
+                const auto converted = Dfs::legacy_public_vector(row);
+                if (converted.has_value())
+                    vectors.push_back(converted.value());
+            }
+            if (!vectors.empty())
+                response.emplace_back(service, std::move(vectors));
+        }
+        std::optional<Dfs::FileLink> next;
+        if (own) {
+            Dfs::CatalogRowsRequest request { .owners = { owner.id() } };
+            {
+                std::lock_guard lock(work_->mutex);
+                if (work_->legacy_cursor.size() >= 128 && !work_->legacy_cursor.contains(peer))
+                    work_->legacy_cursor.clear();
+                request.after = work_->legacy_cursor[peer];
+            }
+            const auto page = Dfs::read_catalog_page(db_, request);
+            if (!page.has_value())
+                return;
+            std::vector<Dfs::LegacyFileRow> files;
+            for (const auto &row : page.value().rows) {
+                if (ticket->stopped())
+                    return;
+                const auto converted = Dfs::legacy_public_file(row, owner);
+                if (converted.has_value())
+                    files.push_back(converted.value());
+            }
+            if (!files.empty())
+                response.emplace_back(owner.id(), std::move(files));
+            next = page.value().next.has_value() ? page.value().next.value() : Dfs::FileLink { };
+        }
         if (responder
                 .send_response(response, MessageType::DfsSyncDirRows, SendMode::Focused, MessageStatus::Response)
-                .empty())
+                .empty()
+            || !next.has_value())
             return;
         std::lock_guard lock(work_->mutex);
-        work_->legacy_cursor[peer] = page.value().next.has_value() ? page.value().next.value() : Dfs::FileLink { };
+        work_->legacy_cursor[peer] = next.value();
     };
     boost::asio::post(work_->strand,
                       ExtraChain::Core::Runtime::guard_handler("legacy public files", std::move(work)));

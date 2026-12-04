@@ -738,7 +738,9 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
             db.query("ROLLBACK");
             return std::unexpected(DfsVectorError::Adding);
         }
-        const auto signature = actor_.key().sign(hash.first);
+        // A vector of the old network keeps that network's row signature: its clients verify no other
+        const auto legacy    = Dfs::legacy_catalog_row(catalog.value()) ? legacy_row_hash(canonical) : "";
+        const auto signature = actor_.key().sign(legacy.empty() ? hash.first : legacy);
         if (!signature.has_value()) {
             db.query("ROLLBACK");
             return std::unexpected(DfsVectorError::Adding);
