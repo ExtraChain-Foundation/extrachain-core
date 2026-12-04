@@ -190,14 +190,17 @@ std::vector<TransactionInfo> TransactionCache::collect(const ActorId &actor_id,
         if (entries.size() < page) {
             break;
         }
-        before = entries.back().timestamp;
+        // Rows of the last moment may not all have fit: that moment is read again, and what was taken is
+        // skipped by hash. A lookup that holds one moment alone moves past it, or it would repeat
+        const bool one_moment = entries.front().timestamp == entries.back().timestamp;
+        before                = entries.back().timestamp + (one_moment ? 0 : 1);
     }
     return transactions;
 }
 
 // A light client has no chain to look in. It asks one full node that answers such requests, another one each
-// time, and shows nothing if none answers
-void TransactionCache::request_from_network(const HistoryRequest &request) {
+// time and once more when the first is silent, and shows nothing if none answers
+void TransactionCache::request_from_network(const HistoryRequest &request, int attempt) {
     const auto peers = node->network()->active_full_peers_with_capability(WALLET_HISTORY_CAPABILITY);
     if (peers.empty()) {
         response_event_.publish(request.actor_id, request.token, 0, std::vector<TransactionInfo> { });
@@ -206,8 +209,14 @@ void TransactionCache::request_from_network(const HistoryRequest &request) {
     std::string peer;
     {
         std::lock_guard lock(waiting_mutex_);
+        // The same page is already on its way: a screen asks for it several times as it opens
+        if (attempt == 0 && remote_.has_value() && remote_->request.actor_id == request.actor_id
+            && remote_->request.token == request.token && remote_->request.from_time == request.from_time
+            && remote_->request.reward_hidden == request.reward_hidden) {
+            return;
+        }
         peer    = peers[remote_turn_++ % peers.size()];
-        remote_ = RemoteRequest { request, peer };
+        remote_ = RemoteRequest { request, peer, attempt };
         if (!remote_timer_) {
             remote_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
                 remote_timeout();
@@ -224,7 +233,7 @@ void TransactionCache::request_from_network(const HistoryRequest &request) {
                                   SendMode::Focused,
                                   MessageStatus::Request,
                                   target);
-    remote_timer_->schedule_after(std::chrono::seconds(10));
+    remote_timer_->schedule_after(std::chrono::seconds(5));
 }
 
 void TransactionCache::remote_timeout() {
@@ -235,6 +244,10 @@ void TransactionCache::remote_timeout() {
     }
     if (unanswered.has_value()) {
         eLog("[TransactionCache] No history page from {}", unanswered->peer.substr(0, 8));
+        if (unanswered->attempt == 0) {
+            request_from_network(unanswered->request, 1);
+            return;
+        }
         response_event_.publish(unanswered->request.actor_id,
                                 unanswered->request.token,
                                 0,
@@ -246,7 +259,7 @@ void TransactionCache::network_request(const WalletHistoryRequest &request, cons
     if (responder.identifiers().size() != 1 || request.actor.is_zero()) {
         return;
     }
-    const auto ticket = history_budget_.reserve(*responder.identifiers().begin(), 64 * 1024);
+    const auto ticket = history_budget_.reserve(*responder.identifiers().begin(), 16 * 1024);
     if (!ticket) {
         return;
     }

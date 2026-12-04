@@ -99,6 +99,7 @@ private:
     struct RemoteRequest {
         HistoryRequest request;
         std::string    peer;
+        int            attempt = 0;
     };
 
     void adding(const Transaction &transaction);
@@ -108,7 +109,7 @@ private:
                                          const TokenId &token,
                                          bool           reward_hidden,
                                          std::uint64_t  from_time);
-    void request_from_network(const HistoryRequest &request);
+    void request_from_network(const HistoryRequest &request, int attempt = 0);
     void remote_timeout();
 
     ExtraChain::Core::ExtraChainNode                                            *node;
@@ -119,8 +120,9 @@ private:
     std::optional<RemoteRequest>                                                 remote_;
     std::size_t                                                                  remote_turn_ = 0;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                              remote_timer_;
-    // A page costs a node a few index lookups and up to fifty section reads: four at a time for one peer
-    ExtraChain::Core::WorkBudget history_budget_ { { 4 * 1024 * 1024, 64, 256 * 1024, 4 } };
+    // A page costs a node under a millisecond, a mining wallet's page with its rewards hidden some ten: four
+    // at a time for one peer, and a queue the node clears within the five seconds a client waits
+    ExtraChain::Core::WorkBudget history_budget_ { { 8 * 1024 * 1024, 512, 64 * 1024, 4 } };
 
     friend class Dag;
 };
