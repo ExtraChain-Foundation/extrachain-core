@@ -3459,10 +3459,12 @@ namespace ExtraChain::Consensus {
                                                        Utils::to_base64(actor.value().key().public_key()),
                                                        committed_nonces_[envelope.intent.sender],
                                                        intent_height());
-            if (!accepted.has_value() && accepted.error() == ConsensusError::IntentExpired)
+            // A kept request the pool no longer takes is dropped, whatever the reason: it expired, or its
+            // nonce is out of reach of what this node has applied. Returned as an error, it stopped the
+            // activation of a node that reads the chain from the start again, and such a node never reaches
+            // the height at which the request would expire
+            if (!accepted.has_value())
                 expired_intents.push_back(hash_intent(envelope.intent));
-            else if (!accepted.has_value())
-                return std::unexpected(accepted.error());
         }
         if (!expired_intents.empty()) {
             const auto expired = intent_store_->expire(expired_intents);
