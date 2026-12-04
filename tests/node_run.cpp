@@ -132,38 +132,43 @@ int main(int argc, char* argv[]) {
         return 73;
     }
 
-    // For a joining node, point first_node at the peer and force a fresh node id
-    // BEFORE the node initialises (initialize_first_node reads settings on init).
+    // For a joining node, the peer is its gateway, and the node id is fresh before the node starts
     if (mode == "join" || mode == "light") {
         if (argc < 5) {
             std::printf("usage: %s join <home> <peer-ip> <target-section> [listen-port] [peer-port]\n", argv[0]);
             return 64;
         }
-        auto settings            = Utils::read_settings();
+        const int  peer_port_argument = mode == "light" ? 5 : 6;
+        const auto peer_port =
+            argc > peer_port_argument ? std::string(argv[peer_port_argument]) : std::string("17593");
+        auto settings = Utils::read_settings();
         if (mode == "light") {
             settings.dag_mode = DagMode::Light;
         }
-        settings.first_node      = std::string(argv[3]);
+        if (std::string_view(argv[3]) != "-") {
+            settings.gateway = std::string(argv[3]) + ":" + peer_port;
+        }
         settings.node_identifier = std::nullopt;
         settings.node_nonce      = std::nullopt;
         Utils::write_settings(settings);
     }
 
     const char* bind_ip = std::getenv("EXC_BIND_IP");
-    if (mode == "committee" && bind_ip != nullptr) {
-        auto              settings = Utils::read_settings();
-        const auto        index    = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 0;
+    if (mode == "committee" && bind_ip != nullptr && argc > 6) {
+        auto              settings   = Utils::read_settings();
+        const auto        index      = std::strtoull(argv[4], nullptr, 10);
+        const auto        first_port = std::strtoull(argv[6], nullptr, 10);
         const std::string topology =
             std::getenv("EXC_SHADOW_TOPOLOGY") ? std::getenv("EXC_SHADOW_TOPOLOGY") : "mesh";
-        // The reconnect uplink must be an edge in the selected test topology.
-        settings.first_node = index == 0           ? std::string(bind_ip)
-                              : topology == "mesh" ? "127.0.0.1"
-                                                   : "127.0.0." + std::to_string(index);
-        if (topology == "observer-chain") {
-            if (index == 3)
-                settings.first_node = "127.0.0.8";
-            if (index == 7)
-                settings.first_node = "127.0.0.3";
+        // The gateway must be an edge in the selected test topology; the first node has none
+        auto peer = topology == "mesh" ? 0 : index - 1;
+        if (topology == "observer-chain" && index == 3)
+            peer = 7;
+        if (topology == "observer-chain" && index == 7)
+            peer = 2;
+        settings.gateway = std::nullopt;
+        if (index != 0) {
+            settings.gateway = "127.0.0." + std::to_string(peer + 1) + ":" + std::to_string(first_port + peer);
         }
         Utils::write_settings(settings);
     }
@@ -1164,6 +1169,10 @@ int main(int argc, char* argv[]) {
         const long long   target     = std::atoll(argv[4]);
         const auto        peer_port  = static_cast<std::uint16_t>(argc > 6 ? std::atoi(argv[6]) : 17593);
         const std::string peer_ip    = argv[3];
+        // "-" enters the network only through the address book of the node, as an application does
+        const bool        dial           = peer_ip != "-";
+        const char*       min_peers_text = std::getenv("EXC_JOIN_MIN_PEERS");
+        const int         min_peers      = min_peers_text == nullptr ? 0 : std::atoi(min_peers_text);
         const bool        verify_dfs = argc > 9;
         const ActorId     dfs_owner  = verify_dfs ? ActorId(argv[7]) : ActorId();
         const std::string dfs_name   = verify_dfs ? argv[8] : std::string();
@@ -1182,7 +1191,9 @@ int main(int argc, char* argv[]) {
         std::fflush(stdout);
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        node->network()->request_endpoint(peer_ip, peer_port, true, true);
+        if (dial) {
+            node->network()->request_endpoint(peer_ip, peer_port, true, true);
+        }
 
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(4);
         int        ticks    = 0;
@@ -1209,8 +1220,19 @@ int main(int argc, char* argv[]) {
                                 && std::filesystem::file_size(path->native()) == expected_dfs_size;
                 }
             }
-            if (cur >= SectionId(target) && dfs_ready) {
+            if (cur >= SectionId(target) && dfs_ready && conns >= min_peers) {
                 std::printf("[node-run] REACHED target %lld\n", target);
+                {
+                    const auto connections = node->network()->connections();
+                    auto       locked      = *connections;
+                    for (const auto& connection : *locked) {
+                        if (connection->is_active() && connection->direction() == SocketDirection::Outgoing) {
+                            std::printf("[node-run] outgoing peer %s:%u\n",
+                                        connection->ip().c_str(),
+                                        static_cast<unsigned>(connection->port()));
+                        }
+                    }
+                }
                 if (verify_dfs) {
                     std::printf("[node-run] DFS payload ready name=%s size=%ju\n",
                                 dfs_name.c_str(),
@@ -1226,7 +1248,7 @@ int main(int argc, char* argv[]) {
                 break;
             }
             if (conns == 0) {
-                if (ticks % 3 == 0) {
+                if (dial && ticks % 3 == 0) {
                     node->network()->request_endpoint(peer_ip, peer_port, true, true);
                 }
             } else {

@@ -3188,13 +3188,7 @@ namespace ExtraChain::Core {
                     return;
                 }
 
-#ifdef IS_APP_CLIENT
-                if (ip == network_service_->first_node()) {
-                    dag_->start_check();
-                }
-#else
                 dag_->start_check();
-#endif
 
                 dfs_->sync(identifier);
             }));
