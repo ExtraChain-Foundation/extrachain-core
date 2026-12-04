@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "network/address_book.h"
 #include "network/broadcast_budget.h"
 #include "runtime/work_budget.h"
 #include <atomic>
@@ -144,7 +145,6 @@ private:
     std::set<std::string>                                      failed_ips_;
     mutable std::mutex                                         avoided_peers_mutex_;
     std::set<std::string>                                      avoided_peers_;
-    std::atomic_bool                                           first_node_self_detected_ { false };
     std::unordered_map<std::string, std::pair<int, CacheTime>> msg_hash_list_;
 
     ExtraChain::Core::ExtraChainNode*                         node;
@@ -158,17 +158,11 @@ private:
     ExtraChain::Core::NetworkStatus::ChangedEvent::Connection network_status_connection_;
     ExtraChain::Core::Event<RuntimeActivity>::Connection      runtime_activity_connection_;
 
-    struct ReconnEntry {
-        std::string   identifier;
-        std::uint64_t attempts        = 0;
-        std::int64_t  next_attempt_ms = 0;
-    };
-    std::map<NetworkReconnect, ReconnEntry> reconn_;
+    mutable Network::AddressBook address_book_ { ".address_book" };
 
     SafePtr<std::map<std::string, std::pair<std::string, CacheTime>>>           messages_;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             reconnect_timer_;
     std::atomic_bool                                                            offline_ { false };
-    std::atomic_bool                                                            first_node_probe_active_ { false };
     std::atomic_bool                                                            restricted_custom_ { false };
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             clear_network_caches_timer_;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             live_dag_batch_timer_;
@@ -184,21 +178,14 @@ private:
     ConnectionErrorEvent                                                        connection_error_event_;
     CustomMessageEvent                                                          custom_message_event_;
 
-    std::string              public_ip_;
-    std::vector<std::string> first_nodes_ =
+    std::string public_ip_;
+    // Only an empty address book uses these addresses; they get no other right
+    const std::vector<std::string> seed_addresses_ =
 #if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
-        {
-            "57.128.191.73", // test node 1
-            "57.128.191.74", // test node 2
-            "57.128.200.221" // test node 3
-        };
+        { "57.128.191.73", "57.128.191.74", "57.128.200.221" };
 #else
-        {
-            "51.68.181.52", // release node 1
-            "149.33.19.250" // release node 2
-        };
+        { "51.68.181.52", "149.33.19.250" };
 #endif
-    std::string first_node_;
     // Envelope verification: actors of message origins, misses and pending
     // actor requests, all keyed by actor id (see verify_envelope).
     ExtraChain::Core::WorkBudget incoming_budget_ { { 128 * 1024 * 1024, 4096, 96 * 1024 * 1024, 512 } };
@@ -225,7 +212,6 @@ public:
     virtual ~NetworkService();
     void                                prepare_shutdown();
     void                                local_inizialization();
-    void                                probe_first_node_candidate(std::size_t index);
 
     bool                                           remove_one_connection();
     [[nodiscard]] SocketActivatedEvent&            socket_activated_event() noexcept;
@@ -236,7 +222,7 @@ public:
     [[nodiscard]] ExtraChain::Core::NetworkStatus& network_status() noexcept;
 
 private:
-    std::uint16_t ws_port_ = 17593;
+    std::uint16_t ws_port_ = ExtraChain::Core::DefaultPeerPort;
 
     void connectWsService(const std::shared_ptr<WebSocketService>& service, bool requestListNodes = false);
     boost::asio::awaitable<void> connect_websocket(std::string   ip,
@@ -274,7 +260,6 @@ private:
     void add_all_services_identifiers_to_message(MessageBody& msg);
 
 public:
-    bool                                  is_first_node(const std::string& identifier); // detect for safety
     SafePtr<std::set<SocketService::Ptr>> connections() const;
 
     // Look up an active connection's peer_meta by its node identifier (the
@@ -285,6 +270,7 @@ public:
     // Who opened the link to this peer: only a peer this node dialled is known to listen at its address
     std::optional<SocketDirection> peer_direction(const std::string& identifier) const;
     bool                    server_status(Network::Protocol protocol = Network::Protocol::WebSocket) const;
+    // Dials the due addresses of the book now
     void                    connect_network();
     void                    request_connection(std::string       ip,
                                                Network::Protocol protocol    = Network::Protocol::WebSocket,
@@ -331,8 +317,7 @@ public:
     void go_offline();
     void process();
     void reconnection();
-    // Addresses this node keeps away from: no dial or reconnection goes there and a link to one is dropped;
-    // the first nodes never are
+    // Addresses this node keeps away from: no dial or reconnection goes there and a link to one is dropped
     void set_avoided_peers(const std::set<std::string>& ips);
     bool is_avoided_peer(const std::string& ip) const;
     // Custom messages are the host's own protocol, so the host decides whether peers awaiting an update keep them
@@ -340,6 +325,8 @@ public:
 
 private:
     [[nodiscard]] bool restricted_message_allowed(MessageType type, MessageStatus status, bool incoming) const;
+    // A peer can list a loopback address only when it is on this host too
+    void learn_address(std::string_view listed, std::string_view sender_ip);
 
     void check_port(std::string ip, Network::Protocol protocol, bool request, bool is_constant, bool is_light);
     void connect_node(std::string ip, Network::Protocol protocol, bool request, bool is_constant, bool is_light);
@@ -359,9 +346,6 @@ private:
 public:
     [[nodiscard]] const std::string& local_ip_value() const noexcept;
 
-    void        initialize_first_node();
-    std::string first_node();
-    bool        save_first_node(const std::string_view first_node);
 
     void send_broadcast_message_further(const NetworkPackageStorage& package_data, bool legacy_dag_only = false);
 

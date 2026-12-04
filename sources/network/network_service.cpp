@@ -140,51 +140,7 @@ bool NetworkService::server_status(Network::Protocol protocol) const {
 }
 
 void NetworkService::connect_network() {
-    if (!Utils::vector_contains(first_nodes_, first_node_)) {
-        request_connection(first_node_);
-        return;
-    }
-
-    if (first_node_probe_active_.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    probe_first_node_candidate(0);
-}
-
-void NetworkService::probe_first_node_candidate(std::size_t index) {
-    if (offline_ || index >= first_nodes_.size()) {
-        first_node_probe_active_.store(false, std::memory_order_release);
-        if (!offline_) {
-            eLog("[Network] First nodes unavailable, waiting for next retry...");
-        }
-        return;
-    }
-
-    const auto address = first_nodes_[index];
-    if (failed_ips_.contains(address)) {
-        probe_first_node_candidate(index + 1);
-        return;
-    }
-    network_runtime_->async_probe(address,
-                                  ws_port_,
-                                  std::chrono::milliseconds(1600),
-                                  [this, address, index](bool connected, std::string) {
-                                      dispatch_serial([this, address, index, connected] {
-                                          if (offline_) {
-                                              first_node_probe_active_.store(false, std::memory_order_release);
-                                              return;
-                                          }
-                                          if (!connected) {
-                                              probe_first_node_candidate(index + 1);
-                                              return;
-                                          }
-
-                                          first_node_probe_active_.store(false, std::memory_order_release);
-                                          eLog("[Network] Reconnect to first node candidate {}", address);
-                                          save_first_node(address);
-                                          request_connection(address);
-                                      });
-                                  });
+    schedule_reconnection(0);
 }
 
 void NetworkService::dispatch_serial(std::function<void()> handler) {
@@ -315,14 +271,10 @@ int NetworkService::peer_limit() const {
 
 std::set<PeerConnection> NetworkService::shareable_peers(std::string_view remote_ip) const {
     std::set<PeerConnection> result;
-    const auto               connections = connection_snapshot();
-    for (const auto &connection : connections) {
-        const auto &connection_ip = connection->ip();
-        if (connection_ip.empty() || connection_ip == remote_ip || connection_ip == "127.0.0.1"
-            || !connection->is_active()) {
-            continue;
-        }
-        result.insert(PeerConnection { connection_ip, connection->identifier() });
+    for (const auto &entry : address_book_.shareable(8, remote_ip)) {
+        result.insert(PeerConnection {
+            Network::format_endpoint({ entry.host, entry.port }, ExtraChain::Core::DefaultPeerPort),
+            entry.identifier });
     }
     return result;
 }
@@ -349,12 +301,11 @@ NetworkService::NetworkService(ExtraChain::Core::ExtraChainNode *node,
     , network_runtime_(&runtime)
     , serial_executor_(node->serial_executor())
     , ws_port_(port) {
-    if (!first_nodes_.empty()) {
-        first_node_ = first_nodes_.front();
-    }
-
     local_inizialization();
-    initialize_first_node();
+    address_book_.load();
+    if (const auto gateway = Utils::read_settings().gateway; gateway.has_value()) {
+        learn_address(gateway.value(), gateway.value());
+    }
 
     reconnect_timer_             = ExtraChain::Core::DeadlineTask::create(serial_executor_, [this] {
         if (!stopping_.load(std::memory_order_acquire)) {
@@ -386,14 +337,7 @@ NetworkService::NetworkService(ExtraChain::Core::ExtraChainNode *node,
                         continue;
                     }
 
-                    int score = 0;
-                    if (service->is_constant()) {
-                        score = 1;
-                    }
-                    if (service->ip() == first_node_) {
-                        score = 2;
-                    }
-                    active_services.emplace_back(score, service);
+                    active_services.emplace_back(service->is_constant() ? 1 : 0, service);
                 }
             }
 
@@ -442,29 +386,7 @@ void NetworkService::add_all_services_identifiers_to_message(MessageBody &msg) {
     }
 }
 
-bool NetworkService::is_first_node(const std::string &identifier) {
-    const auto connections = connection_snapshot();
-    if (connections.empty()) {
-        return false;
-    }
-
-    for (const auto &el : connections) {
-        if (el->identifier() == identifier && el->ip() == first_node_) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 void NetworkService::process() {
-    // Full nodes also re-dial, but only towards peers already proven reachable:
-    // their configured first_node (uplink) and entries in reconn_, which is
-    // populated exclusively from sockets that reached SocketMode::Full (i.e. real
-    // servers we connected out to). A client behind NAT/router never lands there,
-    // so this never spams unreachable clients — it only restores a lost uplink so
-    // the node keeps replicating instead of silently falling out of the mesh.
-    // The reconnection() slot also guards against a seed whose first_node is self.
     schedule_reconnection(Utils::RECONNECT_INTERVAL);
 }
 
@@ -477,7 +399,6 @@ void NetworkService::schedule_reconnection(int delay_ms) {
 
 void NetworkService::go_offline() {
     offline_ = true;
-    first_node_probe_active_.store(false, std::memory_order_release);
     reconnect_timer_->cancel();
     live_dag_batch_timer_->cancel();
     live_dag_peer_queues_.clear();
@@ -537,10 +458,6 @@ bool NetworkService::restricted_message_allowed(MessageType type, MessageStatus 
 }
 
 bool NetworkService::is_avoided_peer(const std::string &ip) const {
-    // The first nodes are the way back into the network, whoever asked to keep away from them
-    if (Utils::vector_contains(first_nodes_, ip) || ip == first_node_) {
-        return false;
-    }
     std::lock_guard lock(avoided_peers_mutex_);
     return avoided_peers_.contains(ip);
 }
@@ -554,11 +471,10 @@ void NetworkService::reconnection() {
         return;
     }
 
-    // A self uplink must not suppress recovery of other known endpoints.
-    bool skip_first_node = (server_status() && is_own_address(first_node_)) || first_node_self_detected_.load()
-                           || failed_ips_.contains(first_node_);
-    auto       need_reconnect = reconn_;
-    const auto now            = Utils::current_date_ms();
+    const auto                      now = Utils::current_date_ms();
+    std::set<std::string>           connected_identifiers;
+    std::set<Network::PeerEndpoint> dialed;
+    int                             open_connections = 0;
     for (const auto &connection : connection_snapshot()) {
         if (connection->is_closed()) {
             continue;
@@ -567,53 +483,53 @@ void NetworkService::reconnection() {
             connection->close_connection();
             continue;
         }
-        if (connection->direction() == SocketDirection::Outgoing && connection->ip() == first_node_) {
-            skip_first_node = true;
+        ++open_connections;
+        if (connection->is_active()) {
+            connected_identifiers.insert(connection->identifier());
         }
-        std::erase_if(need_reconnect, [&](const auto &candidate) {
-            const auto &[endpoint, entry] = candidate;
-            return (connection->is_active() && connection->identifier() == entry.identifier)
-                   || (connection->direction() == SocketDirection::Outgoing && connection->ip() == endpoint.ip
-                       && connection->port() == endpoint.port);
-        });
-    }
-    const auto known_uplink = std::ranges::any_of(reconn_, [&](const auto &candidate) {
-        return candidate.first.ip == first_node_;
-    });
-    if (!skip_first_node && !known_uplink) {
-        connect_network();
+        if (connection->direction() == SocketDirection::Outgoing) {
+            dialed.insert({ connection->ip(), connection->port() });
+        }
     }
 
-    for (auto &[endpoint, entry] : reconn_) {
-        if (!need_reconnect.contains(endpoint) || failed_ips_.contains(endpoint.ip) || is_avoided_peer(endpoint.ip)
-            || now < entry.next_attempt_ms) {
+    if (address_book_.tried_count() + address_book_.new_count() == 0) {
+        for (const auto &seed : seed_addresses_) {
+            learn_address(seed, seed);
+        }
+    }
+
+    int free_slots = max_connections() - open_connections;
+    for (const auto &endpoint :
+         address_book_.due(Network::AddressBook::MaximumTried + Network::AddressBook::MaximumNew, now)) {
+        if (free_slots <= 0) {
+            break;
+        }
+        const bool own_endpoint =
+            endpoint.port == ws_port_ && (endpoint.host == public_ip_ || is_own_address(endpoint.host));
+        if (own_endpoint || dialed.contains(endpoint) || failed_ips_.contains(endpoint.host)
+            || is_avoided_peer(endpoint.host)) {
             continue;
         }
-        eLog("[Network] Reconnect to endpoint {}:{} (attempt {})", endpoint.ip, endpoint.port, entry.attempts + 1);
-        request_endpoint(endpoint.ip, endpoint.port, false, true);
-        if (entry.attempts < 7) {
-            ++entry.attempts;
+        const auto entry = address_book_.find(endpoint);
+        if (entry.has_value() && !entry.value().identifier.empty()
+            && connected_identifiers.contains(entry.value().identifier)) {
+            continue;
         }
-#ifdef IS_APP_UI_CLIENT
-        constexpr int max_delay_ms = 60'000;
-#else
-        constexpr int max_delay_ms = 300'000;
-#endif
-        const int  delay  = std::min(5000 * (1 << entry.attempts), max_delay_ms);
-        const auto jitter = static_cast<int>(
-            std::hash<std::string> {}(node->node_identifier() + endpoint.ip + std::to_string(endpoint.port))
-            % 2000);
-        entry.next_attempt_ms = now + delay + jitter;
+        address_book_.attempted(endpoint, now);
+        request_endpoint(endpoint.host, endpoint.port);
+        --free_slots;
     }
-    int next_delay_ms = node->runtime_activity() == RuntimeActivity::Background ? 60000 : 30000;
-    for (const auto &[endpoint, entry] : reconn_) {
-        if (need_reconnect.contains(endpoint) && !failed_ips_.contains(endpoint.ip)
-            && !is_avoided_peer(endpoint.ip)) {
-            next_delay_ms = std::min(next_delay_ms,
-                                     static_cast<int>(std::max<std::int64_t>(1000, entry.next_attempt_ms - now)));
-        }
+    address_book_.save();
+    schedule_reconnection(node->runtime_activity() == RuntimeActivity::Background ? 60000 : 30000);
+}
+
+void NetworkService::learn_address(std::string_view listed, std::string_view sender_ip) {
+    const auto endpoint = Network::parse_endpoint(listed, ExtraChain::Core::DefaultPeerPort);
+    if (!endpoint.has_value() || failed_ips_.contains(endpoint.value().host)
+        || (Network::is_loopback(endpoint.value().host) && !Network::is_loopback(sender_ip))) {
+        return;
     }
-    schedule_reconnection(next_delay_ms);
+    address_book_.learned(endpoint.value());
 }
 
 void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &service, bool requestListNodes) {
@@ -657,24 +573,10 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
                 && activated->direction() == SocketDirection::Outgoing) {
                 // Only a completed outbound handshake proves a listening endpoint.
                 // An accepted socket's remote port is an ephemeral client port.
-                const NetworkReconnect endpoint { activated->ip(),
-                                                  activated->port(),
-                                                  Network::Protocol::WebSocket };
-                if (!reconn_.contains(endpoint) && reconn_.size() >= 1024) {
-                    const auto connections = connection_snapshot();
-                    const auto stale       = std::ranges::find_if(reconn_, [&](const auto &candidate) {
-                        return std::ranges::none_of(connections, [&](const auto &connection) {
-                            return connection->is_active()
-                                   && connection->identifier() == candidate.second.identifier;
-                        });
-                    });
-                    if (stale != reconn_.end()) {
-                        reconn_.erase(stale);
-                    }
-                }
-                if (reconn_.contains(endpoint) || reconn_.size() < 1024) {
-                    reconn_.insert_or_assign(endpoint, ReconnEntry { .identifier = activated->identifier() });
-                }
+                address_book_.succeeded({ activated->ip(), activated->port() },
+                                        activated->identifier(),
+                                        Utils::current_date_ms());
+                address_book_.save();
             }
         });
     };
@@ -707,37 +609,15 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
         });
         return true;
     };
-    service->on_share_connections = [this](SocketService::Ptr,
+    service->on_share_connections = [this](SocketService::Ptr                         sender,
                                            const std::set<SocketService::SocketPair> &connections) {
-        dispatch_serial([this, connections] {
-            const auto &init_ip = public_ip_;
-            if (active_connections_count() >= max_connections()) {
-                eLog("shareConnections ignored by max connections limit");
-                if (init_ip != first_node_) {
-                    return;
+        dispatch_serial([this, sender_ip = sender ? sender->ip() : std::string {}, connections] {
+            for (const auto &[listed, identifier] : connections) {
+                if (identifier != node->node_identifier()) {
+                    learn_address(listed, sender_ip);
                 }
             }
-
-            for (const auto &[listed_ip, identifier] : connections) {
-                const auto ip = ExtraChain::Core::peer_address(listed_ip);
-                if (failed_ips_.contains(ip) || ip == "127.0.0.1") {
-                    continue;
-                }
-
-                bool can_connect = ip != init_ip && identifier != node->node_identifier();
-                if (can_connect) {
-                    const auto connections = connection_snapshot();
-                    for (const auto &current : connections) {
-                        if (current->identifier() == identifier || current->ip() == ip) {
-                            can_connect = false;
-                            break;
-                        }
-                    }
-                }
-                if (can_connect) {
-                    request_connection(ip);
-                }
-            }
+            schedule_reconnection(0);
         });
     };
 
@@ -999,10 +879,6 @@ void NetworkService::connect_node(std::string       ip,
                                   bool              request,
                                   bool              is_constant,
                                   bool              is_light) {
-    if (ip == first_node_) {
-        is_constant = true;
-    }
-
     if (active_connections_count() >= max_connections()) {
         if (is_constant && !remove_one_connection()) {
             eLog("[NetworkService] Can't connect because the maximum number of connections");
@@ -2218,7 +2094,6 @@ void NetworkService::message_received(const std::string &message,
     }
 
     const NetworkPackageStorage package_data(message_body, identifier, std::string(sign));
-    bool                        is_node = ip == first_node_;
 
     Responder responder(this);
     responder.set_message_id(message_id);
@@ -2229,12 +2104,6 @@ void NetworkService::message_received(const std::string &message,
 
     int luminance = node->luminance_manager()->read_luminance(node_id);
     responder.set_luminance(luminance == -1 ? 1 : luminance);
-
-    // Network ID (is_luminance) and the configured bootstrap peer (is_node) both
-    // get a luminance boost so their responses are preferred during sync.
-    if (is_luminance || is_node) {
-        responder.set_luminance(responder.luminance() * 10);
-    }
 
 #ifndef NDEBUG
     if (Network::networkDebug) {
@@ -2352,16 +2221,8 @@ void NetworkService::message_received(const std::string &message,
         if (status == MessageStatus::Request) {
             eLog("Achieved ShareConnections(Request) {}", message_id);
             std::vector<std::string> available_ips;
-
-            {
-                auto locked_connections = *connections_;
-                for (const auto &connection : *locked_connections) {
-                    if (identifier != connection->identifier()) {
-                        if (connection->ip().empty())
-                            continue;
-                        available_ips.emplace_back(connection->ip());
-                    }
-                }
+            for (const auto &peer : shareable_peers(ip)) {
+                available_ips.push_back(peer.ip);
             }
 
             if (!available_ips.empty()) {
@@ -2388,20 +2249,10 @@ void NetworkService::message_received(const std::string &message,
                 return;
             }
 
-            for (const auto &listed_ip : deserialized_ips_result.value()) {
-                const auto ip_address         = ExtraChain::Core::peer_address(listed_ip);
-                bool       can_connect        = true;
-                auto       locked_connections = *connections_;
-                for (const auto &existing_connection : *locked_connections) {
-                    if (ip_address == existing_connection->ip()) {
-                        can_connect = false;
-                        break;
-                    }
-                }
-
-                if (can_connect)
-                    request_connection(ip_address);
+            for (const auto &listed : deserialized_ips_result.value()) {
+                learn_address(listed, ip);
             }
+            schedule_reconnection(0);
         }
         break;
     }
@@ -3115,7 +2966,7 @@ void NetworkService::message_received(const std::string &message,
 
     case MessageType::DagSyncLastInfo: {
 #ifdef IS_APP_UI_CLIENT // only for ui clients, not for consoles, luminance priority
-        if (!is_luminance && !is_node) {
+        if (!is_luminance) {
             return;
         }
 #endif
@@ -3231,34 +3082,24 @@ void NetworkService::socket_error(Network::SocketServiceError error,
                                   SocketDirection             direction) {
     eLog("[NetworkService] Error socket: {} {} {} {}", direction, error, ip, identifier);
 
-    if (error == Network::SocketServiceError::IncompatibleIdentifier && direction == SocketDirection::Outgoing
-        && ip == first_node_ && identifier == node->node_identifier()) {
-        first_node_self_detected_.store(true);
-        return;
-    }
-
     if (error == Network::SocketServiceError::IncompatibleNetwork
         || error == Network::SocketServiceError::VersionTooOld
         || error == Network::SocketServiceError::VersionTooNew) {
-        std::erase_if(reconn_, [&](const auto &entry) {
-            return entry.first.ip == ip;
-        });
-        // A version mismatch can pass with an update, another network never becomes ours
+        // A version mismatch can pass with an update and a restart, another network never becomes ours
         if (error == Network::SocketServiceError::IncompatibleNetwork) {
+            address_book_.forget_host(ip);
             if (failed_ips_.insert(ip).second) {
                 eWarning("[Network] {} belongs to another network, it is not dialed again", ip);
             }
-        } else if (!Utils::vector_contains(first_nodes_, ip) && ip != first_node_) {
+        } else {
             failed_ips_.insert(ip);
         }
         connection_error_event_.publish(error, ip, identifier, error_data);
         return;
     }
     if (error == Network::SocketServiceError::PeerUnavailable) {
-        // The peer is temporarily at its connection limit — a transient condition,
-        // not an incompatibility. Keep its reconn_ entry so the bounded exponential
-        // backoff keeps retrying, instead of quarantining the address forever after
-        // a single unlucky handshake.
+        // The peer is temporarily at its connection limit. Its address stays in the book and the
+        // book waits longer before each new attempt.
         connection_error_event_.publish(error, ip, identifier, error_data);
         schedule_reconnection(5000);
         return;
@@ -3308,71 +3149,6 @@ void NetworkService::local_inizialization() {
 
 const std::string &NetworkService::local_ip_value() const noexcept {
     return local_ip_;
-}
-
-void NetworkService::initialize_first_node() {
-    auto settings = Utils::read_settings();
-
-    if (settings.first_node.has_value()) {
-        std::string address = settings.first_node.value();
-
-        if (Utils::is_valid_ip(address) || Utils::is_valid_domain(address)) {
-            first_node_ = address;
-            return;
-        }
-    }
-
-    // Version compatibility: 0.17.1
-    if (!settings.first_node.has_value()) {
-        try {
-            std::ifstream first_node_file(".first_node");
-            if (first_node_file.is_open()) {
-                std::string address;
-                std::getline(first_node_file, address);
-                first_node_file.close();
-
-                if (Utils::is_valid_ip(address) || Utils::is_valid_domain(address)) {
-                    first_node_ = address;
-                    save_first_node(first_node_);
-                }
-
-                std::error_code error;
-                std::filesystem::remove(".first_node", error);
-                if (error) {
-                    eWarning("[Network] Cannot remove legacy first-node file: {}", error.message());
-                }
-                return;
-            }
-        } catch (const std::exception &) {
-        }
-    }
-
-    save_first_node(first_node_);
-}
-
-std::string NetworkService::first_node() {
-    return first_node_;
-}
-
-bool NetworkService::save_first_node(const std::string_view first_node) {
-    if (!Utils::is_valid_ip(first_node) && !Utils::is_valid_domain(first_node)) {
-        eWarning("[Network] Incorrect first node: {}", first_node);
-        return false;
-    }
-
-    first_node_ = first_node;
-    first_node_self_detected_.store(false);
-
-    auto settings       = Utils::read_settings();
-    settings.first_node = first_node_;
-    bool res            = Utils::write_settings(settings);
-
-    if (!res) {
-        eWarning("[Network] First node settings write error");
-        return false;
-    }
-
-    return true;
 }
 
 bool NetworkService::remove_one_connection() {

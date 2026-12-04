@@ -41,7 +41,7 @@ enum class ChainIndexMode {
 };
 
 struct ExtraChainSettings {
-    std::optional<std::string>    first_node;
+    std::optional<std::string>    gateway;
     std::optional<DagMode>        dag_mode;
     std::optional<DfsMode>        dfs_mode;
     std::optional<std::string>    node_identifier;
@@ -56,7 +56,7 @@ struct ExtraChainSettings {
 
 BOOST_DESCRIBE_STRUCT(ExtraChainSettings,
                       (),
-                      (first_node,
+                      (gateway,
                        dag_mode,
                        dfs_mode,
                        node_identifier,

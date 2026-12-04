@@ -18,7 +18,7 @@ int main() {
     TestSupport::Runner tests;
     tests.run("Signed toolchain metadata starts absent content downloads", [&] {
         auto settings       = Utils::read_settings();
-        settings.first_node = "127.0.0.1";
+        settings.gateway    = "127.0.0.1";
         Utils::write_settings(settings);
         auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
         node->process();

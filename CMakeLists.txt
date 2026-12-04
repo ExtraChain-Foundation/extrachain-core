@@ -112,6 +112,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/managers/thoth_manager.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/managers/janus_manager.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/extrachain_global.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/network/address_book.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/network_service.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/network_runtime.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/network_status.h
@@ -221,6 +222,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/managers/token_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/managers/thoth_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/managers/janus_manager.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/network/address_book.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/network_service.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/network_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/network_status.cpp

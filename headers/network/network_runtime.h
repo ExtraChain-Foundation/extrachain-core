@@ -45,9 +45,11 @@ namespace ExtraChain::Core {
         return error ? std::string(text) : peer_address(address);
     }
 
+    inline constexpr std::uint16_t DefaultPeerPort = 17593;
+
     struct NetworkConfig {
         std::string   bind_address;
-        std::uint16_t port = 17593;
+        std::uint16_t port = DefaultPeerPort;
     };
 
     /**
