@@ -24,6 +24,9 @@
 #include "chain/transaction_status.h"
 #include "runtime/event.h"
 
+#include <mutex>
+#include <optional>
+
 namespace ExtraChain::Core {
     class ExtraChainNode;
 }
@@ -38,8 +41,17 @@ public:
     void make_cache();
     ExtraChain::Core::Event<ActorId, TokenId, int, std::vector<TransactionInfo>> &response_event();
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       &self_transaction_event();
+    // A full node answers history from a complete index: the last request made while it was rebuilt is answered now
+    void index_ready();
 
 private:
+    struct HistoryRequest {
+        ActorId       actor_id;
+        TokenId       token;
+        bool          reward_hidden = false;
+        std::uint64_t from_time     = 0;
+    };
+
     void adding(const Transaction &transaction);
     void prepare(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t from_time);
     void cache();
@@ -47,6 +59,8 @@ private:
     ExtraChain::Core::ExtraChainNode                                            *node;
     ExtraChain::Core::Event<ActorId, TokenId, int, std::vector<TransactionInfo>> response_event_;
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       self_transaction_event_;
+    std::mutex                                                                   waiting_mutex_;
+    std::optional<HistoryRequest>                                                waiting_;
 
     friend class Dag;
 };

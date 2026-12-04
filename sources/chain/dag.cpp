@@ -805,8 +805,10 @@ bool Dag::chain_index_enabled() const {
 }
 
 void Dag::schedule_index_rebuild() {
-    node->post_storage([index = chain_index_.get(), stop = index_rebuild_stop_.get_token()] {
+    node->post_storage([this, index = chain_index_.get(), stop = index_rebuild_stop_.get_token()] {
         index->rebuild_from_disk(stop);
+        if (index->derived_index_ready())
+            transaction_cache_.index_ready();
     });
 }
 

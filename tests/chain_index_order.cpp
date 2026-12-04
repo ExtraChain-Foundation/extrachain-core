@@ -8,8 +8,10 @@
 #include "test_support.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -175,6 +177,36 @@ int main() {
         dag.flush_admission();
         TEST_REQUIRE_EQ(rows(first), std::size_t(1));
         TEST_REQUIRE_EQ(rows(second), std::size_t(1));
+    });
+
+    tests.run("the wallet history answers its first page, and waits for an index being rebuilt", [&] {
+        dag.flush_admission();
+        index->rebuild_from_disk();
+        TEST_REQUIRE(index->derived_index_ready());
+        std::mutex               mutex;
+        std::vector<std::size_t> answers;
+        std::condition_variable  answered;
+        auto connection = dag.transaction_cache().response_event().subscribe(
+            [&](ActorId, TokenId, int, std::vector<TransactionInfo> transactions) {
+                std::lock_guard lock(mutex);
+                answers.push_back(transactions.size());
+                answered.notify_all();
+            });
+        const auto wait_answers = [&](std::size_t count, std::chrono::seconds timeout) {
+            std::unique_lock lock(mutex);
+            return answered.wait_for(lock, timeout, [&] { return answers.size() >= count; });
+        };
+        dag.transaction_cache().request(senders.front().id(), token, false, 0);
+        TEST_REQUIRE(wait_answers(1, std::chrono::seconds(5)));
+        TEST_REQUIRE(answers.front() > 0);
+
+        TEST_REQUIRE(index->invalidate_derived_index());
+        dag.transaction_cache().request(senders.front().id(), token, false, 0);
+        TEST_REQUIRE(!wait_answers(2, std::chrono::seconds(1)));
+        index->rebuild_from_disk();
+        dag.transaction_cache().index_ready();
+        TEST_REQUIRE(wait_answers(2, std::chrono::seconds(5)));
+        TEST_REQUIRE_EQ(answers.back(), answers.front());
     });
 
     tests.run("a queued section does not add rows to a cleared index", [&] {

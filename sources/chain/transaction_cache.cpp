@@ -36,6 +36,16 @@ void TransactionCache::request(ActorId actor_id, TokenId token, bool reward_hidd
     prepare(actor_id, token, reward_hidden, from_time);
 }
 
+void TransactionCache::index_ready() {
+    std::optional<HistoryRequest> waiting;
+    {
+        std::lock_guard lock(waiting_mutex_);
+        waiting.swap(waiting_);
+    }
+    if (waiting.has_value())
+        prepare(waiting->actor_id, waiting->token, waiting->reward_hidden, waiting->from_time);
+}
+
 void TransactionCache::make_cache() {
     cache();
 }
@@ -77,45 +87,63 @@ void TransactionCache::prepare(ActorId actor_id, ActorId token, bool reward_hidd
         response_event_.publish(actor_id, token, 0, std::move(transactions));
         return;
     }
+    if (dag->mode() == DagMode::Full && !index->derived_index_ready()) {
+        std::lock_guard lock(waiting_mutex_);
+        waiting_ = HistoryRequest { actor_id, token, reward_hidden, from_time };
+        return;
+    }
 
-    const auto before = from_time == 0 ? std::numeric_limits<std::uint64_t>::max() : from_time;
-    const auto entries =
-        index->find_for_actor(actor_id.to_string(), token.to_string(), before, reward_hidden ? 200 : 50);
+    const auto reward = [](int type) {
+        return type == static_cast<int>(TransactionType::Conversion)
+               || type == static_cast<int>(TransactionType::Reward);
+    };
+    // The index takes 0 as no upper bound: the largest value turned into -1 once bound and matched nothing
+    auto                  before = from_time;
+    const std::size_t     page   = reward_hidden ? 200 : 50;
     std::set<std::string> selected_hashes;
-    for (const auto &entry : entries) {
-        auto section = dag->read_section(entry.section_id);
-        if (!section.has_value()) {
-            continue;
-        }
+    // Hidden rewards are skipped after the lookup: a mining wallet goes further back for its transactions
+    for (int pages = 0; pages < (reward_hidden ? 20 : 1) && transactions.size() < 50; ++pages) {
+        const auto entries =
+            index->find_for_actor(actor_id.to_string(), token.to_string(), before, static_cast<int>(page));
+        for (const auto &entry : entries) {
+            if (reward_hidden && reward(entry.type)) {
+                continue;
+            }
+            auto section = dag->read_section(entry.section_id);
+            if (!section.has_value()) {
+                continue;
+            }
 
-        auto matching = std::ranges::find_if(section.value().transactions, [&](const Transaction &transaction) {
-            return !selected_hashes.contains(transaction.hash())
-                   && transaction.sender().to_string() == entry.sender
-                   && transaction.receiver().to_string() == entry.receiver
-                   && transaction.token().to_string() == entry.token
-                   && static_cast<int>(transaction.type()) == entry.type
-                   && transaction.timestamp() == entry.timestamp
-                   && transaction.amount().to_string() == entry.amount;
-        });
-        if (matching == section.value().transactions.end()) {
-            continue;
-        }
-        if (reward_hidden
-            && (matching->type() == TransactionType::Conversion || matching->type() == TransactionType::Reward)) {
-            continue;
-        }
+            auto matching =
+                std::ranges::find_if(section.value().transactions, [&](const Transaction &transaction) {
+                    return !selected_hashes.contains(transaction.hash())
+                           && transaction.sender().to_string() == entry.sender
+                           && transaction.receiver().to_string() == entry.receiver
+                           && transaction.token().to_string() == entry.token
+                           && static_cast<int>(transaction.type()) == entry.type
+                           && transaction.timestamp() == entry.timestamp
+                           && transaction.amount().to_string() == entry.amount;
+                });
+            if (matching == section.value().transactions.end()) {
+                continue;
+            }
 
-        selected_hashes.insert(matching->hash());
-        const auto operation = actor_id == matching->sender()
-                                       && (matching->type() == TransactionType::Regular
-                                           || matching->type() == TransactionType::Repeatable)
-                                   ? TransactionAmountOperation::Minus
-                                   : TransactionAmountOperation::Plus;
-        transactions.push_back(
-            TransactionInfo { .operation = operation, .transaction = *matching, .hash = matching->hash() });
-        if (transactions.size() == 50) {
+            selected_hashes.insert(matching->hash());
+            const auto operation = actor_id == matching->sender()
+                                           && (matching->type() == TransactionType::Regular
+                                               || matching->type() == TransactionType::Repeatable)
+                                       ? TransactionAmountOperation::Minus
+                                       : TransactionAmountOperation::Plus;
+            transactions.push_back(
+                TransactionInfo { .operation = operation, .transaction = *matching, .hash = matching->hash() });
+            if (transactions.size() == 50) {
+                break;
+            }
+        }
+        if (entries.size() < page) {
             break;
         }
+        before = entries.back().timestamp;
     }
 
     response_event_.publish(actor_id, token, 0, std::move(transactions));
