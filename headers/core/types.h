@@ -50,6 +50,8 @@ struct ExtraChainSettings {
     std::optional<int>            dfs_version;
     std::optional<ChainIndexMode> chain_index_mode;
     std::optional<std::string>    dag_audit_cursor;
+    // A client application mines by its user's choice, and keeps the full chain only while it does
+    std::optional<bool>           mining;
 };
 
 BOOST_DESCRIBE_STRUCT(ExtraChainSettings,
@@ -62,7 +64,8 @@ BOOST_DESCRIBE_STRUCT(ExtraChainSettings,
                        dag_version,
                        dfs_version,
                        chain_index_mode,
-                       dag_audit_cursor))
+                       dag_audit_cursor,
+                       mining))
 
 namespace Network {
 

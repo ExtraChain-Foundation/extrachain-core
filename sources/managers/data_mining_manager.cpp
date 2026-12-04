@@ -614,7 +614,7 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
 
 DataMiningManager::DataMiningManager(ExtraChain::Core::ExtraChainNode* node)
     : work_(std::make_shared<Work>(node)) {
-    work_->enabled = node->runtime_profile() == RuntimeProfile::FullNode;
+    work_->enabled = node->runtime_profile() == RuntimeProfile::FullNode || node->dag()->mode() == DagMode::Full;
     work_->restore();
     const std::weak_ptr<Work> weak    = work_;
     const auto                offered = [weak](const ActorId& owner, const Dfs::DirRow& row) {

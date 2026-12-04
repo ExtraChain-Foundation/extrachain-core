@@ -441,6 +441,9 @@ add_test(NAME funded-sync COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_D
     $<IF:$<CONFIG:Debug>,120,30>)
 set_tests_properties(funded-sync PROPERTIES TIMEOUT 360 RUN_SERIAL TRUE)
 
+add_core_test_executable(extrachain-mining-restart mining_restart.cpp)
+add_test(NAME mining-restart COMMAND extrachain-mining-restart)
+set_tests_properties(mining-restart PROPERTIES TIMEOUT 60)
 add_core_test_executable(extrachain-mining-epoch mining_epoch.cpp)
 add_core_test_executable(extrachain-mining-format mining_format.cpp)
 add_test(NAME mining-format COMMAND extrachain-mining-format)

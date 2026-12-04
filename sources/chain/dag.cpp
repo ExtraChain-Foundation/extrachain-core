@@ -225,9 +225,10 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
         }
     }
     if (node->runtime_profile() != RuntimeProfile::FullNode) {
-        mode_ = DagMode::Light;
-        if (settings.dag_mode != DagMode::Light) {
-            settings.dag_mode = DagMode::Light;
+        // A client that was mining when it closed comes back with the chain it has, not as a light one
+        mode_ = settings.mining.value_or(false) ? DagMode::Full : DagMode::Light;
+        if (settings.dag_mode != mode_) {
+            settings.dag_mode = mode_;
             Utils::write_settings(settings);
         }
     } else if (settings.dag_mode.has_value()) {
@@ -5723,6 +5724,8 @@ void Dag::issue_next_pack_request(const Responder &responder) {
     if (!has_next)
         return;
 
+    // Everything before this pack is already here
+    sync_progress_event_.publish(SectionId(next_id * Pack::SECTIONS_PER_PACK));
     // Fresh message id per pack request: the core dedups Requests by message_id, dropping reuses of the sync
     // responder's id.
     PackRequest req { .pack_id = next_id, .offset = 0 };
@@ -5893,6 +5896,9 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
         complete = pack_sync_received_offsets_.size() == expected && pack_sync_outstanding_offsets_.empty();
     }
 
+    // A chunk shows the source is alive. The sync watchdog counted only from the start of the sync, so it
+    // restarted a sync that was doing well; a whole pack is also verified here, which takes its own time
+    timer_start_event_.publish(complete ? 180000 : 30000);
     if (!complete) {
         issue_pack_window(responder);
         return;
@@ -5932,6 +5938,8 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
         pack_sync_received_offsets_.clear();
     }
     eLog("[Dag] Pack {} installed ({} bytes)", data.pack_id, data.total_size);
+    sync_progress_event_.publish(SectionId((data.pack_id + 1) * Pack::SECTIONS_PER_PACK - 1));
+    timer_start_event_.publish(30000);
 
     issue_next_pack_request(responder);
 }

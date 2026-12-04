@@ -436,6 +436,10 @@ namespace ExtraChain::Core {
             migration_timer_->start();
         } else {
             light_timer_->start();
+            // A client that was mining when it closed mines again
+            if (dag_->mode() == DagMode::Full) {
+                reward_timer_->start();
+            }
         }
 
         connect_signals();
@@ -2904,11 +2908,24 @@ namespace ExtraChain::Core {
         });
     }
 
+    namespace {
+        // Kept across restarts: without it a client came back light and downloaded the whole chain again
+        void remember_mining(bool mining) {
+            auto settings = Utils::read_settings();
+            if (settings.mining != mining) {
+                settings.mining = mining;
+                Utils::write_settings(settings);
+            }
+        }
+    } // namespace
+
     void ExtraChainNode::start_mining() {
         if (dag_->mode() != DagMode::Full) {
             dag_->force_full_mode();
             restart_consensus();
         }
+        // Only after the switch: a client stopped halfway comes back light, with nothing of the old state in use
+        remember_mining(true);
         data_mining_manager()->set_enabled(true);
         if (reward_timer_) {
             reward_timer_->start();
@@ -2917,6 +2934,7 @@ namespace ExtraChain::Core {
     }
 
     void ExtraChainNode::stop_mining() {
+        remember_mining(false);
         data_mining_manager()->set_enabled(false);
         if (reward_timer_) {
             reward_timer_->stop();
