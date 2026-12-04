@@ -47,6 +47,7 @@ enum class MessageType {
     DagSections          = 32,
     DagLightData         = 33,
     DagIntervalHash      = 34,
+    DagHistory           = 35, // a wallet's page of transactions: a light client keeps no history of its own
 
     DagSyncLastInfo = 39,
 

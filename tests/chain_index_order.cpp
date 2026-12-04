@@ -209,6 +209,91 @@ int main() {
         TEST_REQUIRE_EQ(answers.back(), answers.front());
     });
 
+    tests.run("a full node answers a wallet's page for a light client, which takes only its own rows", [&] {
+        // What the node sends back
+        class Outbox final : public ResponseSender {
+        public:
+            std::string send_response(const std::string& data,
+                                      MessageType        type,
+                                      SendMode,
+                                      MessageStatus status,
+                                      const Responder&) override {
+                std::lock_guard lock(mutex);
+                if (type == MessageType::DagHistory && status == MessageStatus::Response)
+                    pages.push_back(MessagePack::deserialize<WalletHistoryPage>(data).value());
+                arrived.notify_all();
+                return "sent";
+            }
+            std::mutex                     mutex;
+            std::condition_variable        arrived;
+            std::vector<WalletHistoryPage> pages;
+        } outbox;
+        const auto ask = [&](const WalletHistoryRequest& request) {
+            Responder client(&outbox);
+            client.add_identifier("light-client");
+            std::size_t before = 0;
+            {
+                std::lock_guard lock(outbox.mutex);
+                before = outbox.pages.size();
+            }
+            dag.transaction_cache().network_request(request, client);
+            std::unique_lock lock(outbox.mutex);
+            TEST_REQUIRE(outbox.arrived.wait_for(lock, std::chrono::seconds(5), [&] {
+                return outbox.pages.size() > before;
+            }));
+            return outbox.pages.back();
+        };
+        const auto wallet = senders.front().id();
+        const auto page   = ask({ .actor = wallet, .token = token });
+        TEST_REQUIRE(page.actor == wallet && page.token == token && !page.rows.empty());
+        TEST_REQUIRE(page.rows.size() <= TransactionCache::HistoryPageRows);
+        for (const auto& row : page.rows) {
+            TEST_REQUIRE((row.sender == wallet || row.receiver == wallet) && row.token == token);
+            TEST_REQUIRE(row.hash.size() == 64);
+        }
+        const auto shown = TransactionCache::history_from_page(page);
+        TEST_REQUIRE_EQ(shown.size(), page.rows.size());
+        TEST_REQUIRE(shown.front().hash == page.rows.front().hash);
+        TEST_REQUIRE(shown.front().transaction.amount().to_string(NumeralBase::Dec) == page.rows.front().amount);
+        TEST_REQUIRE(shown.front().transaction.timestamp() == page.rows.front().timestamp);
+
+        // A page asked from a moment holds only what is older, and a wallet the chain never saw has no rows
+        const auto bound = page.rows.front().timestamp + 1;
+        for (const auto& row : ask({ .actor = wallet, .token = token, .before = bound }).rows)
+            TEST_REQUIRE(row.timestamp < bound);
+        Actor<KeyPrivate> unknown;
+        unknown.create(ActorType::User);
+        TEST_REQUIRE(ask({ .actor = unknown.id(), .token = token }).rows.empty());
+
+        // The client drops what a node should not have sent
+        auto forged = page;
+        auto row    = page.rows.front();
+        forged.rows.clear();
+        auto foreign     = row;
+        foreign.sender   = unknown.id();
+        foreign.receiver = unknown.id();
+        forged.rows.push_back(foreign);
+        auto amount   = row;
+        amount.amount = "1e9";
+        forged.rows.push_back(amount);
+        auto hash = row;
+        hash.hash = "abc";
+        forged.rows.push_back(hash);
+        auto type = row;
+        type.type = 77;
+        forged.rows.push_back(type);
+        forged.rows.push_back(row);
+        forged.rows.push_back(row);
+        auto late      = row;
+        late.timestamp = row.timestamp + 500;
+        late.hash      = std::string(64, 'a');
+        forged.rows.push_back(late);
+        TEST_REQUIRE_EQ(TransactionCache::history_from_page(forged).size(), std::size_t(2));
+        // A row newer than the moment the page was asked from
+        forged.before = row.timestamp + 400;
+        TEST_REQUIRE_EQ(TransactionCache::history_from_page(forged).size(), std::size_t(1));
+    });
+
     tests.run("a queued section does not add rows to a cleared index", [&] {
         DerivedWorkerHold hold(dag);
         stop_worker(hold);

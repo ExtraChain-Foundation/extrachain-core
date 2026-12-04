@@ -3009,6 +3009,24 @@ void NetworkService::message_received(const std::string &message,
         break;
     }
 
+    case MessageType::DagHistory: {
+        if (serialized.size() > 64 * 1024 || !MessagePack::has_bounded_structure(serialized, 2048, 256, 6)) {
+            return;
+        }
+        if (status == MessageStatus::Request) {
+            const auto request = MessagePack::deserialize<WalletHistoryRequest>(serialized);
+            if (request.has_value()) {
+                node->dag()->transaction_cache().network_request(request.value(), responder);
+            }
+        } else if (status == MessageStatus::Response) {
+            const auto page = MessagePack::deserialize<WalletHistoryPage>(serialized);
+            if (page.has_value()) {
+                node->dag()->transaction_cache().network_response(page.value(), responder);
+            }
+        }
+        break;
+    }
+
     case MessageType::DagPackList: {
         if (status == MessageStatus::Request) {
             node->dag()->network_pack_list_request(responder);

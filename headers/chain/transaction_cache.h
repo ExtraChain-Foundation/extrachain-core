@@ -23,14 +23,52 @@
 #include "chain/transaction.h"
 #include "chain/transaction_status.h"
 #include "runtime/event.h"
+#include "runtime/work_budget.h"
 
+#include <boost/describe.hpp>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace ExtraChain::Core {
     class ExtraChainNode;
-}
+    class DeadlineTask;
+} // namespace ExtraChain::Core
 class Transaction;
+class Responder;
+
+// A wallet's page of transactions as a full node gives it to a light client. It is for display only: the node
+// can leave rows out or make them up, and the balance is verified apart
+struct WalletHistoryRequest {
+    ActorId       actor;
+    TokenId       token;
+    std::uint64_t before        = 0; // 0 is the newest page
+    bool          reward_hidden = false;
+};
+BOOST_DESCRIBE_STRUCT(WalletHistoryRequest, (), (actor, token, before, reward_hidden))
+
+struct WalletHistoryRow {
+    std::string   section;
+    ActorId       sender;
+    ActorId       receiver;
+    TokenId       token;
+    int           type      = 0;
+    std::uint64_t timestamp = 0;
+    std::string   amount;
+    std::string   hash;
+};
+BOOST_DESCRIBE_STRUCT(WalletHistoryRow, (), (section, sender, receiver, token, type, timestamp, amount, hash))
+
+struct WalletHistoryPage {
+    ActorId                       actor;
+    TokenId                       token;
+    std::uint64_t                 before        = 0;
+    bool                          reward_hidden = false;
+    std::vector<WalletHistoryRow> rows;
+};
+BOOST_DESCRIBE_STRUCT(WalletHistoryPage, (), (actor, token, before, reward_hidden, rows))
 
 class TransactionCache {
 public:
@@ -41,8 +79,15 @@ public:
     void make_cache();
     ExtraChain::Core::Event<ActorId, TokenId, int, std::vector<TransactionInfo>> &response_event();
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       &self_transaction_event();
-    // A full node answers history from a complete index: the last request made while it was rebuilt is answered now
+    // A full node answers history from a complete index: the request made while it was rebuilt is answered now
     void index_ready();
+    // A light client asks a full node for the page, and a full node answers from its index
+    void network_request(const WalletHistoryRequest &request, const Responder &responder);
+    void network_response(const WalletHistoryPage &page, const Responder &responder);
+    // The rows of a page that concern the wallet it was asked for, as the wallet shows them
+    static std::vector<TransactionInfo> history_from_page(const WalletHistoryPage &page);
+
+    static constexpr std::size_t HistoryPageRows = 50;
 
 private:
     struct HistoryRequest {
@@ -51,16 +96,31 @@ private:
         bool          reward_hidden = false;
         std::uint64_t from_time     = 0;
     };
+    struct RemoteRequest {
+        HistoryRequest request;
+        std::string    peer;
+    };
 
     void adding(const Transaction &transaction);
     void prepare(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t from_time);
     void cache();
+    std::vector<TransactionInfo> collect(const ActorId &actor_id,
+                                         const TokenId &token,
+                                         bool           reward_hidden,
+                                         std::uint64_t  from_time);
+    void request_from_network(const HistoryRequest &request);
+    void remote_timeout();
 
     ExtraChain::Core::ExtraChainNode                                            *node;
     ExtraChain::Core::Event<ActorId, TokenId, int, std::vector<TransactionInfo>> response_event_;
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       self_transaction_event_;
     std::mutex                                                                   waiting_mutex_;
     std::optional<HistoryRequest>                                                waiting_;
+    std::optional<RemoteRequest>                                                 remote_;
+    std::size_t                                                                  remote_turn_ = 0;
+    std::shared_ptr<ExtraChain::Core::DeadlineTask>                              remote_timer_;
+    // A page costs a node a few index lookups and up to fifty section reads: four at a time for one peer
+    ExtraChain::Core::WorkBudget history_budget_ { { 4 * 1024 * 1024, 64, 256 * 1024, 4 } };
 
     friend class Dag;
 };

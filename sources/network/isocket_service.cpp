@@ -302,7 +302,8 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(TOKEN_MIGRATION_CAPABILITY),
                                                 std::string(DAG_REPAIR_CAPABILITY),
                                                 std::string(SHADOW_CONSENSUS_CAPABILITY),
-                                                std::string(SHADOW_RELAY_CAPABILITY) },
+                                                std::string(SHADOW_RELAY_CAPABILITY),
+                                                std::string(WALLET_HISTORY_CAPABILITY) },
     };
     for (const auto capability : SHADOW_OLD_DATA_CAPABILITIES) {
         message.capabilities.value().emplace(capability);

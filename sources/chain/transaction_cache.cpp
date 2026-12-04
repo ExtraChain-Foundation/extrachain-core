@@ -22,6 +22,40 @@
 #include "chain/chain_index.h"
 #include "chain/dag.h"
 #include "core/extrachain_node.h"
+#include "network/network_service.h"
+#include "network/peer_meta.h"
+#include "network/responder.h"
+#include "runtime/deadline_task.h"
+
+#include <algorithm>
+#include <chrono>
+#include <magic_enum/magic_enum.hpp>
+#include <set>
+
+namespace {
+    bool hex_digest(std::string_view value) {
+        return value.size() == 64 && std::ranges::all_of(value, [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+    }
+
+    // Digits with at most one point between them: BigNumberFloat does not survive anything else
+    bool decimal_amount(std::string_view value) {
+        if (value.empty() || value.size() > 80 || value.front() == '.' || value.back() == '.')
+            return false;
+        return std::ranges::count(value, '.') <= 1 && std::ranges::all_of(value, [](char c) {
+            return (c >= '0' && c <= '9') || c == '.';
+        });
+    }
+
+    TransactionAmountOperation history_operation(const ActorId  &wallet,
+                                                 const ActorId  &sender,
+                                                 TransactionType type) {
+        return wallet == sender && (type == TransactionType::Regular || type == TransactionType::Repeatable)
+                   ? TransactionAmountOperation::Minus
+                   : TransactionAmountOperation::Plus;
+    }
+} // namespace
 
 TransactionCache::TransactionCache(ExtraChain::Core::ExtraChainNode *node)
     : node(node) {
@@ -80,17 +114,33 @@ void TransactionCache::prepare(ActorId actor_id, ActorId token, bool reward_hidd
 
     eLog("[TransactionCache] Prepare for {} with from time: {}", actor_id, from_time);
 
-    std::vector<TransactionInfo> transactions;
-    auto                        *dag   = node->dag();
-    auto                        *index = dag != nullptr ? dag->chain_index() : nullptr;
+    auto *dag   = node->dag();
+    auto *index = dag != nullptr ? dag->chain_index() : nullptr;
+    if (dag != nullptr && dag->mode() == DagMode::Light) {
+        request_from_network(HistoryRequest { actor_id, token, reward_hidden, from_time });
+        return;
+    }
     if (index == nullptr) {
-        response_event_.publish(actor_id, token, 0, std::move(transactions));
+        response_event_.publish(actor_id, token, 0, std::vector<TransactionInfo> { });
         return;
     }
     if (dag->mode() == DagMode::Full && !index->derived_index_ready()) {
         std::lock_guard lock(waiting_mutex_);
         waiting_ = HistoryRequest { actor_id, token, reward_hidden, from_time };
         return;
+    }
+    response_event_.publish(actor_id, token, 0, collect(actor_id, token, reward_hidden, from_time));
+}
+
+std::vector<TransactionInfo> TransactionCache::collect(const ActorId &actor_id,
+                                                       const TokenId &token,
+                                                       bool           reward_hidden,
+                                                       std::uint64_t  from_time) {
+    std::vector<TransactionInfo> transactions;
+    auto                        *dag   = node->dag();
+    auto                        *index = dag != nullptr ? dag->chain_index() : nullptr;
+    if (index == nullptr) {
+        return transactions;
     }
 
     const auto reward = [](int type) {
@@ -99,10 +149,10 @@ void TransactionCache::prepare(ActorId actor_id, ActorId token, bool reward_hidd
     };
     // The index takes 0 as no upper bound: the largest value turned into -1 once bound and matched nothing
     auto                  before = from_time;
-    const std::size_t     page   = reward_hidden ? 200 : 50;
+    const std::size_t     page   = reward_hidden ? 200 : HistoryPageRows;
     std::set<std::string> selected_hashes;
     // Hidden rewards are skipped after the lookup: a mining wallet goes further back for its transactions
-    for (int pages = 0; pages < (reward_hidden ? 20 : 1) && transactions.size() < 50; ++pages) {
+    for (int pages = 0; pages < (reward_hidden ? 20 : 1) && transactions.size() < HistoryPageRows; ++pages) {
         const auto entries =
             index->find_for_actor(actor_id.to_string(), token.to_string(), before, static_cast<int>(page));
         for (const auto &entry : entries) {
@@ -129,14 +179,11 @@ void TransactionCache::prepare(ActorId actor_id, ActorId token, bool reward_hidd
             }
 
             selected_hashes.insert(matching->hash());
-            const auto operation = actor_id == matching->sender()
-                                           && (matching->type() == TransactionType::Regular
-                                               || matching->type() == TransactionType::Repeatable)
-                                       ? TransactionAmountOperation::Minus
-                                       : TransactionAmountOperation::Plus;
             transactions.push_back(
-                TransactionInfo { .operation = operation, .transaction = *matching, .hash = matching->hash() });
-            if (transactions.size() == 50) {
+                TransactionInfo { .operation   = history_operation(actor_id, matching->sender(), matching->type()),
+                                  .transaction = *matching,
+                                  .hash        = matching->hash() });
+            if (transactions.size() == HistoryPageRows) {
                 break;
             }
         }
@@ -145,6 +192,138 @@ void TransactionCache::prepare(ActorId actor_id, ActorId token, bool reward_hidd
         }
         before = entries.back().timestamp;
     }
+    return transactions;
+}
 
-    response_event_.publish(actor_id, token, 0, std::move(transactions));
+// A light client has no chain to look in. It asks one full node that answers such requests, another one each
+// time, and shows nothing if none answers
+void TransactionCache::request_from_network(const HistoryRequest &request) {
+    const auto peers = node->network()->active_full_peers_with_capability(WALLET_HISTORY_CAPABILITY);
+    if (peers.empty()) {
+        response_event_.publish(request.actor_id, request.token, 0, std::vector<TransactionInfo> { });
+        return;
+    }
+    std::string peer;
+    {
+        std::lock_guard lock(waiting_mutex_);
+        peer    = peers[remote_turn_++ % peers.size()];
+        remote_ = RemoteRequest { request, peer };
+        if (!remote_timer_) {
+            remote_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
+                remote_timeout();
+            });
+        }
+    }
+    Responder target(node->network());
+    target.add_identifier(peer);
+    node->network()->send_message(WalletHistoryRequest { .actor         = request.actor_id,
+                                                         .token         = request.token,
+                                                         .before        = request.from_time,
+                                                         .reward_hidden = request.reward_hidden },
+                                  MessageType::DagHistory,
+                                  SendMode::Focused,
+                                  MessageStatus::Request,
+                                  target);
+    remote_timer_->schedule_after(std::chrono::seconds(10));
+}
+
+void TransactionCache::remote_timeout() {
+    std::optional<RemoteRequest> unanswered;
+    {
+        std::lock_guard lock(waiting_mutex_);
+        unanswered.swap(remote_);
+    }
+    if (unanswered.has_value()) {
+        eLog("[TransactionCache] No history page from {}", unanswered->peer.substr(0, 8));
+        response_event_.publish(unanswered->request.actor_id,
+                                unanswered->request.token,
+                                0,
+                                std::vector<TransactionInfo> { });
+    }
+}
+
+void TransactionCache::network_request(const WalletHistoryRequest &request, const Responder &responder) {
+    if (responder.identifiers().size() != 1 || request.actor.is_zero()) {
+        return;
+    }
+    const auto ticket = history_budget_.reserve(*responder.identifiers().begin(), 64 * 1024);
+    if (!ticket) {
+        return;
+    }
+    node->post_storage([this, request, responder, ticket] {
+        if (ticket->stopped()) {
+            return;
+        }
+        // An answer always goes back, an empty one too: the client waits for it
+        WalletHistoryPage page { .actor         = request.actor,
+                                 .token         = request.token,
+                                 .before        = request.before,
+                                 .reward_hidden = request.reward_hidden };
+        auto *dag   = node->dag();
+        auto *index = dag != nullptr ? dag->chain_index() : nullptr;
+        if (index != nullptr && dag->mode() == DagMode::Full && index->derived_index_ready()) {
+            for (const auto &info : collect(request.actor, request.token, request.reward_hidden, request.before)) {
+                const auto &transaction = info.transaction;
+                page.rows.push_back(
+                    WalletHistoryRow { .section   = transaction.section().to_string(),
+                                       .sender    = transaction.sender(),
+                                       .receiver  = transaction.receiver(),
+                                       .token     = transaction.token(),
+                                       .type      = static_cast<int>(transaction.type()),
+                                       .timestamp = transaction.timestamp(),
+                                       .amount    = transaction.amount().to_string(NumeralBase::Dec),
+                                       .hash      = info.hash });
+            }
+        }
+        responder.send_response(page, MessageType::DagHistory, SendMode::Focused, MessageStatus::Response);
+    });
+}
+
+void TransactionCache::network_response(const WalletHistoryPage &page, const Responder &responder) {
+    if (responder.identifiers().size() != 1 || page.rows.size() > HistoryPageRows) {
+        return;
+    }
+    {
+        // Only the page that was asked for, from the node it was asked of
+        std::lock_guard lock(waiting_mutex_);
+        if (!remote_.has_value() || remote_->peer != *responder.identifiers().begin()
+            || remote_->request.actor_id != page.actor || remote_->request.token != page.token
+            || remote_->request.from_time != page.before || remote_->request.reward_hidden != page.reward_hidden) {
+            return;
+        }
+        remote_.reset();
+    }
+    if (remote_timer_) {
+        remote_timer_->cancel();
+    }
+    response_event_.publish(page.actor, page.token, 0, history_from_page(page));
+}
+
+std::vector<TransactionInfo> TransactionCache::history_from_page(const WalletHistoryPage &page) {
+    std::vector<TransactionInfo> transactions;
+    std::set<std::string>        seen;
+    for (const auto &row : page.rows) {
+        const auto type    = magic_enum::enum_cast<TransactionType>(row.type);
+        const auto section = BigNumber::create(row.section, NumeralBase::Dec);
+        // A row of another wallet or another token, or one that does not read as a transaction, is left out
+        if ((row.sender != page.actor && row.receiver != page.actor)
+            || (!page.token.is_zero() && row.token != page.token) || !type.has_value() || !section.has_value()
+            || !decimal_amount(row.amount) || !hex_digest(row.hash)
+            || (page.before != 0 && row.timestamp >= page.before) || !seen.insert(row.hash).second) {
+            continue;
+        }
+        Transaction transaction;
+        transaction.set_sender(row.sender);
+        transaction.set_receiver(row.receiver);
+        transaction.set_token(row.token);
+        transaction.set_amount(BigNumberFloat(row.amount, NumeralBase::Dec));
+        transaction.set_type(type.value());
+        transaction.set_timestamp(row.timestamp);
+        transaction.set_section(section.value());
+        transactions.push_back(
+            TransactionInfo { .operation   = history_operation(page.actor, row.sender, type.value()),
+                              .transaction = std::move(transaction),
+                              .hash        = row.hash });
+    }
+    return transactions;
 }

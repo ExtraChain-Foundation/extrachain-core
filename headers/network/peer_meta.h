@@ -29,6 +29,7 @@ inline constexpr std::string_view DAG_TX_BATCH_CAPABILITY     = "dag_tx_batch_v1
 inline constexpr std::string_view TOKEN_MIGRATION_CAPABILITY  = "contract_token_migration_v1";
 inline constexpr std::string_view DAG_REPAIR_CAPABILITY       = "dag_repair_v1";
 inline constexpr std::string_view SHADOW_RELAY_CAPABILITY     = "shadow_relay_v1";
+inline constexpr std::string_view WALLET_HISTORY_CAPABILITY   = "wallet_history_v1";
 // v5 also shipped a nine-field mining epoch; v6 kept ten fields and counted mining epochs in heights.
 // v7 batches carry their parent block time and mining epochs follow it. v8 votes have a weight and one
 // view number for the whole epoch, and a block is final after three consecutive views.
