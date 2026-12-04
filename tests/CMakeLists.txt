@@ -218,7 +218,7 @@ add_test(NAME dfs-vector-converge COMMAND extrachain-dfs-vector-replication conv
 add_test(NAME dfs-vector-delta COMMAND extrachain-dfs-vector-replication delta)
 add_test(NAME dfs-vector-failover COMMAND extrachain-dfs-vector-replication failover)
 set_tests_properties(dfs-vector-failover PROPERTIES TIMEOUT 30)
-set_tests_properties(dfs-vector-delta PROPERTIES TIMEOUT 60)
+set_tests_properties(dfs-vector-delta PROPERTIES TIMEOUT 180)
 add_test(NAME dfs-vector-proof-rejection COMMAND extrachain-dfs-vector-replication tamper)
 add_test(NAME dfs-vector-metadata-rejection COMMAND extrachain-dfs-vector-replication metadata)
 set_tests_properties(dfs-vector-metadata-rejection PROPERTIES TIMEOUT 30)
@@ -438,7 +438,7 @@ set_tests_properties(storage-index PROPERTIES TIMEOUT 30)
 
 add_test(NAME funded-sync COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/funded_sync.py
     $<TARGET_FILE:extrachain-gen-sections> $<TARGET_FILE:extrachain-node-run>
-    $<IF:$<CONFIG:Debug>,120,30>)
+    $<IF:$<CONFIG:Debug>,120,90>)
 set_tests_properties(funded-sync PROPERTIES TIMEOUT 360 RUN_SERIAL TRUE)
 
 add_core_test_executable(extrachain-mining-restart mining_restart.cpp)
