@@ -28,8 +28,10 @@
 #include "runtime/deadline_task.h"
 
 #include <algorithm>
+#include <boost/asio/post.hpp>
 #include <chrono>
 #include <magic_enum/magic_enum.hpp>
+#include <map>
 #include <set>
 
 namespace {
@@ -67,7 +69,11 @@ void TransactionCache::add(const Transaction &transaction) {
 }
 
 void TransactionCache::request(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t from_time) {
-    prepare(actor_id, token, reward_hidden, from_time);
+    prepare(HistoryRequest { actor_id, token, reward_hidden, from_time, 0 });
+}
+
+void TransactionCache::request_newer(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t after) {
+    prepare(HistoryRequest { actor_id, token, reward_hidden, 0, after });
 }
 
 void TransactionCache::index_ready() {
@@ -77,7 +83,7 @@ void TransactionCache::index_ready() {
         waiting.swap(waiting_);
     }
     if (waiting.has_value())
-        prepare(waiting->actor_id, waiting->token, waiting->reward_hidden, waiting->from_time);
+        prepare(waiting.value());
 }
 
 void TransactionCache::make_cache() {
@@ -107,35 +113,37 @@ void TransactionCache::adding(const Transaction &transaction) {
     self_transaction_event_.publish(transaction, StatusTrx::StatusTrxType::Approved);
 }
 
-void TransactionCache::prepare(ActorId actor_id, ActorId token, bool reward_hidden, std::uint64_t from_time) {
-    if (actor_id.is_zero()) {
+void TransactionCache::prepare(const HistoryRequest &request) {
+    if (request.actor_id.is_zero()) {
         return;
     }
 
-    eLog("[TransactionCache] Prepare for {} with from time: {}", actor_id, from_time);
+    eLog("[TransactionCache] Prepare for {} with from time: {}, after: {}",
+         request.actor_id,
+         request.from_time,
+         request.after);
 
     auto *dag   = node->dag();
     auto *index = dag != nullptr ? dag->chain_index() : nullptr;
     if (dag != nullptr && dag->mode() == DagMode::Light) {
-        request_from_network(HistoryRequest { actor_id, token, reward_hidden, from_time });
+        request_from_network(request);
         return;
     }
     if (index == nullptr) {
-        response_event_.publish(actor_id, token, 0, std::vector<TransactionInfo> { });
+        response_event_.publish(request.actor_id, request.token, 0, std::vector<TransactionInfo> { });
         return;
     }
     if (dag->mode() == DagMode::Full && !index->derived_index_ready()) {
         std::lock_guard lock(waiting_mutex_);
-        waiting_ = HistoryRequest { actor_id, token, reward_hidden, from_time };
+        waiting_ = request;
         return;
     }
-    response_event_.publish(actor_id, token, 0, collect(actor_id, token, reward_hidden, from_time));
+    response_event_.publish(request.actor_id, request.token, 0, collect(request));
 }
 
-std::vector<TransactionInfo> TransactionCache::collect(const ActorId &actor_id,
-                                                       const TokenId &token,
-                                                       bool           reward_hidden,
-                                                       std::uint64_t  from_time) {
+// One lookup for a page. A wallet that hides its rewards reads the index kept without them, so its page costs
+// the same for a miner with thousands of rewards between two transfers
+std::vector<TransactionInfo> TransactionCache::collect(const HistoryRequest &request) {
     std::vector<TransactionInfo> transactions;
     auto                        *dag   = node->dag();
     auto                        *index = dag != nullptr ? dag->chain_index() : nullptr;
@@ -143,57 +151,44 @@ std::vector<TransactionInfo> TransactionCache::collect(const ActorId &actor_id,
         return transactions;
     }
 
-    const auto reward = [](int type) {
-        return type == static_cast<int>(TransactionType::Conversion)
-               || type == static_cast<int>(TransactionType::Reward);
-    };
-    // The index takes 0 as no upper bound: the largest value turned into -1 once bound and matched nothing
-    auto                  before = from_time;
-    const std::size_t     page   = reward_hidden ? 200 : HistoryPageRows;
     std::set<std::string> selected_hashes;
-    // Hidden rewards are skipped after the lookup: a mining wallet goes further back for its transactions
-    for (int pages = 0; pages < (reward_hidden ? 20 : 1) && transactions.size() < HistoryPageRows; ++pages) {
-        const auto entries =
-            index->find_for_actor(actor_id.to_string(), token.to_string(), before, static_cast<int>(page));
-        for (const auto &entry : entries) {
-            if (reward_hidden && reward(entry.type)) {
-                continue;
-            }
-            auto section = dag->read_section(entry.section_id);
-            if (!section.has_value()) {
-                continue;
-            }
-
-            auto matching =
-                std::ranges::find_if(section.value().transactions, [&](const Transaction &transaction) {
-                    return !selected_hashes.contains(transaction.hash())
-                           && transaction.sender().to_string() == entry.sender
-                           && transaction.receiver().to_string() == entry.receiver
-                           && transaction.token().to_string() == entry.token
-                           && static_cast<int>(transaction.type()) == entry.type
-                           && transaction.timestamp() == entry.timestamp
-                           && transaction.amount().to_string() == entry.amount;
-                });
-            if (matching == section.value().transactions.end()) {
-                continue;
-            }
-
-            selected_hashes.insert(matching->hash());
-            transactions.push_back(
-                TransactionInfo { .operation   = history_operation(actor_id, matching->sender(), matching->type()),
-                                  .transaction = *matching,
-                                  .hash        = matching->hash() });
-            if (transactions.size() == HistoryPageRows) {
-                break;
-            }
+    // Rows of one page often sit in one section, and a section of thousands of balances takes a millisecond to
+    // read: each section of the page is read once
+    std::map<SectionId, std::optional<Section>> sections;
+    for (const auto &entry : index->find_for_actor(request.actor_id.to_string(),
+                                                   request.token.to_string(),
+                                                   request.from_time,
+                                                   static_cast<int>(HistoryPageRows),
+                                                   request.after,
+                                                   request.reward_hidden)) {
+        auto read = sections.find(entry.section_id);
+        if (read == sections.end()) {
+            read = sections.emplace(entry.section_id, dag->read_section(entry.section_id)).first;
         }
-        if (entries.size() < page) {
-            break;
+        const auto &section = read->second;
+        if (!section.has_value()) {
+            continue;
         }
-        // Rows of the last moment may not all have fit: that moment is read again, and what was taken is
-        // skipped by hash. A lookup that holds one moment alone moves past it, or it would repeat
-        const bool one_moment = entries.front().timestamp == entries.back().timestamp;
-        before                = entries.back().timestamp + (one_moment ? 0 : 1);
+
+        // The cheap comparisons first: such a section is walked for every row of the page
+        auto matching = std::ranges::find_if(section.value().transactions, [&](const Transaction &transaction) {
+            return transaction.timestamp() == entry.timestamp
+                   && static_cast<int>(transaction.type()) == entry.type
+                   && transaction.sender().to_string() == entry.sender
+                   && transaction.receiver().to_string() == entry.receiver
+                   && transaction.token().to_string() == entry.token
+                   && transaction.amount().to_string() == entry.amount
+                   && !selected_hashes.contains(transaction.hash());
+        });
+        if (matching == section.value().transactions.end()) {
+            continue;
+        }
+
+        selected_hashes.insert(matching->hash());
+        transactions.push_back(TransactionInfo {
+            .operation   = history_operation(request.actor_id, matching->sender(), matching->type()),
+            .transaction = *matching,
+            .hash        = matching->hash() });
     }
     return transactions;
 }
@@ -210,9 +205,7 @@ void TransactionCache::request_from_network(const HistoryRequest &request, int a
     {
         std::lock_guard lock(waiting_mutex_);
         // The same page is already on its way: a screen asks for it several times as it opens
-        if (attempt == 0 && remote_.has_value() && remote_->request.actor_id == request.actor_id
-            && remote_->request.token == request.token && remote_->request.from_time == request.from_time
-            && remote_->request.reward_hidden == request.reward_hidden) {
+        if (attempt == 0 && remote_.has_value() && remote_->request == request) {
             return;
         }
         peer    = peers[remote_turn_++ % peers.size()];
@@ -228,7 +221,8 @@ void TransactionCache::request_from_network(const HistoryRequest &request, int a
     node->network()->send_message(WalletHistoryRequest { .actor         = request.actor_id,
                                                          .token         = request.token,
                                                          .before        = request.from_time,
-                                                         .reward_hidden = request.reward_hidden },
+                                                         .reward_hidden = request.reward_hidden,
+                                                         .after         = request.after },
                                   MessageType::DagHistory,
                                   SendMode::Focused,
                                   MessageStatus::Request,
@@ -271,11 +265,16 @@ void TransactionCache::network_request(const WalletHistoryRequest &request, cons
         WalletHistoryPage page { .actor         = request.actor,
                                  .token         = request.token,
                                  .before        = request.before,
-                                 .reward_hidden = request.reward_hidden };
+                                 .reward_hidden = request.reward_hidden,
+                                 .after         = request.after };
         auto *dag   = node->dag();
         auto *index = dag != nullptr ? dag->chain_index() : nullptr;
         if (index != nullptr && dag->mode() == DagMode::Full && index->derived_index_ready()) {
-            for (const auto &info : collect(request.actor, request.token, request.reward_hidden, request.before)) {
+            for (const auto &info : collect(HistoryRequest { request.actor,
+                                                             request.token,
+                                                             request.reward_hidden,
+                                                             request.before,
+                                                             request.after })) {
                 const auto &transaction = info.transaction;
                 page.rows.push_back(
                     WalletHistoryRow { .section   = transaction.section().to_string(),
@@ -300,8 +299,8 @@ void TransactionCache::network_response(const WalletHistoryPage &page, const Res
         // Only the page that was asked for, from the node it was asked of
         std::lock_guard lock(waiting_mutex_);
         if (!remote_.has_value() || remote_->peer != *responder.identifiers().begin()
-            || remote_->request.actor_id != page.actor || remote_->request.token != page.token
-            || remote_->request.from_time != page.before || remote_->request.reward_hidden != page.reward_hidden) {
+            || remote_->request
+                   != HistoryRequest { page.actor, page.token, page.reward_hidden, page.before, page.after }) {
             return;
         }
         remote_.reset();
@@ -309,7 +308,26 @@ void TransactionCache::network_response(const WalletHistoryPage &page, const Res
     if (remote_timer_) {
         remote_timer_->cancel();
     }
-    response_event_.publish(page.actor, page.token, 0, history_from_page(page));
+    auto rows = history_from_page(page);
+    // Something new came for a wallet whose balance is a snapshot: the snapshot is asked for now, not at its
+    // half-hourly turn. Once a minute at most, whatever a node keeps answering
+    if (page.after != 0 && !rows.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        bool       due = false;
+        {
+            std::lock_guard lock(waiting_mutex_);
+            due = !balance_asked_.has_value() || now - balance_asked_.value() >= std::chrono::minutes(1);
+            if (due) {
+                balance_asked_ = now;
+            }
+        }
+        if (due && node->dag()->mode() == DagMode::Light) {
+            boost::asio::post(node->serial_executor(), [node = node] {
+                node->dag()->start_check();
+            });
+        }
+    }
+    response_event_.publish(page.actor, page.token, 0, std::move(rows));
 }
 
 std::vector<TransactionInfo> TransactionCache::history_from_page(const WalletHistoryPage &page) {
@@ -322,7 +340,8 @@ std::vector<TransactionInfo> TransactionCache::history_from_page(const WalletHis
         if ((row.sender != page.actor && row.receiver != page.actor)
             || (!page.token.is_zero() && row.token != page.token) || !type.has_value() || !section.has_value()
             || !decimal_amount(row.amount) || !hex_digest(row.hash)
-            || (page.before != 0 && row.timestamp >= page.before) || !seen.insert(row.hash).second) {
+            || (page.before != 0 && row.timestamp >= page.before)
+            || (page.after != 0 && row.timestamp <= page.after) || !seen.insert(row.hash).second) {
             continue;
         }
         Transaction transaction;

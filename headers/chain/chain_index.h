@@ -90,12 +90,15 @@ public:
     void queue_section(Section s);
     void write_queued_section(const SectionId &id);
 
-    // All tx where sender == actor OR receiver == actor, optionally filtered by
-    // token, newer-than timestamp filter, newest first. limit caps result size.
+    // All tx where sender == actor OR receiver == actor, optionally filtered by token, newest first: older
+    // than one moment, newer than another (0 — no bound), with rewards and conversions left out on request.
+    // limit caps result size.
     std::vector<ChainIndexEntry> find_for_actor(const std::string &actor,
                                                 const std::string &token            = {},
-                                                std::uint64_t      before_timestamp = 0, // 0 == no upper bound
-                                                int                limit            = 50) const;
+                                                std::uint64_t      before_timestamp = 0,
+                                                int                limit            = 50,
+                                                std::uint64_t      after_timestamp  = 0,
+                                                bool               without_rewards  = false) const;
 
     // Same but restricted to sender side only. Useful for "outgoing tx" views.
     std::vector<ChainIndexEntry> find_sent_by(const std::string &actor,

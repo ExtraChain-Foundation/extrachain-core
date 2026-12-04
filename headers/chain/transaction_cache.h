@@ -26,6 +26,7 @@
 #include "runtime/work_budget.h"
 
 #include <boost/describe.hpp>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -46,8 +47,9 @@ struct WalletHistoryRequest {
     TokenId       token;
     std::uint64_t before        = 0; // 0 is the newest page
     bool          reward_hidden = false;
+    std::uint64_t after         = 0; // only rows newer than this moment: a wallet's check for something new
 };
-BOOST_DESCRIBE_STRUCT(WalletHistoryRequest, (), (actor, token, before, reward_hidden))
+BOOST_DESCRIBE_STRUCT(WalletHistoryRequest, (), (actor, token, before, reward_hidden, after))
 
 struct WalletHistoryRow {
     std::string   section;
@@ -66,9 +68,10 @@ struct WalletHistoryPage {
     TokenId                       token;
     std::uint64_t                 before        = 0;
     bool                          reward_hidden = false;
+    std::uint64_t                 after         = 0;
     std::vector<WalletHistoryRow> rows;
 };
-BOOST_DESCRIBE_STRUCT(WalletHistoryPage, (), (actor, token, before, reward_hidden, rows))
+BOOST_DESCRIBE_STRUCT(WalletHistoryPage, (), (actor, token, before, reward_hidden, after, rows))
 
 class TransactionCache {
 public:
@@ -76,6 +79,8 @@ public:
     void make_files();
     void add(const Transaction &transaction);
     void request(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t from_time);
+    // Only what is newer than a moment, usually nothing: how a wallet without the chain learns of a new row
+    void request_newer(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t after);
     void make_cache();
     ExtraChain::Core::Event<ActorId, TokenId, int, std::vector<TransactionInfo>> &response_event();
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       &self_transaction_event();
@@ -95,6 +100,9 @@ private:
         TokenId       token;
         bool          reward_hidden = false;
         std::uint64_t from_time     = 0;
+        std::uint64_t after         = 0;
+
+        bool operator==(const HistoryRequest &) const = default;
     };
     struct RemoteRequest {
         HistoryRequest request;
@@ -103,12 +111,9 @@ private:
     };
 
     void adding(const Transaction &transaction);
-    void prepare(ActorId actor_id, TokenId token, bool reward_hidden, std::uint64_t from_time);
+    void prepare(const HistoryRequest &request);
     void cache();
-    std::vector<TransactionInfo> collect(const ActorId &actor_id,
-                                         const TokenId &token,
-                                         bool           reward_hidden,
-                                         std::uint64_t  from_time);
+    std::vector<TransactionInfo> collect(const HistoryRequest &request);
     void request_from_network(const HistoryRequest &request, int attempt = 0);
     void remote_timeout();
 
@@ -119,6 +124,7 @@ private:
     std::optional<HistoryRequest>                                                waiting_;
     std::optional<RemoteRequest>                                                 remote_;
     std::size_t                                                                  remote_turn_ = 0;
+    std::optional<std::chrono::steady_clock::time_point>                         balance_asked_;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                              remote_timer_;
     // A page costs a node under a millisecond, a mining wallet's page with its rewards hidden some ten: four
     // at a time for one peer, and a queue the node clears within the five seconds a client waits

@@ -27,6 +27,7 @@
 #include <charconv>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <unordered_map>
 
 #include "chain/dag.h"
@@ -65,6 +66,10 @@ namespace {
     CREATE INDEX IF NOT EXISTS idx_sender   ON tx_index(sender, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_receiver ON tx_index(receiver, timestamp DESC);
     CREATE INDEX IF NOT EXISTS idx_section  ON tx_index(section);
+    CREATE INDEX IF NOT EXISTS idx_sender_token_plain
+        ON tx_index(sender, token, timestamp DESC) WHERE type NOT IN (4, 6);
+    CREATE INDEX IF NOT EXISTS idx_receiver_token_plain
+        ON tx_index(receiver, token, timestamp DESC) WHERE type NOT IN (4, 6);
     CREATE TABLE IF NOT EXISTS contract_tx_index (
         section  INTEGER NOT NULL,
         hash     TEXT    NOT NULL,
@@ -78,6 +83,13 @@ namespace {
         value TEXT NOT NULL
     );
 )";
+
+    // A wallet that hides its rewards reads the two partial indexes: a miner has thousands of rewards between
+    // two transfers, and they may be in another token. The lookup must repeat their condition word for word,
+    // or SQLite does not pick them
+    constexpr const char *WITHOUT_REWARDS = " AND t.type NOT IN (4, 6)";
+    static_assert(static_cast<int>(TransactionType::Reward) == 4
+                  && static_cast<int>(TransactionType::Conversion) == 6);
 
     constexpr const char *DERIVED_INDEX_VERSION = "2";
     constexpr long long   NO_SEALED_POSITION    = -2;
@@ -160,6 +172,10 @@ struct ChainIndex::Impl {
     sqlite3_stmt *stmt_find_sent_token         = nullptr;
     sqlite3_stmt *stmt_find_recv               = nullptr;
     sqlite3_stmt *stmt_find_recv_token         = nullptr;
+    sqlite3_stmt *stmt_find_sent_plain         = nullptr;
+    sqlite3_stmt *stmt_find_sent_token_plain   = nullptr;
+    sqlite3_stmt *stmt_find_recv_plain         = nullptr;
+    sqlite3_stmt *stmt_find_recv_token_plain   = nullptr;
     sqlite3_stmt *stmt_row_count               = nullptr;
     sqlite3_stmt *stmt_last_section            = nullptr;
     sqlite3_stmt *stmt_delete_contract_section = nullptr;
@@ -203,6 +219,10 @@ struct ChainIndex::Impl {
         finalize(stmt_find_sent_token);
         finalize(stmt_find_recv);
         finalize(stmt_find_recv_token);
+        finalize(stmt_find_sent_plain);
+        finalize(stmt_find_sent_token_plain);
+        finalize(stmt_find_recv_plain);
+        finalize(stmt_find_recv_token_plain);
         finalize(stmt_row_count);
         finalize(stmt_last_section);
         finalize(stmt_delete_contract_section);
@@ -368,6 +388,10 @@ struct ChainIndex::Impl {
                 || !exec("CREATE INDEX idx_sender ON tx_index(sender, timestamp DESC)")
                 || !exec("CREATE INDEX idx_receiver ON tx_index(receiver, timestamp DESC)")
                 || !exec("CREATE INDEX idx_section ON tx_index(section)")
+                || !exec("CREATE INDEX idx_sender_token_plain ON tx_index(sender, token, timestamp DESC)"
+                         " WHERE type NOT IN (4, 6)")
+                || !exec("CREATE INDEX idx_receiver_token_plain ON tx_index(receiver, token, timestamp DESC)"
+                         " WHERE type NOT IN (4, 6)")
                 || !exec("UPDATE index_meta SET value='2'"
                          " WHERE key='derived_index_version' AND value='1'")
                 || !exec("COMMIT")) {
@@ -406,25 +430,29 @@ struct ChainIndex::Impl {
             " JOIN actors ra ON ra.id = t.receiver"
             " JOIN tokens tk ON tk.id = t.token";
 
-        auto build = [&](const char *where) {
+        // Both ends of the time range are plain comparisons, so the lookup starts at the asked moment in the
+        // index. As "? = 0 OR timestamp < ?" it walked every newer row of the wallet first
+        auto build = [&](const char *side, bool with_token, bool without_rewards) {
             std::string sql = select_cols;
-            sql += " ";
-            sql += where;
+            sql += " WHERE t.";
+            sql += side;
+            sql += " = ?";
+            if (with_token)
+                sql += " AND t.token = ?";
+            if (without_rewards)
+                sql += WITHOUT_REWARDS;
+            sql += " AND t.timestamp < ? AND t.timestamp > ? ORDER BY t.timestamp DESC LIMIT ?";
             return prepare(sql.c_str());
         };
 
-        stmt_find_sent = build(
-            "WHERE t.sender = ? AND (? = 0 OR t.timestamp < ?)"
-            " ORDER BY t.timestamp DESC LIMIT ?");
-        stmt_find_sent_token = build(
-            "WHERE t.sender = ? AND t.token = ? AND (? = 0 OR t.timestamp < ?)"
-            " ORDER BY t.timestamp DESC LIMIT ?");
-        stmt_find_recv = build(
-            "WHERE t.receiver = ? AND (? = 0 OR t.timestamp < ?)"
-            " ORDER BY t.timestamp DESC LIMIT ?");
-        stmt_find_recv_token = build(
-            "WHERE t.receiver = ? AND t.token = ? AND (? = 0 OR t.timestamp < ?)"
-            " ORDER BY t.timestamp DESC LIMIT ?");
+        stmt_find_sent             = build("sender", false, false);
+        stmt_find_sent_token       = build("sender", true, false);
+        stmt_find_recv             = build("receiver", false, false);
+        stmt_find_recv_token       = build("receiver", true, false);
+        stmt_find_sent_plain       = build("sender", false, true);
+        stmt_find_sent_token_plain = build("sender", true, true);
+        stmt_find_recv_plain       = build("receiver", false, true);
+        stmt_find_recv_token_plain = build("receiver", true, true);
 
         stmt_row_count               = prepare("SELECT COUNT(*) FROM tx_index");
         stmt_last_section            = prepare("SELECT COALESCE(MAX(section), -1) FROM tx_index");
@@ -446,7 +474,9 @@ struct ChainIndex::Impl {
             " WHERE type = ? AND timestamp >= ? AND (sender = ? OR receiver = ?)");
 
         return stmt_insert_tx && stmt_delete_section && stmt_find_sent && stmt_find_sent_token && stmt_find_recv
-               && stmt_find_recv_token && stmt_row_count && stmt_last_section && stmt_delete_contract_section
+               && stmt_find_recv_token && stmt_find_sent_plain && stmt_find_sent_token_plain
+               && stmt_find_recv_plain && stmt_find_recv_token_plain && stmt_row_count && stmt_last_section
+               && stmt_delete_contract_section
                && stmt_insert_contract_tx && stmt_find_contract_sections && stmt_actor_select && stmt_actor_insert
                && stmt_token_select && stmt_token_insert && stmt_actor_blob_by_id && stmt_token_blob_by_id
                && stmt_count_actor_type_since;
@@ -706,7 +736,8 @@ struct ChainIndex::Impl {
                                                      const std::string &actor_hex,
                                                      const std::string &token_hex,
                                                      std::uint64_t      before_ts,
-                                                     int                limit) const {
+                                                     int                limit,
+                                                     std::uint64_t      after_ts = 0) const {
         std::vector<ChainIndexEntry> out;
         out.reserve(limit);
 
@@ -750,10 +781,15 @@ struct ChainIndex::Impl {
         if (!token_hex.empty()) {
             sqlite3_bind_int64(s, idx++, token_id);
         }
-        // Pattern: (? = 0 OR timestamp < ?) — two binds for the same value,
-        // 0 means "no upper bound".
-        sqlite3_bind_int64(s, idx++, static_cast<sqlite3_int64>(before_ts));
-        sqlite3_bind_int64(s, idx++, static_cast<sqlite3_int64>(before_ts));
+        // 0 means no bound on that side: the largest value above, and below a value under the moment 0
+        constexpr auto no_upper = std::numeric_limits<sqlite3_int64>::max();
+        const auto     bounded  = [](std::uint64_t moment) {
+            return moment > static_cast<std::uint64_t>(no_upper) ? no_upper : static_cast<sqlite3_int64>(moment);
+        };
+        const auto upper = before_ts == 0 ? no_upper : bounded(before_ts);
+        const auto lower = after_ts == 0 ? sqlite3_int64 { -1 } : bounded(after_ts);
+        sqlite3_bind_int64(s, idx++, upper);
+        sqlite3_bind_int64(s, idx++, lower);
         sqlite3_bind_int(s, idx++, limit);
 
         while (sqlite3_step(s) == SQLITE_ROW) {
@@ -868,23 +904,29 @@ bool ChainIndex::invalidate_derived_index() {
 std::vector<ChainIndexEntry> ChainIndex::find_for_actor(const std::string &actor,
                                                         const std::string &token,
                                                         std::uint64_t      before_timestamp,
-                                                        int                limit) const {
+                                                        int                limit,
+                                                        std::uint64_t      after_timestamp,
+                                                        bool               without_rewards) const {
     if (!impl_->db)
         return {};
 
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
-    auto                        sent = impl_->run_select_one_side(impl_->stmt_find_sent,
-                                           impl_->stmt_find_sent_token,
+    auto sent = impl_->run_select_one_side(without_rewards ? impl_->stmt_find_sent_plain : impl_->stmt_find_sent,
+                                           without_rewards ? impl_->stmt_find_sent_token_plain
+                                                           : impl_->stmt_find_sent_token,
                                            actor,
                                            token,
                                            before_timestamp,
-                                           limit);
-    auto                        recv = impl_->run_select_one_side(impl_->stmt_find_recv,
-                                           impl_->stmt_find_recv_token,
+                                           limit,
+                                           after_timestamp);
+    auto recv = impl_->run_select_one_side(without_rewards ? impl_->stmt_find_recv_plain : impl_->stmt_find_recv,
+                                           without_rewards ? impl_->stmt_find_recv_token_plain
+                                                           : impl_->stmt_find_recv_token,
                                            actor,
                                            token,
                                            before_timestamp,
-                                           limit);
+                                           limit,
+                                           after_timestamp);
 
     std::vector<ChainIndexEntry> merged;
     merged.reserve(sent.size() + recv.size());

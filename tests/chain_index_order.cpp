@@ -292,6 +292,11 @@ int main() {
         // A row newer than the moment the page was asked from
         forged.before = row.timestamp + 400;
         TEST_REQUIRE_EQ(TransactionCache::history_from_page(forged).size(), std::size_t(1));
+        // A check for new rows takes only what is newer than its moment
+        forged.before = 0;
+        forged.after  = row.timestamp + 400;
+        const auto newer = TransactionCache::history_from_page(forged);
+        TEST_REQUIRE(newer.size() == 1 && newer.front().hash == late.hash);
     });
 
     tests.run("a queued section does not add rows to a cleared index", [&] {
@@ -303,6 +308,56 @@ int main() {
         hold.release();
         dag.flush_admission();
         TEST_REQUIRE_EQ(index->row_count(), std::uint64_t(0));
+    });
+
+    tests.run("a wallet's lookup takes a time range and can leave rewards out", [&] {
+        Actor<KeyPrivate> miner, payer;
+        miner.create(ActorType::User);
+        payer.create(ActorType::User);
+        const auto paid = [&](TransactionType type, std::uint64_t moment) {
+            Transaction transaction;
+            transaction.set_type(type);
+            transaction.set_token(token);
+            transaction.set_sender(payer.id());
+            transaction.set_receiver(miner.id());
+            transaction.set_amount(BigNumberFloat(1));
+            transaction.set_timestamp(moment);
+            return transaction;
+        };
+        // Two transfers with a hundred rewards between them
+        Section section;
+        section.id = SectionId(900);
+        section.transactions.insert(paid(TransactionType::Regular, 1000));
+        for (std::uint64_t reward = 0; reward < 100; ++reward) {
+            const auto type = reward % 2 == 0 ? TransactionType::Reward : TransactionType::Conversion;
+            section.transactions.insert(paid(type, 2000 + reward));
+        }
+        section.transactions.insert(paid(TransactionType::Regular, 5000));
+        index->on_section_written(section);
+        index->flush();
+
+        using Moments    = std::vector<std::uint64_t>;
+        const auto found = [&](std::uint64_t before, int limit, std::uint64_t after, bool without_rewards) {
+            Moments moments;
+            for (const auto& entry : index->find_for_actor(miner.id().to_string(),
+                                                           token.to_string(),
+                                                           before,
+                                                           limit,
+                                                           after,
+                                                           without_rewards))
+                moments.push_back(entry.timestamp);
+            return moments;
+        };
+        TEST_REQUIRE_EQ(found(0, 50, 0, false).size(), std::size_t(50));
+        TEST_REQUIRE(found(0, 2, 0, false) == Moments({ 5000, 2099 }));
+        TEST_REQUIRE(found(0, 50, 0, true) == Moments({ 5000, 1000 }));
+        // The transfer under a hundred rewards is the next row of a wallet that hides them
+        TEST_REQUIRE(found(5000, 1, 0, true) == Moments({ 1000 }));
+        TEST_REQUIRE(found(5000, 2, 0, false) == Moments({ 2099, 2098 }));
+        TEST_REQUIRE(found(0, 50, 2098, false) == Moments({ 5000, 2099 }));
+        TEST_REQUIRE(found(0, 50, 1000, true) == Moments({ 5000 }));
+        TEST_REQUIRE(found(0, 50, 5000, false).empty());
+        index->clear();
     });
 
     node->cleanUp();
