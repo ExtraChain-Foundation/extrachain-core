@@ -272,6 +272,10 @@ public:
     bool                    server_status(Network::Protocol protocol = Network::Protocol::WebSocket) const;
     // Dials the due addresses of the book now
     void                    connect_network();
+    // The built-in addresses an empty book starts from: a host shows by them which network this build enters
+    const std::vector<std::string>& seed_addresses() const {
+        return seed_addresses_;
+    }
     void                    request_connection(std::string       ip,
                                                Network::Protocol protocol    = Network::Protocol::WebSocket,
                                                bool              request     = false,
