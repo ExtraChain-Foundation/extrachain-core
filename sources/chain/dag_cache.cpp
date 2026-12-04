@@ -881,6 +881,9 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return { false, start_section };
     }
+    // Only what the pass changes is written back. Rewriting every balance of the network was the most of each
+    // Shadow height on a phone, and grows with the number of accounts, not with the transactions of the height
+    const auto stored_balances = balances;
 
     // Process all transactions from start_section to genesis_section
     for (BigNumber i = start_section; i <= genesis_section; i++) {
@@ -934,6 +937,10 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
     }
 
     for (const auto& [key, balance] : balances) {
+        if (const auto stored = stored_balances.find(key);
+            stored != stored_balances.end() && stored->second == balance) {
+            continue;
+        }
         if (!write_cached_balance(key.first, key.second, balance)) {
             static_cast<void>(cache_db_->query("ROLLBACK"));
             return { false, start_section };
