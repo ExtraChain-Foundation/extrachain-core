@@ -2965,12 +2965,9 @@ void NetworkService::message_received(const std::string &message,
         break;
 
     case MessageType::DagSyncLastInfo: {
-#ifdef IS_APP_UI_CLIENT // only for ui clients, not for consoles, luminance priority
-        if (!is_luminance) {
-            return;
-        }
-#endif
-
+        // Any peer may answer: the answer is a fetch hint, and the history it leads to is tied to the first block
+        // the validators signed (Dag::validate_shadow_batch). Only the network's own node used to be heard here,
+        // and a client that did not get a connection to it never synchronized
         eTemp("[NetworkService] DagSyncLastInfo {} arrived from {}", status, identifier.substr(0, 8));
 
         if (status == MessageStatus::Request) {
@@ -3020,12 +3017,7 @@ void NetworkService::message_received(const std::string &message,
     }
 
     case MessageType::DagControlRangeResponse: {
-#ifdef IS_APP_CLIENT // only for ui clients
-        if (!is_luminance) {
-            return;
-        }
-#endif
-
+        // From any peer for the same reason as DagSyncLastInfo: a control only points where to look again
         auto dag_control = MessagePack::deserialize<DagControlRangeResponse>(serialized);
         if (dag_control.has_value()) {
             node->dag()->network_control_range_response(dag_control.value(), responder);

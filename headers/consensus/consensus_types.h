@@ -496,6 +496,12 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT std::string hash_validator_set(const ValidatorSet& validators);
     EXTRACHAIN_EXPORT std::string hash_header(const ConsensusHeader& header);
     EXTRACHAIN_EXPORT std::string hash_batch_manifest(const SectionBatchManifest& manifest);
+    // The first block after the legacy history continues the root of its last section. A node takes that history
+    // from whichever peers answered; this is where it meets the validators' signature. Any later block passes,
+    // and so does a network whose legacy history is the genesis section alone
+    EXTRACHAIN_EXPORT bool continues_legacy_history(const SectionBatchManifest&       manifest,
+                                                    std::uint64_t                     activation_dag_section,
+                                                    const std::optional<std::string>& boundary_root);
     EXTRACHAIN_EXPORT std::string calculate_transaction_root(const std::vector<std::string>& hashes);
     EXTRACHAIN_EXPORT std::string calculate_data_root(
         const std::vector<std::pair<std::uint64_t, std::string>>& sections);

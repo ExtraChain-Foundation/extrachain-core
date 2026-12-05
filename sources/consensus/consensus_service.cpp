@@ -1734,6 +1734,21 @@ namespace ExtraChain::Consensus {
             || proposal.header.dag_section < consensus_->configuration().activation_dag_section) {
             return std::unexpected(ConsensusError::InvalidHeight);
         }
+        // Any peer may have served the history before Shadow; the first block ties it to the validators
+        const auto activation_section = consensus_->configuration().activation_dag_section;
+        if (activation_section > ShadowSectionInterval
+            && proposal.batch.first_section == activation_section - ShadowSectionInterval + 1) {
+            const auto boundary =
+                node_.dag()->read_control(SectionId(activation_section - ShadowSectionInterval));
+            const auto local =
+                boundary.has_value() ? std::optional<std::string>(boundary.value().control) : std::nullopt;
+            if (!continues_legacy_history(proposal.batch, activation_section, local)) {
+                eCritical("[Shadow] The first block continues root {}, the history before Shadow here ends at {}",
+                          proposal.batch.previous_section_root.substr(0, 12),
+                          local.value_or("nothing").substr(0, 12));
+                return std::unexpected(ConsensusError::InvalidParent);
+            }
+        }
         auto batch = consensus_->engine().batch_for(checkpoint.header_hash);
         if (!batch.has_value()) {
             auto rebuilt = node_.dag()->build_shadow_batch(SectionId(proposal.batch.first_section),

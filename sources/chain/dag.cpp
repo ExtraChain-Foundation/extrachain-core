@@ -3036,7 +3036,6 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::validate_shadow_
     if (expected_root != proposal.header.section_root) {
         return std::unexpected(ConsensusError::InvalidRoot);
     }
-
     std::vector<ActorId> actors;
     bool                 needs_balances = false;
     for (const auto &section : sections) {
@@ -5273,6 +5272,29 @@ void Dag::handle_sync_request() {
             && (!control_request || info.mode == DagMode::Full)) {
             nodes_by_block.emplace_back(id, info.last_section_id);
         }
+    }
+
+    // Before Shadow starts, the history comes from peers this node has no reason to trust, so they are checked
+    // against one another: a height above what any second peer reports is left out, and one peer cannot lead
+    // the sync somewhere the others do not go
+    if (const auto boundary = pending_activation_boundary(); boundary.has_value() && nodes_by_block.size() > 1) {
+        const auto clamped = [&](const SectionId &section) {
+            return std::min(section, boundary.value());
+        };
+        std::vector<SectionId> heights;
+        for (const auto &[_, section] : nodes_by_block)
+            heights.push_back(clamped(section));
+        std::ranges::sort(heights, std::greater<> { });
+        const auto confirmed = heights[1];
+        std::erase_if(nodes_by_block, [&](const auto &source) {
+            if (clamped(source.second) <= confirmed)
+                return false;
+            eWarning("[Dag] Peer {} reports section {} that no other peer confirms ({} at most)",
+                     source.first.substr(0, 8),
+                     source.second.to_string(),
+                     confirmed.to_string());
+            return true;
+        });
     }
 
     // TODO: recheck

@@ -95,6 +95,16 @@ namespace ExtraChain::Consensus {
         return domain_hash(BatchDomain, manifest);
     }
 
+    bool continues_legacy_history(const SectionBatchManifest&       manifest,
+                                  std::uint64_t                     activation_dag_section,
+                                  const std::optional<std::string>& boundary_root) {
+        // With Shadow from the first interval on, only the genesis section came before it
+        if (activation_dag_section <= ShadowSectionInterval
+            || manifest.first_section != activation_dag_section - ShadowSectionInterval + 1)
+            return true;
+        return boundary_root.has_value() && boundary_root.value() == manifest.previous_section_root;
+    }
+
     std::string calculate_transaction_root(const std::vector<std::string>& hashes) {
         if (hashes.empty()) {
             return Utils::calculate_hash(std::string(TransactionEmptyDomain), Utils::HashAlgorithm::Blake3);
