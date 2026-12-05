@@ -146,6 +146,12 @@ installation. For a fresh installation, use a dedicated vcpkg checkout and recor
 exact revision before configuration. The following pin is from the recorded toolchain
 checkout; a new platform still requires its own build and preview validation.
 
+Core requires SQLite 3.54.1 or later, and the pinned checkout has 3.52.0.
+`vcpkg-configuration.json` adds `ports/sqlite3`, the port of vcpkg revision
+`2016b657d396495d7365498c106d305b4463ea02` (SQLite 3.54.1). The other dependencies
+stay at the pin. An existing dependency installation with an older SQLite is not
+compatible: install the dependencies again or use a new `VCPKG_INSTALLED_DIR`.
+
 ```bash
 git clone https://github.com/microsoft/vcpkg.git "$EXC_STAND_ROOT/vcpkg"
 git -C "$EXC_STAND_ROOT/vcpkg" checkout --detach 58950f88544e4637524dbd6a01d0317cf4cb77fc
