@@ -152,6 +152,9 @@ namespace ExtraChain::Consensus {
          * sections without finality proofs or send legacy transactions.
          */
         [[nodiscard]] bool activation_pending() const noexcept;
+        // A full node that has no genesis section yet cannot activate, but the installed documents already say
+        // up to which section it may take history without proofs. Without that bound it took the whole chain
+        void note_pending_activation();
         /** @brief The last legacy section that a pending activation needs, if one is pending. */
         [[nodiscard]] std::optional<std::uint64_t> pending_activation_boundary() const noexcept;
         /** @brief The first section that installed Finality documents govern, pending or active */

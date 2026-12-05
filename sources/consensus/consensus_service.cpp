@@ -1996,6 +1996,20 @@ namespace ExtraChain::Consensus {
         return !consensus_ && pending_activation_section_.has_value();
     }
 
+    void ConsensusService::note_pending_activation() {
+        std::lock_guard lock(mutex_);
+        if (consensus_ || pending_activation_section_.has_value()
+            || !std::filesystem::exists(directory_ / "validator-set.msgpack")) {
+            return;
+        }
+        const auto network = ShadowConsensus::installed_network(directory_);
+        if (!network.has_value())
+            return;
+        const auto loaded = ShadowConsensus::load(directory_, network.value());
+        if (loaded.has_value() && loaded.value()->configuration().mode == ShadowMode::Finality)
+            pending_activation_section_ = loaded.value()->configuration().activation_dag_section;
+    }
+
     std::optional<std::uint64_t> ConsensusService::pending_activation_boundary() const noexcept {
         std::lock_guard lock(mutex_);
         if (consensus_ || !pending_activation_section_.has_value()

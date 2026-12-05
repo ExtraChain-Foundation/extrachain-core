@@ -186,6 +186,12 @@ int main() {
     Actor<KeyPrivate> network;
     network.create(ActorType::Service);
     install_observer_documents(directory / "consensus", network, ActivationSection);
+    // Before its genesis section a node does not know its network, but the installed documents already bound
+    // the history it takes without proofs; without that bound it took the whole chain
+    TEST_REQUIRE(node->actor_index()->network_id().is_zero());
+    node->activate_consensus();
+    TEST_REQUIRE(!service->active());
+    TEST_REQUIRE_EQ(service->pending_activation_boundary().value_or(0), Boundary);
     node->actor_index()->set_network_id(network.id());
 
     // Defect 1: the DAG is short of the boundary, so the activation stays pending.

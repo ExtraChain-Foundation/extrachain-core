@@ -48,6 +48,9 @@ namespace ExtraChain::Consensus {
             const std::filesystem::path&       directory,
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
+        // The network the installed validator set names: a node that has no genesis section yet still knows
+        // from it which documents it holds
+        static std::expected<ActorId, ConsensusError> installed_network(const std::filesystem::path& directory);
 
         static std::expected<void, ConsensusError> write_identity(const std::filesystem::path& directory,
                                                                   const IdentityDocument&      identity);

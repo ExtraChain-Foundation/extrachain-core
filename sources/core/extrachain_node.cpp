@@ -1144,7 +1144,13 @@ namespace ExtraChain::Core {
     }
 
     void ExtraChainNode::activate_consensus() {
-        if (!consensus_service_ || (actor_index_->network_id().is_zero() && dag_->mode() != DagMode::Light)) {
+        if (!consensus_service_) {
+            return;
+        }
+        if (actor_index_->network_id().is_zero() && dag_->mode() != DagMode::Light) {
+            // Before its genesis section the node only learns where the history without proofs ends; the
+            // pending activation is then retried as the history grows
+            consensus_service_->note_pending_activation();
             return;
         }
         // A node that stopped before the boundary first takes the legacy history up to it.

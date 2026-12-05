@@ -113,6 +113,14 @@ namespace ExtraChain::Consensus {
         , proposal_validator_(std::move(proposal_validator)) {
     }
 
+    std::expected<ActorId, ConsensusError> ShadowConsensus::installed_network(
+        const std::filesystem::path& directory) {
+        const auto validators = read_document<ValidatorSet>(directory / ValidatorSetFile);
+        if (!validators.has_value())
+            return std::unexpected(validators.error());
+        return validators.value().network_id;
+    }
+
     std::expected<std::unique_ptr<ShadowConsensus>, ConsensusError> ShadowConsensus::load(
         const std::filesystem::path&       directory,
         const ActorId&                     network_id,
