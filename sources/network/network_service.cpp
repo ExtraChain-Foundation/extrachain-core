@@ -236,13 +236,19 @@ DfsMode NetworkService::local_dfs_mode() const {
 }
 
 bool NetworkService::has_active_duplicate(std::string_view identifier, const SocketService *candidate) {
-    SocketService::Ptr stale;
-    const auto         connections = connection_snapshot();
+    // A peer that vanished without closing its link (a phone changing networks, a killed process) comes back
+    // under the same signed identifier, while its old link still looks active until TCP gives up, about fifteen
+    // minutes later. Holding the old one refused the peer for that long and sent its replies into the dead link.
+    // An old link that has said nothing for this long gives way; two live links dialled at once keep the first.
+    constexpr std::int64_t SilentLinkMs = 30'000;
+    SocketService::Ptr     stale;
+    const auto             connections = connection_snapshot();
     for (const auto &connection : connections) {
         if (connection.get() == candidate || connection->identifier() != identifier) {
             continue;
         }
-        if (connection->is_active()) {
+        if (connection->is_active()
+            && SocketService::steady_now_ms() - connection->last_incoming_ms() < SilentLinkMs) {
             return true;
         }
         stale = connection;

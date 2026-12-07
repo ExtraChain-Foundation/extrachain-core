@@ -67,6 +67,16 @@ std::int64_t SocketService::bytes_incoming() const noexcept {
     return bytes_incoming_.load(std::memory_order_relaxed);
 }
 
+std::int64_t SocketService::last_incoming_ms() const noexcept {
+    return last_incoming_ms_.load(std::memory_order_relaxed);
+}
+
+std::int64_t SocketService::steady_now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 bool SocketService::is_constant() const noexcept {
     return constant_.load(std::memory_order_acquire);
 }
@@ -366,5 +376,6 @@ SocketService::Data SocketService::prepare_receive_message(std::span<const std::
         return {};
     }
     bytes_incoming_.fetch_add(static_cast<std::int64_t>(message.size()), std::memory_order_relaxed);
+    last_incoming_ms_.store(steady_now_ms(), std::memory_order_relaxed);
     return std::move(decrypted.value());
 }

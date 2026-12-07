@@ -104,6 +104,9 @@ public:
     [[nodiscard]] std::int64_t              bytes_compressed() const noexcept;
     [[nodiscard]] std::int64_t              bytes_outgoing() const noexcept;
     [[nodiscard]] std::int64_t              bytes_incoming() const noexcept;
+    // Steady-clock ms of the last message from the peer, or of the link's start
+    [[nodiscard]] std::int64_t              last_incoming_ms() const noexcept;
+    [[nodiscard]] static std::int64_t       steady_now_ms() noexcept;
     [[nodiscard]] bool                      is_constant() const noexcept;
     [[nodiscard]] SocketMode                mode() const noexcept;
     [[nodiscard]] SocketDirection           direction() const noexcept;
@@ -157,6 +160,7 @@ protected:
     std::atomic_bool          constant_     = false;
     std::atomic_bool          closed_       = false;
     std::atomic<std::int64_t> bytes_incoming_ { 0 };
+    std::atomic<std::int64_t> last_incoming_ms_ { steady_now_ms() };
     std::atomic<std::int64_t> bytes_outgoing_ { 0 };
     std::atomic<std::int64_t> bytes_compressed_ { 0 };
     std::uint64_t             timestamp_       = 0;
