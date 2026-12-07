@@ -405,7 +405,7 @@ namespace ExtraChain::Consensus {
         voting_paused_  = false;
     }
 
-    std::expected<void, ConsensusError> ConsensusService::reset_full_state() {
+    std::expected<void, ConsensusError> ConsensusService::drop_full_files() {
         std::lock_guard lock(mutex_);
         if (consensus_ || intent_store_) {
             return std::unexpected(ConsensusError::NotReady);
@@ -427,7 +427,16 @@ namespace ExtraChain::Consensus {
         if (error) {
             return std::unexpected(ConsensusError::StorageFailure);
         }
-        IntentStore store(directory_ / "intent-pool.sqlite");
+        return {};
+    }
+
+    std::expected<void, ConsensusError> ConsensusService::reset_full_state() {
+        const auto dropped = drop_full_files();
+        if (!dropped.has_value()) {
+            return dropped;
+        }
+        std::lock_guard lock(mutex_);
+        IntentStore     store(directory_ / "intent-pool.sqlite");
         const auto  opened = store.open();
         if (!opened.has_value()) {
             return opened;

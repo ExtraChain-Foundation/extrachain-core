@@ -2901,12 +2901,12 @@ namespace ExtraChain::Core {
                 return;
             }
             consensus_service_->deactivate();
-            // The full DAG was cleared: nonces the light client stored would make every later intent a replay
-            if (dag_->mode() == DagMode::Full) {
-                const auto reset = consensus_service_->reset_full_state();
-                if (!reset.has_value()) {
-                    eWarning("[Consensus] Full state was not reset: {}", magic_enum::enum_name(reset.error()));
-                }
+            // The full DAG was cleared: nonces the light client stored would make every later intent a replay.
+            // Leaving it, the full state is only dead weight: 70 MB on a phone after a short mining session
+            const auto reset = dag_->mode() == DagMode::Full ? consensus_service_->reset_full_state()
+                                                              : consensus_service_->drop_full_files();
+            if (!reset.has_value()) {
+                eWarning("[Consensus] Full state was not reset: {}", magic_enum::enum_name(reset.error()));
             }
             activation_wait_logged_.reset();
             activation_error_logged_.reset();

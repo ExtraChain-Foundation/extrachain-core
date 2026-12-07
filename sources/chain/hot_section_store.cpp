@@ -479,8 +479,12 @@ bool HotSectionStore::clear() {
     std::lock_guard lock(impl_->mutex);
     if (!impl_->exec("BEGIN IMMEDIATE"))
         return false;
-    if (impl_->exec("DELETE FROM sections") && impl_->exec("DELETE FROM chain_meta") && impl_->exec("COMMIT"))
-        return true;
-    impl_->exec("ROLLBACK");
-    return false;
+    if (!impl_->exec("DELETE FROM sections") || !impl_->exec("DELETE FROM chain_meta") || !impl_->exec("COMMIT")) {
+        impl_->exec("ROLLBACK");
+        return false;
+    }
+    // Emptied rows keep their pages: a client that left mining kept 89 MB of a chain it had deleted
+    impl_->exec("VACUUM");
+    impl_->exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    return true;
 }

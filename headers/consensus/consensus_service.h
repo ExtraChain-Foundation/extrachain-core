@@ -62,6 +62,8 @@ namespace ExtraChain::Consensus {
         // While deactivated: a client whose DAG starts again from nothing drops the full state derived before,
         // its own and the one the light client wrote; the documents and the light state stay
         std::expected<void, ConsensusError> reset_full_state();
+        // While deactivated: a client that left mining drops the full state; the light one does not read it
+        std::expected<void, ConsensusError> drop_full_files();
 
         void receive_network_message(MessageType        type,
                                      MessageStatus      status,
