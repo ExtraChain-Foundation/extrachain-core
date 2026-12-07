@@ -2136,8 +2136,9 @@ namespace ExtraChain::Consensus {
         if (!authenticator_) {
             return;
         }
+        // Sync is asked once the validator answers the challenge: a request sent as the socket opened reached it
+        // before it knew this peer, was dropped, and held back the request after authentication for 2 seconds
         challenge_peer(identifier, true);
-        request_sync_from(identifier);
     }
 
     void ConsensusService::challenge_peer(const std::string& identifier, bool reset_existing) {

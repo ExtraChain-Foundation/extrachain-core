@@ -241,6 +241,14 @@ namespace ExtraChain::Consensus {
         static void connect(ConsensusService& service, const std::string& peer) {
             service.peer_connected(peer);
         }
+        static void answer(ConsensusService&       service,
+                           const ValidatorSetView& validators,
+                           const KeyPrivate&       key,
+                           const std::string&      peer) {
+            PeerAuthenticator responder(validators, ValidatorIdentity { validator_id_for(key.public_key()), key });
+            const auto        challenge = service.authenticator_->create_challenge("runtime-test", peer).value();
+            service.receive_authentication(responder.answer_challenge(challenge, peer).value(), peer);
+        }
         static void reset_sync_timer(ConsensusService& service) {
             service.last_sync_request_ = { };
         }
@@ -1231,9 +1239,14 @@ int main() {
     short_page.proofs.pop_back();
     TEST_REQUIRE(!pipelined_sync_height(short_page, 0).has_value());
     ConsensusStateTestFixture::reset_sync_timer(service);
+    // An opening socket only challenges the peer: a request sent then reached a validator that did not know this
+    // node yet. The answer to the challenge asks for sync, once however often it comes
     const auto before_connect = socket->syncs.load();
     for (unsigned i = 0; i < 16; ++i)
         ConsensusStateTestFixture::connect(service, peer);
+    TEST_REQUIRE_EQ(socket->syncs.load(), before_connect);
+    for (unsigned i = 0; i < 16; ++i)
+        ConsensusStateTestFixture::answer(service, view, keys[0], peer);
     TEST_REQUIRE_EQ(socket->syncs.load(), before_connect + 1);
     const auto other_peer   = view.find(validator_id_for(keys[1].public_key()))->node_identifier;
     auto       other_socket = std::make_shared<RecoverySocket>(*node->network(), other_peer);
