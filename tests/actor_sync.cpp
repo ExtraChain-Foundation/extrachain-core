@@ -2,6 +2,7 @@
 #include "core/extrachain_node.h"
 #include "network/network_service.h"
 #include "test_support.h"
+#include "utils/db_connector.h"
 #include "utils/exc_utils.h"
 
 #include <filesystem>
@@ -80,6 +81,20 @@ int main() {
         index->note_network_count(before + actors.size());
         const std::vector<Actor<KeyPublic>> rest(actors.begin() + 200, actors.end());
         index->network_actors_response(rest);
+        TEST_REQUIRE_EQ(index->records(), before + actors.size());
+        TEST_REQUIRE(index->is_prepare());
+
+        // Files without their rows: a phone held every actor file and half of the index
+        DbConnector db(index->folder_path() + "actors");
+        TEST_REQUIRE(db.open());
+        TEST_REQUIRE(db.query("DELETE FROM Actors WHERE id IN (SELECT id FROM Actors ORDER BY id LIMIT 120)"));
+    }
+    {
+        auto  node  = start();
+        auto *index = node->actor_index();
+        TEST_REQUIRE_EQ(index->records(), before + actors.size() - 120);
+        index->note_network_count(before + actors.size());
+        index->network_actors_response(actors);
         TEST_REQUIRE_EQ(index->records(), before + actors.size());
         TEST_REQUIRE(index->is_prepare());
     }

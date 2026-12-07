@@ -77,6 +77,8 @@ private:
     std::chrono::steady_clock::time_point sync_quiet_after_ {};
     std::chrono::steady_clock::time_point last_sync_request_ {};
     std::size_t                           sync_peer_rotation_ = 0;
+    std::size_t                           round_batches_      = 0;
+    std::uint64_t                         round_saved_        = 0;
 
     struct ActorBatches;
     void send_actor_batches(std::shared_ptr<ActorBatches> batches);

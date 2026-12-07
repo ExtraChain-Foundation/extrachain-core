@@ -189,6 +189,8 @@ void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
         eWarning("[ActorIndex] Cannot save an actor batch: error {}", static_cast<int>(saved.error()));
         return;
     }
+    ++round_batches_;
+    round_saved_ += saved.value();
     if (synch_count_ <= records_ + 15) {
         sync_first_done_ = true;
         eLog("[ActorIndex] First sync done: {} actors, peers hold {}", records_, synch_count_);
@@ -233,6 +235,8 @@ void ActorIndex::request_actors_from(const Responder &responder) {
         }
         sync_quiet_after_  = now + ActorSyncQuiet;
         last_sync_request_ = now;
+        round_batches_     = 0;
+        round_saved_       = 0;
     }
     request_actors_hash(responder);
 }
@@ -243,6 +247,17 @@ void ActorIndex::continue_sync() {
         std::lock_guard lock(sync_mutex_);
         const auto      now = std::chrono::steady_clock::now();
         if (now < sync_quiet_after_ || (sync_first_done_ && now - last_sync_request_ < ActorReconcileInterval)) {
+            return;
+        }
+        // A peer that sent its whole difference without one new actor has nothing more for this node, and neither
+        // would the next: asking on sent the full list round and round. A peer that sent nothing is skipped
+        if (!sync_first_done_ && round_batches_ != 0 && round_saved_ == 0) {
+            sync_first_done_ = true;
+            eLog("[ActorIndex] First sync ends at {} actors: the last peer had nothing new (peers hold {})",
+                 records_,
+                 synch_count_);
+            node->account_controller()->dogenerate();
+            first_sync_ended_event_.publish();
             return;
         }
         const auto peers = node->network()->active_full_peer_identifiers();
@@ -460,25 +475,33 @@ std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const st
         return std::unexpected(ActorSaveError::NotOpened);
     }
 
+    // A file on disk does not mean the actor is indexed: a phone held 41 thousand files and 22 thousand rows, and
+    // skipping known files left its count, and so its first sync, where it was
+    const auto before = records_;
     db.query("BEGIN TRANSACTION");
-    std::vector<ActorId> saved;
-    saved.reserve(actors.size());
+    std::vector<ActorId> indexed;
+    indexed.reserve(actors.size());
     for (const auto &actor : actors) {
-        if (!actor.has_valid_id() || !this->add(actor.id(), actor.toJson()).has_value()) {
+        if (!actor.has_valid_id()) {
             continue;
         }
-        db.insert(Config::DataStorage::actorsTable,
-                  { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
-        saved.push_back(actor.id());
+        const auto written = this->add(actor.id(), actor.toJson());
+        if (!written.has_value() && written.error() != ActorSaveError::AlreadyExists) {
+            continue;
+        }
+        db.replace(Config::DataStorage::actorsTable,
+                   { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
+        indexed.push_back(actor.id());
     }
     db.query("COMMIT");
 
-    synch_.apply_received_ids(saved);
-    records_ += saved.size();
-    if (!saved.empty()) {
+    synch_.apply_received_ids(indexed);
+    records_ = static_cast<std::uint64_t>(db.count("Actors"));
+    const auto saved = records_ > before ? records_ - before : 0;
+    if (saved != 0) {
         first_sync_progress_event_.publish(static_cast<int>(records_), static_cast<int>(synch_count_));
     }
-    return saved.size();
+    return saved;
 }
 
 bool ActorIndex::save_actor_index(const Actor<KeyPublic> &actor) {
