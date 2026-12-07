@@ -1372,8 +1372,12 @@ namespace ExtraChain::Consensus {
         // hours old. Sign only after a recent snapshot from a peer.
         if (!consensus_
             && (!light_snapshot_.has_value() || !light_snapshot_received_.has_value()
-                || std::chrono::steady_clock::now() - light_snapshot_received_.value() > LightIntentSnapshotAge))
+                || std::chrono::steady_clock::now() - light_snapshot_received_.value() > LightIntentSnapshotAge)) {
+            // An idle client refreshes every half an hour, so a transfer after ten quiet minutes found the
+            // snapshot old and failed; it is asked for now, and the caller tries again
+            node_.refresh_light_state();
             return std::unexpected(ConsensusError::NotReady);
+        }
         const auto nonce = next_local_nonce(sender.id());
         if (!nonce.has_value())
             return std::unexpected(nonce.error());

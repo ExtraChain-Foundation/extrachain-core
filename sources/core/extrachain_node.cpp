@@ -2854,7 +2854,10 @@ namespace ExtraChain::Core {
                 signer);
             if (!submitted.has_value()) {
                 eWarning("[Shadow] Transfer intent was not accepted: {}", std::to_underlying(submitted.error()));
-                return std::unexpected(TransactionError::IntentRequired);
+                // A stale light snapshot is asked anew at once: the caller can try again in a moment
+                return std::unexpected(submitted.error() == Consensus::ConsensusError::NotReady
+                                           ? TransactionError::NotReady
+                                           : TransactionError::IntentRequired);
             }
             eInfo("[Shadow] Transfer {} to {} submitted as intent {}",
                   transaction.amount().to_string(),
@@ -2962,6 +2965,15 @@ namespace ExtraChain::Core {
             token_manager_->process_legacy_migrations();
         }
 #endif
+    }
+
+    // Posted: the consensus service calls this while it holds its own lock, and the request reads its state
+    void ExtraChainNode::refresh_light_state() {
+        boost::asio::post(serial_executor(), [this] {
+            if (dag_ != nullptr && dag_->mode() == DagMode::Light) {
+                dag_->start_check();
+            }
+        });
     }
 
     void ExtraChainNode::timer_light_refresh() {

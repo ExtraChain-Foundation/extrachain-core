@@ -270,6 +270,8 @@ namespace ExtraChain::Core {
         [[nodiscard]] boost::asio::any_io_executor               compute_executor();
         [[nodiscard]] boost::asio::any_io_executor               serial_executor();
         [[nodiscard]] bool                                       on_serial_executor() const noexcept;
+        // A light client asks its peers for a fresh balance snapshot now, for example before a transfer
+        void                                                     refresh_light_state();
         [[nodiscard]] ExtraChain::Core::NetworkRuntime&          network_runtime();
         [[nodiscard]] Event<RuntimeActivity>&                    runtime_activity_event();
         [[nodiscard]] Event<>&                                   initialized_event() noexcept;
