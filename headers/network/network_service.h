@@ -363,6 +363,8 @@ public:
     int                      max_connections() const;
     std::vector<std::string> active_connection_identifiers() const;
     std::vector<std::string> active_full_peer_identifiers() const;
+    // Messages waiting in the outbound queue to this peer, or nothing when it is not connected
+    std::optional<std::size_t> queued_messages(std::string_view identifier) const;
     std::vector<std::string> active_full_peers_with_capability(std::string_view capability) const;
     // Connected peers of the old network: they obtain data and updates, and change nothing
     std::vector<std::string> restricted_peers() const;

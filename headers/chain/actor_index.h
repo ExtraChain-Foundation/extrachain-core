@@ -19,7 +19,9 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
+#include <mutex>
 #include <string_view>
 
 #include "extrachain_global.h"
@@ -66,10 +68,18 @@ private:
     std::uint64_t records_ = 0;
     ActorId       network_id_;
 
-    ActorSynchronizer                       synch_;
-    std::uint64_t                           synch_count_     = 0;
-    bool                                    sync_first_done_ = false;
-    std::map<std::string, Actor<KeyPublic>> actors_todo_map_;
+    ActorSynchronizer synch_;
+    std::uint64_t     synch_count_     = 0;
+    bool              sync_first_done_ = false;
+
+    // One peer feeds the sync at a time: it stays the source while its batches keep coming
+    std::recursive_mutex                  sync_mutex_;
+    std::chrono::steady_clock::time_point sync_quiet_after_ {};
+    std::chrono::steady_clock::time_point last_sync_request_ {};
+    std::size_t                           sync_peer_rotation_ = 0;
+
+    struct ActorBatches;
+    void send_actor_batches(std::shared_ptr<ActorBatches> batches);
 
 public:
     /**
@@ -140,7 +150,8 @@ public:
 
     std::expected<void, ActorSaveError> network_store_new_actor(const Actor<KeyPublic> &actor);
     std::expected<void, ActorSaveError> save_actor(const Actor<KeyPublic> &actor);
-    std::expected<void, ActorSaveError> save_actors();
+    // Writes a received batch in one transaction and returns how many of its actors were new
+    std::expected<std::size_t, ActorSaveError> save_actor_batch(const std::vector<Actor<KeyPublic>> &actors);
     std::vector<ActorId>                read_all_actors_ids();
     bool                                is_prepare();
 
@@ -152,6 +163,11 @@ public:
     void network_actor_request(const ActorId &actorId, const Responder &responder);
 
     void request_actors_hash(const Responder &responder);
+    // Asks this peer unless another one is already sending; the first sync goes on from the next peer if it stalls
+    void request_actors_from(const Responder &responder);
+    void continue_sync();
+    // How many actors a peer holds: the first sync is done once this node has about as many
+    void note_network_count(std::uint64_t count);
     void network_actors_hash_request(std::uint64_t               count,
                                      const std::vector<uint8_t> &bits,
                                      const Responder            &responder);

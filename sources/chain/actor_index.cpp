@@ -19,7 +19,10 @@
 
 #include "chain/actor_index.h"
 
+#include <memory>
 #include <thread>
+
+#include <boost/asio/steady_timer.hpp>
 
 #include "network/network_service.h"
 #include "utils/file_io.h"
@@ -142,30 +145,31 @@ void ActorIndex::network_actors_request(const std::set<ActorId> &actors, const R
     responder.send_response(req_actors, MessageType::Actors, SendMode::Neighbours, MessageStatus::Response);
 }
 
+namespace {
+    // A peer stays the source of the sync while its batches keep coming this often
+    constexpr auto ActorSyncQuiet = std::chrono::seconds(20);
+    // Once synchronized, the lists are compared with a peer now and then; new wallets come by broadcast meanwhile
+    constexpr auto ActorReconcileInterval = std::chrono::minutes(10);
+    // A burst of hundreds of batches overflowed the peer's outbound queue, and the overflow was dropped
+    constexpr std::size_t ActorSendQueueLimit = 32;
+    constexpr std::size_t ActorBatchSize      = 100;
+    constexpr auto        ActorSendDeadline   = std::chrono::minutes(10);
+} // namespace
+
+struct ActorIndex::ActorBatches {
+    Responder                             responder;
+    std::vector<ActorId>                  ids;
+    std::size_t                           next = 0;
+    std::chrono::steady_clock::time_point deadline;
+};
+
+// The first sync kept the received actors in memory and wrote them only once the whole list was in: a lost batch
+// left a client short for good, and a restart lost the rest. A phone stayed at half of the list. Each batch is
+// written as it comes now.
 void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &actors) {
-    if (!sync_first_done_) {
-        for (const auto &actor : actors) {
-            if (!actor.has_valid_id()) {
-                continue;
-            }
-            auto id              = actor.id().to_string();
-            actors_todo_map_[id] = actor;
-        }
-
-        // eLog("[ActorIndex] ---> {} {}", synch_count, actors_todo_map_.size());
-        if (synch_count_
-            <= std::max(actors_todo_map_.size() + std::size_t(records_), actors_todo_map_.size()) + 15) {
-            auto save_result = save_actors();
-            if (!save_result.has_value()) {
-                eWarning("[ActorIndex] Cannot finish actor sync: error {}", static_cast<int>(save_result.error()));
-                return;
-            }
-
-            sync_first_done_ = true;
-            node->account_controller()->dogenerate();
-            first_sync_ended_event_.publish();
-        }
-    } else {
+    std::lock_guard lock(sync_mutex_);
+    sync_quiet_after_ = std::chrono::steady_clock::now() + ActorSyncQuiet;
+    if (sync_first_done_) {
         for (const auto &actor : actors) {
             auto save_result = save_actor(actor);
             if (!save_result.has_value() && save_result.error() != ActorSaveError::AlreadyExists) {
@@ -178,6 +182,18 @@ void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
                 return;
             }
         }
+        return;
+    }
+    const auto saved = save_actor_batch(actors);
+    if (!saved.has_value()) {
+        eWarning("[ActorIndex] Cannot save an actor batch: error {}", static_cast<int>(saved.error()));
+        return;
+    }
+    if (synch_count_ <= records_ + 15) {
+        sync_first_done_ = true;
+        eLog("[ActorIndex] First sync done: {} actors, peers hold {}", records_, synch_count_);
+        node->account_controller()->dogenerate();
+        first_sync_ended_event_.publish();
     }
 }
 
@@ -190,77 +206,134 @@ void ActorIndex::send_system_actor(const Responder &responder) {
 }
 
 void ActorIndex::request_actors_hash(const Responder &responder) {
-    // TIMER_START(request_actors_hash)
-    std::vector<uint8_t> sync_request = synch_.create_sync_request();
-    // TIMER_END(request_actors_hash)
-
-    // if (records <= 100) {
-    //     emit firstSyncStarted();
-    // }
-
-    if (!sync_first_done_) {
-        first_sync_started_event_.publish();
+    std::vector<uint8_t> sync_request;
+    std::uint64_t        records = 0;
+    {
+        std::lock_guard lock(sync_mutex_);
+        sync_request = synch_.create_sync_request();
+        records      = records_;
+        if (!sync_first_done_) {
+            first_sync_started_event_.publish();
+        }
     }
 
-    responder.with_new_message_id().send_response(std::pair { records_, sync_request },
+    responder.with_new_message_id().send_response(std::pair { records, sync_request },
                                                   MessageType::ActorsHash,
                                                   SendMode::Focused,
                                                   MessageStatus::Request);
 }
 
+// Three peers each sent the whole list at once on a phone's start, and their queues dropped most of it
+void ActorIndex::request_actors_from(const Responder &responder) {
+    {
+        std::lock_guard lock(sync_mutex_);
+        const auto      now = std::chrono::steady_clock::now();
+        if (now < sync_quiet_after_) {
+            return;
+        }
+        sync_quiet_after_  = now + ActorSyncQuiet;
+        last_sync_request_ = now;
+    }
+    request_actors_hash(responder);
+}
+
+void ActorIndex::continue_sync() {
+    std::string peer;
+    {
+        std::lock_guard lock(sync_mutex_);
+        const auto      now = std::chrono::steady_clock::now();
+        if (now < sync_quiet_after_ || (sync_first_done_ && now - last_sync_request_ < ActorReconcileInterval)) {
+            return;
+        }
+        const auto peers = node->network()->active_full_peer_identifiers();
+        if (peers.empty()) {
+            return;
+        }
+        peer = peers[sync_peer_rotation_++ % peers.size()];
+    }
+    Responder responder(node->network());
+    responder.add_identifier(peer);
+    request_actors_from(responder);
+}
+
+void ActorIndex::note_network_count(std::uint64_t count) {
+    std::lock_guard lock(sync_mutex_);
+    synch_count_ = std::max(synch_count_, count);
+}
+
 void ActorIndex::network_actors_hash_request(std::uint64_t               count,
                                              const std::vector<uint8_t> &bits,
                                              const Responder            &responder) {
-    // TIMER_START(network_actors_hash_request)
-    synch_count_                   = std::max(synch_count_, count);
-    std::vector<ActorId> actor_ids = synch_.process_sync_request(bits);
-    // TIMER_END(network_actors_hash_request)
-
-    eLog("[ActorIndex] Diff size: {}, need: {}, local: {}", actor_ids.size(), count, records_);
-
-    if (records_ + 1 >= count) {
-        if (!sync_first_done_) {
-            first_sync_ended_event_.publish();
-        }
-
-        sync_first_done_ = true;
-        node->account_controller()->dogenerate();
-    }
-
-    auto r = responder;
-    node->post_storage([this, responder = r, actor_ids] {
-        std::vector<Actor<KeyPublic>> actors;
-        auto                          min_size = actor_ids.size() > 100 ? 100 : actor_ids.size();
-        actors.reserve(min_size);
-
-        for (const auto &actor_id : actor_ids) {
-            auto actor = read_actor(actor_id);
-            if (!actor.has_value()) {
-                continue;
+    std::vector<ActorId> actor_ids;
+    {
+        std::lock_guard lock(sync_mutex_);
+        synch_count_ = std::max(synch_count_, count);
+        if (records_ + 1 >= count) {
+            if (!sync_first_done_) {
+                first_sync_ended_event_.publish();
             }
 
-            actors.push_back(actor.value());
-
-            if (actors.size() > 99) {
-                // eLog("[ActorIndex] Send {} actors", actors.size());
-                responder.with_new_message_id().send_response(actors,
-                                                              MessageType::Actors,
-                                                              SendMode::Focused,
-                                                              MessageStatus::Response);
-                actors.clear();
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
+            sync_first_done_ = true;
+            node->account_controller()->dogenerate();
         }
-
-        if (actors.empty()) {
+        // A peer that holds more actors learns nothing from this node: a phone sent each node its whole list on
+        // every start
+        if (count > records_) {
+            eLog("[ActorIndex] Peer holds {} actors, this node {}: nothing to send", count, records_);
             return;
         }
+        actor_ids = synch_.process_sync_request(bits);
+    }
 
-        // eLog("[ActorIndex] Send {} actors", actors.size());
-        responder.with_new_message_id().send_response(actors,
-                                                      MessageType::Actors,
-                                                      SendMode::Focused,
-                                                      MessageStatus::Response);
+    eLog("[ActorIndex] Diff size: {}, need: {}, local: {}", actor_ids.size(), count, records_);
+    if (actor_ids.empty() || responder.identifiers().empty()) {
+        return;
+    }
+    send_actor_batches(std::make_shared<ActorBatches>(ActorBatches {
+        .responder = responder,
+        .ids       = std::move(actor_ids),
+        .next      = 0,
+        .deadline  = std::chrono::steady_clock::now() + ActorSendDeadline,
+    }));
+}
+
+// Batches go out as the peer's queue drains: the next ones wait on a timer rather than on a storage worker
+void ActorIndex::send_actor_batches(std::shared_ptr<ActorBatches> batches) {
+    node->post_storage([this, batches] {
+        if (!node_enabled.load()) {
+            return;
+        }
+        const auto peer = *batches->responder.identifiers().begin();
+        while (batches->next < batches->ids.size()) {
+            const auto queued = node->network()->queued_messages(peer);
+            if (!queued.has_value() || std::chrono::steady_clock::now() > batches->deadline) {
+                return;
+            }
+            if (queued.value() >= ActorSendQueueLimit) {
+                auto timer = std::make_shared<boost::asio::steady_timer>(node->storage_executor(),
+                                                                         std::chrono::milliseconds(200));
+                timer->async_wait([this, batches, timer](const boost::system::error_code &error) {
+                    if (!error) {
+                        send_actor_batches(batches);
+                    }
+                });
+                return;
+            }
+            std::vector<Actor<KeyPublic>> actors;
+            actors.reserve(ActorBatchSize);
+            while (batches->next < batches->ids.size() && actors.size() < ActorBatchSize) {
+                auto actor = read_actor(batches->ids[batches->next++], ActorGetType::NoRequest);
+                if (actor.has_value()) {
+                    actors.push_back(std::move(actor.value()));
+                }
+            }
+            if (!actors.empty()) {
+                batches->responder.with_new_message_id().send_response(actors,
+                                                                       MessageType::Actors,
+                                                                       SendMode::Focused,
+                                                                       MessageStatus::Response);
+            }
+        }
     });
 }
 
@@ -360,6 +433,7 @@ std::expected<void, ActorSaveError> ActorIndex::network_store_new_actor(const Ac
 }
 
 std::expected<void, ActorSaveError> ActorIndex::save_actor(const Actor<KeyPublic> &actor) {
+    std::lock_guard lock(sync_mutex_);
     if (!actor.has_valid_id()) {
         return std::unexpected(ActorSaveError::Undefined);
     }
@@ -379,47 +453,32 @@ std::expected<void, ActorSaveError> ActorIndex::save_actor(const Actor<KeyPublic
     return {};
 }
 
-std::expected<void, ActorSaveError> ActorIndex::save_actors() {
-    DbConnector db(folder_path_ + "actors");
+std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const std::vector<Actor<KeyPublic>> &actors) {
+    std::lock_guard lock(sync_mutex_);
+    DbConnector     db(folder_path_ + "actors");
     if (!db.open()) {
         return std::unexpected(ActorSaveError::NotOpened);
     }
 
     db.query("BEGIN TRANSACTION");
-
-    int i          = 0;
-    int to_records = 0;
-    for (const auto &[id, actor] : actors_todo_map_) {
-        auto result = this->add(actor.id(), actor.toJson());
-        if (!result.has_value()) {
-            // eWarning("[ActorIndex] Saving actor {} error: {}", actor.id(), result.error());
+    std::vector<ActorId> saved;
+    saved.reserve(actors.size());
+    for (const auto &actor : actors) {
+        if (!actor.has_valid_id() || !this->add(actor.id(), actor.toJson()).has_value()) {
             continue;
         }
-
-        ++i;
-        if (i % 100 == 0) {
-            first_sync_progress_event_.publish(i, static_cast<int>(synch_count_));
-        }
-
-        bool dbInsert =
-            db.insert(Config::DataStorage::actorsTable,
-                      { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
-
-        synch_.apply_received_ids({ actor.id() }); // TODO
-        to_records++;
+        db.insert(Config::DataStorage::actorsTable,
+                  { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
+        saved.push_back(actor.id());
     }
-
-    // if (!dbInsert) {
-    //     eCritical("db actor insert error");
-    //     return false;
-    // }
     db.query("COMMIT");
-    // eLog("Actors timer: {} ms", timer.elapsed());
 
-    records_ += to_records;
-    actors_todo_map_.clear();
-
-    return {};
+    synch_.apply_received_ids(saved);
+    records_ += saved.size();
+    if (!saved.empty()) {
+        first_sync_progress_event_.publish(static_cast<int>(records_), static_cast<int>(synch_count_));
+    }
+    return saved.size();
 }
 
 bool ActorIndex::save_actor_index(const Actor<KeyPublic> &actor) {

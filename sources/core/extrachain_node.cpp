@@ -2977,6 +2977,10 @@ namespace ExtraChain::Core {
     }
 
     void ExtraChainNode::timer_light_refresh() {
+        // A stalled actor sync goes on from another peer
+        if (actor_index_) {
+            actor_index_->continue_sync();
+        }
         if (dag_ == nullptr || !consensus_service_) {
             return;
         }
@@ -2997,6 +3001,9 @@ namespace ExtraChain::Core {
     }
 
     void ExtraChainNode::timer_info_print() {
+        if (actor_index_) {
+            actor_index_->continue_sync();
+        }
         // Q_OS_LINUX is a Qt macro, so the Qt-free node build never compiled this call.
 #if defined(__linux__) && !defined(__ANDROID__) && defined(__GLIBC__)
         malloc_trim(0);
@@ -3199,7 +3206,7 @@ namespace ExtraChain::Core {
                 responder.add_identifier(identifier);
                 actor_index_->send_system_actor(responder);
 
-                actor_index_->request_actors_hash(responder);
+                actor_index_->request_actors_from(responder);
 
                 if (!actor_index_->is_prepare()) {
                     identifiers_after_actors_sync_.insert({ ip, identifier });

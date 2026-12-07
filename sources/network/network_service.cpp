@@ -260,6 +260,15 @@ bool NetworkService::has_active_duplicate(std::string_view identifier, const Soc
     return false;
 }
 
+std::optional<std::size_t> NetworkService::queued_messages(std::string_view identifier) const {
+    for (const auto &connection : connection_snapshot()) {
+        if (connection->identifier() == identifier && connection->is_active()) {
+            return connection->queue_size();
+        }
+    }
+    return std::nullopt;
+}
+
 int NetworkService::active_peer_count() const {
     const auto connections = connection_snapshot();
     int        count       = 0;

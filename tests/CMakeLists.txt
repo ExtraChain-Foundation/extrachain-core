@@ -457,6 +457,10 @@ add_core_test_executable(extrachain-mining-restart mining_restart.cpp)
 add_test(NAME mining-restart COMMAND extrachain-mining-restart)
 set_tests_properties(mining-restart PROPERTIES TIMEOUT 60)
 
+add_core_test_executable(extrachain-actor-sync actor_sync.cpp)
+add_test(NAME actor-sync COMMAND extrachain-actor-sync)
+set_tests_properties(actor-sync PROPERTIES TIMEOUT 60)
+
 add_test(NAME gateway-entry COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gateway_entry.py
     $<TARGET_FILE:extrachain-gen-sections> $<TARGET_FILE:extrachain-node-run>)
 set_tests_properties(gateway-entry PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
