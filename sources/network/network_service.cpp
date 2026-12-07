@@ -1351,7 +1351,11 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         // A peer awaiting an update is held to a light socket, yet the host may still address it with Custom
         const bool restricted_custom = message_type == MessageType::Custom && service->peer_meta().update_required
                                        && restricted_custom_.load(std::memory_order_relaxed);
-        if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused && !restricted_custom) {
+        // A light client learns a new wallet from this broadcast only: without it a transfer to a wallet
+        // registered after the client started was refused as to an unknown user
+        const bool new_actor = message_type == MessageType::NewActor;
+        if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused && !restricted_custom
+            && !new_actor) {
             ++skipped_light;
             continue;
         }
