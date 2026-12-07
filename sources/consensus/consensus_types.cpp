@@ -11,6 +11,7 @@
 #include "consensus/consensus_types.h"
 
 #include <algorithm>
+#include <chrono>
 #include <tuple>
 
 #include "core/byte_array.h"
@@ -103,6 +104,12 @@ namespace ExtraChain::Consensus {
             || manifest.first_section != activation_dag_section - ShadowSectionInterval + 1)
             return true;
         return boundary_root.has_value() && boundary_root.value() == manifest.previous_section_root;
+    }
+
+    std::uint64_t batch_collection_time(std::uint64_t parent_time) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch());
+        return std::max(static_cast<std::uint64_t>(now.count()), parent_time);
     }
 
     std::string calculate_transaction_root(const std::vector<std::string>& hashes) {

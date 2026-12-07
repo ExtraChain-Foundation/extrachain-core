@@ -675,7 +675,7 @@ int main() {
             invalid_batch.sections.front().second = Json::serialize(invalid);
             const auto rejected = ConsensusStateTestFixture::admit(service, proposal, invalid_batch);
             TEST_REQUIRE(!rejected.has_value() && rejected.error() == ConsensusError::InvalidNonce);
-            // A request must carry the parent block's time, not one the leader picked.
+            // A request must carry its batch's time, not another one the leader picked.
             auto    late_batch = batch;
             Section late { .id = SectionId(first) };
             late.transactions.insert(materialize_intent(ready.front(), first, height, { }).value());

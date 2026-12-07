@@ -153,8 +153,9 @@ int main() {
     }
     TEST_REQUIRE(certificate.has_value());
     TEST_REQUIRE(engine.accept_certificate(certificate.value()).has_value());
+    // The batch is dated when it was collected, after its parent block
     auto second                 = empty_batch(ShadowSectionInterval + 1, accepted.header.section_root);
-    second.manifest.parent_time = accepted.header.logical_time;
+    second.manifest.parent_time = accepted.header.logical_time + 1;
     const auto second_state = ConsensusStateTestFixture::build(service, second, 2, certificate.value());
     TEST_REQUIRE(second_state.has_value());
     auto next                           = accepted;
@@ -178,19 +179,27 @@ int main() {
     TEST_REQUIRE(!seen.has_value() && seen.error() == ConsensusError::InvalidProposalTime);
     const auto same = engine.accept_proposal(variant(next, parent_time, second, false));
     TEST_REQUIRE(!same.has_value() && same.error() == ConsensusError::InvalidProposalTime);
-    // The batch carries its parent's time for the state it was built with; another value is refused.
-    auto shifted                   = next;
-    auto shifted_batch             = second;
-    shifted_batch.manifest.parent_time += 1;
-    shifted.batch                  = shifted_batch.manifest;
-    shifted.header.batch_root      = hash_batch_manifest(shifted_batch.manifest);
-    const auto wrong_parent        = engine.accept_proposal(
-        variant(shifted, std::max(now_ms(), parent_time + 1), shifted_batch, false));
-    TEST_REQUIRE(!wrong_parent.has_value() && wrong_parent.error() == ConsensusError::InvalidProposalTime);
-    const auto later = engine.accept_proposal(variant(next, std::max(now_ms(), parent_time + 1), second, true));
+    // A batch dated before its parent or not before its own block is refused.
+    const auto block_time = std::max(now_ms(), parent_time + 2);
+    for (const auto batch_time : { parent_time - 1, block_time }) {
+        auto shifted                       = next;
+        auto shifted_batch                 = second;
+        shifted_batch.manifest.parent_time = batch_time;
+        shifted.batch                      = shifted_batch.manifest;
+        shifted.header.batch_root          = hash_batch_manifest(shifted_batch.manifest);
+        const auto refused = engine.accept_proposal(variant(shifted, block_time, shifted_batch, false));
+        TEST_REQUIRE(!refused.has_value() && refused.error() == ConsensusError::InvalidProposalTime);
+    }
+    const auto later = engine.accept_proposal(variant(next, std::max(now_ms(), parent_time + 2), second, true));
     if (!later.has_value())
         std::fprintf(stderr, "a later block time was refused: %u\n", static_cast<unsigned>(later.error()));
     TEST_REQUIRE(later.has_value());
+
+    // A batch collected after a quiet day is dated now, not by the block before it.
+    const auto day_before = now_ms() - 24ULL * 60 * 60 * 1000;
+    TEST_REQUIRE(batch_collection_time(day_before) + 1000 >= now_ms());
+    const auto ahead = now_ms() + 60'000;
+    TEST_REQUIRE(batch_collection_time(ahead) == ahead);
 
     node->cleanUp();
     node.reset();

@@ -2188,7 +2188,8 @@ namespace ExtraChain::Consensus {
         }
         const auto control = node_.dag()->read_control(SectionId(section));
         const auto first   = section == 0 ? SectionId(0) : SectionId(section) - CONTROL_INTERVAL_DIFF;
-        const auto batch   = node_.dag()->build_shadow_batch(first, SectionId(section), {}, parent_time);
+        const auto batch =
+            node_.dag()->build_shadow_batch(first, SectionId(section), {}, batch_collection_time(parent_time));
         if (!control.has_value() || !batch.has_value()
             || batch.value().manifest.payload_bytes > consensus_->configuration().maximum_batch_bytes) {
             return;
@@ -2363,9 +2364,10 @@ namespace ExtraChain::Consensus {
                 previous_section_bytes = parent_batch.value().sections.back().second;
                 previous_section_root  = parent.header.section_root;
             }
-            // A request takes the time of the block it was collected after: the batch is built before
-            // the proposal and may be proposed again in a later view.
-            const auto parent_time = highest.phase == Phase::Genesis ? 0 : highest_proposal.value().header.logical_time;
+            // A request takes the time its batch was collected at: the batch is built before the proposal and may
+            // be proposed again in a later view, so it cannot take its own block's time
+            const auto parent_time = batch_collection_time(
+                highest.phase == Phase::Genesis ? 0 : highest_proposal.value().header.logical_time);
             const auto ancestors   = unapplied_ancestor_transactions(highest, target - ShadowSectionInterval + 1);
             if (!ancestors.has_value()) {
                 eWarning("[Shadow] Certified ancestor transactions are unavailable: {}",

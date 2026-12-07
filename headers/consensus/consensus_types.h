@@ -100,8 +100,8 @@ namespace ExtraChain::Consensus {
         std::string              data_root;
         std::string              previous_section_root;
         std::uint64_t            payload_bytes = 0;
-        // Time of the parent block in ms. A batch is built before its own block has a time, and its
-        // state transition (mining epochs) and request timestamps follow this one.
+        // Time the batch was collected at, in ms: not before the parent block, before its own block (older batches
+        // carry the parent's time). Its state transition (mining epochs) and request timestamps follow this one
         std::uint64_t parent_time = 0;
 
         MSGPACK_DEFINE(first_section,
@@ -502,6 +502,9 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT bool continues_legacy_history(const SectionBatchManifest&       manifest,
                                                     std::uint64_t                     activation_dag_section,
                                                     const std::optional<std::string>& boundary_root);
+    // The time a batch collected now carries: the wall clock, never before its parent block. With the parent's
+    // time a request after a quiet day was dated by the block before it
+    EXTRACHAIN_EXPORT std::uint64_t batch_collection_time(std::uint64_t parent_time);
     EXTRACHAIN_EXPORT std::string calculate_transaction_root(const std::vector<std::string>& hashes);
     EXTRACHAIN_EXPORT std::string calculate_data_root(
         const std::vector<std::pair<std::uint64_t, std::string>>& sections);

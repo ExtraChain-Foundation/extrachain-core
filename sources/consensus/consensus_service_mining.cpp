@@ -106,11 +106,11 @@ namespace ExtraChain::Consensus {
         auto state = *certified.value();
         if (state.section == UINT64_MAX)
             return std::unexpected(ConsensusError::InvalidHeight);
-        // The next height's batch carries the time of the highest certified block.
+        // The next height's batch carries the time it is collected at, as a leader stamps it
         const auto advanced = advance_mining_state(
             state,
             state.section + 1,
-            parent.value().header.logical_time,
+            batch_collection_time(parent.value().header.logical_time),
             consensus_->mining_policy(),
             [&](auto target) {
                 return branch_finality(highest, target);
