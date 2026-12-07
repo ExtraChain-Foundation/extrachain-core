@@ -1234,6 +1234,14 @@ namespace ExtraChain::Consensus {
                 return;
             }
         }
+        // The batches of this tail are asked for now: a node back from a restart otherwise waited for the next
+        // block to miss them, and that block was applied 40 seconds late
+        for (const auto& proposal : response.certified) {
+            const auto header_hash = hash_header(proposal.header);
+            if (proposal.header.height > engine.safety_state().finalized_height
+                && !engine.batch_for(header_hash).has_value())
+                request_ancestor_batch(header_hash, peer_identifier);
+        }
     }
 
     void ConsensusService::receive_bootstrap_request(const ShadowBootstrapRequest& request,
