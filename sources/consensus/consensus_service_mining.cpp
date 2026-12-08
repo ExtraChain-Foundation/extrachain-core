@@ -14,7 +14,8 @@ namespace ExtraChain::Consensus {
         constexpr std::size_t      MaximumMiningSnapshotBytes = 16 * 1024 * 1024;
         constexpr std::size_t      MaximumCachedMiningStates  = 8;
         constexpr std::uint64_t    MaximumPendingMiningNonces = 8;
-        constexpr std::string_view MiningSnapshotFile         = "mining-state.msgpack";
+        // The second format carries the stake state.
+        constexpr std::string_view MiningSnapshotFile         = "mining-state-v2.msgpack";
         constexpr std::uint64_t    MiningSnapshotHeights      = 64;
 
         bool has_mining_records(const SectionBatchData& batch) {
@@ -23,8 +24,8 @@ namespace ExtraChain::Consensus {
                 if (!section.has_value())
                     return true;
                 for (const auto& transaction : section.value().transactions)
-                    if (is_mining_request(transaction.type())
-                        || transaction.type() == TransactionType::MiningSettlement)
+                    if (is_mining_request(transaction.type()) || is_system_record(transaction.type())
+                        || (transaction.type() == TransactionType::Burn && transaction.consensus_intent().has_value()))
                         return true;
             }
             return false;
@@ -196,11 +197,18 @@ namespace ExtraChain::Consensus {
             return verifier.has_value()
                    && verify_mining_settlement_transaction(transaction, network, *verifier.value()).has_value();
         }
+        // The state replay checks the amounts; only a final batch adds a release.
+        if (transaction.type() == TransactionType::StakeRelease)
+            return transaction.receiver() == network && decode_stake_release_transaction(transaction).has_value();
         if (!is_mining_request(transaction.type()))
             return false;
         const auto intent = intent_from_transaction(transaction);
-        return intent.has_value() && intent.value().intent.network_id == network
-               && decode_mining_request(intent.value()).has_value();
+        if (!intent.has_value() || intent.value().intent.network_id != network)
+            return false;
+        if (transaction.type() == TransactionType::StakeRequest)
+            return is_stake_operation(intent.value().intent.operation)
+                   && intent.value().intent.operation != IntentOperation::StakeDeposit;
+        return decode_mining_request(intent.value()).has_value();
     }
 
     std::expected<FinalityProof, ConsensusError> ConsensusService::mining_finality(std::uint64_t section) const {
@@ -246,7 +254,8 @@ namespace ExtraChain::Consensus {
             return std::unexpected(verifier.error());
         const auto& network  = consensus_->engine().validators().document().network_id;
         const auto  boundary = consensus_->configuration().activation_dag_section;
-        const auto  initial  = configure_mining_state(network, boundary, consensus_->mining_policy());
+        const auto  initial  = configure_mining_state(network, boundary, consensus_->mining_policy(),
+                                                    consensus_->start().stake);
         if (!initial.has_value())
             return std::unexpected(initial.error());
         MiningSnapshot  snapshot { { }, initial.value() };

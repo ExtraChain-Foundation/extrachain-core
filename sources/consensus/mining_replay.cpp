@@ -7,10 +7,12 @@ namespace ExtraChain::Consensus {
     std::expected<MiningState, ConsensusError> configure_mining_state(
         const ActorId&                             network,
         std::uint64_t                              boundary,
-        const std::optional<MiningEmissionPolicy>& policy) {
+        const std::optional<MiningEmissionPolicy>& policy,
+        const StakeParameters&                     stake) {
         auto state = create_mining_state(network, boundary);
         if (!state.has_value())
             return std::unexpected(state.error());
+        state.value().stake = stake;
         // Policy epochs are periods of block time, so one before activation is simply never started.
         if (policy.has_value() && !mining_policy_total(policy.value()).has_value())
             return std::unexpected(ConsensusError::InvalidGovernance);
@@ -53,7 +55,9 @@ namespace ExtraChain::Consensus {
                 advance_mining_state(state, section, batch.manifest.parent_time, policy, read_finality, verifier);
             if (!payouts.has_value())
                 return std::unexpected(payouts.error());
-            bool settled = false;
+            const auto released = release_stakes(state, batch.manifest.parent_time);
+            bool       settled  = false;
+            bool       returned = false;
             std::map<ActorId, std::map<std::uint64_t, IntentEnvelope>> requests;
             for (const auto& transaction : decoded.value().transactions) {
                 if (transaction.section() != SectionId(section))
@@ -65,7 +69,15 @@ namespace ExtraChain::Consensus {
                         || verified.value() != payouts.value())
                         return std::unexpected(ConsensusError::InvalidProof);
                     settled = true;
-                } else if (is_mining_request(transaction.type())) {
+                } else if (transaction.type() == TransactionType::StakeRelease) {
+                    const auto decoded_release = decode_stake_release_transaction(transaction);
+                    if (returned || transaction.receiver() != state.network || !decoded_release.has_value()
+                        || decoded_release.value() != released)
+                        return std::unexpected(ConsensusError::InvalidProof);
+                    returned = true;
+                } else if (is_mining_request(transaction.type())
+                           || (transaction.type() == TransactionType::Burn
+                               && transaction.consensus_intent().has_value())) {
                     const auto envelope = intent_from_transaction(transaction);
                     if (!envelope.has_value())
                         return std::unexpected(envelope.error());
@@ -78,8 +90,12 @@ namespace ExtraChain::Consensus {
             // Section storage is ordered by transaction hash. Account mutations must follow signed nonces.
             for (const auto& [sender, account_requests] : requests) {
                 for (const auto& [nonce, envelope] : account_requests) {
-                    const auto applied = policy.has_value()
-                                             ? apply_mining_request(state, envelope)
+                    const auto operation = envelope.intent.operation;
+                    const auto applied =
+                        operation == IntentOperation::StakeDeposit ? apply_stake_deposit(state, envelope)
+                        : is_stake_operation(operation)
+                            ? apply_stake_request(state, envelope, batch.manifest.parent_time)
+                        : policy.has_value() ? apply_mining_request(state, envelope)
                                              : std::expected<void, ConsensusError> { std::unexpected(
                                                    ConsensusError::InvalidGovernance) };
                     if (!applied.has_value()) {
@@ -89,7 +105,7 @@ namespace ExtraChain::Consensus {
                     }
                 }
             }
-            if (settled != !payouts.value().empty())
+            if (settled != !payouts.value().empty() || returned != !released.empty())
                 return std::unexpected(ConsensusError::InvalidProof);
         }
         return state;

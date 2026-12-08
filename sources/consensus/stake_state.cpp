@@ -1,0 +1,275 @@
+#include "consensus/stake_state.h"
+
+#include <algorithm>
+
+#include "consensus/mining_policy.h"
+#include "consensus/mining_state.h"
+#include "consensus/validator_set.h"
+#include "utils/exc_utils.h"
+#include "utils/msgpack_limits.h"
+#include "utils/serialization.h"
+
+namespace ExtraChain::Consensus {
+    namespace {
+        constexpr std::size_t   MaximumStakeMetadataBytes = 64 * 1024;
+        constexpr std::size_t   MaximumReleaseBytes       = 256 * 1024;
+        // A participant's storage counts in units of one MiB.
+        constexpr std::uint64_t StorageUnitBytes = 1024 * 1024;
+
+        template <class T>
+        std::expected<T, ConsensusError> decode_metadata(const std::string& metadata) {
+            if (metadata.size() > 4 * ((MaximumStakeMetadataBytes + 2) / 3))
+                return std::unexpected(ConsensusError::DataTooLarge);
+            const auto bytes = Utils::from_base64(metadata);
+            if (!bytes.has_value() || !MessagePack::has_bounded_structure(bytes.value(), 8192, 1024, 16))
+                return std::unexpected(ConsensusError::InvalidIntent);
+            const auto value = MessagePack::deserialize<T>(bytes.value());
+            if (!value.has_value() || MessagePack::serialize(value.value()) != bytes.value())
+                return std::unexpected(ConsensusError::InvalidIntent);
+            return value.value();
+        }
+
+        std::uint64_t evidence_period(const StakeParameters& stake) {
+            const auto limit = std::numeric_limits<std::uint64_t>::max();
+            return stake.evidence_epochs != 0 && stake.epoch_duration_ms > limit / stake.evidence_epochs
+                       ? limit
+                       : stake.evidence_epochs * stake.epoch_duration_ms;
+        }
+
+        std::uint64_t saturating_add(std::uint64_t left, std::uint64_t right) {
+            return left > std::numeric_limits<std::uint64_t>::max() - right ? std::numeric_limits<std::uint64_t>::max()
+                                                                            : left + right;
+        }
+
+        // The other entries must not use the keys or the node of the new record: one participant has one
+        // record in a set.
+        bool unique_record(const MiningState& state, const std::string& actor, const ValidatorRecord& record) {
+            return std::ranges::none_of(state.stakes, [&](const auto& item) {
+                const auto& other = item.second.record;
+                return item.first != actor
+                       && (other.validator_id == record.validator_id
+                           || other.consensus_public_key == record.consensus_public_key
+                           || other.vrf_public_key == record.vrf_public_key
+                           || other.node_identifier == record.node_identifier);
+            });
+        }
+
+        bool valid_evidence(const DoubleVoteEvidence& evidence, const ActorId& network, const ValidatorRecord& record) {
+            const auto& first  = evidence.first;
+            const auto& second = evidence.second;
+            return first.network_id == network && second.network_id == network && first.epoch == second.epoch
+                   && first.view == second.view && first.phase == second.phase
+                   && first.header_hash != second.header_hash && first.validator_id == record.validator_id
+                   && second.validator_id == record.validator_id
+                   && verify_payload(record.consensus_public_key, vote_signing_payload(first), first.signature)
+                   && verify_payload(record.consensus_public_key, vote_signing_payload(second), second.signature);
+        }
+
+        // Stored storage of an account: the bytes of the datasets that the newest settled epoch accepted
+        // from it.
+        std::uint64_t storage_units(const MiningState& state, const std::string& actor) {
+            for (auto epoch = state.epochs.rbegin(); epoch != state.epochs.rend(); ++epoch) {
+                if (!epoch->second.settled)
+                    continue;
+                std::uint64_t bytes = 0;
+                for (const auto& [_, dataset] : epoch->second.datasets)
+                    if (dataset.accepted.contains(actor))
+                        bytes = saturating_add(bytes, dataset.dataset.bytes);
+                return bytes / StorageUnitBytes;
+            }
+            return 0;
+        }
+    } // namespace
+
+    bool is_stake_operation(IntentOperation operation) {
+        return operation == IntentOperation::StakeDeposit || operation == IntentOperation::StakeExit
+               || operation == IntentOperation::StakeEvidence;
+    }
+
+    std::optional<std::uint64_t> native_units(std::string_view amount) {
+        const auto decimal  = amount.find('.');
+        const auto integer  = amount.substr(0, decimal);
+        const auto fraction = decimal == std::string_view::npos ? std::string_view {} : amount.substr(decimal + 1);
+        if (integer.empty() || integer.size() > 11 || fraction.size() > 8
+            || !std::ranges::all_of(integer, [](char c) { return c >= '0' && c <= '9'; })
+            || !std::ranges::all_of(fraction, [](char c) { return c >= '0' && c <= '9'; }))
+            return std::nullopt;
+        std::uint64_t units = 0;
+        for (const auto c : integer)
+            units = units * 10 + static_cast<std::uint64_t>(c - '0');
+        units *= NativeCoinUnits;
+        std::uint64_t scale = NativeCoinUnits;
+        for (const auto c : fraction) {
+            scale /= 10;
+            units += static_cast<std::uint64_t>(c - '0') * scale;
+        }
+        return units;
+    }
+
+    std::expected<void, ConsensusError> apply_stake_deposit(MiningState& state, const IntentEnvelope& envelope) {
+        const auto& intent = envelope.intent;
+        if (intent.operation != IntentOperation::StakeDeposit || intent.network_id != state.network
+            || !intent.receiver.is_zero() || !intent.token.is_zero())
+            return std::unexpected(ConsensusError::InvalidIntent);
+        const auto units  = native_units(intent.amount);
+        auto       record = decode_metadata<ValidatorRecord>(envelope.metadata);
+        if (!units.has_value() || units.value() == 0 || !record.has_value()
+            || record.value().actor_id != intent.sender || !verify_validator_record(record.value(), state.network))
+            return std::unexpected(ConsensusError::InvalidIntent);
+        const auto actor = intent.sender.to_string();
+        if (!unique_record(state, actor, record.value()))
+            return std::unexpected(ConsensusError::InvalidValidator);
+        auto& entry = state.stakes[actor];
+        if (entry.release_time != 0 || entry.units > std::numeric_limits<std::uint64_t>::max() - units.value())
+            return std::unexpected(ConsensusError::InvalidIntent);
+        record.value().epoch  = 0;
+        record.value().weight = 1;
+        entry.record          = std::move(record.value());
+        entry.units += units.value();
+        return { };
+    }
+
+    std::expected<void, ConsensusError> apply_stake_request(MiningState&          state,
+                                                            const IntentEnvelope& envelope,
+                                                            std::uint64_t         parent_time) {
+        const auto& intent = envelope.intent;
+        if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
+            || intent.amount != "0")
+            return std::unexpected(ConsensusError::InvalidIntent);
+        const auto release = saturating_add(parent_time, evidence_period(state.stake));
+        if (intent.operation == IntentOperation::StakeExit) {
+            const auto entry = state.stakes.find(intent.sender.to_string());
+            if (!envelope.metadata.empty() || entry == state.stakes.end() || entry->second.release_time != 0)
+                return std::unexpected(ConsensusError::InvalidIntent);
+            entry->second.release_time = release;
+            return { };
+        }
+        if (intent.operation != IntentOperation::StakeEvidence)
+            return std::unexpected(ConsensusError::InvalidIntent);
+        const auto evidence = decode_metadata<DoubleVoteEvidence>(envelope.metadata);
+        if (!evidence.has_value())
+            return std::unexpected(evidence.error());
+        const auto entry = std::ranges::find_if(state.stakes, [&](const auto& item) {
+            return item.second.record.validator_id == evidence.value().first.validator_id;
+        });
+        if (entry == state.stakes.end() || entry->second.penalized
+            || !valid_evidence(evidence.value(), state.network, entry->second.record))
+            return std::unexpected(ConsensusError::InvalidProof);
+        // The penalty is never released: it leaves the supply.
+        const auto penalty = static_cast<std::uint64_t>(static_cast<unsigned __int128>(entry->second.units)
+                                                        * state.stake.penalty_basis_points / 10'000);
+        entry->second.units -= penalty;
+        entry->second.penalized = true;
+        if (entry->second.release_time == 0)
+            entry->second.release_time = release;
+        return { };
+    }
+
+    StakeReleases release_stakes(MiningState& state, std::uint64_t parent_time) {
+        StakeReleases released;
+        for (auto entry = state.stakes.begin(); entry != state.stakes.end();) {
+            if (entry->second.release_time == 0 || entry->second.release_time > parent_time) {
+                ++entry;
+                continue;
+            }
+            if (entry->second.units != 0)
+                released.emplace(entry->first, entry->second.units);
+            entry = state.stakes.erase(entry);
+        }
+        return released;
+    }
+
+    std::vector<ValidatorRecord> stake_participants(const MiningState& state, std::uint64_t epoch) {
+        const auto&                  stake   = state.stake;
+        const auto                   minimum = std::max<std::uint64_t>(stake.minimum_stake_units, 1);
+        std::vector<ValidatorRecord> records;
+        for (const auto& [actor, entry] : state.stakes) {
+            if (entry.release_time != 0 || entry.penalized || entry.units < minimum)
+                continue;
+            const auto coins = entry.units / NativeCoinUnits;
+            const auto bound = stake.storage_factor != 0 && coins > std::numeric_limits<std::uint64_t>::max()
+                                                                         / stake.storage_factor
+                                   ? std::numeric_limits<std::uint64_t>::max()
+                                   : coins * stake.storage_factor;
+            const auto weight =
+                epoch <= stake.bootstrap_epochs ? coins : std::min(storage_units(state, actor), bound);
+            if (weight == 0)
+                continue;
+            auto record   = entry.record;
+            record.weight = std::min<std::uint64_t>(weight, std::numeric_limits<std::uint32_t>::max());
+            records.push_back(std::move(record));
+        }
+        // A set has at most MaximumCommitteeSize participants: the largest weights stay.
+        if (records.size() > MaximumCommitteeSize) {
+            std::ranges::sort(records, [](const auto& left, const auto& right) {
+                return left.weight != right.weight ? left.weight > right.weight
+                                                   : left.validator_id < right.validator_id;
+            });
+            records.resize(MaximumCommitteeSize);
+        }
+        return records;
+    }
+
+    std::string stake_release_identity(const ActorId& network, const SectionId& section) {
+        const auto value = section.to_int();
+        if (network.is_zero() || !value.has_value() || value.value() < 0)
+            return { };
+        return Utils::calculate_hash("EXC_STAKE_RELEASE_V1:" + network.to_string() + ":"
+                                     + std::to_string(value.value()));
+    }
+
+    std::expected<Transaction, ConsensusError> make_stake_release_transaction(const ActorId&       network,
+                                                                              std::uint64_t        section,
+                                                                              const StakeReleases& releases) {
+        const auto bytes = MessagePack::serialize(releases);
+        if (network.is_zero() || releases.empty() || bytes.size() > MaximumReleaseBytes)
+            return std::unexpected(ConsensusError::DataTooLarge);
+        Transaction transaction;
+        transaction.set_type(TransactionType::StakeRelease);
+        transaction.set_receiver(network);
+        transaction.set_section(SectionId(section));
+        transaction.set_meta(Utils::to_base64(bytes));
+        transaction.update_hash();
+        return transaction;
+    }
+
+    std::expected<StakeReleases, ConsensusError> decode_stake_release_transaction(const Transaction& transaction) {
+        if (transaction.type() != TransactionType::StakeRelease || !transaction.sender().is_zero()
+            || transaction.receiver().is_zero() || !transaction.token().is_zero() || transaction.amount() != 0
+            || transaction.timestamp() != 0 || !transaction.prev_hashs().empty()
+            || transaction.consensus_intent().has_value() || !Utils::is_container_empty(transaction.signature())
+            || !transaction.meta().has_value()
+            || transaction.meta().value().size() > 4 * ((MaximumReleaseBytes + 2) / 3)
+            || transaction.hash() != stake_release_identity(transaction.receiver(), transaction.section()))
+            return std::unexpected(ConsensusError::InvalidIntent);
+        const auto bytes = Utils::from_base64(transaction.meta().value());
+        if (!bytes.has_value()
+            || !MessagePack::has_bounded_structure(bytes.value(), 65536, MaximumCommitteeSize * 4, 4))
+            return std::unexpected(ConsensusError::DataTooLarge);
+        const auto releases = MessagePack::deserialize<StakeReleases>(bytes.value());
+        if (!releases.has_value() || releases.value().empty()
+            || MessagePack::serialize(releases.value()) != bytes.value()
+            || !std::ranges::all_of(releases.value(), [](const auto& item) {
+                   return item.second != 0 && ActorId::create(item.first).has_value();
+               }))
+            return std::unexpected(ConsensusError::InvalidProof);
+        return releases.value();
+    }
+
+    std::expected<std::map<ActorId, BigNumberFloat>, ConsensusError> stake_release_deltas(
+        const Transaction& transaction) {
+        const auto releases = decode_stake_release_transaction(transaction);
+        if (!releases.has_value())
+            return std::unexpected(releases.error());
+        std::map<ActorId, BigNumberFloat> deltas;
+        for (const auto& [actor, units] : releases.value()) {
+            const auto id = ActorId::create(actor);
+            const auto amount =
+                BigNumberFloat::create(fmt::format("{}.{:08}", units / NativeCoinUnits, units % NativeCoinUnits));
+            if (!id.has_value() || id.value().is_zero() || !amount.has_value())
+                return std::unexpected(ConsensusError::InvalidIntent);
+            deltas.emplace(id.value(), amount.value());
+        }
+        return deltas;
+    }
+} // namespace ExtraChain::Consensus

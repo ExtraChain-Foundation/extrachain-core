@@ -4,6 +4,8 @@
 
 namespace ExtraChain::Consensus {
     namespace {
+        constexpr std::size_t MaximumStakeEntries = 1'000'000;
+
         std::string epoch_key(std::uint64_t epoch) {
             return "epoch:" + fmt::format("{:016x}", epoch);
         }
@@ -41,7 +43,7 @@ namespace ExtraChain::Consensus {
 
         std::expected<std::map<std::string, std::string>, ConsensusError> state_entries(const MiningState& state) {
             if (state.network.is_zero() || state.registrations.size() > MaximumMiningDatasets
-                || state.epochs.size() > MaximumMiningEpochs
+                || state.epochs.size() > MaximumMiningEpochs || state.stakes.size() > MaximumStakeEntries
                 || (!state.emission_policy_hash.empty() && state.emission_policy_hash.size() != 64))
                 return std::unexpected(ConsensusError::InvalidIntent);
             std::map<std::string, std::string> entries;
@@ -51,7 +53,13 @@ namespace ExtraChain::Consensus {
                                                                 state.reserved_units,
                                                                 state.minted_units,
                                                                 state.emission_policy_hash,
-                                                                state.next_epoch }));
+                                                                state.next_epoch,
+                                                                state.stake }));
+            for (const auto& [actor, entry] : state.stakes) {
+                if (actor.size() != ActorId::SIZE)
+                    return std::unexpected(ConsensusError::InvalidIntent);
+                entries.emplace("stake:" + actor, MessagePack::serialize(entry));
+            }
             std::size_t providers = 0;
             for (const auto& [identity, dataset] : state.registrations) {
                 if (identity.size() != 64 || dataset.dataset.root.size() != 64
