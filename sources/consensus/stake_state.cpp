@@ -4,6 +4,7 @@
 
 #include "consensus/mining_policy.h"
 #include "consensus/mining_state.h"
+#include "consensus/storage_checks.h"
 #include "consensus/validator_set.h"
 #include "utils/exc_utils.h"
 #include "utils/msgpack_limits.h"
@@ -13,8 +14,6 @@ namespace ExtraChain::Consensus {
     namespace {
         constexpr std::size_t   MaximumStakeMetadataBytes = 64 * 1024;
         constexpr std::size_t   MaximumReleaseBytes       = 256 * 1024;
-        // A participant's storage counts in units of one MiB.
-        constexpr std::uint64_t StorageUnitBytes = 1024 * 1024;
 
         template <class T>
         std::expected<T, ConsensusError> decode_metadata(const std::string& metadata) {
@@ -65,25 +64,11 @@ namespace ExtraChain::Consensus {
                    && verify_payload(record.consensus_public_key, vote_signing_payload(second), second.signature);
         }
 
-        // Stored storage of an account: the bytes of the datasets that the newest settled epoch accepted
-        // from it.
-        std::uint64_t storage_units(const MiningState& state, const std::string& actor) {
-            for (auto epoch = state.epochs.rbegin(); epoch != state.epochs.rend(); ++epoch) {
-                if (!epoch->second.settled)
-                    continue;
-                std::uint64_t bytes = 0;
-                for (const auto& [_, dataset] : epoch->second.datasets)
-                    if (dataset.accepted.contains(actor))
-                        bytes = saturating_add(bytes, dataset.dataset.bytes);
-                return bytes / StorageUnitBytes;
-            }
-            return 0;
-        }
     } // namespace
 
     bool is_stake_operation(IntentOperation operation) {
         return operation == IntentOperation::StakeDeposit || operation == IntentOperation::StakeExit
-               || operation == IntentOperation::StakeEvidence;
+               || operation == IntentOperation::StakeEvidence || is_storage_operation(operation);
     }
 
     std::optional<std::uint64_t> native_units(std::string_view amount) {
@@ -133,6 +118,8 @@ namespace ExtraChain::Consensus {
                                                             const IntentEnvelope& envelope,
                                                             std::uint64_t         parent_time) {
         const auto& intent = envelope.intent;
+        if (is_storage_operation(intent.operation))
+            return apply_storage_request(state, envelope, parent_time);
         if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
             || intent.amount != "0")
             return std::unexpected(ConsensusError::InvalidIntent);
@@ -180,19 +167,18 @@ namespace ExtraChain::Consensus {
     }
 
     std::vector<ValidatorRecord> stake_participants(const MiningState& state, std::uint64_t epoch) {
-        const auto&                  stake   = state.stake;
-        const auto                   minimum = std::max<std::uint64_t>(stake.minimum_stake_units, 1);
+        const auto&                  stake = state.stake;
         std::vector<ValidatorRecord> records;
         for (const auto& [actor, entry] : state.stakes) {
-            if (entry.release_time != 0 || entry.penalized || entry.units < minimum)
+            const auto coins = active_stake_coins(state, entry);
+            if (coins == 0)
                 continue;
-            const auto coins = entry.units / NativeCoinUnits;
             const auto bound = stake.storage_factor != 0 && coins > std::numeric_limits<std::uint64_t>::max()
                                                                          / stake.storage_factor
                                    ? std::numeric_limits<std::uint64_t>::max()
                                    : coins * stake.storage_factor;
             const auto weight =
-                epoch <= stake.bootstrap_epochs ? coins : std::min(storage_units(state, actor), bound);
+                epoch <= stake.bootstrap_epochs ? coins : std::min(proven_storage_units(entry, stake), bound);
             if (weight == 0)
                 continue;
             auto record   = entry.record;

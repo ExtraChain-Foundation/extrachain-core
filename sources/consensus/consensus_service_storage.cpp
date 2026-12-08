@@ -1,0 +1,510 @@
+/*
+ * ExtraChain Core
+ * Copyright (C) 2025 ExtraChain Foundation <official@extrachain.io>
+ *
+ * This library is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published
+ * by the Free Software Foundation, Inc., either version 3 of the License,
+ * or (at your option) any later version.
+ */
+
+// The node side of the storage checks (consensus/storage_checks.h): it packs the units of its stake
+// account, answers challenges, checks other participants when the sortition selects it, and sends the
+// results as StorageAttest requests.
+
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
+#include <functional>
+#include <thread>
+
+#include "consensus/consensus_service.h"
+#include "consensus/storage_checks.h"
+#include "consensus/storage_packing.h"
+#include "core/extrachain_node.h"
+#include "managers/account_controller.h"
+#include "network/message_body.h"
+#include "network/responder.h"
+#include "utils/exc_utils.h"
+
+namespace ExtraChain::Consensus {
+    namespace {
+        constexpr auto TickInterval = std::chrono::seconds(1);
+        // A read of the mining state copies it, so the stake state is read less often than the tick.
+        constexpr auto        StateInterval        = std::chrono::seconds(10);
+        constexpr auto        DeclarationInterval  = std::chrono::minutes(5);
+        constexpr std::size_t MaximumPendingChecks = 4096;
+        constexpr std::size_t MaximumResults       = 4096;
+
+        std::uint64_t now_ms() {
+            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                  .count());
+        }
+
+        // EXC_STORAGE_UNITS: the units to pack and declare. EXC_STORAGE_PACKING_MODE=light uses the RandomX
+        // cache only.
+        std::uint64_t configured_units() {
+            const auto* value = std::getenv("EXC_STORAGE_UNITS");
+            if (value == nullptr)
+                return 0;
+            const auto parsed = Utils::parse_number<std::uint64_t>(value);
+            return parsed.has_value() ? std::min(parsed.value(), MaximumStorageUnits) : 0;
+        }
+
+        Packing::Mode configured_mode() {
+            const auto* value = std::getenv("EXC_STORAGE_PACKING_MODE");
+            return value != nullptr && std::string_view(value) == "light" ? Packing::Mode::Light
+                                                                          : Packing::Mode::Fast;
+        }
+
+        // What makes a unit: the files of other values are not valid.
+        struct PackingKey {
+            std::string   network;
+            std::string   participant;
+            std::uint32_t lanes    = 0;
+            std::uint32_t programs = 0;
+
+            MSGPACK_DEFINE(network, participant, lanes, programs)
+            bool operator==(const PackingKey&) const = default;
+        };
+
+        struct CheckResult {
+            ActorId       participant;
+            std::uint64_t round = 0;
+            std::string   vrf_proof;
+            bool          passed = false;
+        };
+    } // namespace
+
+    struct ConsensusService::StorageWork {
+        std::filesystem::path directory;
+        std::uint64_t         configured = configured_units();
+        Packing::Mode         mode       = configured_mode();
+
+        // Service side, under the service mutex.
+        struct PendingCheck {
+            ActorId                               participant;
+            std::uint64_t                         round = 0;
+            std::string                           vrf_proof;
+            PackedTarget                          target;
+            PackingKey                            key;
+            std::chrono::steady_clock::time_point deadline;
+            bool                                  answered = false;
+        };
+        std::uint64_t                                        checked_round = 0;
+        std::chrono::steady_clock::time_point                next_state;
+        std::map<std::string, PendingCheck>                  pending;
+        std::optional<std::chrono::steady_clock::time_point> declared;
+
+        // Shared with the worker, under `mutex`.
+        std::mutex                        mutex;
+        std::condition_variable           wake;
+        std::deque<std::function<void()>> jobs;
+        std::vector<CheckResult>          results;
+        std::optional<PackingKey>         packing_key;
+        std::uint64_t                     packing_target = 0;
+        std::uint64_t                     packed         = 0;
+        bool                              packing        = false;
+        bool                              stopping       = false;
+        std::unique_ptr<Packing::Engine>  engine;
+        std::thread                       thread;
+
+        explicit StorageWork(std::filesystem::path value)
+            : directory(std::move(value)) {
+        }
+
+        ~StorageWork() {
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+            }
+            wake.notify_all();
+            if (thread.joinable())
+                thread.join();
+        }
+
+        // The thread starts with the first job: a node without stake has none.
+        void post(std::function<void()> job) {
+            {
+                std::lock_guard lock(mutex);
+                jobs.push_back(std::move(job));
+                if (!thread.joinable())
+                    thread = std::thread([this] {
+                        run();
+                    });
+            }
+            wake.notify_one();
+        }
+
+        bool stopped() {
+            std::lock_guard lock(mutex);
+            return stopping;
+        }
+
+        void run() {
+            while (true) {
+                std::function<void()> job;
+                {
+                    std::unique_lock lock(mutex);
+                    wake.wait(lock, [this] {
+                        return stopping || !jobs.empty();
+                    });
+                    if (stopping)
+                        return;
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                }
+                job();
+            }
+        }
+
+        // Worker only.
+        Packing::Engine* prepare_engine() {
+            if (!engine) {
+                auto created = Packing::Engine::create(mode, std::max(1U, std::thread::hardware_concurrency()));
+                if (!created.has_value()) {
+                    eWarning("[Storage] Packing is not available: {}", created.error());
+                    return nullptr;
+                }
+                engine = std::move(created.value());
+            }
+            return engine.get();
+        }
+
+        std::filesystem::path unit_path(std::uint64_t index) const {
+            return directory / fmt::format("unit-{}.bin", index);
+        }
+
+        // Worker only: makes the files match the key and the target, one unit at a time.
+        void pack(const PackingKey& key, std::uint64_t target) {
+            std::error_code error;
+            std::filesystem::create_directories(directory, error);
+            const auto manifest = directory / "units.msgpack";
+            const auto stored   = [&]() -> std::optional<PackingKey> {
+                std::ifstream     input(manifest, std::ios::binary);
+                const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+                const auto        value = MessagePack::deserialize<PackingKey>(bytes);
+                return value.has_value() ? std::optional(value.value()) : std::nullopt;
+            }();
+            const auto unit_bytes = std::uintmax_t(key.lanes) * Packing::LaneBytes;
+            if (!stored.has_value() || stored.value() != key) {
+                for (const auto& item : std::filesystem::directory_iterator(directory, error))
+                    if (item.path().filename().string().starts_with("unit-"))
+                        std::filesystem::remove(item.path(), error);
+                std::ofstream output(manifest, std::ios::binary | std::ios::trunc);
+                output << MessagePack::serialize(key);
+            }
+            std::uint64_t count = 0;
+            while (std::filesystem::file_size(unit_path(count), error) == unit_bytes && !error)
+                ++count;
+            error.clear();
+            for (auto index = target; std::filesystem::exists(unit_path(index), error); ++index)
+                std::filesystem::remove(unit_path(index), error);
+            count = std::min(count, target);
+            set_packed(count);
+            while (count < target && !stopped()) {
+                auto* engine_ptr = prepare_engine();
+                if (engine_ptr == nullptr)
+                    break;
+                const auto unit = engine_ptr->unit(key.lanes, key.programs, key.network, key.participant, count);
+                if (!unit.has_value()) {
+                    eWarning("[Storage] Unit {} was not packed: {}", count, unit.error());
+                    break;
+                }
+                const auto    temporary = unit_path(count).string() + ".part";
+                std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+                output.write(unit.value().data(), static_cast<std::streamsize>(unit.value().size()));
+                output.close();
+                if (!output) {
+                    eWarning("[Storage] Unit {} was not written", count);
+                    break;
+                }
+                std::filesystem::rename(temporary, unit_path(count), error);
+                if (error)
+                    break;
+                set_packed(++count);
+            }
+            std::lock_guard lock(mutex);
+            packing = false;
+        }
+
+        void set_packed(std::uint64_t count) {
+            std::lock_guard lock(mutex);
+            packed = count;
+        }
+
+        // Worker only: makes the unit again and compares the blocks of the answer.
+        void verify(const PendingCheck& check, std::vector<std::string> blocks) {
+            bool passed = false;
+            if (auto* engine_ptr = prepare_engine(); engine_ptr != nullptr) {
+                const auto unit = engine_ptr->unit(check.key.lanes,
+                                                   check.key.programs,
+                                                   check.key.network,
+                                                   check.key.participant,
+                                                   check.target.unit);
+                if (unit.has_value()) {
+                    const auto expected = packed_blocks(unit.value(), check.target);
+                    passed              = expected.has_value() && expected.value() == blocks;
+                }
+            }
+            add_result(check, passed);
+        }
+
+        void add_result(const PendingCheck& check, bool passed) {
+            std::lock_guard lock(mutex);
+            if (results.size() < MaximumResults)
+                results.push_back(CheckResult { check.participant, check.round, check.vrf_proof, passed });
+        }
+
+        // Service side: reads the blocks of a challenge from the unit file.
+        std::optional<std::vector<std::string>> read_blocks(const PackedTarget& target) {
+            {
+                std::lock_guard lock(mutex);
+                if (target.unit >= packed)
+                    return std::nullopt;
+            }
+            std::ifstream            input(unit_path(target.unit), std::ios::binary);
+            std::vector<std::string> blocks;
+            for (const auto block : target.blocks) {
+                std::string bytes(Packing::BlockBytes, '\0');
+                input.seekg(static_cast<std::streamoff>(block * Packing::BlockBytes));
+                if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+                    return std::nullopt;
+                blocks.push_back(std::move(bytes));
+            }
+            return blocks;
+        }
+    };
+
+    void ConsensusService::start_storage_work() {
+        storage_      = std::make_shared<StorageWork>(directory_ / "storage");
+        storage_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
+            storage_tick();
+        });
+        storage_task_->schedule_after(TickInterval);
+    }
+
+    void ConsensusService::stop_storage_work() {
+        if (storage_task_)
+            storage_task_->stop();
+        storage_task_.reset();
+        storage_.reset();
+    }
+
+    std::optional<std::pair<ActorId, StakeEntry>> ConsensusService::own_stake(const MiningState& state) const {
+        const auto& identity = consensus_->engine().identity();
+        if (!identity.has_value())
+            return std::nullopt;
+        const auto& actor = node_.account_controller()->system_actor();
+        if (actor.empty())
+            return std::nullopt;
+        const auto entry = state.stakes.find(actor.id().to_string());
+        if (entry == state.stakes.end() || entry->second.record.validator_id != identity.value().validator_id)
+            return std::nullopt;
+        return std::pair { actor.id(), entry->second };
+    }
+
+    std::expected<std::string, ConsensusError> ConsensusService::submit_storage_request(IntentOperation operation,
+                                                                                        std::string     metadata) {
+        std::lock_guard lock(mutex_);
+        const auto&     sender = node_.account_controller()->system_actor();
+        const auto      work   = mining_work_state();
+        if (!work.has_value())
+            return std::unexpected(work.error());
+        const auto nonce = next_local_nonce(sender.id());
+        if (!nonce.has_value())
+            return std::unexpected(nonce.error());
+        const auto height = intent_height();
+        if (height > UINT64_MAX - 64)
+            return std::unexpected(ConsensusError::InvalidHeight);
+        IntentEnvelope envelope { .intent   = TransactionIntentV2 { .network_id           = work.value().network,
+                                                                    .sender               = sender.id(),
+                                                                    .receiver             = work.value().network,
+                                                                    .amount               = "0",
+                                                                    .operation            = operation,
+                                                                    .account_nonce        = nonce.value(),
+                                                                    .valid_after_height   = height,
+                                                                    .expires_after_height = height + 64 },
+                                  .metadata = std::move(metadata) };
+        const auto     intent = make_intent(std::move(envelope.intent), envelope.metadata, sender);
+        if (!intent.has_value())
+            return std::unexpected(intent.error());
+        envelope.intent       = intent.value();
+        auto       scratch    = work.value();
+        const auto applicable = apply_storage_request(scratch, envelope, now_ms());
+        if (!applicable.has_value())
+            return std::unexpected(applicable.error());
+        return accept_intent(envelope, true);
+    }
+
+    void ConsensusService::storage_tick() {
+        std::lock_guard lock(mutex_);
+        if (!storage_ || !consensus_)
+            return;
+        storage_task_->schedule_after(TickInterval);
+        auto&      work   = *storage_;
+        const auto steady = std::chrono::steady_clock::now();
+        if (steady >= work.next_state) {
+            work.next_state = steady + StateInterval;
+            plan_storage_work(steady);
+        }
+
+        // A challenge without an answer in time fails.
+        for (auto check = work.pending.begin(); check != work.pending.end();) {
+            if (steady <= check->second.deadline) {
+                ++check;
+                continue;
+            }
+            if (!check->second.answered)
+                work.add_result(check->second, false);
+            check = work.pending.erase(check);
+        }
+
+        std::vector<CheckResult> results;
+        {
+            std::lock_guard worker(work.mutex);
+            results.swap(work.results);
+        }
+        for (const auto& result : results) {
+            const PackedAttestation attestation { .participant = result.participant,
+                                                  .round       = result.round,
+                                                  .vrf_proof   = result.vrf_proof,
+                                                  .passed      = result.passed };
+            const auto              sent = submit_storage_request(IntentOperation::StorageAttest,
+                                                     Utils::to_base64(MessagePack::serialize(attestation)));
+            if (!sent.has_value())
+                eWarning("[Storage] The check of {} in round {} was not sent: {}",
+                         result.participant.to_string(),
+                         result.round,
+                         std::to_underlying(sent.error()));
+        }
+    }
+
+    void ConsensusService::plan_storage_work(std::chrono::steady_clock::time_point steady) {
+        const auto state = finalized_mining_state();
+        if (!state.has_value())
+            return;
+        const auto own = own_stake(state.value());
+        if (!own.has_value())
+            return;
+        auto&       work           = *storage_;
+        const auto& stake          = state.value().stake;
+        const auto& [actor, entry] = own.value();
+
+        // Packing and the declaration of the own units.
+        const PackingKey key { state.value().network.to_string(),
+                               actor.to_string(),
+                               stake.packing_lanes,
+                               stake.packing_programs };
+        std::uint64_t    packed = 0;
+        bool             repack = false;
+        {
+            std::lock_guard worker(work.mutex);
+            packed = work.packed;
+            if (!work.packing && (work.packing_key != key || work.packing_target != work.configured)) {
+                work.packing        = true;
+                work.packing_key    = key;
+                work.packing_target = work.configured;
+                repack              = true;
+            }
+        }
+        if (repack)
+            work.post([&work, key, target = work.configured] {
+                work.pack(key, target);
+            });
+        if (packed == work.configured && entry.storage_units != work.configured
+            && (!work.declared.has_value() || steady - work.declared.value() > DeclarationInterval)) {
+            work.declared = steady;
+            const auto sent =
+                submit_storage_request(IntentOperation::StorageUnits, std::to_string(work.configured));
+            if (!sent.has_value())
+                eWarning("[Storage] The declaration of {} units was not sent: {}",
+                         work.configured,
+                         std::to_underlying(sent.error()));
+        }
+
+        // Checks of the other participants in a new round.
+        const auto round = storage_round(stake, now_ms());
+        if (round == work.checked_round || active_stake_coins(state.value(), entry) == 0)
+            return;
+        work.checked_round = round;
+        const auto& vrf    = consensus_->engine().identity().value().vrf;
+        const auto  limit  = std::chrono::milliseconds(stake.check_answer_ms + stake.check_network_ms);
+        for (const auto& [other, participant] : state.value().stakes) {
+            if (other == actor.to_string() || participant.storage_units == 0
+                || participant.record.node_identifier.empty()
+                || active_stake_coins(state.value(), participant) == 0
+                || work.pending.size() >= MaximumPendingChecks)
+                continue;
+            const auto participant_id = ActorId::create(other);
+            if (!participant_id.has_value())
+                continue;
+            const auto proof =
+                Vrf::prove(vrf, storage_check_input(state.value().network, participant_id.value(), round));
+            if (!proof.has_value())
+                continue;
+            const auto output = Vrf::proof_to_hash(proof.value());
+            if (!output.has_value() || storage_checker_seats(state.value(), entry, output.value()) == 0)
+                continue;
+            PackedChallenge challenge { .request_id  = Utils::generate_random_hex(32),
+                                        .participant = participant_id.value(),
+                                        .target =
+                                            packed_target(stake, output.value(), participant.storage_units) };
+            work.pending.emplace(challenge.request_id,
+                                 StorageWork::PendingCheck {
+                                     .participant = participant_id.value(),
+                                     .round       = round,
+                                     .vrf_proof   = proof.value(),
+                                     .target      = challenge.target,
+                                     .key         = PackingKey { key.network, other, key.lanes, key.programs },
+                                     .deadline    = std::chrono::steady_clock::now() + limit });
+            send_to_peer(challenge,
+                         MessageType::ConsensusStorageChallenge,
+                         participant.record.node_identifier,
+                         MessageStatus::Request);
+        }
+    }
+
+    void ConsensusService::receive_storage_challenge(const PackedChallenge& challenge,
+                                                     const Responder&       responder) {
+        std::lock_guard lock(mutex_);
+        if (!storage_ || challenge.request_id.size() != 32 || challenge.target.blocks.size() > 64)
+            return;
+        const auto& actor = node_.account_controller()->system_actor();
+        if (actor.empty() || challenge.participant != actor.id())
+            return;
+        auto blocks = storage_->read_blocks(challenge.target);
+        if (!blocks.has_value())
+            return;
+        responder.send_response(PackedAnswer { .request_id = challenge.request_id,
+                                               .blocks     = std::move(blocks.value()) },
+                                MessageType::ConsensusStorageAnswer,
+                                SendMode::Focused,
+                                MessageStatus::Response);
+    }
+
+    void ConsensusService::receive_storage_answer(const PackedAnswer& answer) {
+        std::lock_guard lock(mutex_);
+        if (!storage_ || !consensus_)
+            return;
+        auto check = storage_->pending.find(answer.request_id);
+        if (check == storage_->pending.end() || check->second.answered)
+            return;
+        check->second.answered = true;
+        const bool on_time     = std::chrono::steady_clock::now() <= check->second.deadline;
+        const bool complete    = answer.blocks.size() == check->second.target.blocks.size()
+                              && std::ranges::all_of(answer.blocks, [](const auto& block) {
+                                     return block.size() == Packing::BlockBytes;
+                                 });
+        // A late answer fails without the work to make the unit again.
+        if (!on_time || !complete) {
+            storage_->add_result(check->second, false);
+            return;
+        }
+        storage_->post([work = storage_.get(), pending = check->second, blocks = answer.blocks] {
+            work->verify(pending, blocks);
+        });
+    }
+} // namespace ExtraChain::Consensus

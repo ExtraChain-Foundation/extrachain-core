@@ -31,7 +31,7 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | Epochs | An epoch ends at the first block after its end time. The set of epoch `e + 2` comes from the final stake state of epoch `e`; `R(e+2) = H(R(e+1) ‖ y)` of the last block | Done |
 | Removal | Governance, Recovery, `EpochChange`, trust anchor, activation manifest, committee documents, committee ceremony | Done. `extrachain-shadow-bundle` makes only the start document of a stand |
 | Light client | Starts from the start document, follows the epoch history by pages, keeps the full history | Done |
-| Storage weight | Slots, packing, checks, weight for each epoch, repair, 10% limit | Open. The weight after the bootstrap epochs uses the storage that mining proves now. The packing function and the answer time need the owner |
+| Storage weight | Packed filler units, checks by checkers that the sortition selects, weight for each epoch | Done in the first version (see "Storage weight"). Client data with Reed-Solomon parts, slots, repair, and the 10% limit are open |
 | Registries | Tokens, `token_allocations`, names, Thoth and toolchains in protocol state | Open |
 | Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network document waits for the restart of the test network on protocol 9; the main network document waits for the owner values |
 | Test network | Fault cycles, partitions, 1/3 faulty weight, long runs | Open. Core tests cover epoch changes, restarts and a light client |
@@ -52,3 +52,39 @@ the consensus documents, the safety stores, or the mining state of protocol 8.
   votes for the proposal with the lowest rank that it received in the proposal wait time.
 - Each participant with weight checks each proposal and timeout of a view and keeps the lock on
   disk, also without a seat (stage 3, rule 1).
+
+## Storage weight
+
+Owner decisions of 2026-12-08 for the first version:
+
+- A unit is filler data that only the participant can make: 32 RandomX 1.2.1 scratchpads of 2 MiB
+  (64 MiB) after one sequential chain of 16,384 RandomX programs (`consensus/storage_packing.h`).
+  The seeds come from the network, the stake account, and the unit index. These are the test
+  values of stage 4. Client data with Reed-Solomon parts (1021/341) comes later.
+- The answer time is enforced by checkers that the sortition selects. The risk that a participant
+  downloads a unit during a check is accepted for the test network.
+- RandomX 1.2.1 comes from `extrachain-3rdparty/RandomX`. Core uses VM methods outside its C API.
+
+| Step | Rule |
+| --- | --- |
+| Declaration | A `StorageUnits` request of the stake account declares the count of units. A new count removes the earlier checks |
+| Checker seats | In each round of `check_round_ms` (30 minutes), each other active participant calculates its VRF of the network, the participant, and the round. `Sortition::seats(output, coins, all coins, checker_seats)` gives its seats (64 expected) |
+| Challenge | The VRF output selects one unit and `check_blocks` blocks of 1 KiB. The checker sends message 136 and expects message 137 within `check_answer_ms + check_network_ms` (1 s + 1 s) |
+| Result | The checker makes the unit again (fast mode with the 2080 MiB dataset by default) and compares the blocks. A `StorageAttest` request carries the round, the VRF proof, and the result |
+| State | Each stake entry keeps the declared units and, for the last 4 rounds, the checked and the accepted seats. A result counts in its round and in the next round, one time for each checker |
+| Weight | The units count when the accepted seats are at least `check_pass_basis_points` (66.67%) of the checked seats. After `bootstrap_epochs`, the weight is `min(proven units, storage_factor × coins)` |
+
+Node settings: `EXC_STORAGE_UNITS` is the count of units to pack and declare (0 by default).
+`EXC_STORAGE_PACKING_MODE=light` uses only the 256 MiB RandomX cache, which is much slower. The units
+are in `consensus/storage/unit-<index>.bin`. The participant that answers and checks is the system
+account of the node, and its stake record must have the validator identifier of the node.
+
+Limits of the first version:
+
+- After the bootstrap epochs, a participant needs a checker: a network with only one participant
+  with stake has no weight.
+- A checker makes one unit again for each check. With 32 lanes and 16,384 programs this takes
+  seconds in fast mode and much longer in light mode.
+- The seats use the coins of the state when the request goes into a block. A request that the
+  state does not accept is not included.
+- The datasets of the mining state no longer give weight. They still give the mining rewards.

@@ -55,6 +55,7 @@ namespace ExtraChain::Consensus {
                 advance_mining_state(state, section, batch.manifest.parent_time, policy, read_finality, verifier);
             if (!payouts.has_value())
                 return std::unexpected(payouts.error());
+            expire_storage_checks(state, batch.manifest.parent_time);
             const auto released = release_stakes(state, batch.manifest.parent_time);
             bool       settled  = false;
             bool       returned = false;

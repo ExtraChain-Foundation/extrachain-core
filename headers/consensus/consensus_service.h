@@ -28,6 +28,7 @@
 #include "consensus/relay_transport.h"
 #include "consensus/intent_store.h"
 #include "consensus/shadow_consensus.h"
+#include "consensus/storage_checks.h"
 #include "runtime/event.h"
 #include "runtime/deadline_task.h"
 
@@ -93,6 +94,8 @@ namespace ExtraChain::Consensus {
                                        const Responder&              responder,
                                        std::string_view              peer_identifier);
         void receive_intent(const IntentEnvelope& envelope);
+        void receive_storage_challenge(const PackedChallenge& challenge, const Responder& responder);
+        void receive_storage_answer(const PackedAnswer& answer);
 
         std::expected<std::string, ConsensusError> submit_intent(const IntentEnvelope& envelope);
         // Allocate a nonce and sign under the submission lock, including concurrent local mining work.
@@ -304,6 +307,17 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError>                activate_light(const ActorId& expected_network = {});
         bool apply_light_snapshot(const BalanceSnapshotV2& snapshot, bool persist);
 
+        // Storage checks: consensus_service_storage.cpp.
+        struct StorageWork;
+        void start_storage_work();
+        void stop_storage_work();
+        void storage_tick();
+        void plan_storage_work(std::chrono::steady_clock::time_point steady);
+        [[nodiscard]] std::optional<std::pair<ActorId, StakeEntry>> own_stake(const MiningState& state) const;
+        std::expected<std::string, ConsensusError> submit_storage_request(IntentOperation operation,
+                                                                          std::string     metadata);
+        std::shared_ptr<Core::DeadlineTask>        storage_task_;
+
         struct MiningSnapshot {
             std::string header_hash;
             MiningState state;
@@ -434,6 +448,8 @@ namespace ExtraChain::Consensus {
         /// Guards discard_stale_checkpoints against re-entering itself.
         bool                                                          rebuilding_checkpoints_ { false };
         mutable std::recursive_mutex                                  mutex_;
+        // Last, so that its worker thread stops before the other members go.
+        std::shared_ptr<StorageWork> storage_;
     };
 
 } // namespace ExtraChain::Consensus
