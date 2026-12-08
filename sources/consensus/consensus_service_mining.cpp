@@ -219,7 +219,7 @@ namespace ExtraChain::Consensus {
             const auto& bootstrap = consensus_->engine().epoch_bootstrap();
             if (!bootstrap.has_value() || section >= bootstrap.value().first_dag_section)
                 return consensus_->engine().finality_proof_for_section(section);
-            auto path = directory_ / "safety.sqlite";
+            auto path = directory_ / "safety-epoch-1.sqlite";
             for (const auto& start : consensus_->epoch_starts()) {
                 if (start.bootstrap.first_dag_section > section)
                     break;
@@ -386,8 +386,11 @@ namespace ExtraChain::Consensus {
         };
         if (parent.phase == Phase::Genesis) {
             const auto& bootstrap = consensus_->engine().epoch_bootstrap();
-            const auto  boundary  = bootstrap.has_value() ? bootstrap.value().first_dag_section - 1
-                                                          : consensus_->configuration().activation_dag_section;
+            // The mining state of the first epoch starts at the activation section: its first block is
+            // the end of the history before the start document.
+            const auto boundary = bootstrap.has_value() && bootstrap.value().previous_epoch != 0
+                                      ? bootstrap.value().first_dag_section - 1
+                                      : consensus_->configuration().activation_dag_section;
             if (finalized_mining_.value().state.section != boundary)
                 return std::unexpected(ConsensusError::InvalidParent);
             return std::make_shared<const MiningState>(finalized_mining_.value().state);
@@ -431,7 +434,8 @@ namespace ExtraChain::Consensus {
         if (!state.has_value())
             return std::unexpected(state.error());
         auto projection = std::make_shared<MiningProjection>();
-        if (parent.phase == Phase::Genesis && !consensus_->engine().epoch_bootstrap().has_value()
+        const auto& bootstrap = consensus_->engine().epoch_bootstrap();
+        if (parent.phase == Phase::Genesis && (!bootstrap.has_value() || bootstrap.value().previous_epoch == 0)
             && batch.manifest.last_section == consensus_->configuration().activation_dag_section) {
             if (has_mining_records(batch))
                 return std::unexpected(ConsensusError::InvalidIntent);

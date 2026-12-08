@@ -1892,8 +1892,7 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::note_pending_activation() {
         std::lock_guard lock(mutex_);
-        if (consensus_ || pending_activation_section_.has_value()
-            || !std::filesystem::exists(directory_ / "validator-set.msgpack")) {
+        if (consensus_ || pending_activation_section_.has_value()) {
             return;
         }
         const auto network = ShadowConsensus::installed_network(directory_);
