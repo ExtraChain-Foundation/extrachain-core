@@ -285,10 +285,12 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
                 first_saved_section_ = first_id_result.value();
             }
         }
-    } else {
+    } else if (pack_registry_->known_packs().empty() && !hot_section_store_->bounds().has_value()) {
         clear_dag();
         storage_reset = true;
     }
+    // A first sync writes the range file only once the packs are in: one stopped halfway has packs and no file,
+    // and clearing them sent a phone killed at pack 22 back to pack 0. The stores rebuild the range below
 
     // The section stores are authoritative. Repair a stale or missing range
     // file after a stop between the section commit and the range-file update.
