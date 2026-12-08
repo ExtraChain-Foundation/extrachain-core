@@ -74,6 +74,30 @@ int main(int argc, char* argv[]) {
     const bool reversed =
         balances[sender_key] == BigNumberFloat("0") && balances[receiver_key] == BigNumberFloat("0");
 
+    // Minted ROCC from FrozenMintSince on also goes to the frozen key of the receiver, and the
+    // reverse walk takes it out again. Earlier mints and other tokens stay spendable.
+    {
+        const TokenId rocc(ChainConst::ROCC_TOKEN_ID);
+        TEST_REQUIRE(frozen_mint_token() != rocc && !frozen_mint_token().is_zero());
+        Transaction early;
+        early.set_type(TransactionType::Minting);
+        early.set_sender(ActorId(ChainConst::ROCC_OWNER_ID));
+        early.set_receiver(receiver.value());
+        early.set_token(rocc);
+        early.set_amount(BigNumberFloat(2));
+        early.set_timestamp(FrozenMintSince - 1);
+        Transaction late = early;
+        late.set_amount(BigNumberFloat(5));
+        late.set_timestamp(FrozenMintSince);
+        Balances minted;
+        cache.apply_transaction_delta(early, minted);
+        cache.apply_transaction_delta(late, minted);
+        TEST_REQUIRE_EQ(minted.at({ receiver.value(), rocc }), BigNumberFloat(7));
+        TEST_REQUIRE_EQ(minted.at({ receiver.value(), frozen_mint_token() }), BigNumberFloat(5));
+        cache.apply_transaction(late, minted, true);
+        TEST_REQUIRE_EQ(minted.at({ receiver.value(), frozen_mint_token() }), BigNumberFloat(0));
+    }
+
     const auto original_path = std::filesystem::current_path();
     const auto directory =
         std::filesystem::temp_directory_path() / ("extrachain-contract-balances-" + Utils::generate_random_hex(8));

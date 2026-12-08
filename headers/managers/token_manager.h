@@ -280,6 +280,8 @@ private:
     struct MigrationSnapshot {
         TokenMigrationReadinessResponse                 readiness;
         std::vector<std::pair<ActorId, BigNumberFloat>> balances;
+        // The frozen minted part of each ROCC balance, which the contract keeps locked.
+        std::map<ActorId, BigNumberFloat> locked;
     };
 
     std::vector<MigrationPlanRecord>   migration_plans() const;

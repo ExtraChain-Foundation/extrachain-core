@@ -2067,7 +2067,6 @@ void NetworkService::message_received(const std::string &message,
     const MessageStatus status       = message_body.status;
     const std::string  &serialized   = message_body.data;
     const std::string  &message_id   = message_body.message_id;
-    const bool          is_luminance = node_id.actor_id == node->network_id();
 
     if (status == MessageStatus::Request || status == MessageStatus::NoStatus) {
         bool should_ignore = (type == MessageType::DagTransaction || type == MessageType::NewActor
@@ -2827,13 +2826,9 @@ void NetworkService::message_received(const std::string &message,
     }
 
     case MessageType::DagTransactionResult: {
+        // A result from any peer is advisory: the node admits the transaction again by its own checks.
         if (status != MessageStatus::Response)
             break;
-#ifdef IS_APP_UI_CLIENT // only for ui clients, not for consoles, luminance priority
-        if (!is_luminance) {
-            return;
-        }
-#endif
 
         auto transaction_result = MessagePack::deserialize<TransactionResult>(serialized);
         if (!transaction_result.has_value()) {
@@ -2958,10 +2953,8 @@ void NetworkService::message_received(const std::string &message,
 
     case MessageType::DagLightData: {
         if (status == MessageStatus::Request) {
-#ifdef IS_APP_UI_CLIENT // only for ui clients, not for consoles, luminance priority
-            if (!is_luminance) {
-                return;
-            }
+#ifdef IS_APP_UI_CLIENT // A UI client does not serve snapshots; full nodes and consoles do
+            return;
 #endif
 
             if (serialized.size() > 16 * 1024)

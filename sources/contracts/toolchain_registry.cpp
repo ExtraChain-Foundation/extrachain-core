@@ -12,6 +12,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <map>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -149,17 +152,15 @@ namespace ExtraChain::Contracts {
                       });
         }
 
-        bool verify_signed_row(ExtraChain::Core::ExtraChainNode* node,
-                               Dfs::DirRow                       row,
-                               const ActorId&                    network_id) {
-            if (row.owner_id != network_id || row.actor_id != network_id) {
+        bool verify_signed_row(ExtraChain::Core::ExtraChainNode* node, Dfs::DirRow row, const ActorId& owner_id) {
+            if (row.owner_id != owner_id || row.actor_id != owner_id) {
                 return false;
             }
-            const auto actor = node->actor_index()->read_actor(network_id, ActorGetType::NoRequest);
+            const auto actor = node->actor_index()->read_actor(owner_id, ActorGetType::NoRequest);
             if (!actor.has_value()) {
                 return false;
             }
-            const auto verified = actor->key().verify(row.calculate_hash(network_id), row.sign);
+            const auto verified = actor->key().verify(row.calculate_hash(owner_id), row.sign);
             return verified.has_value() && *verified;
         }
 
@@ -170,16 +171,16 @@ namespace ExtraChain::Contracts {
 
         bool verify_toolchain_row(ExtraChain::Core::ExtraChainNode* node,
                                   Dfs::DirRow                       row,
-                                  const ActorId&                    network_id) {
+                                  const ActorId&                    owner_id) {
             return toolchain_file_state(row.state) && !row.encryption
                    && row.folder == Dfs::Basic::TEMPLATE_CONTRACT_TOOLCHAIN
-                   && verify_signed_row(node, std::move(row), network_id);
+                   && verify_signed_row(node, std::move(row), owner_id);
         }
 
         bool verify_chain(ExtraChain::Core::ExtraChainNode* node,
                           const std::vector<Dfs::DirRow>&   rows,
                           const Dfs::DirRow&                leaf,
-                          const ActorId&                    network_id) {
+                          const ActorId&                    owner_id) {
             std::unordered_map<std::string, Dfs::DirRow> by_id;
             by_id.reserve(rows.size());
             for (const auto& row : rows) {
@@ -188,7 +189,7 @@ namespace ExtraChain::Contracts {
             std::unordered_set<std::string> visited;
             auto                            current = leaf;
             while (true) {
-                if (!visited.emplace(current.file_id).second || !verify_signed_row(node, current, network_id)) {
+                if (!visited.emplace(current.file_id).second || !verify_signed_row(node, current, owner_id)) {
                     return false;
                 }
                 if (!current.prev_file_id.has_value() || current.prev_file_id->empty()) {
@@ -204,16 +205,16 @@ namespace ExtraChain::Contracts {
 
         std::expected<std::vector<std::uint8_t>, ToolchainFailure> read_content(
             ExtraChain::Core::ExtraChainNode* node,
-            const ActorId&                    network_id,
+            const ActorId&                    owner_id,
             const Dfs::DirRow&                row) {
             if (row.state != Dfs::FileState::Ready) {
-                node->dfs()->request_file(network_id, row.file_id);
+                node->dfs()->request_file(owner_id, row.file_id);
                 return std::unexpected(
                     failure(ToolchainError::Unavailable, "Toolchain data is not available locally"));
             }
-            auto content = Dfs::Tables::DirsFile::ActorSpace::get_file_content(network_id, row.file_id);
+            auto content = Dfs::Tables::DirsFile::ActorSpace::get_file_content(owner_id, row.file_id);
             if (!content.has_value()) {
-                node->dfs()->request_file(network_id, row.file_id);
+                node->dfs()->request_file(owner_id, row.file_id);
                 return std::unexpected(
                     failure(ToolchainError::Unavailable, "Toolchain data is not available locally"));
             }
@@ -227,6 +228,33 @@ namespace ExtraChain::Contracts {
 
     ToolchainRegistry::ToolchainRegistry(ExtraChain::Core::ExtraChainNode* node)
         : node_(node) {
+        for (const auto hash : ReleaseToolchainHashes) {
+            accepted_.emplace(hash);
+        }
+        if (const char* setting = std::getenv("EXC_ACCEPTED_TOOLCHAINS"); setting != nullptr) {
+            std::string_view hashes(setting);
+            while (!hashes.empty()) {
+                const auto end  = std::min(hashes.find(','), hashes.size());
+                const auto hash = hashes.substr(0, end);
+                if (valid_hash(hash)) {
+                    accepted_.emplace(hash);
+                }
+                hashes.remove_prefix(std::min(end + 1, hashes.size()));
+            }
+        }
+    }
+
+    void ToolchainRegistry::accept_package(std::string hash) {
+        if (!valid_hash(hash)) {
+            return;
+        }
+        std::scoped_lock lock(accepted_mutex_);
+        accepted_.insert(std::move(hash));
+    }
+
+    bool ToolchainRegistry::accepted(std::string_view hash) const {
+        std::scoped_lock lock(accepted_mutex_);
+        return accepted_.contains(std::string(hash));
     }
 
     std::expected<ToolchainManifest, ToolchainFailure> ToolchainRegistry::manifest(
@@ -235,52 +263,69 @@ namespace ExtraChain::Contracts {
         if (node_ == nullptr || node_->dfs() == nullptr || node_->actor_index() == nullptr) {
             return std::unexpected(failure(ToolchainError::Unavailable, "ExtraChain DFS is not ready"));
         }
-        const auto network_id = node_->network_id();
-        if (network_id.is_zero()) {
-            return std::unexpected(failure(ToolchainError::Unavailable, "ExtraChain network ID is not ready"));
-        }
-        auto rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(node_->dfs()->get_db_instance(), network_id);
-        if (!rows.has_value()) {
-            return std::unexpected(failure(ToolchainError::Unavailable, "Toolchain manifest is not known"));
-        }
-        std::vector<Dfs::DirRow> manifests;
+        struct Candidate {
+            ActorId     owner;
+            Dfs::DirRow row;
+        };
+        const auto                                  db            = node_->dfs()->get_db_instance();
         const auto               language_name = std::string(toolchain_language_name(language));
-        std::ranges::copy_if(*rows, std::back_inserter(manifests), [&](const Dfs::DirRow& row) {
-            const bool legacy_rust =
-                language == ToolchainLanguage::Rust && row.name.starts_with("contract-toolchain-manifest-");
-            const bool named = row.name.starts_with("contract-toolchain-" + language_name + "-manifest-");
-            return row.folder == Dfs::Basic::TEMPLATE_CONTRACT_TOOLCHAIN && (legacy_rust || named)
-                   && row.name.ends_with(".json") && toolchain_file_state(row.state);
-        });
-        std::ranges::sort(manifests, std::greater {}, &Dfs::DirRow::name);
-        for (auto row : manifests) {
-            if (!verify_toolchain_row(node_, row, network_id) || !verify_chain(node_, *rows, row, network_id)) {
+        std::vector<Candidate>                      candidates;
+        std::map<ActorId, std::vector<Dfs::DirRow>> owner_rows;
+        for (const auto& owner : Dfs::Tables::DirsFile::ActorSpace::get_owners(db)) {
+            auto rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db, owner);
+            if (!rows.has_value()) {
                 continue;
             }
-            auto content = read_content(node_, network_id, row);
-            if (!content.has_value()) {
-                // A newer signed release can revoke the previous one. Wait for its content.
-                return std::unexpected(content.error());
+            for (const auto& row : *rows) {
+                const bool legacy_rust =
+                    language == ToolchainLanguage::Rust && row.name.starts_with("contract-toolchain-manifest-");
+                const bool named = row.name.starts_with("contract-toolchain-" + language_name + "-manifest-");
+                if (row.folder == Dfs::Basic::TEMPLATE_CONTRACT_TOOLCHAIN && (legacy_rust || named)
+                    && row.name.ends_with(".json") && toolchain_file_state(row.state)) {
+                    candidates.push_back({ owner, row });
+                }
             }
-            const auto parsed = Json::deserialize<ToolchainManifest>(
+            owner_rows.emplace(owner, std::move(*rows));
+        }
+        std::optional<ToolchainManifest> selected;
+        std::optional<ToolchainFailure>  waiting;
+        for (const auto& [owner, row] : candidates) {
+            if (!verify_toolchain_row(node_, row, owner)
+                || !verify_chain(node_, owner_rows.at(owner), row, owner)) {
+                continue;
+            }
+            auto content = read_content(node_, owner, row);
+            if (!content.has_value()) {
+                waiting = content.error();
+                continue;
+            }
+            auto parsed = Json::deserialize<ToolchainManifest>(
                 std::string(reinterpret_cast<const char*>(content->data()), content->size()));
             if (!parsed.has_value() || !valid_manifest(*parsed, language)) {
                 continue;
             }
-            if (parsed->release_sequence < minimum_release_sequence) {
-                return std::unexpected(
-                    failure(ToolchainError::Downgrade, "Toolchain release is older than the accepted release"));
+            std::erase_if(parsed->packages, [this](const ToolchainPackage& package) {
+                return !accepted(package.hash);
+            });
+            if (parsed->packages.empty() || !compatible(extrachain_version, parsed->core_min, parsed->core_max)) {
+                continue;
             }
-            if (!compatible(extrachain_version, parsed->core_min, parsed->core_max)) {
-                return std::unexpected(failure(ToolchainError::IncompatibleCore,
-                                               "Toolchain release is not compatible with this Core"));
+            if (!selected.has_value() || parsed->release_sequence > selected->release_sequence) {
+                selected = std::move(parsed.value());
             }
-            if (std::ranges::find(parsed->revoked_versions, parsed->version) != parsed->revoked_versions.end()) {
-                return std::unexpected(failure(ToolchainError::Revoked, "Toolchain release is revoked"));
-            }
-            return *parsed;
         }
-        return std::unexpected(failure(ToolchainError::InvalidManifest, "No valid toolchain manifest was found"));
+        if (!selected.has_value()) {
+            if (waiting.has_value()) {
+                return std::unexpected(waiting.value());
+            }
+            return std::unexpected(failure(ToolchainError::InvalidManifest,
+                                           "No manifest with an accepted toolchain package was found"));
+        }
+        if (selected->release_sequence < minimum_release_sequence) {
+            return std::unexpected(
+                failure(ToolchainError::Downgrade, "Toolchain release is older than the accepted release"));
+        }
+        return selected.value();
     }
 
     std::expected<ToolchainManifest, ToolchainFailure> ToolchainRegistry::manifest(
@@ -290,22 +335,35 @@ namespace ExtraChain::Contracts {
 
     std::expected<std::vector<std::uint8_t>, ToolchainFailure> ToolchainRegistry::package(
         const ToolchainPackage& requested) const {
+        if (!accepted(requested.hash)) {
+            return std::unexpected(
+                failure(ToolchainError::Unauthorized, "This node does not accept the toolchain package hash"));
+        }
+        return read_package(requested);
+    }
+
+    std::expected<std::vector<std::uint8_t>, ToolchainFailure> ToolchainRegistry::read_package(
+        const ToolchainPackage& requested) const {
         if (node_ == nullptr || node_->dfs() == nullptr) {
             return std::unexpected(failure(ToolchainError::Unavailable, "ExtraChain DFS is not ready"));
         }
-        const auto network_id = node_->network_id();
-        auto       row        = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(node_->dfs()->get_db_instance(),
-                                                                  network_id,
+        const auto owner = ActorId::create(requested.owner_id);
+        if (!owner.has_value() || owner->is_zero()) {
+            return std::unexpected(failure(ToolchainError::PackageNotFound, "Toolchain package has no publisher"));
+        }
+        const auto owner_id = owner.value();
+        auto       row      = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(node_->dfs()->get_db_instance(),
+                                                                  owner_id,
                                                                   requested.file_id,
                                                                   "file_id");
         const auto rows =
-            Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(node_->dfs()->get_db_instance(), network_id);
+            Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(node_->dfs()->get_db_instance(), owner_id);
         if (!row.has_value() || !rows.has_value() || row->name != requested.file_name
-            || !verify_toolchain_row(node_, *row, network_id) || !verify_chain(node_, *rows, *row, network_id)) {
-            return std::unexpected(failure(ToolchainError::PackageNotFound,
-                                           "Toolchain package is not signed by the network address"));
+            || !verify_toolchain_row(node_, *row, owner_id) || !verify_chain(node_, *rows, *row, owner_id)) {
+            return std::unexpected(
+                failure(ToolchainError::PackageNotFound, "Toolchain package is not signed by its publisher"));
         }
-        auto content = read_content(node_, network_id, *row);
+        auto content = read_content(node_, owner_id, *row);
         if (!content.has_value()) {
             return std::unexpected(content.error());
         }
@@ -329,13 +387,12 @@ namespace ExtraChain::Contracts {
             || !version_parts(version).has_value()) {
             return std::unexpected(failure(ToolchainError::StorageError, "Toolchain package is empty"));
         }
-        const auto network_id = node_->network_id();
-        const auto wallet     = node_->account_controller()->current_wallet();
-        if (network_id.is_zero() || wallet.empty() || wallet.id() != network_id) {
-            return std::unexpected(failure(ToolchainError::Unauthorized,
-                                           "Only the ExtraChain network address can publish toolchains"));
+        const auto wallet = node_->account_controller()->current_wallet();
+        if (wallet.empty()) {
+            return std::unexpected(failure(ToolchainError::Unauthorized, "No account can publish the toolchain"));
         }
-        const auto hash   = content_hash(content);
+        const auto publisher = wallet.id();
+        const auto hash      = content_hash(content);
         const auto name   = fmt::format("contract-toolchain-{}-{}-{}-{}-{}.{}",
                                       toolchain_language_name(language),
                                       version,
@@ -343,9 +400,9 @@ namespace ExtraChain::Contracts {
                                       architecture,
                                       hash.substr(0, 12),
                                       archive_format);
-        auto       stored = node_->dfs()->store_data_as_file(network_id,
-                                                       network_id,
-                                                             { content.begin(), content.end() },
+        auto       stored    = node_->dfs()->store_data_as_file(publisher,
+                                                       publisher,
+                                                                { content.begin(), content.end() },
                                                        Dfs::Basic::TEMPLATE_CONTRACT_TOOLCHAIN,
                                                        name,
                                                        Dfs::DataSecurity::Public);
@@ -354,6 +411,7 @@ namespace ExtraChain::Contracts {
                 failure(ToolchainError::StorageError, "Cannot publish the toolchain package to DFS"));
         }
         return ToolchainPackage {
+            .owner_id       = publisher.to_string(),
             .platform       = std::move(platform),
             .architecture   = std::move(architecture),
             .archive_format = std::move(archive_format),
@@ -385,18 +443,17 @@ namespace ExtraChain::Contracts {
             || !valid_manifest(value, language.value())) {
             return std::unexpected(failure(ToolchainError::InvalidManifest, "Toolchain manifest is incomplete"));
         }
-        const auto network_id = node_->network_id();
-        const auto wallet     = node_->account_controller()->current_wallet();
-        if (network_id.is_zero() || wallet.empty() || wallet.id() != network_id) {
-            return std::unexpected(failure(ToolchainError::Unauthorized,
-                                           "Only the ExtraChain network address can publish toolchains"));
+        const auto wallet = node_->account_controller()->current_wallet();
+        if (wallet.empty()) {
+            return std::unexpected(failure(ToolchainError::Unauthorized, "No account can publish the toolchain"));
         }
-        const auto current = manifest(language.value());
+        const auto publisher = wallet.id();
+        const auto current   = manifest(language.value());
         if (current.has_value() && value.release_sequence <= current->release_sequence) {
             return std::unexpected(failure(ToolchainError::Downgrade, "Toolchain release sequence must increase"));
         }
         for (const auto& artifact : value.packages) {
-            auto verified = package(artifact);
+            auto verified = read_package(artifact);
             if (!verified.has_value()) {
                 return std::unexpected(verified.error());
             }
@@ -404,8 +461,8 @@ namespace ExtraChain::Contracts {
         const auto json = Json::serialize(value);
         const auto name =
             fmt::format("contract-toolchain-{}-manifest-r{:020}.json", value.language, value.release_sequence);
-        auto stored = node_->dfs()->store_data_as_file(network_id,
-                                                       network_id,
+        auto stored = node_->dfs()->store_data_as_file(publisher,
+                                                       publisher,
                                                        { json.begin(), json.end() },
                                                        Dfs::Basic::TEMPLATE_CONTRACT_TOOLCHAIN,
                                                        name,

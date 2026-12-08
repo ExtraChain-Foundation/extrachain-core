@@ -158,13 +158,21 @@ class Stand:
                            '17593', '8', '1' if index == 0 and not resume else '0', '18000', self.barrier, '1', '1'],
                           f'node-{index}.log', environment=environment)
 
+    # Each node uses only the toolchain packages whose hashes its operator accepts.
+    def accept(self, digest):
+        self.accepted.append(digest)
+        for index in range(len(self.nodes)):
+            assert self.node(index, 'accept', hash=digest)['ok']
+
     def publish(self):
         self.manifests = {}
+        self.accepted = []
         for language in ('assemblyscript', 'rust'):
             path = self.args.packages / f'{language}-0.3.0.tar.xz'
             package = self.node(0, 'publish-package', timeout=180, language=language,
                                 path=str(path), version='0.3.0')
             assert package['ok'], package
+            self.accept(package['package']['hash'])
             manifest = dict(schema=3, release_sequence=1, channel='stable', language=language,
                             version='0.3.0', compiler_version='0.28.20' if language == 'assemblyscript' else '1.97.0',
                             runtime_version='24.10.0' if language == 'assemblyscript' else '1.97.0',
@@ -211,6 +219,7 @@ class Stand:
                 shutil.copy2(self.homes[0] / 'consensus' / f'{document}.msgpack',
                              data / 'consensus' / f'{document}.msgpack')
         environment = dict(self.environment, EXCO_UI_BRIDGE=str(self.bridge), EXCO_UI_BIND='127.0.0.9',
+                           EXC_ACCEPTED_TOOLCHAINS=','.join(self.accepted),
                            XDG_DATA_HOME=str(self.bridge / 'xdg'), XDG_CONFIG_HOME=str(self.bridge / 'config'),
                            QT_QPA_PLATFORM='offscreen', QT_QUICK_BACKEND='software', QSG_RHI_BACKEND='software')
         self.client = self.start([self.args.client, '--viewport=1600x1100'], f'ui-{language}.log',
@@ -472,6 +481,9 @@ class Stand:
             self.checked([self.args.build / 'extrachain-dag-audit', home,
                           'seed' if index == 0 else 'joiner'], f'audit-{index}.log')
         self.nodes = [self.start_node(index, resume=True) for index in range(8)]
+        for digest in self.accepted:
+            for index in range(len(self.nodes)):
+                assert self.node(index, 'accept', hash=digest)['ok']
         for language, record in self.result['languages'].items():
             restored = self.consistent(record['contract'])
             assert restored['state_hash'] == record['final']['state_hash'], restored
@@ -500,10 +512,14 @@ class Stand:
 
     def negative_packages(self):
         for language, manifest in self.manifests.items():
-            denied = self.node(1, 'publish-package-current', language=language,
-                               path=str(self.args.packages / f'{language}-0.3.0.tar.xz'), version='0.3.0')
-            assert not denied['ok'] and 'network address' in denied['error'], denied
-            damaged = dict(manifest['packages'][0], hash='0' * 64)
+            # Another account publishes a package; a node does not use it without the hash.
+            other = self.node(1, 'publish-package-current', language=language,
+                              path=str(self.args.packages / f'{language}-0.3.0.tar.xz'), version='0.3.0')
+            assert other['ok'], other
+            foreign = dict(other['package'], hash='1' * 64)
+            denied = self.node(1, 'package', package=json.dumps(foreign))
+            assert not denied['ok'] and 'accept' in denied['error'], denied
+            damaged = dict(manifest['packages'][0], size=manifest['packages'][0]['size'] + 1)
             denied = self.node(1, 'package', package=json.dumps(damaged))
             assert not denied['ok'] and 'match' in denied['error'], denied
             invalid = dict(manifest, contract_abi='999')

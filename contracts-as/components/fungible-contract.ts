@@ -16,7 +16,7 @@ import {
 const MAX_NAME_BYTES: i32 = 64;
 const MAX_SYMBOL_BYTES: i32 = 12;
 const MAX_ARGUMENT_ENTRIES: i32 = 16384;
-const STATE_VERSION: u64 = 4;
+const STATE_VERSION: u64 = 5;
 const BALANCE_TAG: u8 = 0x62;
 const ALLOWANCE_TAG: u8 = 0x61;
 const LOCKED_TAG: u8 = 0x6c;
@@ -46,6 +46,7 @@ class TokenState {
   legacySource: string = "";
   importedParts: u64 = 0;
   parts: u64 = 0;
+  mintLocks: bool = false;
 
   static decode(source: Uint8Array): TokenState | null {
     const state = new TokenState();
@@ -67,11 +68,12 @@ class TokenState {
     if (freezeLastUnit === null) return null;
     state.freezeLastUnit = freezeLastUnit;
     state.freezeLastEnabled = decoder.boolean();
-    if (decoder.array() != 4) return null;
+    if (decoder.array() != 5) return null;
     state.migrationReady = decoder.boolean();
     state.legacySource = decoder.string();
     state.importedParts = decoder.u64();
     state.parts = decoder.u64();
+    state.mintLocks = decoder.boolean();
     return decoder.empty() ? state : null;
   }
 
@@ -89,11 +91,12 @@ class TokenState {
     encoder.array(2);
     encoder.amount(this.freezeLastUnit);
     encoder.boolean(this.freezeLastEnabled);
-    encoder.array(4);
+    encoder.array(5);
     encoder.boolean(this.migrationReady);
     encoder.string(this.legacySource);
     encoder.u64(this.importedParts);
     encoder.u64(this.parts);
+    encoder.boolean(this.mintLocks);
     return encoder.finish();
   }
 
@@ -229,16 +232,27 @@ class Restored {
   constructor(public ok: bool, public error: string) {}
 }
 
-function restoreBalances(state: TokenState, decoder: Decoder, count: i32): Restored {
+// In a legacy import each balance carries its locked part, which cannot be larger than the
+// balance. The initial balances of a new token have no locked part.
+function restoreBalances(state: TokenState, decoder: Decoder, count: i32, withLocks: bool): Restored {
   for (let index = 0; index < count; ++index) {
-    if (decoder.array() != 2) return new Restored(false, "Invalid legacy balance");
+    if (decoder.array() != (withLocks ? 3 : 2)) return new Restored(false, "Invalid legacy balance");
     const key = decoder.actorKey(BALANCE_TAG);
     const amount = decoder.amount();
-    if (key === null || amount === null || amount.isZero()) return new Restored(false, "Invalid legacy balance");
+    const locked = withLocks ? decoder.amount() : Amount.zero();
+    if (key === null || amount === null || locked === null || amount.isZero()) {
+      return new Restored(false, "Invalid legacy balance");
+    }
     if (!readAmount(key).isZero()) return new Restored(false, "The restored actor is duplicated");
+    if (amount.lessThan(locked)) return new Restored(false, "The locked amount is larger than the balance");
     const supply = state.totalSupply.checkedAdd(amount);
     if (supply === null) return new Restored(false, "The restored supply is too large");
     writeAmount(key, amount);
+    if (!locked.isZero()) {
+      const lockedKey = key.slice(0);
+      lockedKey[0] = LOCKED_TAG;
+      writeAmount(lockedKey, locked);
+    }
     state.totalSupply = supply;
   }
   return new Restored(true, "");
@@ -373,7 +387,7 @@ export class StandardFungibleContract implements Contract {
     }
     response.data = receiptData(count > 0 ? "migrated" : "mint", request.caller, supply);
     if (count > 0) {
-      const restored = restoreBalances(state, decoder, count);
+      const restored = restoreBalances(state, decoder, count, false);
       if (!restored.ok) return InvokeResponse.failure(request.state, restored.error);
       if (!decoder.empty() || !state.totalSupply.equals(supply)) {
         return InvokeResponse.failure(request.state, "Migration supply does not match balances");
@@ -397,7 +411,7 @@ export class StandardFungibleContract implements Contract {
       return InvokeResponse.failure(request.state, "Only the owner can perform this operation");
     }
     const decoder = new Decoder(request.argumentsData);
-    if (decoder.array() != 5) return InvokeResponse.failure(request.state, "Invalid contract arguments");
+    if (decoder.array() != 6) return InvokeResponse.failure(request.state, "Invalid contract arguments");
     const legacySource = decodeActor(decoder);
     const supply = decoder.amount();
     const part = decoder.u64();
@@ -414,8 +428,10 @@ export class StandardFungibleContract implements Contract {
       return InvokeResponse.failure(request.state, "Legacy import part is out of order");
     }
     if (count == 0) return InvokeResponse.failure(request.state, "Legacy balances are empty");
-    const restored = restoreBalances(state, decoder, count);
+    const restored = restoreBalances(state, decoder, count, true);
     if (!restored.ok) return InvokeResponse.failure(request.state, restored.error);
+    const keepMint = decoder.boolean();
+    if (!decoder.valid) return InvokeResponse.failure(request.state, "Invalid contract arguments");
     if (!decoder.empty()) return InvokeResponse.failure(request.state, "Contract arguments have trailing data");
     state.importedParts = part + 1;
     state.parts = parts;
@@ -433,7 +449,8 @@ export class StandardFungibleContract implements Contract {
     }
     state.migrationReady = false;
     state.legacySource = legacySource.value;
-    state.mintEnabled = false;
+    state.mintEnabled = keepMint;
+    state.mintLocks = keepMint;
     response.data = receiptData("migrated", state.legacySource, supply);
     response.events.push(new ContractEvent("migrated", stringData(state.legacySource)));
     return response;
@@ -515,6 +532,14 @@ export class StandardFungibleContract implements Contract {
     const minted = event("mint", [pair.actor.value], [pair.amount]);
     response.events.push(minted);
     response.effects.push(tokenEffect(request.contractId, minted));
+    if (state.mintLocks) {
+      const locked = state.lockedBalance(pair.actor).checkedAdd(pair.amount);
+      if (locked === null) return InvokeResponse.failure(request.state, "Supply overflow");
+      state.setLockedBalance(pair.actor, locked);
+      const lockedEvent = event("lock", [pair.actor.value], [locked]);
+      response.events.push(lockedEvent);
+      response.effects.push(tokenEffect(request.contractId, lockedEvent));
+    }
     return response;
   }
 

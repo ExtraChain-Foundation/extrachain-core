@@ -224,12 +224,19 @@ namespace {
         return static_cast<std::uint32_t>(std::max<std::size_t>(1, (holders + size - 1) / size));
     }
 
+    // Only ROCC had a mint right. Its owner keeps it in the contract, and each mint stays
+    // locked there, as the minted ROCC in the DAG stayed frozen.
+    bool keeps_mint(const TokenId &token_id) {
+        return token_id == TokenId(ChainConst::ROCC_TOKEN_ID);
+    }
+
     // One ordered part of the sorted snapshot. Every part carries the supply of the snapshot,
-    // so the last part can check the total.
+    // so the last part can check the total. Each balance carries its locked part.
     std::expected<std::vector<std::uint8_t>, CreateTokenError> legacy_import_arguments(
         const TokenId                                         &token_id,
         std::uint32_t                                          decimals,
         const std::vector<std::pair<ActorId, BigNumberFloat>> &balances,
+        const std::map<ActorId, BigNumberFloat>               &locked,
         std::uint32_t                                          part) {
         BigNumberFloat supply(0);
         for (const auto &[_, balance] : balances) {
@@ -244,7 +251,7 @@ namespace {
         const auto       last  = std::min(balances.size(), first + ExtraChain::Contracts::LegacyImportPartHolders);
         msgpack::sbuffer buffer;
         msgpack::packer  packer(buffer);
-        packer.pack_array(5);
+        packer.pack_array(6);
         packer.pack(token_id.to_string());
         packer.pack(supply_units.value());
         packer.pack(part);
@@ -252,14 +259,20 @@ namespace {
         packer.pack_array(static_cast<std::uint32_t>(last - first));
         for (auto index = first; index < last; ++index) {
             const auto &[actor_id, balance] = balances[index];
-            auto units = base_units(balance, decimals);
-            if (!units.has_value() || units.value() == "0") {
+            const auto frozen               = locked.find(actor_id);
+            auto       units                = base_units(balance, decimals);
+            auto       locked_units =
+                base_units(frozen == locked.end() ? BigNumberFloat(0) : std::min(frozen->second, balance),
+                           decimals);
+            if (!units.has_value() || units.value() == "0" || !locked_units.has_value()) {
                 return std::unexpected(CreateTokenError::InvalidAmount);
             }
-            packer.pack_array(2);
+            packer.pack_array(3);
             packer.pack(actor_id.to_string());
             packer.pack(units.value());
+            packer.pack(locked_units.value());
         }
+        packer.pack(keeps_mint(token_id));
         auto *begin = reinterpret_cast<const std::uint8_t *>(buffer.data());
         return std::vector<std::uint8_t>(begin, begin + buffer.size());
     }
@@ -727,7 +740,11 @@ std::expected<TokenData, CreateTokenError> TokenManager::submit_legacy_import(co
         return std::unexpected(CreateTokenError::InvalidOwnerId);
     }
     const auto parts = legacy_import_parts(snapshot.value().balances.size());
-    auto arguments   = legacy_import_arguments(token_id, record->plan.decimals, snapshot.value().balances, part);
+    auto       arguments = legacy_import_arguments(token_id,
+                                             record->plan.decimals,
+                                             snapshot.value().balances,
+                                             snapshot.value().locked,
+                                             part);
     if (!arguments.has_value()) {
         return std::unexpected(arguments.error());
     }
@@ -888,7 +905,7 @@ std::expected<Transaction, CreateTokenError> TokenManager::link_legacy_token(con
     std::ranges::sort(holdings, {}, [](const auto &entry) {
         return entry.first.to_string();
     });
-    const auto trial = legacy_import_arguments(token_id, found->decimals, holdings, 0);
+    const auto trial = legacy_import_arguments(token_id, found->decimals, holdings, {}, 0);
     if (holdings.size() > MaximumLegacyTokenHolders || !trial.has_value()
         || !node->contract_manager()
                 ->prepare_call(target_contract_id.to_string(),
@@ -1233,11 +1250,14 @@ std::expected<TokenManager::MigrationSnapshot, CreateTokenError> TokenManager::m
     const auto actors = token_holders(record.plan.legacy_token_id, record.plan.cutoff_section);
     const auto values = node->dag()->calculate_actors_balance(actors, record.plan.cutoff_section);
     std::vector<std::pair<ActorId, BigNumberFloat>> balances;
+    std::map<ActorId, BigNumberFloat>               locked;
     BigNumberFloat                                  supply(0);
     for (const auto &[key, balance] : values) {
         if (key.second == record.plan.legacy_token_id && balance > 0) {
             balances.emplace_back(key.first, balance);
             supply += balance;
+        } else if (keeps_mint(record.plan.legacy_token_id) && key.second == frozen_mint_token() && balance > 0) {
+            locked.emplace(key.first, balance);
         }
     }
     std::ranges::sort(balances, {}, [](const auto &entry) {
@@ -1273,6 +1293,7 @@ std::expected<TokenManager::MigrationSnapshot, CreateTokenError> TokenManager::m
                 .ready                 = true,
             },
         .balances = std::move(balances),
+        .locked   = std::move(locked),
     };
     std::scoped_lock lock(snapshot_cache_mutex_);
     if (snapshot_cache_.size() >= MaximumCachedSnapshots) {
@@ -1312,6 +1333,7 @@ TransactionProveError TokenManager::validate_legacy_import(const Transaction    
     const auto expected = legacy_import_arguments(record->plan.legacy_token_id,
                                                   record->plan.decimals,
                                                   snapshot->balances,
+                                                  snapshot->locked,
                                                   manifest.part);
     return expected.has_value() && std::ranges::equal(*expected, arguments)
                ? TransactionProveError::NoError

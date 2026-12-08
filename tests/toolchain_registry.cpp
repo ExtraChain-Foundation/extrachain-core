@@ -16,15 +16,17 @@ int main() {
     std::filesystem::create_directories(root);
     std::filesystem::current_path(root);
     TestSupport::Runner tests;
-    tests.run("Signed toolchain metadata starts absent content downloads", [&] {
+    tests.run("Toolchains of any publisher count only with an accepted package hash", [&] {
         auto settings       = Utils::read_settings();
         settings.gateway    = "127.0.0.1";
         Utils::write_settings(settings);
         auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
         node->process();
         TEST_REQUIRE(node->create_new_network("toolchain-test", "toolchain-password"));
-        const auto owner    = node->network_id();
+        // The publisher is an ordinary account: the network address has no toolchain right.
         auto*      accounts = node->account_controller();
+        const auto owner    = accounts->create_wallet().id();
+        TEST_REQUIRE(owner != node->network_id());
         TEST_REQUIRE(accounts->profile(accounts->current_profile().system().id()).change_current(owner));
         auto*                           registry = node->toolchain_registry();
         const std::vector<std::uint8_t> bytes { 1, 2, 3 };
@@ -52,8 +54,17 @@ int main() {
             .created            = 1,
             .packages           = { package.value() },
         };
+        TEST_REQUIRE_EQ(package.value().owner_id, owner.to_string());
         const auto published = registry->publish_manifest(manifest);
         TEST_REQUIRE_MESSAGE(published.has_value(), published.has_value() ? "" : published.error().detail);
+        // A node does not use a package that its release or its operator did not accept.
+        const auto unaccepted = registry->manifest(ToolchainLanguage::AssemblyScript);
+        TEST_REQUIRE(!unaccepted.has_value());
+        TEST_REQUIRE_EQ(unaccepted.error().error, ToolchainError::InvalidManifest);
+        TEST_REQUIRE_EQ(registry->package(package.value()).error().error, ToolchainError::Unauthorized);
+        registry->accept_package("not a hash");
+        TEST_REQUIRE(!registry->accepted("not a hash"));
+        registry->accept_package(package.value().hash);
         TEST_REQUIRE(registry->manifest(ToolchainLanguage::AssemblyScript).has_value());
         const auto row = Dfs::Tables::DirsFile::ActorSpace::search_file_by_folder_and_name(
             node->dfs()->get_db_instance(),
@@ -88,10 +99,13 @@ int main() {
                                                              Dfs::FileState::Ready);
         TEST_REQUIRE(registry->manifest(ToolchainLanguage::AssemblyScript).has_value());
         TEST_REQUIRE_EQ(registry->package(package.value()).value(), bytes);
-        auto revoked             = manifest;
-        revoked.release_sequence = 2;
-        revoked.revoked_versions = { "0.3.0" };
-        TEST_REQUIRE(registry->publish_manifest(revoked).has_value());
+        auto next             = manifest;
+        next.release_sequence = 2;
+        TEST_REQUIRE(registry->publish_manifest(next).has_value());
+        TEST_REQUIRE_EQ(registry->manifest(ToolchainLanguage::AssemblyScript).value().release_sequence,
+                        std::uint64_t(2));
+        TEST_REQUIRE_EQ(registry->manifest(ToolchainLanguage::AssemblyScript, 3).error().error,
+                        ToolchainError::Downgrade);
         const auto latest = Dfs::Tables::DirsFile::ActorSpace::search_file_by_folder_and_name(
             db,
             owner,
@@ -100,25 +114,23 @@ int main() {
         TEST_REQUIRE(latest.has_value());
         const auto latest_path = root / "dfs" / owner.to_string() / latest.value().file_id;
         std::filesystem::rename(latest_path, root / "saved-latest");
+        // While the newest manifest is not here, the node uses the newest one that is here.
         for (const auto state : { Dfs::FileState::Known, Dfs::FileState::Partial }) {
             Dfs::Tables::DirsFile::ActorSpace::update_file_state(db, owner, latest.value().file_id, state);
             const auto pending_latest = registry->manifest(ToolchainLanguage::AssemblyScript);
-            TEST_REQUIRE(!pending_latest.has_value());
-            TEST_REQUIRE_EQ(pending_latest.error().error, ToolchainError::Unavailable);
+            TEST_REQUIRE_EQ(pending_latest.value().release_sequence, std::uint64_t(1));
         }
         Dfs::Tables::DirsFile::ActorSpace::update_file_state(db,
                                                              owner,
                                                              latest.value().file_id,
                                                              Dfs::FileState::Ready);
         TEST_REQUIRE(FileIo::write_atomic(latest_path, "invalid manifest bytes").has_value());
-        const auto damaged_latest = registry->manifest(ToolchainLanguage::AssemblyScript);
-        TEST_REQUIRE(!damaged_latest.has_value());
-        TEST_REQUIRE_EQ(damaged_latest.error().error, ToolchainError::InvalidHash);
+        TEST_REQUIRE_EQ(registry->manifest(ToolchainLanguage::AssemblyScript).value().release_sequence,
+                        std::uint64_t(1));
         TEST_REQUIRE(std::filesystem::remove(latest_path));
         std::filesystem::rename(root / "saved-latest", latest_path);
-        const auto revoked_latest = registry->manifest(ToolchainLanguage::AssemblyScript);
-        TEST_REQUIRE(!revoked_latest.has_value());
-        TEST_REQUIRE_EQ(revoked_latest.error().error, ToolchainError::Revoked);
+        TEST_REQUIRE_EQ(registry->manifest(ToolchainLanguage::AssemblyScript).value().release_sequence,
+                        std::uint64_t(2));
         TEST_REQUIRE(db->update("ActorsFiles",
                                 { { "sign", Utils::to_base64(Signature {}) } },
                                 { { "owner_id", owner.to_string() }, { "file_id", row.value().file_id } }));

@@ -182,6 +182,10 @@ namespace ExcoStand {
             profile.change_current(previous);
             if (!published.has_value())
                 return fail(published.error().detail);
+        } else if (operation == "accept") {
+            node.toolchain_registry()->accept_package(text("hash"));
+            if (!node.toolchain_registry()->accepted(text("hash")))
+                return fail("Invalid toolchain package hash");
         } else if (operation == "manifest") {
             const auto language = toolchain_language(text("language"));
             if (!language.has_value())

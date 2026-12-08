@@ -476,9 +476,6 @@ namespace ExtraChain::Core {
         if (dag_peer_info_timer_) {
             dag_peer_info_timer_->cancel();
         }
-        if (backfill_timer_) {
-            backfill_timer_->cancel();
-        }
         if (ready_timer_) {
             ready_timer_->cancel();
         }
@@ -507,7 +504,6 @@ namespace ExtraChain::Core {
         core_connections_.clear();
         dag_sync_timer_.reset();
         dag_peer_info_timer_.reset();
-        backfill_timer_.reset();
         ready_timer_.reset();
         reward_timer_.reset();
         info_timer_.reset();
@@ -790,101 +786,6 @@ namespace ExtraChain::Core {
         }
 
         return true;
-    }
-
-    bool ExtraChainNode::create_token_allocations() {
-        auto network_id = actor_index()->network_id();
-        if (network_id.is_zero()) {
-            return false;
-        }
-
-        auto search_result =
-            Dfs::Tables::DirsFile::ActorSpace::search_file_by_folder_and_name(dfs_->get_db_instance(),
-                                                                              network_id,
-                                                                              Dfs::Basic::TEMPLATE_DICTIONARY,
-                                                                              "token_allocations");
-        if (search_result.has_value()) {
-            eLog("[Node] token_allocations dictionary already exists");
-            return true;
-        }
-
-        auto dict_res = dfs_->store_dictionary(network_id, network_id, "token_allocations");
-        if (!dict_res.has_value()) {
-            eCritical("[Node] Can't create token_allocations dictionary: {}", dict_res.error());
-            return false;
-        }
-
-        eSuccess("[Node] token_allocations dictionary created: {}", dict_res->file_id);
-        return true;
-    }
-
-    void ExtraChainNode::backfill_token_allocations() {
-        backfill_timer_ = DeadlineTask::create(runtime_executor(), [this] {
-            post_storage([this]() {
-                auto network_id = actor_index()->network_id();
-                auto alloc_row  = Dfs::Tables::DirsFile::ActorSpace::
-                    search_file_by_folder_and_name(dfs_->get_db_instance(),
-                                                   network_id,
-                                                   Dfs::Basic::TEMPLATE_DICTIONARY,
-                                                   "token_allocations");
-                if (!alloc_row.has_value()) {
-                    eWarning("[Node] token_allocations backfill: dictionary not found");
-                    return;
-                }
-
-                constexpr std::uint64_t               cutoff_ms = 1743458400000ULL; // 2026-04-01 00:00:00 UTC
-                std::map<std::string, BigNumberFloat> totals;
-
-                SectionId start_section = dag_->current_section();
-                SectionId section_id    = start_section;
-                SectionId min_section   = SectionId(BigNumber::from_hex("a05133"));
-                eLog("[Node] token_allocations backfill: starting from section {}", section_id);
-
-                while (section_id >= min_section) {
-                    eLog("[Node] token_allocations backfill: section {}", section_id);
-
-                    auto section = dag_->read_section(section_id);
-                    if (!section.has_value()) {
-                        section_id = section_id - SectionId(1);
-                        continue;
-                    }
-
-                    const auto& section_value = section.value();
-                    if (!section_value.transactions.empty()) {
-                        eLog("[Node] token_allocations backfill: section {} middle={} cutoff={}",
-                             section_id,
-                             section_value.middle(),
-                             cutoff_ms);
-                        if (section_value.middle() < cutoff_ms) {
-                            eLog("[Node] token_allocations backfill: reached cutoff at section {}", section_id);
-                            break;
-                        }
-                    }
-
-                    for (const auto& tx : section_value.transactions) {
-                        if (tx.type() != TransactionType::Minting)
-                            continue;
-                        std::string key = fmt::format("{}:{}", tx.receiver().to_string(), tx.token().to_string());
-                        totals[key] += tx.amount();
-                    }
-
-                    section_id = section_id - SectionId(1);
-                }
-
-                for (const auto& [key, amount] : totals) {
-                    if (dfs_->dictionary_set_value(network_id,
-                                                   alloc_row.value().file_id,
-                                                   key,
-                                                   amount.to_string(),
-                                                   network_id)) {
-                        dag_->invalidate_token_allocations();
-                    }
-                }
-
-                eSuccess("[Node] token_allocations backfill complete: {} entries", totals.size());
-            });
-        });
-        backfill_timer_->schedule_after(std::chrono::seconds(10));
     }
 
     bool ExtraChainNode::create_subscription_vector(const std::string& file_name) {

@@ -2479,6 +2479,8 @@ bool Dag::validate_repair_transaction(const Transaction                        &
         }
         const auto balance   = balances_before->find({ transaction.sender(), token });
         facts.sender_balance = balance == balances_before->end() ? BigNumberFloat(0) : balance->second;
+        const auto frozen    = balances_before->find({ transaction.sender(), frozen_mint_token() });
+        facts.sender_frozen  = frozen == balances_before->end() ? BigNumberFloat(0) : frozen->second;
     }
     const auto prove =
         prove_transaction_with_facts(transaction, empty, &pending, nullptr, &frontier, &facts, false);
@@ -3713,6 +3715,13 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
         return TransactionProveError::NoError;
     }
 
+    // The frozen part of minted tokens is a balance key and not a token that moves.
+    const auto frozen_source = tx.type() == TransactionType::Conversion && tx.meta().has_value()
+                               && TokenId::create(tx.meta().value()) == frozen_mint_token();
+    if (tx.token() == frozen_mint_token() || frozen_source) {
+        return TransactionProveError::RewardInvalidToken;
+    }
+
     // Check sender-receiver relationship based on transaction type
     if (tx.type() == TransactionType::Reward || tx.type() == TransactionType::Conversion) {
         // These transaction types require sender and receiver to be the same
@@ -3766,20 +3775,24 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     }
 
     // Calculate sender's current balance from all previous sections
-    std::vector<ActorId> actor_ids = { targetSender };
-    const bool           supplied_balance = facts != nullptr && facts->sender_balance.has_value();
-    BigNumberFloat       senderBalance =
-        supplied_balance ? facts->sender_balance.value()
-                         : calculate_actors_balance(actor_ids, tx.section())[std::pair { targetSender, token }];
-    if (!supplied_balance && pending_transactions != nullptr && !pending_transactions->empty()) {
-        Balances balances { { std::pair { targetSender, token }, senderBalance } };
-        for (const auto &pending : *pending_transactions) {
-            if (pending.section() <= tx.section())
-                cache_.apply_transaction_delta(pending, balances);
+    const std::pair sender_key { targetSender, token };
+    const std::pair frozen_key { targetSender, frozen_mint_token() };
+    const bool      supplied_balance = facts != nullptr && facts->sender_balance.has_value();
+    Balances        balances;
+    if (supplied_balance) {
+        balances[sender_key] = facts->sender_balance.value();
+        balances[frozen_key] = facts->sender_frozen.value_or(BigNumberFloat(0));
+    } else {
+        balances = calculate_actors_balance({ targetSender }, tx.section());
+        if (pending_transactions != nullptr) {
+            for (const auto &pending : *pending_transactions) {
+                if (pending.section() <= tx.section())
+                    cache_.apply_transaction_delta(pending, balances);
+            }
         }
-        senderBalance = balances[std::pair { targetSender, token }];
     }
-    BigNumberFloat transactionAmount = tx.amount();
+    const BigNumberFloat senderBalance     = balances[sender_key];
+    const BigNumberFloat transactionAmount = tx.amount();
 
     // Check if the sender has sufficient balance
     if (senderBalance < transactionAmount) {
@@ -3787,72 +3800,15 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
                                                         : TransactionProveError::SenderBalanceBelowZero;
     }
 
-    if (tx.type() == TransactionType::Regular || tx.type() == TransactionType::Conversion
-        || tx.type() == TransactionType::Burn) {
-        auto network_id = node->actor_index()->network_id();
-        if (!network_id.is_zero()) {
-            const auto minted_amount = frozen_token_allocation(targetSender, token);
-            if (minted_amount.has_value() && senderBalance - minted_amount.value() < transactionAmount) {
-                return TransactionProveError::SenderBalanceBelowZero;
-            }
-        }
+    // Minted ROCC after FrozenMintSince stays on the account of its receiver.
+    if ((tx.type() == TransactionType::Regular || tx.type() == TransactionType::Conversion
+         || tx.type() == TransactionType::Burn)
+        && token == TokenId(ChainConst::ROCC_TOKEN_ID)
+        && senderBalance - balances[frozen_key] < transactionAmount) {
+        return TransactionProveError::SenderBalanceBelowZero;
     }
 
     return TransactionProveError::NoError;
-}
-
-std::optional<BigNumberFloat> Dag::frozen_token_allocation(const ActorId &actor, const TokenId &token) {
-    std::lock_guard lock(token_allocations_mutex_);
-    const auto      network_id = node->actor_index()->network_id();
-    if (network_id.is_zero())
-        return std::nullopt;
-
-    if (token_allocations_owner_ != network_id) {
-        token_allocations_owner_ = network_id;
-        token_allocations_file_id_.reset();
-        token_allocations_cache_.clear();
-        token_allocations_cache_loaded_ = false;
-    }
-
-    const auto key = std::pair { actor, token };
-    if (!token_allocations_file_id_.has_value()) {
-        const auto row =
-            Dfs::Tables::DirsFile::ActorSpace::search_file_by_folder_and_name(node->dfs()->get_db_instance(),
-                                                                              network_id,
-                                                                              Dfs::Basic::TEMPLATE_DICTIONARY,
-                                                                              "token_allocations");
-        if (!row.has_value())
-            return std::nullopt;
-        token_allocations_file_id_ = row->file_id;
-    }
-
-    if (!token_allocations_cache_loaded_) {
-        const auto rows = node->dfs()->read_dictionary_rows(network_id, *token_allocations_file_id_);
-        if (!rows.has_value()) {
-            token_allocations_file_id_.reset();
-            return std::nullopt;
-        }
-        for (const auto &[stored_key, stored_value] : *rows) {
-            const auto separator = stored_key.find(':');
-            if (separator == std::string::npos)
-                continue;
-            const auto stored_actor = ActorId::create(stored_key.substr(0, separator));
-            const auto stored_token = TokenId::create(stored_key.substr(separator + 1));
-            const auto amount       = BigNumberFloat::create(stored_value);
-            if (stored_actor.has_value() && stored_token.has_value() && amount.has_value()) {
-                token_allocations_cache_.insert_or_assign(std::pair { *stored_actor, *stored_token }, *amount);
-            }
-        }
-        token_allocations_cache_loaded_ = true;
-    }
-    const auto cached = token_allocations_cache_.find(key);
-    return cached != token_allocations_cache_.end() ? std::optional<BigNumberFloat>(cached->second) : std::nullopt;
-}
-
-void Dag::invalidate_token_allocations() {
-    std::lock_guard lock(token_allocations_mutex_);
-    token_allocations_cache_.clear();
-    token_allocations_cache_loaded_ = false;
 }
 
 void Dag::add_transaction_sended(const Transaction &transaction, const Responder &request) {
@@ -6667,217 +6623,6 @@ void Dag::tx_list_log(const ActorId &actor_id, bool ignore_reward) {
     eLog("End tx_list_log");
 }
 
-void Dag::mint_analysis_log() {
-    eLog("[Dag] mint_analysis_log: start");
-
-    auto network_id = node->actor_index()->network_id();
-    if (network_id.is_zero()) {
-        eWarning("[Dag] mint_analysis_log: network_id is zero");
-        return;
-    }
-
-    auto alloc_row =
-        Dfs::Tables::DirsFile::ActorSpace::search_file_by_folder_and_name(node->dfs()->get_db_instance(),
-                                                                          network_id,
-                                                                          Dfs::Basic::TEMPLATE_DICTIONARY,
-                                                                          "token_allocations");
-    if (!alloc_row.has_value()) {
-        eWarning("[Dag] mint_analysis_log: token_allocations not found");
-        return;
-    }
-
-    auto alloc_map = node->dfs()->read_dictionary_rows(network_id, alloc_row->file_id);
-    if (!alloc_map.has_value() || alloc_map->empty()) {
-        eWarning("[Dag] mint_analysis_log: token_allocations is empty");
-        return;
-    }
-
-    // Parse actor:token -> minted amount from token_allocations
-    using ActorTokenKey = std::pair<ActorId, TokenId>;
-    std::map<ActorTokenKey, BigNumberFloat> minted;
-    for (const auto &[key, val] : alloc_map.value()) {
-        auto sep = key.find(':');
-        if (sep == std::string::npos)
-            continue;
-        auto actor = ActorId::create(key.substr(0, sep));
-        auto token = TokenId::create(key.substr(sep + 1));
-        if (!actor.has_value() || !token.has_value())
-            continue;
-        auto parsed = BigNumberFloat::create(val);
-        if (!parsed.has_value())
-            continue;
-        minted[{ actor.value(), token.value() }] = parsed.value();
-    }
-
-    // Build minted pairs set and per-token minted actors set for taint tracking
-    std::set<ActorTokenKey>              minted_pairs;
-    std::map<TokenId, std::set<ActorId>> tainted; // token -> set of tainted actors
-    for (const auto &[key, _] : minted) {
-        minted_pairs.insert(key);
-        tainted[key.second].insert(key.first);
-    }
-
-    struct Transfer {
-        ActorId        from;
-        ActorId        to;
-        TokenId        token;
-        BigNumberFloat amount;
-        SectionId      section_id;
-        std::uint64_t  timestamp;
-    };
-
-    struct MintTx {
-        ActorId        actor;
-        TokenId        token;
-        BigNumberFloat amount;
-        SectionId      section_id;
-        std::uint64_t  timestamp;
-    };
-
-    std::map<ActorTokenKey, BigNumberFloat> spent;
-    std::vector<Transfer>                   all_transfers; // all Regular txs (for taint chain)
-    std::vector<MintTx>                     mint_txs;
-
-    // Scan chain from min_section to current
-    static const SectionId min_section = SectionId(BigNumber::from_hex("a05133"));
-    eLog("[Dag] mint_analysis_log: scanning {} .. {}", min_section, current_section_);
-
-    SectionId     section_id    = min_section;
-    std::uint64_t sections_read = 0, sections_missing = 0;
-    while (section_id <= current_section_) {
-        auto section = read_section(section_id);
-        if (!section.has_value()) {
-            section_id = section_id + SectionId(1);
-            ++sections_missing;
-            continue;
-        }
-        ++sections_read;
-
-        for (const auto &tx : section->transactions) {
-            if (tx.type() == TransactionType::Minting) {
-                mint_txs.push_back({ tx.receiver(), tx.token(), tx.amount(), section_id, tx.timestamp() });
-            } else if (tx.type() == TransactionType::Regular) {
-                auto key = ActorTokenKey { tx.sender(), tx.token() };
-                if (minted_pairs.count(key)) {
-                    spent[key] += tx.amount();
-                }
-                all_transfers.push_back(
-                    { tx.sender(), tx.receiver(), tx.token(), tx.amount(), section_id, tx.timestamp() });
-            }
-        }
-
-        section_id = section_id + SectionId(1);
-    }
-    eLog("[Dag] mint_analysis_log: read={} missing={}", sections_read, sections_missing);
-
-    // Build tainted chain via BFS (max depth 10)
-    // transfers index: (sender, token) -> list of receivers
-    std::map<ActorTokenKey, std::vector<std::pair<ActorId, SectionId>>> transfers_by_sender;
-    for (const auto &t : all_transfers)
-        transfers_by_sender[{ t.from, t.token }].push_back({ t.to, t.section_id });
-
-    for (auto &[token, actors] : tainted) {
-        std::vector<ActorId> queue(actors.begin(), actors.end());
-        for (int depth = 0; depth < 10 && !queue.empty(); ++depth) {
-            std::vector<ActorId> next;
-            for (const auto &actor : queue) {
-                auto it = transfers_by_sender.find({ actor, token });
-                if (it == transfers_by_sender.end())
-                    continue;
-                for (const auto &[receiver, _] : it->second) {
-                    if (!actors.count(receiver)) {
-                        actors.insert(receiver);
-                        next.push_back(receiver);
-                    }
-                }
-            }
-            queue = std::move(next);
-        }
-    }
-
-    // Collect chain transfers (any tx involving tainted actors)
-    std::vector<Transfer> chain_transfers;
-    for (const auto &t : all_transfers) {
-        auto it = tainted.find(t.token);
-        if (it == tainted.end())
-            continue;
-        const auto &tainted_set = it->second;
-        if (tainted_set.count(t.from) || tainted_set.count(t.to))
-            chain_transfers.push_back(t);
-    }
-
-    // Collector stats: non-minted actors that received tainted tokens
-    std::map<ActorTokenKey, BigNumberFloat> collector_received;
-    for (const auto &t : chain_transfers) {
-        if (!minted_pairs.count({ t.to, t.token }))
-            collector_received[{ t.to, t.token }] += t.amount;
-    }
-
-    // ── Output ──────────────────────────────────────────────────────────────
-
-    eLog("[Dag] mint_analysis_log: === MINT TRANSACTIONS ===");
-    for (const auto &m : mint_txs) {
-        eLog("[Dag] mint_analysis_log: section={} actor={} token={} amount={}",
-             m.section_id,
-             m.actor,
-             m.token,
-             m.amount.to_string());
-    }
-
-    eLog("[Dag] mint_analysis_log: === SUMMARY PER ACTOR+TOKEN ===");
-    int abuse_count = 0;
-    for (const auto &[key, mint_amount] : minted) {
-        const auto &[actor, token]  = key;
-        BigNumberFloat spent_amount = spent.count(key) ? spent.at(key) : BigNumberFloat(0);
-        BigNumberFloat frozen       = mint_amount - spent_amount;
-        if (frozen < BigNumberFloat(0))
-            frozen = BigNumberFloat(0);
-        BigNumberFloat overspend = spent_amount - mint_amount;
-        bool           abused    = spent_amount > BigNumberFloat(0);
-        if (abused)
-            ++abuse_count;
-
-        eLog("[Dag] mint_analysis_log: actor={} token={} minted={} spent={} frozen={} {}{}",
-             actor,
-             token,
-             mint_amount.to_string(),
-             spent_amount.to_string(),
-             frozen.to_string(),
-             abused ? "USED_BEFORE_FREEZE " : "",
-             overspend > BigNumberFloat(0) ? fmt::format("OVERSPEND={}", overspend.to_string()) : "");
-    }
-
-    eLog("[Dag] mint_analysis_log: === COLLECTORS (received tainted, no direct mint) ===");
-    for (const auto &[key, total] : collector_received) {
-        const auto &[actor, token] = key;
-        eLog("[Dag] mint_analysis_log: collector actor={} token={} received={}", actor, token, total.to_string());
-    }
-
-    eLog("[Dag] mint_analysis_log: === TAINTED CHAIN TRANSFERS ===");
-    for (const auto &t : chain_transfers) {
-        bool        from_minted = minted_pairs.count({ t.from, t.token }) > 0;
-        bool        to_minted   = minted_pairs.count({ t.to, t.token }) > 0;
-        std::string tag;
-        if (from_minted && !to_minted)
-            tag = "MINT->COLLECTOR";
-        else if (from_minted && to_minted)
-            tag = "MINT->MINT";
-        else
-            tag = "CHAIN";
-        eLog("[Dag] mint_analysis_log: [{}] section={} from={} to={} amount={}",
-             tag,
-             t.section_id,
-             t.from,
-             t.to,
-             t.amount.to_string());
-    }
-
-    eLog("[Dag] mint_analysis_log: done. minted_pairs={} abused={} chain_transfers={}",
-         minted.size(),
-         abuse_count,
-         chain_transfers.size());
-}
-
 void Dag::cache_log() {
     const auto [cached_section, balances] = cache_.read_cached_balances();
 
@@ -6916,7 +6661,7 @@ std::map<TokenId, BigNumberFloat> Dag::sum() {
         const ActorId &actor_id = balance_key.first;
         const TokenId &token_id = balance_key.second;
 
-        if (actor_id == network_id) {
+        if (actor_id == network_id || token_id == frozen_mint_token()) {
             continue;
         }
 

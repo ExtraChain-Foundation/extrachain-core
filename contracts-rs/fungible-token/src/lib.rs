@@ -16,9 +16,12 @@ struct LegacyMigration {
     source: String,
     imported_parts: u64,
     parts: u64,
+    // The owner of a legacy token with a mint right keeps it; each mint stays locked on the
+    // receiver, as the minted ROCC in the DAG stayed frozen.
+    mint_locks: bool,
 }
 
-#[contract(version = 4, owner = "owner", upgrade = "owner")]
+#[contract(version = 5, owner = "owner", upgrade = "owner")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FungibleToken {
     owner: String,
@@ -88,8 +91,9 @@ impl FungibleToken {
         ))
     }
 
-    /// The balances come in ordered parts so that each call stays within the budget. The
-    /// last part checks the total supply and activates the token.
+    /// The balances come in ordered parts so that each call stays within the budget. Each
+    /// balance carries its locked part. The last part checks the total supply, activates the
+    /// token, and keeps the mint right with locked mints when `keep_mint` is set.
     #[call(access = "owner")]
     fn import_legacy(
         &mut self,
@@ -98,7 +102,8 @@ impl FungibleToken {
         supply: NonZeroAmount,
         part: u64,
         parts: u64,
-        balances: alloc::vec::Vec<(ActorBytes, NonZeroAmount)>,
+        balances: alloc::vec::Vec<(ActorBytes, NonZeroAmount, u128)>,
+        keep_mint: bool,
     ) -> ContractResult<OperationReceipt> {
         require!(
             self.migration.ready
@@ -113,8 +118,9 @@ impl FungibleToken {
             "Legacy import part is out of order"
         );
         require!(!balances.is_empty(), "Legacy balances are empty");
-        for (actor, amount) in &balances {
+        for (actor, amount, locked) in &balances {
             self.ledger.restore_balance_bytes(actor, *amount)?;
+            self.ledger.restore_locked_bytes(actor, *locked)?;
         }
         self.migration.imported_parts = part + 1;
         self.migration.parts = parts;
@@ -136,7 +142,8 @@ impl FungibleToken {
         );
         self.migration.ready = false;
         self.migration.source = legacy_source.as_str().to_string();
-        self.mint_enabled = false;
+        self.mint_enabled = keep_mint;
+        self.migration.mint_locks = keep_mint;
         context.emit("migrated", &self.migration.source);
         Ok(OperationReceipt::new(
             "migrated",
@@ -223,7 +230,11 @@ impl FungibleToken {
     ) -> ContractResult<OperationReceipt> {
         require!(!self.migration.ready, "Migration target is not active");
         require!(self.mint_enabled, "Mint is disabled");
-        self.ledger.mint(context, receiver, amount)
+        let receipt = self.ledger.mint(context, receiver.clone(), amount)?;
+        if self.migration.mint_locks {
+            self.ledger.lock(context, &receiver, amount)?;
+        }
+        Ok(receipt)
     }
 
     #[call(access = "owner")]
