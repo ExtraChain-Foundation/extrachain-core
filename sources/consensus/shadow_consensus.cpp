@@ -302,6 +302,32 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
+    IdentityDocument ShadowConsensus::make_identity() {
+        KeyPrivate key;
+        key.generate_random();
+        auto validator_id = validator_id_for(key.public_key());
+        return IdentityDocument { .validator_id = std::move(validator_id),
+                                  .key          = std::move(key),
+                                  .vrf_seed     = Vrf::generate_key().seed };
+    }
+
+    const std::optional<IdentityDocument>& ShadowConsensus::identity() const noexcept {
+        return identity_;
+    }
+
+    std::expected<void, ConsensusError> ShadowConsensus::adopt_identity(const IdentityDocument& identity) {
+        if (identity_.has_value()) {
+            if (identity_.value().validator_id != identity.validator_id)
+                return std::unexpected(ConsensusError::InvalidValidator);
+            return {};
+        }
+        const auto written = write_identity(directory_, identity);
+        if (!written.has_value())
+            return written;
+        identity_ = identity;
+        return {};
+    }
+
     std::expected<void, ConsensusError> ShadowConsensus::write_start_document(
         const std::filesystem::path& directory,
         const StartDocumentV1&       start) {

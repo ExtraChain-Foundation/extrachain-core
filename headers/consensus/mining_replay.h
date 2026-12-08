@@ -5,11 +5,14 @@
 #include "consensus/stake_state.h"
 
 namespace ExtraChain::Consensus {
+    // The state at the start. The first participants of the start document have the stake that they
+    // declare: without it, the first deposit after the start would replace all of them.
     std::expected<MiningState, ConsensusError> configure_mining_state(
         const ActorId&                             network,
         std::uint64_t                              boundary,
         const std::optional<MiningEmissionPolicy>& policy,
-        const StakeParameters&                     stake = { });
+        const StakeParameters&                     stake        = {},
+        const std::vector<ValidatorRecord>&        participants = {});
 
     // The caller verifies transaction signatures and account nonces before accepting the batch.
     std::expected<MiningState, ConsensusError> replay_mining_batch(

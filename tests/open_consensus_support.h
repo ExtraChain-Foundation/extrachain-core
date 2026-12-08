@@ -274,8 +274,11 @@ namespace OpenConsensus {
         explicit MiningTrack(const StartDocumentV1& start)
             : policy_(start.mining_policy)
             , verifier_(LightClientVerifier::bootstrap(start).value())
-            , state_(configure_mining_state(start.network_id, start.activation_dag_section, start.mining_policy,
-                                            start.stake)
+            , state_(configure_mining_state(start.network_id,
+                                            start.activation_dag_section,
+                                            start.mining_policy,
+                                            start.stake,
+                                            start.participants)
                          .value()) {
         }
 

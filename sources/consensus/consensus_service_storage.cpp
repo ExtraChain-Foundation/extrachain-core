@@ -294,7 +294,9 @@ namespace ExtraChain::Consensus {
     }
 
     std::optional<std::pair<ActorId, StakeEntry>> ConsensusService::own_stake(const MiningState& state) const {
-        const auto& identity = consensus_->engine().identity();
+        // The keys of the node, not of the epoch: a new participant declares and proves its storage
+        // before an epoch has it as a participant.
+        const auto& identity = consensus_->identity();
         if (!identity.has_value())
             return std::nullopt;
         const auto& actor = node_.account_controller()->system_actor();
@@ -304,6 +306,73 @@ namespace ExtraChain::Consensus {
         if (entry == state.stakes.end() || entry->second.record.validator_id != identity.value().validator_id)
             return std::nullopt;
         return std::pair { actor.id(), entry->second };
+    }
+
+    std::expected<std::string, ConsensusError> ConsensusService::submit_stake_deposit(std::string amount) {
+        std::lock_guard lock(mutex_);
+        const auto&     account = node_.account_controller()->system_actor();
+        if (!consensus_ || account.empty())
+            return std::unexpected(ConsensusError::NotReady);
+        const auto work = mining_work_state();
+        if (!work.has_value())
+            return std::unexpected(work.error());
+        if (!consensus_->identity().has_value()) {
+            const auto adopted = consensus_->adopt_identity(ShadowConsensus::make_identity());
+            if (!adopted.has_value())
+                return std::unexpected(adopted.error());
+        }
+        const auto& identity = consensus_->identity().value();
+        const auto  vrf      = Vrf::key_from_seed(identity.vrf_seed);
+        if (!vrf.has_value())
+            return std::unexpected(vrf.error());
+        auto metadata = stake_deposit_metadata(work.value().network,
+                                               account,
+                                               identity.key,
+                                               vrf.value().public_key,
+                                               node_.node_identifier());
+        if (!metadata.has_value())
+            return std::unexpected(metadata.error());
+        const TransactionIntentV2 intent { .network_id = work.value().network,
+                                           .sender     = account.id(),
+                                           .amount     = std::move(amount),
+                                           .operation  = IntentOperation::StakeDeposit };
+        // The rules of the state refuse a second record or a stake that is leaving before it is signed.
+        auto       scratch = work.value();
+        const auto valid   = apply_stake_deposit(scratch, IntentEnvelope { intent, metadata.value() });
+        if (!valid.has_value())
+            return std::unexpected(valid.error());
+        return submit_local_intent(intent, std::move(metadata.value()), account);
+    }
+
+    std::expected<std::string, ConsensusError> ConsensusService::submit_stake_exit() {
+        std::lock_guard lock(mutex_);
+        const auto&     account = node_.account_controller()->system_actor();
+        if (!consensus_ || account.empty())
+            return std::unexpected(ConsensusError::NotReady);
+        const auto work = mining_work_state();
+        if (!work.has_value())
+            return std::unexpected(work.error());
+        const TransactionIntentV2 intent { .network_id = work.value().network,
+                                           .sender     = account.id(),
+                                           .receiver   = work.value().network,
+                                           .amount     = "0",
+                                           .operation  = IntentOperation::StakeExit };
+        auto                      scratch = work.value();
+        const auto                valid   = apply_stake_request(scratch, IntentEnvelope { intent, "" }, now_ms());
+        if (!valid.has_value())
+            return std::unexpected(valid.error());
+        return submit_local_intent(intent, "", account);
+    }
+
+    std::optional<StakeEntry> ConsensusService::stake_status() const {
+        const auto& account = node_.account_controller()->system_actor();
+        const auto  state   = finalized_mining_state();
+        if (account.empty() || !state.has_value())
+            return std::nullopt;
+        const auto entry = state.value().stakes.find(account.id().to_string());
+        if (entry == state.value().stakes.end())
+            return std::nullopt;
+        return entry->second;
     }
 
     std::expected<std::string, ConsensusError> ConsensusService::submit_storage_request(IntentOperation operation,
@@ -430,7 +499,9 @@ namespace ExtraChain::Consensus {
         if (round == work.checked_round || active_stake_coins(state.value(), entry) == 0)
             return;
         work.checked_round = round;
-        const auto& vrf    = consensus_->engine().identity().value().vrf;
+        const auto vrf     = Vrf::key_from_seed(consensus_->identity().value().vrf_seed);
+        if (!vrf.has_value())
+            return;
         const auto  limit  = std::chrono::milliseconds(stake.check_answer_ms + stake.check_network_ms);
         for (const auto& [other, participant] : state.value().stakes) {
             if (other == actor.to_string() || participant.storage_units == 0
@@ -442,7 +513,7 @@ namespace ExtraChain::Consensus {
             if (!participant_id.has_value())
                 continue;
             const auto proof =
-                Vrf::prove(vrf, storage_check_input(state.value().network, participant_id.value(), round));
+                Vrf::prove(vrf.value(), storage_check_input(state.value().network, participant_id.value(), round));
             if (!proof.has_value())
                 continue;
             const auto output = Vrf::proof_to_hash(proof.value());

@@ -192,8 +192,10 @@ namespace ExtraChain::Consensus {
         SortitionParameters                 sortition;
         StakeParameters                     stake;
         std::string                         seed;
-        // The participants of the first two epochs. The weight of each record is the stake it declares,
-        // at least the minimum stake. Later epochs take their participants from the stake deposits.
+        // The participants of the first two epochs. The weight of each record is the stake it declares in
+        // base units, at least the minimum stake. This stake is in the stake state from the start, as a
+        // deposit; it is part of the ExC distribution. Later epochs take their participants from the
+        // stake state.
         std::vector<ValidatorRecord>        participants;
         std::optional<MiningEmissionPolicy> mining_policy;
 

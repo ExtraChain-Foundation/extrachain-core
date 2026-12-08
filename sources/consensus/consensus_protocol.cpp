@@ -261,9 +261,10 @@ namespace ExtraChain::Consensus {
                                                                    std::string_view         metadata,
                                                                    const Actor<KeyPrivate>& sender) {
         if (intent.protocol_version != ProtocolVersion || intent.network_id.is_zero() || sender.empty()
-            || intent.sender != sender.id() || intent.receiver.is_zero() || !valid_amount(intent.amount)
-            || !valid_operation(intent.operation) || !valid_cancel(intent, metadata) || !valid_stake_shape(intent)
-            || ((intent.operation == IntentOperation::Transfer || intent.operation == IntentOperation::StakeDeposit)
+            || intent.sender != sender.id() || !valid_amount(intent.amount) || !valid_operation(intent.operation)
+            || !valid_cancel(intent, metadata) || !valid_stake_shape(intent)
+            || ((intent.operation == IntentOperation::Transfer
+                 || intent.operation == IntentOperation::StakeDeposit)
                 && !positive_amount(intent.amount))
             || intent.account_nonce == 0 || intent.account_nonce > MaximumStoredHeight
             || intent.valid_after_height > MaximumStoredHeight || intent.expires_after_height > MaximumStoredHeight
