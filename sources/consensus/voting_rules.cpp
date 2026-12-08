@@ -23,13 +23,18 @@ namespace ExtraChain::Consensus {
                    && message.epoch == validators.document().epoch;
         }
 
-        // The signers in validator order, or nothing when the bitmap does not match the signatures or
-        // the signers have no quorum.
-        std::optional<std::vector<const ValidatorRecord*>> quorum_signers(const std::vector<std::uint8_t>& bitmap,
-                                                                          std::size_t             signatures,
+        // The signers in validator order, or nothing when the bitmap does not match the signatures, a
+        // sortition proof does not give the claimed seats, or the seats are not a quorum.
+        std::optional<std::vector<const ValidatorRecord*>> quorum_signers(const std::vector<std::uint8_t>&  bitmap,
+                                                                          std::size_t                       signatures,
+                                                                          const std::vector<std::string>&   proofs,
+                                                                          const std::vector<std::uint64_t>& seats,
+                                                                          std::uint64_t                     view,
+                                                                          Sortition::Step                   step,
                                                                           const ValidatorSetView& validators) {
             const auto& active = validators.active();
-            if (bitmap.size() != (active.size() + 7) / 8) {
+            if (bitmap.size() != (active.size() + 7) / 8 || proofs.size() != signatures
+                || seats.size() != signatures) {
                 return std::nullopt;
             }
             std::size_t set_bits = 0;
@@ -37,15 +42,23 @@ namespace ExtraChain::Consensus {
                 set_bits += static_cast<std::size_t>(std::popcount(byte));
             }
             std::vector<const ValidatorRecord*> signers;
-            std::uint64_t                       weight = 0;
             for (std::size_t index = 0; index < active.size(); ++index) {
                 if ((bitmap[index / 8] & static_cast<std::uint8_t>(1U << (index % 8))) != 0) {
                     signers.push_back(&active[index]);
-                    weight += active[index].weight;
                 }
             }
             // A set bit past the last validator makes the two counts different.
-            if (signers.size() != set_bits || signers.size() != signatures || !validators.has_quorum(weight)) {
+            if (signers.size() != set_bits || signers.size() != signatures) {
+                return std::nullopt;
+            }
+            std::uint64_t total = 0;
+            for (std::size_t index = 0; index < signers.size(); ++index) {
+                if (seats[index] == 0 || validators.seats(*signers[index], view, step, proofs[index]) != seats[index]) {
+                    return std::nullopt;
+                }
+                total += seats[index];
+            }
+            if (!validators.has_quorum(total)) {
                 return std::nullopt;
             }
             return signers;
@@ -53,7 +66,7 @@ namespace ExtraChain::Consensus {
 
         Vote certificate_vote(const QuorumCertificate& certificate,
                               const ValidatorRecord&   signer,
-                              const std::string&       signature) {
+                              std::size_t              index) {
             return Vote {
                 .protocol_version = certificate.protocol_version,
                 .network_id       = certificate.network_id,
@@ -63,24 +76,32 @@ namespace ExtraChain::Consensus {
                 .phase            = certificate.phase,
                 .header_hash      = certificate.header_hash,
                 .validator_id     = signer.validator_id,
-                .signature        = signature,
+                .signature        = certificate.signatures[index],
+                .sortition_proof  = certificate.sortition_proofs[index],
+                .seats            = certificate.seats[index],
             };
         }
 
         bool verify_timeout_signature(const TimeoutVote& vote, const ValidatorSetView& validators) {
             const auto* validator = validators.find(vote.validator_id);
-            return validator != nullptr
+            return validator != nullptr && vote.seats != 0
                    && verify_payload(validator->consensus_public_key,
                                      timeout_vote_signing_payload(vote),
                                      vote.signature);
+        }
+
+        bool verify_vote_signature(const Vote& vote, const ValidatorSetView& validators) {
+            const auto* validator = validators.find(vote.validator_id);
+            return same_epoch(vote, validators) && vote.height != 0 && vote.view != 0 && vote.phase == Phase::Prepare
+                   && !vote.header_hash.empty() && validator != nullptr && vote.seats != 0
+                   && verify_payload(validator->consensus_public_key, vote_signing_payload(vote), vote.signature);
         }
     } // namespace
 
     bool verify_vote(const Vote& vote, const ValidatorSetView& validators) {
         const auto* validator = validators.find(vote.validator_id);
-        return same_epoch(vote, validators) && vote.height != 0 && vote.view != 0 && vote.phase == Phase::Prepare
-               && !vote.header_hash.empty() && validator != nullptr
-               && verify_payload(validator->consensus_public_key, vote_signing_payload(vote), vote.signature);
+        return verify_vote_signature(vote, validators)
+               && validators.seats(*validator, vote.view, Sortition::Step::Vote, vote.sortition_proof) == vote.seats;
     }
 
     bool verify_certificate(const QuorumCertificate& certificate,
@@ -94,19 +115,30 @@ namespace ExtraChain::Consensus {
                                                        : make_epoch_genesis_certificate(validators, *bootstrap);
             return !certificate.header_hash.empty() && hash_certificate(certificate) == hash_certificate(expected);
         }
-        if (!quorum_signers(certificate.signer_bitmap, certificate.signatures.size(), validators).has_value()) {
+        if (!quorum_signers(certificate.signer_bitmap,
+                            certificate.signatures.size(),
+                            certificate.sortition_proofs,
+                            certificate.seats,
+                            certificate.view,
+                            Sortition::Step::Vote,
+                            validators)
+                 .has_value()) {
             return false;
         }
+        // quorum_signers checked the seats of each signer.
         return std::ranges::all_of(certificate_votes(certificate, validators), [&](const auto& vote) {
-            return verify_vote(vote, validators);
+            return verify_vote_signature(vote, validators);
         });
     }
 
     bool verify_timeout_vote(const TimeoutVote&      vote,
                              const ValidatorSetView& validators,
                              const EpochBootstrapV1* bootstrap) {
+        const auto* validator = validators.find(vote.validator_id);
         return same_epoch(vote, validators) && vote.highest_certificate.view < vote.view
                && verify_timeout_signature(vote, validators)
+               && validators.seats(*validator, vote.view, Sortition::Step::TimeoutVote, vote.sortition_proof)
+                      == vote.seats
                && verify_certificate(vote.highest_certificate, validators, bootstrap);
     }
 
@@ -120,7 +152,13 @@ namespace ExtraChain::Consensus {
             || !verify_certificate(certificate.highest_certificate, validators, bootstrap)) {
             return false;
         }
-        const auto signers = quorum_signers(certificate.signer_bitmap, certificate.signatures.size(), validators);
+        const auto signers = quorum_signers(certificate.signer_bitmap,
+                                            certificate.signatures.size(),
+                                            certificate.sortition_proofs,
+                                            certificate.seats,
+                                            certificate.view,
+                                            Sortition::Step::TimeoutVote,
+                                            validators);
         if (!signers.has_value()) {
             return false;
         }
@@ -133,6 +171,8 @@ namespace ExtraChain::Consensus {
                 .view             = certificate.view,
                 .validator_id     = signers.value()[index]->validator_id,
                 .signature        = certificate.signatures[index],
+                .sortition_proof  = certificate.sortition_proofs[index],
+                .seats            = certificate.seats[index],
             };
             vote.highest_certificate.view = views[index];
             if (!verify_timeout_signature(vote, validators)) {
@@ -179,6 +219,13 @@ namespace ExtraChain::Consensus {
             }
         }
 
+        // The first block at or after the end time of the epoch is its last block.
+        const auto due = epoch_end_due(validators, bootstrap, header.logical_time);
+        if (due.has_value()
+            && ((header.last_height == 0 && due.value()) || (header.last_height == header.height && !due.value()))) {
+            return false;
+        }
+
         if (parent.phase == Phase::Genesis) {
             if ((header.last_height != 0 && header.last_height != header.height)
                 || state.previous_state_commitment
@@ -191,11 +238,23 @@ namespace ExtraChain::Consensus {
                 return false;
             }
         }
+        // Each participant with a proposal seat may propose; nodes vote for the lowest rank.
         const auto* proposer = validators.find(proposal.proposer_id);
-        return proposer != nullptr && validators.leader(header.view).validator_id == proposal.proposer_id
+        return proposer != nullptr && !validators.proposal_rank(*proposer, header.view, proposal.sortition_proof).empty()
                && verify_payload(proposer->consensus_public_key,
                                  proposal_signing_payload(proposal),
                                  proposal.signature);
+    }
+
+    std::optional<bool> epoch_end_due(const ValidatorSetView& validators,
+                                      const EpochBootstrapV1* bootstrap,
+                                      std::uint64_t           block_time) {
+        const auto duration = validators.document().epoch_duration_ms;
+        if (duration == 0) {
+            return std::nullopt;
+        }
+        const auto start = bootstrap == nullptr ? 0 : bootstrap->start_time_ms;
+        return block_time >= start && block_time - start >= duration;
     }
 
     bool extends_proposal(const Proposal& parent, const Proposal& child) {
@@ -249,11 +308,16 @@ namespace ExtraChain::Consensus {
 
     std::vector<Vote> certificate_votes(const QuorumCertificate& certificate, const ValidatorSetView& validators) {
         std::vector<Vote> votes;
-        const auto signers = quorum_signers(certificate.signer_bitmap, certificate.signatures.size(), validators);
+        const auto signers = quorum_signers(certificate.signer_bitmap,
+                                            certificate.signatures.size(),
+                                            certificate.sortition_proofs,
+                                            certificate.seats,
+                                            certificate.view,
+                                            Sortition::Step::Vote,
+                                            validators);
         if (signers.has_value()) {
             for (std::size_t index = 0; index < signers.value().size(); ++index) {
-                votes.push_back(
-                    certificate_vote(certificate, *signers.value()[index], certificate.signatures[index]));
+                votes.push_back(certificate_vote(certificate, *signers.value()[index], index));
             }
         }
         return votes;

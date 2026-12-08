@@ -25,7 +25,7 @@
 
 namespace ExtraChain::Consensus {
 
-    inline constexpr std::uint16_t ProtocolVersion         = 8;
+    inline constexpr std::uint16_t ProtocolVersion         = 9;
     inline constexpr std::uint64_t ShadowSectionInterval   = 20;
     inline constexpr std::uint64_t MaximumShadowBatchBytes = 64ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t MaximumShadowSyncBytes  = 32ULL * 1024ULL * 1024ULL;
@@ -89,7 +89,9 @@ namespace ExtraChain::Consensus {
         RecoveryConflict,
         BootstrapIncomplete,
         InvalidProposalTime,
-        ConflictingFinality
+        ConflictingFinality,
+        // The sortition gave this participant no seat in the step.
+        NotSelected
     };
 
     struct SectionBatchManifest {
@@ -138,6 +140,8 @@ namespace ExtraChain::Consensus {
         std::string     consensus_signature;
         // The network sets the weight, so the validator's own signatures do not cover it.
         std::uint64_t weight = 1;
+        // Base64 of the ECVRF key of RFC 9381 that selects the seats of the participant.
+        std::string vrf_public_key;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -152,7 +156,8 @@ namespace ExtraChain::Consensus {
                        status,
                        actor_signature,
                        consensus_signature,
-                       weight)
+                       weight,
+                       vrf_public_key)
     };
 
     struct ValidatorSet {
@@ -160,15 +165,56 @@ namespace ExtraChain::Consensus {
         ActorId                      network_id;
         std::uint64_t                epoch = 0;
         std::vector<ValidatorRecord> validators;
-        std::string                  governance_public_key;
-        std::string                  governance_signature;
+        // The random value of the epoch: the VRF input of each step.
+        std::string seed;
+        // The expected seats of each vote and timeout step, the seats of a quorum, and the expected
+        // proposal seats of a view.
+        std::uint64_t expected_seats = 0;
+        std::uint64_t quorum_seats   = 0;
+        std::uint64_t proposal_seats = 0;
+
+        // The epoch ends with the first block at or after its start time plus this duration. Zero leaves
+        // the end to the proposer: only tests use that.
+        std::uint64_t epoch_duration_ms = 0;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
                        epoch,
                        validators,
-                       governance_public_key,
-                       governance_signature)
+                       seed,
+                       expected_seats,
+                       quorum_seats,
+                       proposal_seats,
+                       epoch_duration_ms)
+    };
+
+    struct SortitionParameters {
+        std::uint64_t expected_seats = 0;
+        std::uint64_t quorum_seats   = 0;
+        std::uint64_t proposal_seats = 0;
+
+        MSGPACK_DEFINE(expected_seats, quorum_seats, proposal_seats)
+    };
+
+    // The rules of the stake. All amounts are base units of the native coin.
+    struct StakeParameters {
+        std::uint64_t epoch_duration_ms = 60ULL * 60ULL * 1'000ULL;
+        // An exit returns the coins after this many epochs, so that evidence of a fault can still come.
+        std::uint64_t evidence_epochs = 21;
+        // The part of the stake that evidence of a fault removes, in units of 0.01 %.
+        std::uint64_t penalty_basis_points = 500;
+        std::uint64_t minimum_stake_units  = 0;
+        // weight = min(packed storage units, storage_factor * stake) after the bootstrap epochs.
+        std::uint64_t storage_factor = 1;
+        // During these first epochs the weight is the stake alone.
+        std::uint64_t bootstrap_epochs = 0;
+
+        MSGPACK_DEFINE(epoch_duration_ms,
+                       evidence_epochs,
+                       penalty_basis_points,
+                       minimum_stake_units,
+                       storage_factor,
+                       bootstrap_epochs)
     };
 
     struct ConsensusHeader {
@@ -220,6 +266,8 @@ namespace ExtraChain::Consensus {
         std::string   token_registry_root;
         std::string   mining_state_root;
         std::string   validator_set_hash;
+        // The participants of the next epoch. The stake state at the end of the previous epoch fixed them.
+        std::string next_validator_set_hash;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -231,7 +279,8 @@ namespace ExtraChain::Consensus {
                        contract_state_root,
                        token_registry_root,
                        mining_state_root,
-                       validator_set_hash)
+                       validator_set_hash,
+                       next_validator_set_hash)
     };
 
     struct QuorumCertificate {
@@ -244,6 +293,9 @@ namespace ExtraChain::Consensus {
         std::string               header_hash;
         std::vector<std::uint8_t> signer_bitmap;
         std::vector<std::string>  signatures;
+        // The sortition proof and the seats of each signer, in the order of the signatures.
+        std::vector<std::string>   sortition_proofs;
+        std::vector<std::uint64_t> seats;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -253,7 +305,9 @@ namespace ExtraChain::Consensus {
                        phase,
                        header_hash,
                        signer_bitmap,
-                       signatures)
+                       signatures,
+                       sortition_proofs,
+                       seats)
     };
 
     struct Vote {
@@ -266,6 +320,8 @@ namespace ExtraChain::Consensus {
         std::string   header_hash;
         std::string   validator_id;
         std::string   signature;
+        std::string   sortition_proof;
+        std::uint64_t seats = 0;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -275,7 +331,9 @@ namespace ExtraChain::Consensus {
                        phase,
                        header_hash,
                        validator_id,
-                       signature)
+                       signature,
+                       sortition_proof,
+                       seats)
     };
 
     // The signature covers the view of the highest certificate and not its signers, so validators
@@ -288,8 +346,18 @@ namespace ExtraChain::Consensus {
         QuorumCertificate highest_certificate;
         std::string       validator_id;
         std::string       signature;
+        std::string       sortition_proof;
+        std::uint64_t     seats = 0;
 
-        MSGPACK_DEFINE(protocol_version, network_id, epoch, view, highest_certificate, validator_id, signature)
+        MSGPACK_DEFINE(protocol_version,
+                       network_id,
+                       epoch,
+                       view,
+                       highest_certificate,
+                       validator_id,
+                       signature,
+                       sortition_proof,
+                       seats)
     };
 
     struct TimeoutCertificate {
@@ -302,6 +370,8 @@ namespace ExtraChain::Consensus {
         std::vector<std::uint8_t>  signer_bitmap;
         std::vector<std::uint64_t> highest_views;
         std::vector<std::string>   signatures;
+        std::vector<std::string>   sortition_proofs;
+        std::vector<std::uint64_t> seats;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -310,7 +380,9 @@ namespace ExtraChain::Consensus {
                        highest_certificate,
                        signer_bitmap,
                        highest_views,
-                       signatures)
+                       signatures,
+                       sortition_proofs,
+                       seats)
     };
 
     struct Proposal {
@@ -321,8 +393,17 @@ namespace ExtraChain::Consensus {
         std::optional<TimeoutCertificate> timeout_certificate;
         std::string                       proposer_id;
         std::string                       signature;
+        // The proposal seat of the proposer in this view. Nodes vote for the lowest rank.
+        std::string                       sortition_proof;
 
-        MSGPACK_DEFINE(header, state, batch, parent_certificate, timeout_certificate, proposer_id, signature)
+        MSGPACK_DEFINE(header,
+                       state,
+                       batch,
+                       parent_certificate,
+                       timeout_certificate,
+                       proposer_id,
+                       signature,
+                       sortition_proof)
     };
 
     struct SafetyState {
@@ -449,11 +530,11 @@ namespace ExtraChain::Consensus {
     struct ShadowBootstrapRequest {
         std::uint16_t protocol_version = ProtocolVersion;
         ActorId       network_id;
-        std::string   trust_anchor_hash;
+        std::string   start_document_hash;
         std::uint64_t after_epoch     = 0;
         std::uint16_t maximum_entries = 64;
 
-        MSGPACK_DEFINE(protocol_version, network_id, trust_anchor_hash, after_epoch, maximum_entries)
+        MSGPACK_DEFINE(protocol_version, network_id, start_document_hash, after_epoch, maximum_entries)
     };
 
     struct AuthenticationChallenge {

@@ -20,12 +20,14 @@
 
 namespace ExtraChain::Consensus {
 
+    // The keys of a participant: the consensus key signs, and the VRF seed draws the seats.
     struct IdentityDocument {
         std::uint16_t protocol_version = ProtocolVersion;
         std::string   validator_id;
         KeyPrivate    key;
+        std::string   vrf_seed;
 
-        MSGPACK_DEFINE(protocol_version, validator_id, key)
+        MSGPACK_DEFINE(protocol_version, validator_id, key, vrf_seed)
     };
 
     struct ShadowCheckpoint {
@@ -34,105 +36,76 @@ namespace ExtraChain::Consensus {
         bool                 ends_epoch = false;
     };
 
-    struct PendingRecoveryV1 {
-        RecoveryDocumentV2 document;
-        ValidatorSet       next_validators;
-        std::uint64_t      first_seen_ms = 0;
-
-        MSGPACK_DEFINE(document, next_validators, first_seen_ms)
-    };
+    // The start document that Core contains for a network.
+    EXTRACHAIN_EXPORT std::optional<StartDocumentV1> builtin_start_document(const ActorId& network_id);
 
     class EXTRACHAIN_EXPORT ShadowConsensus {
     public:
+        // The start document of the network: the one in Core, or a test network's start.msgpack.
+        static std::optional<StartDocumentV1> start_document(const std::filesystem::path& directory,
+                                                             const ActorId&               network_id);
         static std::expected<std::unique_ptr<ShadowConsensus>, ConsensusError> load(
             const std::filesystem::path&       directory,
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
-        // The network the installed validator set names: a node that has no genesis section yet still knows
-        // from it which documents it holds
+        // The network of an installed test start document: a node that has no genesis section yet still
+        // knows from it which network it joins.
         static std::expected<ActorId, ConsensusError> installed_network(const std::filesystem::path& directory);
 
         static std::expected<void, ConsensusError> write_identity(const std::filesystem::path& directory,
                                                                   const IdentityDocument&      identity);
-        static std::expected<void, ConsensusError> write_validator_set(const std::filesystem::path& directory,
-                                                                       const ValidatorSet&          validators);
-        static std::expected<void, ConsensusError> write_configuration(const std::filesystem::path& directory,
-                                                                       const ShadowConfiguration&   configuration);
-        static std::expected<void, ConsensusError> write_governance_policy(const std::filesystem::path& directory,
-                                                                           const MultisigPolicy&        policy);
-        static std::expected<void, ConsensusError> write_recovery_policy(const std::filesystem::path& directory,
-                                                                         const MultisigPolicy&        policy);
-        static std::expected<void, ConsensusError> write_trust_anchor(const std::filesystem::path& directory,
-                                                                      const TrustAnchorV1&         anchor);
-        static std::expected<void, ConsensusError> write_activation_manifest(
-            const std::filesystem::path& directory,
-            const ActivationManifestV1&  manifest,
-            const MultisigPolicy&        policy);
-        static std::expected<void, ConsensusError> write_epoch_identity(const std::filesystem::path& directory,
-                                                                        std::uint64_t                epoch,
-                                                                        const IdentityDocument&      identity);
+        // Only for a test network: a network in Core uses the document Core contains.
+        static std::expected<void, ConsensusError> write_start_document(const std::filesystem::path& directory,
+                                                                        const StartDocumentV1&       start);
 
+        // Nothing when this participant has no proposal seat in the current view.
         std::expected<std::optional<Proposal>, ConsensusError> make_checkpoint_proposal(
             ShadowCheckpoint checkpoint);
+        // Nothing when this node only checks the block: it has no identity, or no vote seat in the view.
         std::expected<std::optional<Vote>, ConsensusError> receive_proposal(const Proposal&  proposal,
                                                                             std::string_view peer_identifier);
         std::expected<VoteAcceptance, ConsensusError>      receive_vote(const Vote&      vote,
                                                                         std::string_view peer_identifier);
-        std::expected<TimeoutVote, ConsensusError>                       make_timeout_vote();
+        // Nothing when this participant has no timeout seat in the view; it still votes in it no more.
+        std::expected<std::optional<TimeoutVote>, ConsensusError>        make_timeout_vote();
         std::expected<std::optional<TimeoutCertificate>, ConsensusError> receive_timeout_vote(
             const TimeoutVote& vote,
             std::string_view   peer_identifier);
         std::expected<void, ConsensusError> receive_timeout_certificate(const TimeoutCertificate& certificate);
         std::expected<CertificateAcceptance, ConsensusError> receive_certificate(
             const QuorumCertificate& certificate);
-        std::expected<void, ConsensusError>               schedule_epoch(const EpochChangeV1&               change,
-                                                                         ValidatorSet                       next_validators,
-                                                                         const TransactionInclusionProofV1& proof);
-        [[nodiscard]] std::expected<void, ConsensusError> validate_epoch_request(
-            const EpochChangeRequestV1& request,
-            std::uint64_t               proposal_height) const;
-        std::expected<bool, ConsensusError> activate_scheduled_epoch();
-        std::expected<void, ConsensusError> schedule_recovery(const RecoveryDocumentV2& recovery,
-                                                              ValidatorSet              next_validators,
-                                                              std::uint64_t             now_ms);
-        std::expected<bool, ConsensusError> activate_scheduled_recovery(std::uint64_t now_ms);
 
-        [[nodiscard]] const ConsensusEngine&                  engine() const noexcept;
-        [[nodiscard]] ConsensusEngine&                        engine() noexcept;
-        [[nodiscard]] const ShadowConfiguration&              configuration() const noexcept;
+        // The last block of the epoch is final: the next epoch starts. `after_next` are the participants
+        // of the epoch after it, from the stake state of that last block. False while the last block is
+        // not final.
+        std::expected<bool, ConsensusError> start_next_epoch(ValidatorSet after_next);
+
+        [[nodiscard]] const ConsensusEngine&                     engine() const noexcept;
+        [[nodiscard]] ConsensusEngine&                           engine() noexcept;
+        [[nodiscard]] const ShadowConfiguration&                 configuration() const noexcept;
+        [[nodiscard]] const StartDocumentV1&                     start() const noexcept;
         [[nodiscard]] const std::optional<MiningEmissionPolicy>& mining_policy() const noexcept;
-        [[nodiscard]] const std::optional<EpochTransitionV1>& pending_epoch() const noexcept;
-        [[nodiscard]] const std::optional<PendingRecoveryV1>& pending_recovery() const noexcept;
-        [[nodiscard]] std::vector<EpochStartV1>               epoch_starts() const;
-        [[nodiscard]] const std::optional<TrustAnchorV1>&     trust_anchor() const noexcept;
+        // The participants of the next epoch.
+        [[nodiscard]] const ValidatorSet&                        next_validators() const noexcept;
+        [[nodiscard]] std::vector<EpochStartV1>                  epoch_starts() const;
 
     private:
-        explicit ShadowConsensus(std::filesystem::path              directory,
-                                 std::unique_ptr<ConsensusEngine>   engine,
-                                 ShadowConfiguration                configuration,
-                                 std::optional<MultisigPolicy>      governance_policy,
-                                 std::vector<EpochStartV1>          epoch_history,
-                                 std::optional<EpochTransitionV1>   pending_epoch,
-                                 std::optional<EpochBootstrapV1>    active_bootstrap,
-                                 std::uint64_t                      minimum_governance_sequence,
-                                 std::uint64_t                      minimum_recovery_sequence,
-                                 ConsensusEngine::ProposalValidator proposal_validator);
+        ShadowConsensus(std::filesystem::path              directory,
+                        StartDocumentV1                    start,
+                        std::unique_ptr<ConsensusEngine>   engine,
+                        std::vector<EpochStartV1>          epoch_history,
+                        std::optional<IdentityDocument>    identity,
+                        ConsensusEngine::ProposalValidator proposal_validator);
         [[nodiscard]] bool peer_matches_validator(std::string_view validator_id,
                                                   std::string_view peer_identifier) const;
 
-        std::unique_ptr<ConsensusEngine>   engine_;
-        ShadowConfiguration                configuration_;
         std::filesystem::path              directory_;
-        std::optional<MultisigPolicy>      governance_policy_;
-        std::optional<MultisigPolicy>      recovery_policy_;
-        std::optional<TrustAnchorV1>       trust_anchor_;
-        std::optional<MiningEmissionPolicy> mining_policy_;
+        StartDocumentV1                    start_;
+        ShadowConfiguration                configuration_;
+        std::unique_ptr<ConsensusEngine>   engine_;
+        // One entry for each epoch from the first one; the last entry is the current epoch.
         std::vector<EpochStartV1>          epoch_history_;
-        std::optional<EpochTransitionV1>   pending_epoch_;
-        std::optional<EpochBootstrapV1>    active_bootstrap_;
-        std::optional<PendingRecoveryV1>   pending_recovery_;
-        std::uint64_t                      minimum_governance_sequence_ = 1;
-        std::uint64_t                      minimum_recovery_sequence_   = 1;
+        std::optional<IdentityDocument>    identity_;
         ConsensusEngine::ProposalValidator proposal_validator_;
     };
 

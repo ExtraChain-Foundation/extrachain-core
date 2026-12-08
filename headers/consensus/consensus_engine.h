@@ -27,8 +27,9 @@
 namespace ExtraChain::Consensus {
 
     struct ValidatorIdentity {
-        std::string validator_id;
-        KeyPrivate  key;
+        std::string  validator_id;
+        KeyPrivate   key;
+        Vrf::KeyPair vrf;
     };
 
     struct CertificateAcceptance {
@@ -103,8 +104,10 @@ namespace ExtraChain::Consensus {
         // one for each gap between the certified blocks above the last final one. Without the gaps,
         // each second view could fail for a short timer, and no three views would be consecutive.
         [[nodiscard]] std::uint64_t timer_doublings() const;
-        // Whether this validator leads the current view.
-        [[nodiscard]] bool                            is_local_leader() const;
+        // Whether the sortition gives this participant a proposal seat in the current view.
+        [[nodiscard]] bool                            has_proposal_seat() const;
+        // The rank of a proposal; a lower rank wins. Empty for a proposer without a proposal seat.
+        [[nodiscard]] std::string                     proposal_rank(const Proposal& proposal) const;
         [[nodiscard]] std::optional<Proposal> proposal_for(std::string_view header_hash) const;
         [[nodiscard]] std::optional<SectionBatchData> batch_for(std::string_view header_hash) const;
         // Whether batch_for would return the batch, without copying it out of memory.
@@ -125,8 +128,10 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] bool                    safe_to_vote(const Proposal& proposal) const;
         [[nodiscard]] std::expected<Finalization, ConsensusError> finalization_for(
             const QuorumCertificate& certificate) const;
-        // Signs the vote. The signature is deterministic, so a repeated vote is identical.
+        // Signs the vote. The signature and the proof are deterministic, so a repeated vote is identical.
+        // NotSelected when the sortition gives this participant no vote seat in the view.
         [[nodiscard]] std::expected<Vote, ConsensusError> sign_vote(const Proposal& proposal) const;
+        [[nodiscard]] std::optional<SortitionTicket> draw(std::uint64_t view, Sortition::Step step) const;
         std::expected<void, ConsensusError> stage_batch_unlocked(SectionBatchData batch, bool persist);
         std::expected<std::vector<FinalizedCheckpoint>, ConsensusError> commit_certificate(
             const QuorumCertificate&   certificate,
