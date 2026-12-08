@@ -13,8 +13,7 @@ from shadow_artifacts import audit_files
 from shadow_receipts import audit
 
 
-DOCUMENTS = ('activation-manifest', 'governance-policy', 'recovery-policy',
-             'shadow-config', 'trust-anchor', 'validator-set')
+DOCUMENTS = ('start',)
 
 
 def main():

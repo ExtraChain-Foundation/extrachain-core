@@ -5,6 +5,7 @@
 #include "managers/account_controller.h"
 #include "network/isocket_service.h"
 #include "network/network_service.h"
+#include "open_consensus_support.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
 
@@ -90,52 +91,16 @@ namespace {
         dag.flush_admission();
     }
 
-    // Installs the Finality documents of an observer (no validator identity) in `directory`.
+    // Installs the start document of an observer (no participant keys) in `directory`.
     void install_observer_documents(const std::filesystem::path& directory,
                                     const Actor<KeyPrivate>&     network,
                                     std::uint64_t                activation_section) {
-        std::vector<KeyPrivate>      keys(7);
-        std::vector<ValidatorRecord> records;
-        for (std::size_t index = 0; index < keys.size(); ++index) {
-            keys[index].generate_random();
-            Actor<KeyPrivate> actor;
-            actor.create(ActorType::Service);
-            records.push_back(
-                make_validator_record(network.id(), 1, actor, keys[index], "late-" + std::to_string(index), 0)
-                    .value());
-        }
-        const auto               validators = make_validator_set(network.id(), 1, records, network).value();
-        const auto               view       = ValidatorSetView::create(validators).value();
-        std::vector<std::string> governance_keys;
-        for (std::size_t index = 0; index < 5; ++index)
-            governance_keys.push_back(Utils::to_base64(keys[index].public_key()));
-        const auto governance = make_multisig_policy(network.id(), GovernanceThreshold, governance_keys).value();
-        const auto recovery   = make_multisig_policy(network.id(), RecoveryThreshold, governance_keys).value();
-        TrustAnchorV1 anchor { .network_id         = network.id(),
-                               .initial_validators = validators,
-                               .governance_policy  = governance,
-                               .recovery_policy    = recovery };
-        anchor.authorization =
-            authorize_action(governance, 1, trust_anchor_action_hash(anchor), { keys[0], keys[1], keys[2] })
-                .value();
-        ActivationManifestV1 manifest { .network_id             = network.id(),
-                                        .activation_height      = 1,
-                                        .activation_dag_section = activation_section,
-                                        .validator_set_hash     = view.hash() };
-        manifest.authorization =
-            authorize_action(governance, 1, activation_action_hash(manifest), { keys[0], keys[1], keys[2] })
-                .value();
-        std::filesystem::create_directories(directory);
-        TEST_REQUIRE(ShadowConsensus::write_configuration(directory,
-                                                          { .mode                   = ShadowMode::Finality,
-                                                            .activation_height      = 1,
-                                                            .activation_dag_section = activation_section })
-                         .has_value());
-        TEST_REQUIRE(ShadowConsensus::write_validator_set(directory, validators).has_value());
-        TEST_REQUIRE(ShadowConsensus::write_governance_policy(directory, governance).has_value());
-        TEST_REQUIRE(ShadowConsensus::write_recovery_policy(directory, recovery).has_value());
-        TEST_REQUIRE(ShadowConsensus::write_trust_anchor(directory, anchor).has_value());
-        TEST_REQUIRE(ShadowConsensus::write_activation_manifest(directory, manifest, governance).has_value());
+        std::vector<OpenConsensus::Participant> participants;
+        for (std::size_t index = 0; index < 7; ++index)
+            participants.push_back(
+                OpenConsensus::random_participant(network.id(), "late-" + std::to_string(index)));
+        OpenConsensus::install(directory,
+                               OpenConsensus::make_start(network.id(), participants, activation_section, std::string(64, 'a')));
     }
 
     TransactionIntentV2 cancel_intent(const ActorId& network, const ActorId& sender) {
@@ -178,7 +143,7 @@ int main() {
         connections->insert(peer);
     }
 
-    // Without Shadow documents the node is a legacy node.
+    // Without a start document the node is a legacy node.
     TEST_REQUIRE(!service->activation_pending());
     TEST_REQUIRE(!service->controls_section(ActivationSection));
     TEST_REQUIRE(!DagAdmissionTestFixture::pending_activation_boundary(*dag).has_value());

@@ -5,29 +5,21 @@
 #include <vector>
 
 #include "consensus/relay_transport.h"
+#include "open_consensus_support.h"
 #include "test_support.h"
 
 using namespace ExtraChain::Consensus;
 
 int main() {
-    Actor<KeyPrivate> governance;
-    governance.create(ActorType::Service);
-    std::vector<ValidatorRecord>   records;
-    std::vector<ValidatorIdentity> identities;
+    Actor<KeyPrivate> network;
+    network.create(ActorType::Service);
+    std::vector<OpenConsensus::Participant> participants;
+    std::vector<ValidatorIdentity>          identities;
     for (int index = 0; index < 7; ++index) {
-        Actor<KeyPrivate> actor;
-        actor.create(ActorType::Service);
-        KeyPrivate key;
-        key.generate_random();
-        const auto record =
-            make_validator_record(governance.id(), 1, actor, key, "node-" + std::to_string(index), 0);
-        TEST_REQUIRE(record.has_value());
-        identities.push_back({ record.value().validator_id, key });
-        records.push_back(record.value());
+        participants.push_back(OpenConsensus::random_participant(network.id(), "node-" + std::to_string(index)));
+        identities.push_back(participants.back().identity());
     }
-    const auto document = make_validator_set(governance.id(), 1, records, governance);
-    TEST_REQUIRE(document.has_value());
-    const auto view = ValidatorSetView::create(document.value());
+    const auto view = ValidatorSetView::create(OpenConsensus::make_set(network.id(), 1, participants));
     TEST_REQUIRE(view.has_value());
     constexpr std::uint64_t now     = 1000;
     const auto              message = RelayTransport::create(view.value(),
@@ -59,7 +51,7 @@ int main() {
             if (mutation == 0)
                 ++different.epoch;
             if (mutation == 1)
-                different.network_id = records[0].actor_id;
+                different.network_id = participants[0].record.actor_id;
             if (mutation == 2)
                 different.origin = identities[1].validator_id;
             if (mutation == 3)

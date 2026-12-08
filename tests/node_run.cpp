@@ -49,6 +49,10 @@
 #include "chain/actor_index.h"
 #include "consensus/consensus_protocol.h"
 #include "consensus/consensus_service.h"
+#include "consensus/light_client.h"
+#include "consensus/shadow_consensus.h"
+#include "consensus/validator_set.h"
+#include "consensus/vrf.h"
 #include "core/extrachain_node.h"
 #include "dfs/collection_template.h"
 #include "dfs/dfs_service.h"
@@ -88,28 +92,63 @@ int main(int argc, char* argv[]) {
             "[dfs-owner] [dfs-name] [dfs-payload-bytes] | "
             "committee <home> <seed|joiner> <index> <listen-port> <first-port> "
             "<node-count> [intent-count] [run-seconds] [barrier-directory] | "
-            "leader <validator-set> <view>\n",
+            "leader <view> <node-home>...\n",
             argv[0]);
         return 64;
     }
     const std::string mode        = argv[1];
     const std::string home        = argv[2];
-    if (mode == "leader" && argc == 4) {
+    // The node whose proposal has the lowest rank in a view of the current epoch. Only the keys of
+    // the participants show it, so the stand reads the identity of each node home.
+    if (mode == "leader" && argc >= 4) {
         using namespace ExtraChain::Consensus;
-        const auto bytes = FileIo::read_all(home);
-        if (bytes.has_value()) {
-            const auto document = MessagePack::deserialize<ValidatorSet>(bytes.value());
-            if (document.has_value()) {
-                const auto validators = ValidatorSetView::create(document.value());
-                if (validators.has_value()) {
-                    const auto view = std::strtoull(argv[3], nullptr, 10);
-                    std::printf("%s\n", validators.value().leader(view).node_identifier.c_str());
-                    return 0;
-                }
+        const auto  view = std::strtoull(argv[2], nullptr, 10);
+        std::string best_rank;
+        std::string best_node;
+        for (int index = 3; index < argc; ++index) {
+            const auto directory = std::filesystem::path(argv[index]) / "consensus";
+            const auto start     = FileIo::read_all(directory / "start.msgpack");
+            const auto identity  = FileIo::read_all(directory / "identity.msgpack");
+            if (!start.has_value() || !identity.has_value())
+                continue;
+            const auto start_document = MessagePack::deserialize<StartDocumentV1>(start.value());
+            const auto keys           = MessagePack::deserialize<IdentityDocument>(identity.value());
+            if (!start_document.has_value() || !keys.has_value())
+                continue;
+            auto set = start_validator_sets(start_document.value());
+            if (!set.has_value())
+                continue;
+            auto current = set.value().first;
+            if (const auto history = FileIo::read_all(directory / "epoch-history.msgpack"); history.has_value()) {
+                const auto starts = MessagePack::deserialize<std::vector<EpochStartV1>>(history.value());
+                if (starts.has_value() && !starts.value().empty())
+                    current = starts.value().back().validators;
+            }
+            const auto validators = ValidatorSetView::create(current);
+            const auto vrf        = Vrf::key_from_seed(keys.value().vrf_seed);
+            if (!validators.has_value() || !vrf.has_value())
+                continue;
+            const auto* record = validators.value().find(keys.value().validator_id);
+            if (record == nullptr)
+                continue;
+            const auto ticket =
+                draw_seats(validators.value(), *record, vrf.value(), view, Sortition::Step::Proposal);
+            const auto rank = ticket.has_value()
+                                  ? validators.value().proposal_rank(*record, view, ticket.value().proof)
+                                  : std::string {};
+            if (!rank.empty() && (best_node.empty() || rank < best_rank)) {
+                best_rank = rank;
+                best_node = record->node_identifier;
             }
         }
-        std::fprintf(stderr, "[node-run] cannot read the validator set %s\n", home.c_str());
-        return 66;
+        if (best_node.empty()) {
+            std::fprintf(stderr,
+                         "[node-run] no participant has a proposal seat in view %llu\n",
+                         static_cast<unsigned long long>(view));
+            return 66;
+        }
+        std::printf("%s\n", best_node.c_str());
+        return 0;
     }
     std::uint16_t     listen_port = 17593;
     if ((mode == "serve" || mode == "serve-light") && argc > 3) {
@@ -187,15 +226,13 @@ int main(int argc, char* argv[]) {
             std::printf("usage: %s light <home> <peer-ip> <listen-port> <peer-port> [minimum-height]\n", argv[0]);
             return 64;
         }
-        const auto bytes = FileIo::read_all("consensus/validator-set.msgpack");
-        if (!bytes.has_value()) {
+        const auto network = ShadowConsensus::installed_network("consensus");
+        const auto start   = network.has_value() ? ShadowConsensus::start_document("consensus", network.value())
+                                                 : std::nullopt;
+        if (!start.has_value() || !LightClientVerifier::bootstrap(start.value()).has_value()) {
             return 65;
         }
-        const auto validators = MessagePack::deserialize<ValidatorSet>(bytes.value());
-        if (!validators.has_value() || !LightClientVerifier::create(validators.value()).has_value()) {
-            return 65;
-        }
-        node->actor_index()->set_network_id(validators.value().network_id);
+        node->actor_index()->set_network_id(start.value().network_id);
         node->account_controller()->create_profile(joiner_login_hash(), ActorType::User);
         const auto peer_port      = static_cast<std::uint16_t>(std::atoi(argv[5]));
         const auto minimum_height = argc > 6 ? std::strtoull(argv[6], nullptr, 10) : 1;

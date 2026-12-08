@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
                                                     {},
                                                     previous_bytes,
                                                     previous_root,
-                                                    std::nullopt,
+                                                    std::vector<Transaction> {},
                                                     &refused,
                                                     &waiting,
                                                     ancestors,

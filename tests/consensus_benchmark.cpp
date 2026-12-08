@@ -16,6 +16,7 @@
 
 #include "consensus/consensus_engine.h"
 #include "consensus/light_client.h"
+#include "open_consensus_support.h"
 #include "utils/exc_utils.h"
 
 namespace {
@@ -23,37 +24,21 @@ namespace {
     using Clock = std::chrono::steady_clock;
 
     struct Fixture {
-        Actor<KeyPrivate>              governance;
-        std::vector<Actor<KeyPrivate>> actors;
-        std::vector<KeyPrivate>        keys;
-        ValidatorSet                   validator_set;
-        ValidatorSetView               view;
+        std::vector<OpenConsensus::Participant> participants;
+        ValidatorSet                            validator_set;
+        ValidatorSetView                        view;
 
         explicit Fixture(std::size_t validator_count)
             : view(make_view(validator_count)) {
         }
 
         ValidatorSetView make_view(std::size_t validator_count) {
-            governance.create(ActorType::Service);
-            for (std::size_t index = 0; index < validator_count; ++index) {
-                Actor<KeyPrivate> actor;
-                actor.create(ActorType::Service);
-                KeyPrivate key;
-                key.generate_random();
-                auto record =
-                    make_validator_record(governance.id(), 1, actor, key, "validator-" + std::to_string(index), 0);
-                if (!record.has_value()) {
-                    throw std::runtime_error("cannot create a validator record");
-                }
-                actors.push_back(actor);
-                keys.push_back(key);
-                validator_set.validators.push_back(record.value());
-            }
-            auto signed_set = make_validator_set(governance.id(), 1, validator_set.validators, governance);
-            if (!signed_set.has_value()) {
-                throw std::runtime_error("cannot sign the validator set");
-            }
-            validator_set = signed_set.value();
+            Actor<KeyPrivate> network;
+            network.create(ActorType::Service);
+            for (std::size_t index = 0; index < validator_count; ++index)
+                participants.push_back(
+                    OpenConsensus::random_participant(network.id(), "validator-" + std::to_string(index)));
+            validator_set = OpenConsensus::make_set(network.id(), 1, participants);
             auto created  = ValidatorSetView::create(validator_set);
             if (!created.has_value()) {
                 throw std::runtime_error("cannot create the validator view");
@@ -61,15 +46,6 @@ namespace {
             return created.value();
         }
     };
-
-    std::size_t identity_index(const Fixture& fixture, std::string_view validator_id) {
-        for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
-            if (validator_id_for(fixture.keys[index].public_key()) == validator_id) {
-                return index;
-            }
-        }
-        throw std::runtime_error("cannot find the leader identity");
-    }
 
     std::vector<std::pair<std::uint64_t, std::string>> batch_sections(std::uint64_t height) {
         std::vector<std::pair<std::uint64_t, std::string>> sections;
@@ -224,12 +200,10 @@ int main(int argc, char** argv) {
         Fixture fixture(options.validator_count);
         auto    light_client = require(LightClientVerifier::create(fixture.validator_set), "create light client");
         std::vector<std::unique_ptr<ConsensusEngine>> engines;
-        for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
+        for (std::size_t index = 0; index < fixture.participants.size(); ++index) {
             auto engine =
                 std::make_unique<ConsensusEngine>(fixture.view,
-                                                  ValidatorIdentity { .validator_id = validator_id_for(
-                                                                          fixture.keys[index].public_key()),
-                                                                      .key = fixture.keys[index] },
+                                                  fixture.participants[index].identity(),
                                                   std::make_unique<SafetyStore>(
                                                       root / ("validator-" + std::to_string(index) + ".sqlite")));
             require(engine->initialize(), "initialize");
@@ -244,8 +218,7 @@ int main(int argc, char** argv) {
         std::chrono::nanoseconds certificate_time {};
         const auto               start = Clock::now();
         for (std::uint64_t height = 1; height <= heights; ++height) {
-            const auto& leader_record = fixture.view.leader(height);
-            const auto  leader_index  = identity_index(fixture, leader_record.validator_id);
+            const auto leader_index = OpenConsensus::leader(fixture.view, fixture.participants, height);
 
             auto before = Clock::now();
             auto proposal =

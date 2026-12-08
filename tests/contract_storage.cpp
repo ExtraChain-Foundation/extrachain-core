@@ -354,7 +354,7 @@ int main() {
                                                    {},
                                                    Json::serialize(Section { .id = SectionId(1) }),
                                                    std::string(64, 'a'),
-                                                   std::nullopt,
+                                                   std::vector<Transaction> {},
                                                    &rejected,
                                                    &deferred);
         TEST_REQUIRE(batch.has_value() && rejected.empty());
@@ -591,7 +591,7 @@ int main() {
                                                        {},
                                                        Json::serialize(Section { .id = SectionId(section - 1) }),
                                                        std::string(64, 'a'),
-                                                       std::nullopt,
+                                                       std::vector<Transaction> {},
                                                        &refused,
                                                        &waiting,
                                                        ancestors,

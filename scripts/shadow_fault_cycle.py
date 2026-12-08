@@ -93,11 +93,15 @@ class Cycle:
         return len(hashes)
 
     def leader(self):
+        # The safety store of the newest epoch has the current view.
         path = self.home(0) / 'data/consensus'
-        with closing(sqlite3.connect(f'{(path / "safety.sqlite").as_uri()}?mode=ro', uri=True)) as database:
+        store = max(path.glob('safety-epoch-*.sqlite'), key=lambda item: int(item.stem.rsplit('-', 1)[1]))
+        with closing(sqlite3.connect(f'{store.as_uri()}?mode=ro', uri=True)) as database:
             payload = database.execute("SELECT payload FROM safety_state WHERE slot='active'").fetchone()[0]
         view = decode_store_payload(payload)[9]
-        identifier = subprocess.run([self.binary, 'leader', path / 'validator-set.msgpack', str(view)],
+        # Only the keys of the participants show the lowest proposal rank, so each node home is read.
+        homes = [str(self.home(index) / 'data') for index in range(self.nodes)]
+        identifier = subprocess.run([self.binary, 'leader', str(view), *homes],
                                     check=True, capture_output=True, text=True).stdout.split()[-1]
         for index in range(self.nodes):
             with (self.work / f'node-{index}.log').open('rb') as stream:

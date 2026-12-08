@@ -86,8 +86,7 @@ done
         tail -40 "$WORK/bundle.log" >&2
         fail "Shadow bundle creation failed"
     }
-LEADER_INDEX="$(sed -n 's/.*leader_index=\([0-6]\).*/\1/p' "$WORK/bundle.log")"
-[ -n "$LEADER_INDEX" ] || fail "the first Shadow leader was not reported"
+grep -q 'verified 7-node bundle .* start=' "$WORK/bundle.log" || fail "the start document was not reported"
 
 printf '=== start full-mesh Finality committee ===\n'
 mkdir -p "$BARRIER"
@@ -118,9 +117,9 @@ while [ "$(find "$BARRIER" -maxdepth 1 -type f -name 'node-*' | wc -l)" -ne 7 ];
 done
 touch "$BARRIER/go"
 
-# Trust comes from the local ceremony, independently of the responding peer.
+# Trust comes from the start document, independently of the responding peer.
 mkdir -p "$WORK/light/data/consensus"
-cp "${NODE_HOMES[0]}/consensus/validator-set.msgpack" "$WORK/light/data/consensus/validator-set.msgpack"
+cp "${NODE_HOMES[0]}/consensus/start.msgpack" "$WORK/light/data/consensus/start.msgpack"
 (
     cd "$WORK/light" || exit 73
     EXC_BIND_IP=127.0.0.8 exec "$NODE_RUN" light data 127.0.0.1 "$((BASE_PORT + 30))" "$((BASE_PORT + 20))" 1

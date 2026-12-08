@@ -40,7 +40,7 @@ class ShutdownCheckpointTest(unittest.TestCase):
             (home / 'consensus').mkdir(parents=True)
             (home / 'dag/hot').mkdir(parents=True)
             (home / 'dag/range').write_text(json.dumps({'last': str(200 + 20 * index)}))
-            with closing(sqlite3.connect(home / 'consensus/safety.sqlite')) as database, database:
+            with closing(sqlite3.connect(home / 'consensus/safety-epoch-1.sqlite')) as database, database:
                 database.executescript(
                     'CREATE TABLE consensus_finality_proofs (last_section INTEGER, finalized_hash TEXT);'
                     'CREATE TABLE consensus_batches (hash TEXT PRIMARY KEY, payload TEXT);')
@@ -80,7 +80,7 @@ class ShutdownCheckpointTest(unittest.TestCase):
         self.assertEqual(self.verify(checkpoint_only=True), 1)
 
     def test_live_gate_requires_the_recorded_batch(self):
-        self.mutate('consensus/safety.sqlite', 'DELETE FROM consensus_batches')
+        self.mutate('consensus/safety-epoch-1.sqlite', 'DELETE FROM consensus_batches')
         self.assertEqual(self.verify(checkpoint_only=True), 1)
 
     def test_live_gate_rejects_a_missing_checkpoint(self):
@@ -100,23 +100,23 @@ class ShutdownCheckpointTest(unittest.TestCase):
         self.assertIsNone(capture_checkpoint(self.homes, self.mining))
 
     def test_live_finalized_batches_must_agree(self):
-        self.mutate('consensus/safety.sqlite', "UPDATE consensus_batches SET payload = 'other'")
+        self.mutate('consensus/safety-epoch-1.sqlite', "UPDATE consensus_batches SET payload = 'other'")
         with self.assertRaises(ValueError):
             capture_checkpoint(self.homes, self.mining)
 
     def test_stopped_node_must_retain_batch(self):
-        self.mutate('consensus/safety.sqlite', 'DELETE FROM consensus_batches')
+        self.mutate('consensus/safety-epoch-1.sqlite', 'DELETE FROM consensus_batches')
         self.assertEqual(self.verify(), 1)
 
     def test_stopped_node_must_retain_finality_proof(self):
-        self.mutate('consensus/safety.sqlite', 'DELETE FROM consensus_finality_proofs')
+        self.mutate('consensus/safety-epoch-1.sqlite', 'DELETE FROM consensus_finality_proofs')
         self.assertEqual(self.verify(), 1)
 
     def archive(self, hash):
-        self.mutate('consensus/safety.sqlite',
+        self.mutate('consensus/safety-epoch-1.sqlite',
                     'CREATE TABLE consensus_batch_manifests (hash TEXT PRIMARY KEY, height INTEGER, payload TEXT)')
-        self.mutate('consensus/safety.sqlite', f"INSERT INTO consensus_batch_manifests VALUES ('{hash}', 1, 'm')")
-        self.mutate('consensus/safety.sqlite', 'DELETE FROM consensus_batches')
+        self.mutate('consensus/safety-epoch-1.sqlite', f"INSERT INTO consensus_batch_manifests VALUES ('{hash}', 1, 'm')")
+        self.mutate('consensus/safety-epoch-1.sqlite', 'DELETE FROM consensus_batches')
 
     def test_stopped_node_may_archive_the_batch(self):
         self.archive('a' * 64)
@@ -125,7 +125,7 @@ class ShutdownCheckpointTest(unittest.TestCase):
 
     def test_archived_batch_must_keep_its_hash(self):
         self.archive('b' * 64)
-        self.mutate('consensus/safety.sqlite', f"UPDATE consensus_finality_proofs SET finalized_hash = '{'b' * 64}'")
+        self.mutate('consensus/safety-epoch-1.sqlite', f"UPDATE consensus_finality_proofs SET finalized_hash = '{'b' * 64}'")
         self.assertEqual(self.verify(), 1)
 
     def test_compressed_hot_sections_are_read(self):
@@ -138,7 +138,7 @@ class ShutdownCheckpointTest(unittest.TestCase):
         self.assertEqual(self.verify(), 0)
 
     def test_stopped_batch_must_not_change(self):
-        self.mutate('consensus/safety.sqlite', "UPDATE consensus_batches SET payload = 'other'")
+        self.mutate('consensus/safety-epoch-1.sqlite', "UPDATE consensus_batches SET payload = 'other'")
         self.assertEqual(self.verify(), 1)
 
     def test_stopped_node_cannot_roll_back(self):
