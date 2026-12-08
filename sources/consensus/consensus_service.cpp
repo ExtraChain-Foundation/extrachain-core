@@ -49,6 +49,9 @@ namespace ExtraChain::Consensus {
                        : configuration.proposal_timeout_ms * multiplier;
         }
 
+        // The longest wait for the proposals of a view; a quarter of the proposal timeout when that is shorter.
+        constexpr std::uint64_t ProposalWindowMs = 250;
+
         // reset_timeout adds up to 250 ms of jitter; one more second covers delivery. A validator
         // that has not voted for this long is past its own timeout, so a certificate resent after
         // it can no longer postpone that validator's next timeout vote.
@@ -275,6 +278,10 @@ namespace ExtraChain::Consensus {
         timeout_task_      = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
             timeout_elapsed();
         });
+        proposal_window_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
+            std::lock_guard lock(mutex_);
+            vote_for_candidate();
+        });
         intent_batch_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
             std::lock_guard lock(mutex_);
             if (!latest_proposal_.has_value() || latest_proposal_.value().header.height != intent_height()) {
@@ -362,6 +369,11 @@ namespace ExtraChain::Consensus {
             timeout_task_->cancel();
         }
         timeout_task_.reset();
+        if (proposal_window_task_) {
+            proposal_window_task_->cancel();
+        }
+        proposal_window_task_.reset();
+        proposal_candidate_.reset();
         if (intent_batch_task_) {
             intent_batch_task_->cancel();
         }
@@ -679,7 +691,7 @@ namespace ExtraChain::Consensus {
             }
             return;
         }
-        vote_for_proposal(proposal, peer_identifier);
+        offer_proposal(proposal, peer_identifier);
     }
 
     void ConsensusService::receive_vote(const Vote& vote, std::string_view peer_identifier) {
@@ -2513,20 +2525,10 @@ namespace ExtraChain::Consensus {
             eWarning("[Shadow] Leader could not stage the proposed batch: {}", std::to_underlying(staged.error()));
             return;
         }
-        const auto self_vote = consensus_->engine().accept_proposal(proposal_value);
-        if (!self_vote.has_value()) {
-            eWarning("[Shadow] Leader could not persist its vote");
-            return;
-        }
-        const auto accepted = consensus_->engine().accept_vote(self_vote.value());
-        if (!accepted.has_value()) {
-            eWarning("[Shadow] Leader could not accept its vote");
-            return;
-        }
         latest_proposal_ = proposal.value();
-        if (accepted.value().certificate.has_value())
-            apply_certificate(accepted.value().certificate.value(), true);
         send_to_validators(proposal_value, MessageType::ConsensusProposal);
+        // The proposer votes like the others: for the lowest rank that it sees in the window.
+        offer_proposal(proposal_value, node_.node_identifier());
         const auto now = std::chrono::steady_clock::now();
         eInfo("[Shadow] Proposed height {} view {} at +{} ms (leader checks {} ms, {} intents, {} bytes)",
               proposal_value.header.height,
@@ -2704,6 +2706,64 @@ namespace ExtraChain::Consensus {
                      MessageStatus::Request);
     }
 
+    void ConsensusService::offer_proposal(const Proposal& proposal, std::string_view peer_identifier) {
+        const auto& safety = consensus_->engine().safety_state();
+        const auto  rank   = consensus_->engine().proposal_rank(proposal);
+        if (!voting_enabled_ || !proposal_window_task_ || rank.empty() || proposal.header.view != safety.current_view
+            || safety.last_voted_view >= proposal.header.view) {
+            if (peer_identifier == node_.node_identifier()) {
+                vote_for_own_proposal(proposal);
+            } else {
+                vote_for_proposal(proposal, peer_identifier);
+            }
+            return;
+        }
+        if (proposal_candidate_.has_value() && proposal_candidate_.value().proposal.header.view == proposal.header.view) {
+            if (rank < proposal_candidate_.value().rank) {
+                proposal_candidate_ = ProposalCandidate { proposal, std::string(peer_identifier), rank };
+            }
+            return;
+        }
+        // An older candidate lost its view: nobody votes for it any more.
+        proposal_candidate_ = ProposalCandidate { proposal, std::string(peer_identifier), rank };
+        const auto window =
+            std::min<std::uint64_t>(ProposalWindowMs, consensus_->configuration().proposal_timeout_ms / 4);
+        proposal_window_task_->schedule_earlier(std::chrono::milliseconds(window));
+    }
+
+    void ConsensusService::vote_for_candidate() {
+        if (!consensus_ || !proposal_candidate_.has_value()) {
+            return;
+        }
+        auto candidate = std::move(proposal_candidate_.value());
+        proposal_candidate_.reset();
+        if (candidate.proposal.header.view != consensus_->engine().safety_state().current_view) {
+            return;
+        }
+        if (candidate.peer == node_.node_identifier()) {
+            vote_for_own_proposal(candidate.proposal);
+        } else {
+            vote_for_proposal(candidate.proposal, candidate.peer);
+        }
+    }
+
+    void ConsensusService::vote_for_own_proposal(const Proposal& proposal) {
+        const auto self_vote = consensus_->engine().accept_proposal(proposal);
+        if (!self_vote.has_value()) {
+            if (self_vote.error() != ConsensusError::NotSelected) {
+                eWarning("[Shadow] Proposer could not persist its vote: {}", std::to_underlying(self_vote.error()));
+            }
+            return;
+        }
+        const auto accepted = consensus_->engine().accept_vote(self_vote.value());
+        if (!accepted.has_value()) {
+            eWarning("[Shadow] Proposer could not accept its vote");
+            return;
+        }
+        if (accepted.value().certificate.has_value())
+            apply_certificate(accepted.value().certificate.value(), true);
+    }
+
     void ConsensusService::vote_for_proposal(const Proposal& proposal, std::string_view peer_identifier) {
         const auto header_hash = hash_header(proposal.header);
         if (proposal.header.height <= consensus_->engine().safety_state().finalized_height
@@ -2715,6 +2775,11 @@ namespace ExtraChain::Consensus {
             return;
         }
         const auto vote = consensus_->engine().accept_proposal(proposal);
+        // Without a vote seat in the view the node keeps the block and only follows.
+        if (!vote.has_value() && vote.error() == ConsensusError::NotSelected) {
+            pending_proposals_.erase(header_hash);
+            return;
+        }
         if (!vote.has_value()) {
             const auto batch = consensus_->engine().batch_for(hash_header(proposal.header));
             if (batch.has_value() && !consensus_->engine().stage_batch(batch.value()).has_value()) {
