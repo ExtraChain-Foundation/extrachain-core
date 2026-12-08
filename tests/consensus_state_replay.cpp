@@ -1,6 +1,7 @@
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
 #include "core/extrachain_node.h"
+#include "open_consensus_support.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
 
@@ -59,27 +60,17 @@ int main() {
     node->dag()->set_mode(DagMode::Full);
     Actor<KeyPrivate> network;
     network.create(ActorType::Service);
-    std::vector<KeyPrivate>      keys(7);
-    std::vector<ValidatorRecord> records;
-    for (std::size_t index = 0; index < keys.size(); ++index) {
-        keys[index].generate_random();
-        Actor<KeyPrivate> actor;
-        actor.create(ActorType::Service);
-        records.push_back(
-            make_validator_record(network.id(), 1, actor, keys[index], "replay-" + std::to_string(index), 0)
-                .value());
-    }
-    const auto validators = make_validator_set(network.id(), 1, std::move(records), network).value();
+    std::vector<OpenConsensus::Participant> participants;
+    for (std::size_t index = 0; index < 7; ++index)
+        participants.push_back(OpenConsensus::random_participant(network.id(), "replay-" + std::to_string(index)));
+    const auto start      = OpenConsensus::make_start(network.id(), participants, ShadowSectionInterval, "test-section-root");
+    const auto validators = start_validator_sets(start).value().first;
     const auto view       = ValidatorSetView::create(validators).value();
-    const auto leader     = view.leader(1).validator_id;
-    const auto key        = std::ranges::find_if(keys, [&](const auto& candidate) {
-        return validator_id_for(candidate.public_key()) == leader;
-    });
-    TEST_REQUIRE(key != keys.end());
-    TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / "state-consensus", validators).has_value());
-    TEST_REQUIRE(ShadowConsensus::write_identity(directory / "state-consensus",
-                                                 IdentityDocument { .validator_id = leader, .key = *key })
-                     .has_value());
+    const auto leader     = OpenConsensus::leader_id(view, participants, 1);
+    const auto key_of     = [&](const std::string& validator) -> const KeyPrivate& {
+        return OpenConsensus::key_of(participants, validator);
+    };
+    OpenConsensus::install(directory / "state-consensus", start, &participants[OpenConsensus::leader(view, participants, 1)]);
     auto shadow = ShadowConsensus::load(directory / "state-consensus", network.id());
     TEST_REQUIRE(shadow.has_value());
     auto&            engine  = shadow.value()->engine();
@@ -111,14 +102,14 @@ int main() {
     first_batch.header_hash = hash_header(proposal.value().header);
     TEST_REQUIRE(engine.stage_batch(first_batch).has_value());
     std::optional<QuorumCertificate> certificate;
-    for (const auto& signer : keys) {
+    for (const auto& signer : participants) {
         Vote vote { .network_id   = network.id(),
                     .epoch        = 1,
                     .height       = 1,
                     .view         = 1,
                     .header_hash  = first_batch.header_hash,
-                    .validator_id = validator_id_for(signer.public_key()) };
-        vote.signature = sign_payload(signer, vote_signing_payload(vote)).value();
+                    .validator_id = signer.validator_id() };
+        vote = OpenConsensus::signed_vote(view, signer, vote);
         auto accepted  = engine.accept_vote(vote);
         TEST_REQUIRE(accepted.has_value());
         if (accepted.value().certificate.has_value())

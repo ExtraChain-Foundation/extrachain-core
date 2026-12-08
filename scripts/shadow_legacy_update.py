@@ -13,8 +13,7 @@ import sys
 import time
 
 
-DOCUMENTS = ('validator-set', 'governance-policy', 'recovery-policy', 'trust-anchor',
-             'activation-manifest', 'shadow-config')
+DOCUMENTS = ('start',)
 
 
 def main():

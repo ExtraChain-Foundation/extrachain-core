@@ -1,6 +1,7 @@
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
 #include "consensus_cluster.h"
+#include "open_consensus_support.h"
 #include "core/extrachain_node.h"
 
 namespace ExtraChain::Consensus {
@@ -8,6 +9,9 @@ namespace ExtraChain::Consensus {
     public:
         static void attach(ConsensusService& service, std::unique_ptr<ShadowConsensus> shadow) {
             service.consensus_ = std::move(shadow);
+            // Final blocks commit their requests, as after an activation.
+            service.intent_store_ = std::make_unique<IntentStore>(service.directory_ / "intent-pool.sqlite");
+            TEST_REQUIRE(service.intent_store_->open().has_value());
         }
         static auto respond(ConsensusService& service, const ShadowSyncRequest& request) {
             std::lock_guard lock(service.mutex_);
@@ -37,10 +41,21 @@ int main() {
     auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
     node->process();
     node->dag()->set_mode(DagMode::Full);
+    // A node installs final batches into the accounts of its profile.
+    Actor<KeyPrivate> owner;
+    owner.create(ActorType::User);
+    node->account_controller()->create_profile("certified-sync-profile", ActorType::User, owner);
+    // The boundary of the start document is the DAG control of section 0, as on a node at its activation.
+    node->dag()->set_current_section(SectionId(0));
+    TEST_REQUIRE(node->dag()->cache().write_cached_balances({}, SectionId(0)));
+    TEST_REQUIRE(node->dag()->generate_hash_from_section(SectionId(0), Force::None, Force::None).has_value());
+    const auto boundary = node->dag()->read_control(SectionId(0));
+    TEST_REQUIRE(boundary.has_value());
     {
-        const Committee committee(std::vector<std::uint64_t>(4, 1));
+        Committee committee(std::vector<std::uint64_t>(4, 1));
+        committee.set_boundary_root(boundary.value().control);
         const auto      load = [&](const std::string& name) {
-            TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / name, committee.document()).has_value());
+            TEST_REQUIRE(ShadowConsensus::write_start_document(directory / name, committee.start()).has_value());
             auto shadow = ShadowConsensus::load(directory / name, committee.document().network_id);
             TEST_REQUIRE(shadow.has_value());
             return std::move(shadow.value());
@@ -132,8 +147,10 @@ int main() {
         // After a gap in the views, one certificate makes several blocks final. A node can already have
         // the batch of one of them, so this block is final before its own proof in the reply. The node
         // must skip this proof and use the later ones. It stopped here, and it lost the rest.
-        const Committee                               committee(std::vector<std::uint64_t>(4, 1));
+        Committee committee(std::vector<std::uint64_t>(4, 1));
+        committee.set_boundary_root(boundary.value().control);
         Directory                                     stores("final-sync");
+        OpenConsensus::MiningTrack                    mining(committee.start());
         std::vector<std::unique_ptr<ConsensusEngine>> validators;
         for (std::size_t index = 0; index < committee.size(); ++index)
             validators.push_back(committee.engine(index, stores.file(std::to_string(index))));
@@ -154,9 +171,9 @@ int main() {
                                                                                 {},
                                                              batches.back().sections.back().second,
                                                              known.value().header.section_root)
-                                       : node->dag()->build_shadow_batch(SectionId(0), SectionId(ShadowSectionInterval - 1), {});
+                                       : node->dag()->build_shadow_batch(SectionId(1), SectionId(ShadowSectionInterval), {});
             TEST_REQUIRE(built.has_value());
-            const StateCommitmentV2 state {
+            StateCommitmentV2 state {
                                    .network_id = committee.document().network_id,
                                    .epoch      = 1,
                                    .height     = parent.height + 1,
@@ -168,7 +185,8 @@ int main() {
                                    .token_registry_root = "tokens",
                                    .validator_set_hash  = committee.view().hash(),
             };
-            const auto proposal = leader.make_proposal(built.value().manifest, state);
+            state.mining_state_root = mining.root_after(built.value(), !known.has_value());
+            const auto proposal     = leader.make_proposal(built.value().manifest, state);
             TEST_REQUIRE(proposal.has_value());
             batches.push_back({ .header_hash = hash_header(proposal.value().header),
                                                    .manifest    = proposal.value().batch,
@@ -206,7 +224,7 @@ int main() {
         TEST_REQUIRE(hash_certificate(proofs.value()[0].decision_certificate)
                      == hash_certificate(proofs.value()[1].decision_certificate));
 
-        TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / "behind", committee.document()).has_value());
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory / "behind", committee.start()).has_value());
         auto shadow = ShadowConsensus::load(directory / "behind", committee.document().network_id);
         TEST_REQUIRE(shadow.has_value());
         auto& behind = shadow.value()->engine();

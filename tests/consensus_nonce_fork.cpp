@@ -2,6 +2,7 @@
 #include "consensus/consensus_service.h"
 #include "core/extrachain_node.h"
 #include "managers/account_controller.h"
+#include "open_consensus_support.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
 
@@ -47,47 +48,14 @@ int main() {
     Actor<KeyPrivate> sender;
     sender.create(ActorType::User);
     TEST_REQUIRE(node->actor_index()->store_new_actor(sender.to_public()).has_value());
-    std::vector<KeyPrivate>      keys(7);
-    std::vector<ValidatorRecord> records;
-    for (std::size_t index = 0; index < keys.size(); ++index) {
-        keys[index].generate_random();
-        Actor<KeyPrivate> actor;
-        actor.create(ActorType::Service);
-        records.push_back(
-            make_validator_record(network.id(), 1, actor, keys[index], "nonce-" + std::to_string(index), 0)
-                .value());
-    }
-    const auto validators = make_validator_set(network.id(), 1, records, network).value();
-    const auto consensus  = directory / "nonce-consensus";
-    TEST_REQUIRE(std::filesystem::create_directory(consensus));
-    TEST_REQUIRE(ShadowConsensus::write_configuration(consensus,
-                                                      { .mode                   = ShadowMode::Finality,
-                                                        .activation_height      = 1,
-                                                        .activation_dag_section = 20 })
-                     .has_value());
-    TEST_REQUIRE(ShadowConsensus::write_validator_set(consensus, validators).has_value());
-    const auto               view = ValidatorSetView::create(validators).value();
-    std::vector<std::string> governance_keys;
-    for (std::size_t index = 0; index < 5; ++index)
-        governance_keys.push_back(Utils::to_base64(keys[index].public_key()));
-    const auto    governance = make_multisig_policy(network.id(), GovernanceThreshold, governance_keys).value();
-    const auto    recovery   = make_multisig_policy(network.id(), RecoveryThreshold, governance_keys).value();
-    TrustAnchorV1 anchor { .network_id         = network.id(),
-                           .initial_validators = validators,
-                           .governance_policy  = governance,
-                           .recovery_policy    = recovery };
-    anchor.authorization =
-        authorize_action(governance, 1, trust_anchor_action_hash(anchor), { keys[0], keys[1], keys[2] }).value();
-    ActivationManifestV1 manifest { .network_id             = network.id(),
-                                    .activation_height      = 1,
-                                    .activation_dag_section = 20,
-                                    .validator_set_hash     = view.hash() };
-    manifest.authorization =
-        authorize_action(governance, 1, activation_action_hash(manifest), { keys[0], keys[1], keys[2] }).value();
-    TEST_REQUIRE(ShadowConsensus::write_governance_policy(consensus, governance).has_value());
-    TEST_REQUIRE(ShadowConsensus::write_recovery_policy(consensus, recovery).has_value());
-    TEST_REQUIRE(ShadowConsensus::write_trust_anchor(consensus, anchor).has_value());
-    TEST_REQUIRE(ShadowConsensus::write_activation_manifest(consensus, manifest, governance).has_value());
+    std::vector<OpenConsensus::Participant> participants;
+    for (std::size_t index = 0; index < 7; ++index)
+        participants.push_back(OpenConsensus::random_participant(network.id(), "nonce-" + std::to_string(index)));
+    // The first block continues the section root of the boundary.
+    const auto start = OpenConsensus::make_start(network.id(), participants, ShadowSectionInterval, std::string(64, 'a'));
+    const auto view  = ValidatorSetView::create(start_validator_sets(start).value().first).value();
+    const auto consensus = directory / "nonce-consensus";
+    OpenConsensus::install(consensus, start);
     auto shadow = ShadowConsensus::load(consensus, network.id());
     TEST_REQUIRE(shadow.has_value());
     auto&             engine = shadow.value()->engine();
@@ -136,36 +104,20 @@ int main() {
                                                              .logical_time            = height },
                                      .state              = state,
                                      .batch              = batch.manifest,
-                                     .parent_certificate = parent,
-                                     .proposer_id        = view.leader(height).validator_id };
-        const auto        signer = std::ranges::find_if(keys, [&](const auto& key) {
-            return validator_id_for(key.public_key()) == proposal.proposer_id;
-        });
-        TEST_REQUIRE(signer != keys.end());
-        proposal.signature = sign_payload(*signer, proposal_signing_payload(proposal)).value();
+                                     .parent_certificate = parent };
+        proposal          = OpenConsensus::signed_proposal(view, participants, proposal);
         batch.header_hash  = hash_header(proposal.header);
         TEST_REQUIRE(engine.observe_proposal(proposal).has_value());
         if (stage)
             TEST_REQUIRE(engine.stage_batch(batch).has_value());
-        QuorumCertificate certificate { .network_id    = network.id(),
-                                        .epoch         = 1,
-                                        .height        = height,
-                                        .view          = height,
-                                        .header_hash   = batch.header_hash,
-                                        .signer_bitmap = { 0x1f } };
-        for (std::size_t index = 0; index < 5; ++index) {
-            const auto validator = view.active()[index].validator_id;
-            const auto key       = std::ranges::find_if(keys, [&](const auto& candidate) {
-                return validator_id_for(candidate.public_key()) == validator;
-            });
-            Vote       vote { .network_id   = network.id(),
-                              .epoch        = 1,
-                              .height       = height,
-                              .view         = height,
-                              .header_hash  = batch.header_hash,
-                              .validator_id = validator };
-            certificate.signatures.push_back(sign_payload(*key, vote_signing_payload(vote)).value());
-        }
+        const auto certificate = OpenConsensus::certify(view,
+                                                        participants,
+                                                        Vote { .network_id  = network.id(),
+                                                               .epoch       = 1,
+                                                               .height      = height,
+                                                               .view        = height,
+                                                               .header_hash = batch.header_hash },
+                                                        5);
         TEST_REQUIRE(engine.accept_certificate(certificate).has_value());
         parent             = certificate;
         prior_state        = proposal.header.state_commitment;

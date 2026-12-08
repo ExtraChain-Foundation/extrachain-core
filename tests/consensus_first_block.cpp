@@ -38,12 +38,19 @@ int main() {
     auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
     node->process();
     node->dag()->set_mode(DagMode::Full);
+    // The boundary of the start document is the DAG control of section 0, as on a node at its activation.
+    node->dag()->set_current_section(SectionId(0));
+    TEST_REQUIRE(node->dag()->cache().write_cached_balances({}, SectionId(0)));
+    TEST_REQUIRE(node->dag()->generate_hash_from_section(SectionId(0), Force::None, Force::None).has_value());
+    const auto boundary = node->dag()->read_control(SectionId(0));
+    TEST_REQUIRE(boundary.has_value());
     {
-        const Committee committee(std::vector<std::uint64_t>(4, 1));
+        Committee committee(std::vector<std::uint64_t>(4, 1));
+        committee.set_boundary_root(boundary.value().control);
         Directory       stores("first-block");
         auto&           service = *node->consensus();
         TEST_REQUIRE(
-            ShadowConsensus::write_validator_set(directory / "observer", committee.document()).has_value());
+            ShadowConsensus::write_start_document(directory / "observer", committee.start()).has_value());
         auto shadow = ShadowConsensus::load(directory / "observer",
                                             committee.document().network_id,
                                             [&service](const Proposal& proposal) {
@@ -53,7 +60,7 @@ int main() {
         auto& engine = shadow.value()->engine();
         ConsensusStateTestFixture::attach(service, std::move(shadow.value()));
 
-        const auto batch = node->dag()->build_shadow_batch(SectionId(0), SectionId(ShadowSectionInterval - 1), {});
+        const auto batch = node->dag()->build_shadow_batch(SectionId(1), SectionId(ShadowSectionInterval), {});
         TEST_REQUIRE(batch.has_value() && batch.value().manifest.transaction_hashes.empty());
         const auto root = node->dag()->shadow_batch_section_root(batch.value());
         TEST_REQUIRE(root.has_value());

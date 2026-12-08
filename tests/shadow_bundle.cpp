@@ -8,10 +8,10 @@
  * or (at your option) any later version.
  */
 
-// Shadow ceremony for a stand or a test network, one node home per validator. The generated
-// governance, recovery and validator keys live only in this process unless EXC_SHADOW_KEYS_DIR
-// names a new directory to keep them in. Production operators must use independent offline
-// key custody and authorization shares.
+// The start document of a stand or a test network, one node home per first participant. The
+// generated participant keys live only in this process unless EXC_SHADOW_KEYS_DIR names a new
+// directory to keep them in. The start document of a production network is part of Core, and each
+// participant makes its own keys.
 
 #include <boost/json.hpp>
 
@@ -36,6 +36,7 @@
 #include "consensus/mining_epoch.h"
 #include "consensus/shadow_consensus.h"
 #include "consensus/validator_set.h"
+#include "consensus/vrf.h"
 #include "core/extrachain_node.h"
 #include "managers/account_controller.h"
 #include "utils/exc_utils.h"
@@ -72,15 +73,6 @@ namespace {
         return value;
     }
 
-    std::vector<std::string> public_keys(const std::vector<KeyPrivate>& keys) {
-        std::vector<std::string> result;
-        result.reserve(keys.size());
-        for (const auto& key : keys) {
-            result.push_back(Utils::to_base64(key.public_key()));
-        }
-        return result;
-    }
-
     // A login hash is the hex hash of a profile's login and password, as the console computes it.
     bool valid_login_hash(std::string_view value) {
         return value.size() == 64 && std::ranges::all_of(value, [](unsigned char character) {
@@ -105,15 +97,12 @@ namespace {
         return !error;
     }
 
-    // Keys in the shadowctl format: a network can then sign a committee change or a recovery.
-    bool save_ceremony_keys(const std::filesystem::path&          directory,
-                            const ActorId&                        network_id,
-                            std::uint64_t                         activation_section,
-                            const std::vector<std::string>&       node_identifiers,
-                            const std::vector<Actor<KeyPrivate>>& validator_actors,
-                            const std::vector<KeyPrivate>&        consensus_keys,
-                            const std::vector<KeyPrivate>&        governance_keys,
-                            const std::vector<KeyPrivate>&        recovery_keys) {
+    // The keys of the participants, for a stand that must sign as one of them later.
+    bool save_participant_keys(const std::filesystem::path&          directory,
+                               const StartDocumentV1&                start,
+                               const std::vector<Actor<KeyPrivate>>& actors,
+                               const std::vector<KeyPrivate>&        consensus_keys,
+                               const std::vector<Vrf::KeyPair>&      vrf_keys) {
         std::error_code error;
         if (std::filesystem::exists(directory, error) || !std::filesystem::create_directories(directory, error)) {
             std::fprintf(stderr, "[shadow-bundle] keys directory must be new: %s\n", directory.string().c_str());
@@ -126,57 +115,31 @@ namespace {
         if (error) {
             return false;
         }
-        boost::json::array validators;
-        for (std::size_t index = 0; index < node_identifiers.size(); ++index) {
-            const auto name = "validator-" + std::to_string(index);
-            if (!write_private(directory / (name + "-actor.msgpack"),
-                               MessagePack::serialize(validator_actors[index]))
+        boost::json::array participants;
+        for (std::size_t index = 0; index < start.participants.size(); ++index) {
+            const auto  name   = "participant-" + std::to_string(index);
+            const auto& record = start.participants[index];
+            if (!write_private(directory / (name + "-actor.msgpack"), MessagePack::serialize(actors[index]))
                 || !write_private(directory / (name + "-consensus.msgpack"),
-                                  MessagePack::serialize(consensus_keys[index]))) {
+                                  MessagePack::serialize(consensus_keys[index]))
+                || !write_private(directory / (name + "-vrf.msgpack"), MessagePack::serialize(vrf_keys[index].seed))) {
                 return false;
             }
-            validators.push_back(boost::json::object {
+            participants.push_back(boost::json::object {
                 { "index", index },
-                { "node_identifier", node_identifiers[index] },
-                { "validator_id", validator_id_for(consensus_keys[index].public_key()) },
-                { "actor_id", validator_actors[index].id().to_string() },
+                { "node_identifier", record.node_identifier },
+                { "validator_id", record.validator_id },
+                { "actor_id", record.actor_id.to_string() },
+                { "weight", record.weight },
             });
         }
-        for (const auto& [prefix, keys] : { std::pair { "governance-", &governance_keys },
-                                            std::pair { "recovery-", &recovery_keys } }) {
-            for (std::size_t index = 0; index < keys->size(); ++index) {
-                if (!write_private(directory / (prefix + std::to_string(index) + ".msgpack"),
-                                   MessagePack::serialize((*keys)[index]))) {
-                    return false;
-                }
-            }
-        }
-        const boost::json::object ceremony {
-            { "network_id", network_id.to_string() },
-            { "activation_dag_section", activation_section },
-            { "governance_public_keys", boost::json::value_from(public_keys(governance_keys)) },
-            { "recovery_public_keys", boost::json::value_from(public_keys(recovery_keys)) },
-            { "validators", validators },
+        const boost::json::object description {
+            { "network_id", start.network_id.to_string() },
+            { "activation_dag_section", start.activation_dag_section },
+            { "start_document_hash", hash_start_document(start) },
+            { "participants", participants },
         };
-        return write_private(directory / "ceremony.json", boost::json::serialize(ceremony) + "\n");
-    }
-
-    bool write_node_bundle(const std::filesystem::path& home,
-                           const ValidatorSet&          validators,
-                           const IdentityDocument&      identity,
-                           const ShadowConfiguration&   configuration,
-                           const MultisigPolicy&        governance,
-                           const MultisigPolicy&        recovery,
-                           const TrustAnchorV1&         anchor,
-                           const ActivationManifestV1&  activation) {
-        const auto directory = home / "consensus";
-        return ShadowConsensus::write_validator_set(directory, validators).has_value()
-               && ShadowConsensus::write_identity(directory, identity).has_value()
-               && ShadowConsensus::write_configuration(directory, configuration).has_value()
-               && ShadowConsensus::write_governance_policy(directory, governance).has_value()
-               && ShadowConsensus::write_recovery_policy(directory, recovery).has_value()
-               && ShadowConsensus::write_trust_anchor(directory, anchor).has_value()
-               && ShadowConsensus::write_activation_manifest(directory, activation, governance).has_value();
+        return write_private(directory / "participants.json", boost::json::serialize(description) + "\n");
     }
 } // namespace
 
@@ -295,7 +258,7 @@ int main(int argc, char* argv[]) {
         return 73;
     }
 
-    // The seed profile owns the network actor, which signs the validator set.
+    // The seed profile owns the network actor; its DAG gives the boundary of the start document.
     const char* seed_login = std::getenv("EXC_SHADOW_SEED_LOGIN_HASH");
     if (seed_login != nullptr && !valid_login_hash(seed_login)) {
         std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_SEED_LOGIN_HASH must be a 64-digit hex hash\n");
@@ -313,12 +276,13 @@ int main(int argc, char* argv[]) {
     const auto prepared      = node->dag()->prepare_shadow_activation();
     const auto network_id    = node->network_id();
     const auto network_actor = node->account_controller()->system_actor();
+    const auto boundary      = prepared.has_value() ? node->dag()->read_control(prepared.value()) : std::nullopt;
     const auto current_section =
         prepared.has_value()
             ? section_number(prepared.value())
             : std::expected<std::uint64_t, std::string>(std::unexpected("transition preparation failed"));
     if (!prepared.has_value() || network_id.is_zero() || network_actor.id() != network_id
-        || !current_section.has_value()) {
+        || !current_section.has_value() || !boundary.has_value() || boundary.value().control.empty()) {
         std::fprintf(stderr, "[shadow-bundle] seed network state is invalid\n");
         node->cleanUp();
         return 2;
@@ -326,164 +290,105 @@ int main(int argc, char* argv[]) {
     node->cleanUp();
     node.reset();
 
-    const auto activation_section = current_section.value() + ShadowSectionInterval;
-
+    // A stand weight is a number of stake units; one unit of EXC_SHADOW_WEIGHTS is StandWeightUnits.
+    constexpr std::uint64_t StandWeightUnits = 1'000'000;
     std::vector<std::uint64_t> weights(node_count, 1);
     if (const char* text = std::getenv("EXC_SHADOW_WEIGHTS"); text != nullptr) {
         std::istringstream input(text);
         weights.assign(std::istream_iterator<std::uint64_t>(input), {});
-        if (!input.eof() || weights.size() != node_count) {
+        if (!input.eof() || weights.size() != node_count
+            || std::ranges::any_of(weights, [](auto weight) { return weight == 0 || weight > 1'000; })) {
             std::fprintf(stderr,
-                         "[shadow-bundle] EXC_SHADOW_WEIGHTS must have one weight for each of %zu nodes\n",
+                         "[shadow-bundle] EXC_SHADOW_WEIGHTS must have one weight from 1 to 1000 for each of %zu "
+                         "nodes\n",
                          node_count);
             return 64;
         }
     }
 
-    std::vector<Actor<KeyPrivate>> validator_actors(node_count);
-    std::vector<KeyPrivate>        consensus_keys(node_count);
-    std::vector<ValidatorRecord>   records;
-    records.reserve(node_count);
-    for (std::size_t index = 0; index < node_count; ++index) {
-        validator_actors[index].create(ActorType::Service);
-        consensus_keys[index].generate_random();
-        auto record = make_validator_record(network_id,
-                                            1,
-                                            validator_actors[index],
-                                            consensus_keys[index],
-                                            node_identifiers[index],
-                                            0);
-        if (!record.has_value()) {
-            std::fprintf(stderr, "[shadow-bundle] validator record creation failed\n");
-            return 3;
-        }
-        record.value().weight = weights[index];
-        records.push_back(std::move(record.value()));
-    }
-    const auto validators = make_validator_set(network_id, 1, std::move(records), network_actor);
-
-    std::vector<KeyPrivate> governance_keys(GovernanceSignerCount);
-    std::vector<KeyPrivate> recovery_keys(GovernanceSignerCount);
-    for (auto& key : governance_keys) {
-        key.generate_random();
-    }
-    for (auto& key : recovery_keys) {
-        key.generate_random();
-    }
-    const auto governance = make_multisig_policy(network_id, GovernanceThreshold, public_keys(governance_keys));
-    const auto recovery   = make_multisig_policy(network_id, RecoveryThreshold, public_keys(recovery_keys));
-    if (!validators.has_value() || !governance.has_value() || !recovery.has_value()) {
-        std::fprintf(stderr, "[shadow-bundle] committee policy creation failed\n");
-        return 3;
-    }
-    const auto validator_view = ValidatorSetView::create(validators.value());
-    if (!validator_view.has_value()) {
-        std::fprintf(stderr, "[shadow-bundle] validator view creation failed\n");
-        return 3;
-    }
-    const auto& first_leader       = validator_view.value().leader(1);
-    std::size_t first_leader_index = node_count;
-    for (std::size_t index = 0; index < node_count; ++index) {
-        if (validator_id_for(consensus_keys[index].public_key()) == first_leader.validator_id) {
-            first_leader_index = index;
-            break;
-        }
-    }
-    if (first_leader_index == node_count) {
-        std::fprintf(stderr, "[shadow-bundle] first leader mapping failed\n");
-        return 3;
-    }
-
-    TrustAnchorV1 anchor {
-        .network_id         = network_id,
-        .initial_validators = validators.value(),
-        .governance_policy  = governance.value(),
-        .recovery_policy    = recovery.value(),
-    };
-    const auto anchor_authorization =
-        authorize_action(governance.value(),
-                         1,
-                         trust_anchor_action_hash(anchor),
-                         { governance_keys[0], governance_keys[1], governance_keys[2] });
-    if (!anchor_authorization.has_value()) {
-        std::fprintf(stderr, "[shadow-bundle] trust anchor authorization failed\n");
-        return 3;
-    }
-    anchor.authorization = anchor_authorization.value();
-
-    ActivationManifestV1 activation {
-        .network_id             = network_id,
-        .activation_height      = 1,
-        .activation_dag_section = activation_section,
-        .validator_set_hash     = hash_validator_set(validators.value()),
-    };
     const char* mining_test_flag = std::getenv("EXC_SHADOW_MINING_TEST");
     if (mining_test_flag != nullptr && std::string_view(mining_test_flag) != "1") {
         std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_MINING_TEST must be 1 when set\n");
         return 64;
     }
-    const bool mining_test = mining_test_flag != nullptr;
+    const bool  mining_test    = mining_test_flag != nullptr;
     const char* long_test_flag = std::getenv("EXC_SHADOW_MINING_LONG_TEST");
     if (long_test_flag != nullptr && (!mining_test || std::string_view(long_test_flag) != "1"))
         return 64;
+
+    const auto now_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    // The test values of the owner: 7,500 expected seats, a quorum of 5,049, epochs of one hour,
+    // 21 epochs of evidence, and a penalty of 5 %.
+    StartDocumentV1 start {
+        .network_id             = network_id,
+        .activation_height      = 1,
+        .activation_dag_section = current_section.value() + ShadowSectionInterval,
+        .boundary_section_root  = boundary.value().control,
+        .start_time_ms          = now_ms,
+        .proposal_timeout_ms    = 2'000,
+        .maximum_timeout_ms     = 16'000,
+        .maximum_batch_bytes    = (mining_test ? 16ULL : 4ULL) * 1024ULL * 1024ULL,
+        .sortition              = { .expected_seats = 7'500, .quorum_seats = 5'049, .proposal_seats = 26 },
+        .seed                   = Utils::calculate_hash(network_id.to_string() + Utils::generate_random_hex(32)),
+    };
+    start.stake.minimum_stake_units = StandWeightUnits;
     if (mining_test) {
         // Explicit fixtures: 32 ExC, or 1,000 ExC across the long test. Neither is a production schedule.
         const MiningEmissionSegment segment = long_test_flag == nullptr
                                                   ? MiningEmissionSegment { 32, NativeCoinUnits }
                                                   : MiningEmissionSegment { 100'000, NativeCoinUnits / 100 };
         // Policy epochs are periods of block time; the schedule starts with the current one.
-        const auto now_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                           std::chrono::system_clock::now().time_since_epoch())
-                                                           .count());
-        activation.mining_policy = MiningEmissionPolicy { now_ms / DefaultMiningEpochMs, { segment } };
+        start.mining_policy = MiningEmissionPolicy { now_ms / DefaultMiningEpochMs, { segment } };
     }
-    const auto activation_authorization =
-        authorize_action(governance.value(),
-                         1,
-                         activation_action_hash(activation),
-                         { governance_keys[0], governance_keys[1], governance_keys[2] });
-    if (!activation_authorization.has_value()) {
-        std::fprintf(stderr, "[shadow-bundle] activation authorization failed\n");
+
+    std::vector<Actor<KeyPrivate>> actors(node_count);
+    std::vector<KeyPrivate>        consensus_keys(node_count);
+    std::vector<Vrf::KeyPair>      vrf_keys(node_count);
+    for (std::size_t index = 0; index < node_count; ++index) {
+        actors[index].create(ActorType::Service);
+        consensus_keys[index].generate_random();
+        vrf_keys[index] = Vrf::generate_key();
+        auto record     = make_validator_record(network_id,
+                                            actors[index],
+                                            consensus_keys[index],
+                                            vrf_keys[index].public_key,
+                                            node_identifiers[index]);
+        if (!record.has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] participant record creation failed\n");
+            return 3;
+        }
+        record.value().weight = weights[index] * StandWeightUnits;
+        start.participants.push_back(std::move(record.value()));
+    }
+    if (!start_validator_sets(start).has_value()) {
+        std::fprintf(stderr, "[shadow-bundle] the start document is invalid\n");
         return 3;
     }
-    activation.authorization = activation_authorization.value();
-
-    const ShadowConfiguration configuration {
-        .mode                   = ShadowMode::Finality,
-        .activation_height      = activation.activation_height,
-        .activation_dag_section = activation.activation_dag_section,
-        .proposal_timeout_ms    = 2'000,
-        .maximum_timeout_ms     = 16'000,
-        .maximum_batch_bytes    = (mining_test ? 16ULL : 4ULL) * 1024ULL * 1024ULL,
-    };
 
     if (const char* keys_directory = std::getenv("EXC_SHADOW_KEYS_DIR");
         keys_directory != nullptr
-        && !save_ceremony_keys(std::filesystem::absolute(keys_directory).lexically_normal(),
-                               network_id,
-                               activation_section,
-                               node_identifiers,
-                               validator_actors,
-                               consensus_keys,
-                               governance_keys,
-                               recovery_keys)) {
-        std::fprintf(stderr, "[shadow-bundle] ceremony keys were not saved\n");
+        && !save_participant_keys(std::filesystem::absolute(keys_directory).lexically_normal(),
+                                  start,
+                                  actors,
+                                  consensus_keys,
+                                  vrf_keys)) {
+        std::fprintf(stderr, "[shadow-bundle] participant keys were not saved\n");
         return 3;
     }
 
     bool written = true;
     for (std::size_t index = 0; index < node_count; ++index) {
-        written = write_node_bundle(homes[index],
-                                    validators.value(),
-                                    IdentityDocument {
-                                        .validator_id = validator_id_for(consensus_keys[index].public_key()),
-                                        .key          = consensus_keys[index],
-                                    },
-                                    configuration,
-                                    governance.value(),
-                                    recovery.value(),
-                                    anchor,
-                                    activation)
+        const auto directory = homes[index] / "consensus";
+        written              = ShadowConsensus::write_start_document(directory, start).has_value()
+                  && ShadowConsensus::write_identity(directory,
+                                                     IdentityDocument {
+                                                         .validator_id = start.participants[index].validator_id,
+                                                         .key          = consensus_keys[index],
+                                                         .vrf_seed     = vrf_keys[index].seed,
+                                                     })
+                         .has_value()
                   && written;
     }
     if (!written) {
@@ -501,12 +406,10 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::printf(
-        "[shadow-bundle] verified %zu-node bundle network=%s activation_section=%llu "
-        "leader_index=%zu\n",
-        node_count,
-        network_id.to_string().c_str(),
-        static_cast<unsigned long long>(activation_section),
-        first_leader_index);
+    std::printf("[shadow-bundle] verified %zu-node bundle network=%s activation_section=%llu start=%s\n",
+                node_count,
+                network_id.to_string().c_str(),
+                static_cast<unsigned long long>(start.activation_dag_section),
+                hash_start_document(start).c_str());
     return 0;
 }

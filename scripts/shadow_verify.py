@@ -30,20 +30,21 @@ ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 
 def finalized_rows(data_dir, section):
     """Whole finalized batches at the section, and archived ones (hash only): a node keeps
-    only the latest batches whole and archives older ones to their manifests."""
-    database = Path(data_dir).resolve() / 'consensus/safety.sqlite'
-    with closing(sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True, timeout=1)) as connection:
-        rows = connection.execute(
-            'SELECT f.finalized_hash, b.payload FROM consensus_finality_proofs f '
-            'JOIN consensus_batches b ON b.hash = f.finalized_hash WHERE f.last_section = ?',
-            (section,)).fetchall()
-        archived = []
-        if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                              "AND name = 'consensus_batch_manifests'").fetchone():
-            archived = [hash for hash, in connection.execute(
-                'SELECT f.finalized_hash FROM consensus_finality_proofs f '
-                'JOIN consensus_batch_manifests m ON m.hash = f.finalized_hash WHERE f.last_section = ?',
-                (section,))]
+    only the latest batches whole and archives older ones to their manifests. Each epoch has its
+    own safety store."""
+    rows, archived = [], []
+    for database in sorted((Path(data_dir).resolve() / 'consensus').glob('safety-epoch-*.sqlite')):
+        with closing(sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True, timeout=1)) as connection:
+            rows += connection.execute(
+                'SELECT f.finalized_hash, b.payload FROM consensus_finality_proofs f '
+                'JOIN consensus_batches b ON b.hash = f.finalized_hash WHERE f.last_section = ?',
+                (section,)).fetchall()
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                  "AND name = 'consensus_batch_manifests'").fetchone():
+                archived += [hash for hash, in connection.execute(
+                    'SELECT f.finalized_hash FROM consensus_finality_proofs f '
+                    'JOIN consensus_batch_manifests m ON m.hash = f.finalized_hash WHERE f.last_section = ?',
+                    (section,))]
     return rows, archived
 
 

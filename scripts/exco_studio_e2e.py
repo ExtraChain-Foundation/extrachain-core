@@ -13,8 +13,7 @@ import time
 
 import msgpack
 
-DOCUMENTS = ('activation-manifest', 'governance-policy', 'recovery-policy',
-             'shadow-config', 'trust-anchor', 'validator-set')
+DOCUMENTS = ('start',)
 
 
 class Stand:

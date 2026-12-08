@@ -130,7 +130,7 @@ namespace {
             TEST_REQUIRE_EQ(blocks.back().proposal.header.height, (view + 1) / 2);
             TEST_REQUIRE(network.deliver(leader(view), blocks.back()).empty());
         }
-        const auto light = LightClientVerifier::create(committee.document()).value();
+        const auto light = LightClientVerifier::bootstrap(committee.start()).value();
         TEST_REQUIRE(!light.verify_finality_proof(proof_of(blocks[0], blocks[2], blocks[4])));
         TEST_REQUIRE(!light.verify_finality_proof(proof_of(blocks[1], blocks[3], blocks[5])));
         for (const auto& name : all) {
@@ -222,7 +222,7 @@ namespace {
                 TEST_REQUIRE(network.deliver(name, block).empty());
             TEST_REQUIRE_EQ(network.at(name).safety_state().finalized_height, std::uint64_t(0));
         }
-        const auto light = LightClientVerifier::create(committee.document()).value();
+        const auto light = LightClientVerifier::bootstrap(committee.start()).value();
         TEST_REQUIRE(!light.verify_finality_proof(proof_of(blocks[0], blocks[2], blocks[4])));
         TEST_REQUIRE(!light.verify_finality_proof(proof_of(blocks[1], blocks[3], blocks[5])));
     }
@@ -238,17 +238,15 @@ namespace {
                                          .signer_bitmap       = { 0 } };
         for (std::size_t position = 0; position < highest_views.size(); ++position) {
             const auto& validator = committee.view().active()[position];
-            TimeoutVote vote { .network_id   = certificate.network_id,
-                               .epoch        = 1,
-                               .view         = view,
-                               .validator_id = validator.validator_id };
+            TimeoutVote vote { .network_id = certificate.network_id, .epoch = 1, .view = view };
             vote.highest_certificate.view = highest_views[position];
+            vote                          = OpenConsensus::signed_timeout_vote(
+                committee.view(), committee.participant(committee.index_of(validator.validator_id)), vote);
             certificate.signer_bitmap[0] |= static_cast<std::uint8_t>(1U << position);
             certificate.highest_views.push_back(highest_views[position]);
-            certificate.signatures.push_back(
-                sign_payload(committee.key(committee.index_of(validator.validator_id)),
-                             timeout_vote_signing_payload(vote))
-                    .value());
+            certificate.signatures.push_back(vote.signature);
+            certificate.sortition_proofs.push_back(vote.sortition_proof);
+            certificate.seats.push_back(vote.seats);
         }
         return certificate;
     }
@@ -293,49 +291,45 @@ namespace {
             proposal.state.account_state_root = "other accounts";
             proposal.header.state_commitment  = hash_state_commitment(proposal.state);
             proposal.timeout_certificate      = certificate;
-            proposal.proposer_id              = committee.id(attacker);
-            proposal.signature = sign_payload(committee.key(attacker), proposal_signing_payload(proposal)).value();
-            return proposal;
+            return committee.sign_proposal(proposal, attacker, 4);
         };
-        TEST_REQUIRE(verify_timeout_certificate(timeout, view));
-        TEST_REQUIRE(!verify_proposal(old_parent(timeout), view));
+        TEST_REQUIRE(verify_timeout_certificate(timeout, view, committee.bootstrap()));
+        TEST_REQUIRE(!verify_proposal(old_parent(timeout), view, committee.bootstrap()));
 
         // One signer with a newer certificate is sufficient.
         const auto one_newer = sign_timeout(committee, 3, chain[1].certificate, { 0, 0, 0, 0, 2 });
-        TEST_REQUIRE(verify_timeout_certificate(one_newer, view));
-        TEST_REQUIRE(!verify_proposal(old_parent(one_newer), view));
+        TEST_REQUIRE(verify_timeout_certificate(one_newer, view, committee.bootstrap()));
+        TEST_REQUIRE(!verify_proposal(old_parent(one_newer), view, committee.bootstrap()));
         // The certificate cannot hide that signer.
         auto hidden                = one_newer;
         hidden.highest_certificate = genesis;
-        TEST_REQUIRE(!verify_timeout_certificate(hidden, view));
+        TEST_REQUIRE(!verify_timeout_certificate(hidden, view, committee.bootstrap()));
         hidden.highest_views.back() = 0;
-        TEST_REQUIRE(!verify_timeout_certificate(hidden, view));
-        TEST_REQUIRE(!verify_timeout_certificate(sign_timeout(committee, 3, genesis, { 0, 0, 0, 0 }), view));
+        TEST_REQUIRE(!verify_timeout_certificate(hidden, view, committee.bootstrap()));
+        TEST_REQUIRE(!verify_timeout_certificate(sign_timeout(committee, 3, genesis, { 0, 0, 0, 0 }), view, committee.bootstrap()));
 
         // If all signers hide it, the block is valid, but each locked validator refuses it.
         const auto all_old = sign_timeout(committee, 3, genesis, { 0, 0, 0, 0, 0 });
-        TEST_REQUIRE(verify_timeout_certificate(all_old, view));
+        TEST_REQUIRE(verify_timeout_certificate(all_old, view, committee.bootstrap()));
         const auto hidden_block = old_parent(all_old);
-        TEST_REQUIRE(verify_proposal(hidden_block, view));
+        TEST_REQUIRE(verify_proposal(hidden_block, view, committee.bootstrap()));
 
-        // Only the leader of the view can propose, and only a timeout certificate permits a gap.
-        const auto sign = [&](Proposal proposal, std::size_t proposer) {
-            proposal.proposer_id = committee.id(proposer);
-            proposal.signature = sign_payload(committee.key(proposer), proposal_signing_payload(proposal)).value();
-            return proposal;
+        // A proposal needs the proposal seat of its own view, and only a timeout certificate permits a gap.
+        const auto sign = [&](const Proposal& proposal, std::size_t proposer) {
+            return committee.sign_proposal(proposal, proposer, proposal.header.view);
         };
-        TEST_REQUIRE(verify_proposal(sign(hidden_block, attacker), view));
-        TEST_REQUIRE(!verify_proposal(sign(hidden_block, (attacker + 1) % committee.size()), view));
+        TEST_REQUIRE(verify_proposal(sign(hidden_block, attacker), view, committee.bootstrap()));
+        TEST_REQUIRE(!verify_proposal(committee.sign_proposal(hidden_block, attacker, 3), view, committee.bootstrap()));
         auto no_timeout = hidden_block;
         no_timeout.timeout_certificate.reset();
-        TEST_REQUIRE(!verify_proposal(sign(no_timeout, attacker), view));
+        TEST_REQUIRE(!verify_proposal(sign(no_timeout, attacker), view, committee.bootstrap()));
         auto other_view                = hidden_block;
         other_view.timeout_certificate = sign_timeout(committee, 2, genesis, { 0, 0, 0, 0, 0 });
-        TEST_REQUIRE(!verify_proposal(sign(other_view, attacker), view));
+        TEST_REQUIRE(!verify_proposal(sign(other_view, attacker), view, committee.bootstrap()));
         auto direct = chain.front().proposal;
-        TEST_REQUIRE(verify_proposal(sign(direct, committee.leader(1)), view));
+        TEST_REQUIRE(verify_proposal(sign(direct, committee.leader(1)), view, committee.bootstrap()));
         direct.timeout_certificate = all_old;
-        TEST_REQUIRE(!verify_proposal(sign(direct, committee.leader(1)), view));
+        TEST_REQUIRE(!verify_proposal(sign(direct, committee.leader(1)), view, committee.bootstrap()));
         auto batch        = chain.front().batch;
         batch.header_hash = hash_header(hidden_block.header);
         for (const auto& name : others) {
@@ -370,22 +364,24 @@ namespace {
                 if (std::ranges::find(voters, index) == voters.end())
                     continue;
                 certificate.signer_bitmap[0] |= static_cast<std::uint8_t>(1U << position);
-                const Vote vote { .network_id   = certificate.network_id,
-                                  .epoch        = 1,
-                                  .height       = certificate.height,
-                                  .view         = certificate.view,
-                                  .header_hash  = certificate.header_hash,
-                                  .validator_id = committee.id(index) };
-                certificate.signatures.push_back(
-                    sign_payload(committee.key(index), vote_signing_payload(vote)).value());
+                const auto vote = OpenConsensus::signed_vote(view,
+                                                             committee.participant(index),
+                                                             Vote { .network_id  = certificate.network_id,
+                                                                    .epoch       = 1,
+                                                                    .height      = certificate.height,
+                                                                    .view        = certificate.view,
+                                                                    .header_hash = certificate.header_hash });
+                certificate.signatures.push_back(vote.signature);
+                certificate.sortition_proofs.push_back(vote.sortition_proof);
+                certificate.seats.push_back(vote.seats);
             }
-            TEST_REQUIRE(verify_certificate(certificate, view));
+            TEST_REQUIRE(verify_certificate(certificate, view, committee.bootstrap()));
             return certificate;
         };
         const auto branch =
             [&](const std::string& label, std::uint64_t first_view, const std::vector<std::size_t>& voters) {
                 std::pair<std::vector<Proposal>, QuorumCertificate> result;
-                result.second = make_genesis_certificate(view);
+                result.second = make_epoch_genesis_certificate(view, *committee.bootstrap());
                 for (std::uint64_t step = 0; step < 3; ++step) {
                     Proposal proposal { .header             = { .network_id              = view.document().network_id,
                                                                 .epoch                   = 1,
@@ -460,8 +456,7 @@ namespace {
                                       .view         = number,
                                       .header_hash  = hash_header(result.header),
                                       .validator_id = committee.id(validator) };
-            result.vote.signature =
-                sign_payload(committee.key(validator), vote_signing_payload(result.vote)).value();
+            result.vote = OpenConsensus::signed_vote(view, committee.participant(validator), result.vote);
             return result;
         };
         const auto certificate_of = [&](const VoteContext& block) {
@@ -471,7 +466,7 @@ namespace {
                                        .view        = block.header.view,
                                        .header_hash = block.vote.header_hash };
         };
-        const auto               genesis = make_genesis_certificate(view);
+        const auto               genesis = make_epoch_genesis_certificate(view, *committee.bootstrap());
         std::vector<VoteContext> chain;
         for (std::uint64_t number = 1; number <= 6; ++number)
             chain.push_back(context(0, number, chain.empty() ? genesis : certificate_of(chain.back()), "A"));
@@ -544,38 +539,38 @@ namespace {
             TEST_REQUIRE_EQ(accepted.value().certificate.has_value(), view.has_quorum(weight));
         }
 
-        // A change of a weight changes the signed set.
+        // A change of a weight is another set.
         auto changed = committee.document();
         changed.validators.front().weight += 1;
-        TEST_REQUIRE(!ValidatorSetView::create(changed).has_value());
+        TEST_REQUIRE(hash_validator_set(changed) != hash_validator_set(committee.document()));
 
-        // Each validator leads in proportion to its weight.
+        // Each validator has the lowest proposal rank in proportion to its weight.
         std::map<std::string, std::uint64_t> views;
-        for (std::uint64_t number = 1; number <= 15'000; ++number)
-            ++views[view.leader(number).validator_id];
+        for (std::uint64_t number = 1; number <= 3'000; ++number)
+            ++views[committee.id(committee.leader(number))];
         for (const auto& validator : view.active()) {
-            const auto expected = 1'000 * validator.weight;
-            TEST_REQUIRE(views[validator.validator_id] > expected * 8 / 10
-                         && views[validator.validator_id] < expected * 12 / 10);
+            const auto expected = 200 * validator.weight;
+            TEST_REQUIRE(views[validator.validator_id] > expected * 7 / 10
+                         && views[validator.validator_id] < expected * 13 / 10);
         }
     }
 
-    // Blocks after the last block of an epoch make it final, but they are never final.
+    // Blocks after the last block of an epoch make it final, but they are never final. The epoch ends by
+    // time: here its first block reaches the duration, so the first block is the last block.
     void epoch_stops_at_its_last_block() {
-        const Committee                               committee(std::vector<std::uint64_t>(4, 1));
+        Committee committee(std::vector<std::uint64_t>(4, 1));
+        committee.set_epoch_duration(1);
         Directory                                     directory("epoch-end");
         std::vector<std::unique_ptr<ConsensusEngine>> engines;
         for (std::size_t index = 0; index < committee.size(); ++index)
             engines.push_back(committee.engine(index, directory.file(std::to_string(index))));
         std::vector<Block> chain;
         for (std::uint64_t view = 1; view <= 6; ++view) {
-            auto& leader = *engines[committee.leader(view)];
-            if (view == 3)
-                TEST_REQUIRE(!propose(leader, "A", true).has_value());
-            const auto made = propose(leader, "A", view == 2);
+            auto&      leader = *engines[committee.leader(view)];
+            const auto made   = propose(leader, "A");
             TEST_REQUIRE(made.has_value());
             Block block { made.value().first, made.value().second, {} };
-            TEST_REQUIRE_EQ(block.proposal.header.last_height, std::uint64_t(view == 1 ? 0 : 2));
+            TEST_REQUIRE_EQ(block.proposal.header.last_height, std::uint64_t(1));
             for (auto& engine : engines) {
                 store_block(*engine, block.proposal, block.batch);
                 const auto vote = engine->accept_proposal(block.proposal);
@@ -588,15 +583,15 @@ namespace {
             for (auto& engine : engines) {
                 const auto accepted = engine->accept_certificate(block.certificate);
                 TEST_REQUIRE(accepted.has_value() && !accepted.value().deferred);
-                TEST_REQUIRE_EQ(accepted.value().finalized.size(), std::size_t(view == 3 || view == 4 ? 1 : 0));
+                TEST_REQUIRE_EQ(accepted.value().finalized.size(), std::size_t(view == 3 ? 1 : 0));
             }
             chain.push_back(std::move(block));
         }
         for (const auto& engine : engines)
-            TEST_REQUIRE_EQ(engine->safety_state().finalized_height, std::uint64_t(2));
-        const auto light = LightClientVerifier::create(committee.document()).value();
-        TEST_REQUIRE(light.verify_finality_proof(proof_of(chain[1], chain[2], chain[3])));
-        TEST_REQUIRE(!light.verify_finality_proof(proof_of(chain[2], chain[3], chain[4])));
+            TEST_REQUIRE_EQ(engine->safety_state().finalized_height, std::uint64_t(1));
+        const auto light = LightClientVerifier::bootstrap(committee.start()).value();
+        TEST_REQUIRE(light.verify_finality_proof(proof_of(chain[0], chain[1], chain[2])));
+        TEST_REQUIRE(!light.verify_finality_proof(proof_of(chain[1], chain[2], chain[3])));
 
         // A block cannot continue the epoch as if it had no last block.
         auto changed               = chain[2].proposal;
@@ -695,18 +690,18 @@ namespace {
                         .header_hash  = made.value().second.header_hash,
                         .validator_id = committee.id(index) };
             if (votes == 0) {
-                auto wrong      = vote;
-                wrong.view      = 2;
-                wrong.signature = sign_payload(committee.key(index), vote_signing_payload(wrong)).value();
+                auto wrong = vote;
+                wrong.view = 2;
+                wrong      = OpenConsensus::signed_vote(committee.view(), committee.participant(index), wrong);
                 TEST_REQUIRE(!engine->accept_vote(wrong).has_value());
-                wrong.view      = 1;
-                wrong.height    = 2;
-                wrong.signature = sign_payload(committee.key(index), vote_signing_payload(wrong)).value();
+                wrong.view   = 1;
+                wrong.height = 2;
+                wrong        = OpenConsensus::signed_vote(committee.view(), committee.participant(index), wrong);
                 TEST_REQUIRE(!engine->accept_vote(wrong).has_value());
                 ++votes;
                 continue;
             }
-            vote.signature      = sign_payload(committee.key(index), vote_signing_payload(vote)).value();
+            vote                = OpenConsensus::signed_vote(committee.view(), committee.participant(index), vote);
             const auto accepted = engine->accept_vote(vote);
             TEST_REQUIRE(accepted.has_value());
             TEST_REQUIRE_EQ(accepted.value().certificate.has_value(), ++votes == 4);
@@ -733,7 +728,7 @@ namespace {
         auto       copy          = block.proposal;
         copy.timeout_certificate = second;
         copy.signature           = sign_payload(committee.key(leader), proposal_signing_payload(copy)).value();
-        TEST_REQUIRE(verify_proposal(copy, committee.view()));
+        TEST_REQUIRE(verify_proposal(copy, committee.view(), committee.bootstrap()));
         TEST_REQUIRE(hash_header(copy.header) == block.batch.header_hash);
         for (const auto& name : all) {
             TEST_REQUIRE(network.at(name).observe_proposal(copy).has_value());

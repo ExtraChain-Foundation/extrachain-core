@@ -437,11 +437,9 @@ done
     || { tail -40 "$WORK/bundle.log" >&2; fail "Shadow bundle creation failed"; }
 if [ "$NODE_COUNT" -gt "$COMMITTEE_SIZE" ]; then
     mkdir -p "${NODE_HOMES[$COMMITTEE_SIZE]}/consensus"
-    for document in activation-manifest governance-policy recovery-policy shadow-config trust-anchor validator-set; do
-        cp "${NODE_HOMES[0]}/consensus/$document.msgpack" "${NODE_HOMES[$COMMITTEE_SIZE]}/consensus/"
-    done
+    cp "${NODE_HOMES[0]}/consensus/start.msgpack" "${NODE_HOMES[$COMMITTEE_SIZE]}/consensus/"
 fi
-log "boundary=$PREPARED leader=$(sed -n 's/.*leader_index=\([0-9]*\).*/\1/p' "$WORK/bundle.log")"
+log "boundary=$PREPARED start=$(sed -n 's/.*start=\([0-9a-f]*\).*/\1/p' "$WORK/bundle.log")"
 
 fi
 if [ -n "${EXC_SHADOW_SAVE_FIXTURE:-}" ]; then

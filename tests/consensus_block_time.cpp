@@ -1,6 +1,7 @@
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
 #include "core/extrachain_node.h"
+#include "open_consensus_support.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
 
@@ -63,29 +64,17 @@ int main() {
     node->dag()->set_mode(DagMode::Full);
     Actor<KeyPrivate> network;
     network.create(ActorType::Service);
-    std::vector<KeyPrivate>      keys(7);
-    std::vector<ValidatorRecord> records;
-    for (std::size_t index = 0; index < keys.size(); ++index) {
-        keys[index].generate_random();
-        Actor<KeyPrivate> actor;
-        actor.create(ActorType::Service);
-        records.push_back(
-            make_validator_record(network.id(), 1, actor, keys[index], "time-" + std::to_string(index), 0)
-                .value());
-    }
-    const auto validators = make_validator_set(network.id(), 1, std::move(records), network).value();
+    std::vector<OpenConsensus::Participant> participants;
+    for (std::size_t index = 0; index < 7; ++index)
+        participants.push_back(OpenConsensus::random_participant(network.id(), "time-" + std::to_string(index)));
+    const auto start      = OpenConsensus::make_start(network.id(), participants, ShadowSectionInterval, "test-section-root");
+    const auto validators = start_validator_sets(start).value().first;
     const auto view       = ValidatorSetView::create(validators).value();
-    const auto key_of     = [&](const std::string& validator) {
-        return *std::ranges::find_if(keys, [&](const auto& candidate) {
-            return validator_id_for(candidate.public_key()) == validator;
-        });
+    const auto leader     = OpenConsensus::leader_id(view, participants, 1);
+    const auto key_of     = [&](const std::string& validator) -> const KeyPrivate& {
+        return OpenConsensus::key_of(participants, validator);
     };
-    const auto leader = view.leader(1).validator_id;
-    TEST_REQUIRE(ShadowConsensus::write_validator_set(directory / "time-consensus", validators).has_value());
-    TEST_REQUIRE(
-        ShadowConsensus::write_identity(directory / "time-consensus",
-                                        IdentityDocument { .validator_id = leader, .key = key_of(leader) })
-            .has_value());
+    OpenConsensus::install(directory / "time-consensus", start, &participants[OpenConsensus::leader(view, participants, 1)]);
     auto shadow = ShadowConsensus::load(directory / "time-consensus", network.id());
     TEST_REQUIRE(shadow.has_value());
     auto&            engine  = shadow.value()->engine();
@@ -139,14 +128,14 @@ int main() {
 
     // Certify height 1, then propose height 2 from its leader.
     std::optional<QuorumCertificate> certificate;
-    for (const auto& signer : keys) {
+    for (const auto& signer : participants) {
         Vote vote { .network_id   = network.id(),
                     .epoch        = 1,
                     .height       = 1,
                     .view         = 1,
                     .header_hash  = first.header_hash,
-                    .validator_id = validator_id_for(signer.public_key()) };
-        vote.signature      = sign_payload(signer, vote_signing_payload(vote)).value();
+                    .validator_id = signer.validator_id() };
+        vote = OpenConsensus::signed_vote(view, signer, vote);
         const auto accepted = engine.accept_vote(vote);
         if (accepted.has_value() && accepted.value().certificate.has_value())
             certificate = accepted.value().certificate;
@@ -169,7 +158,8 @@ int main() {
     next.state                          = second_state.value();
     next.batch                          = second.manifest;
     next.parent_certificate             = certificate.value();
-    next.proposer_id                    = view.leader(2).validator_id;
+    next.proposer_id                    = OpenConsensus::leader_id(view, participants, 2);
+    next.sortition_proof                = OpenConsensus::proposal_proof(view, participants, next.proposer_id, 2);
     // Time must move forward from the parent block.
     const auto parent_time       = accepted.header.logical_time;
     auto       observed          = next;

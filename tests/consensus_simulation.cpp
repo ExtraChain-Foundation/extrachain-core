@@ -51,7 +51,7 @@ namespace {
             , random_(seed)
             , committee_(scenario_.weights, {}, seed)
             , directory_("simulation")
-            , light_(LightClientVerifier::create(committee_.document()).value()) {
+            , light_(LightClientVerifier::bootstrap(committee_.start()).value()) {
             for (std::size_t index = 0; index < committee_.size(); ++index) {
                 nodes_.push_back(Node { .validator = index, .faulty = scenario_.twins.contains(index) });
                 if (scenario_.twins.contains(index))
@@ -247,7 +247,7 @@ namespace {
         void propose_block(std::size_t node) {
             auto&       self  = nodes_[node];
             const auto& state = self.engine->safety_state();
-            if (!self.engine->is_local_leader() || self.proposed_view >= state.current_view
+            if (committee_.leader(state.current_view) != self.validator || self.proposed_view >= state.current_view
                 || state.last_voted_view >= state.current_view) {
                 return;
             }
