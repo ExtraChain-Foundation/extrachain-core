@@ -85,8 +85,10 @@ namespace ExtraChain::Consensus {
         DuplicateIntent,
         PoolFull,
         InvalidProof,
-        InvalidGovernance,
-        RecoveryConflict,
+        // The mining policy is invalid, or a mining request comes to a network without one.
+        InvalidPolicy,
+        // Not used since protocol 9, which has no recovery. It keeps the codes of the errors after it.
+        RemovedRecoveryConflict,
         BootstrapIncomplete,
         InvalidProposalTime,
         ConflictingFinality,

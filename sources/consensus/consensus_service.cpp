@@ -9,7 +9,6 @@
  */
 
 #include "consensus/consensus_service.h"
-#include "consensus/bundled_documents.h"
 
 #include <tuple>
 
@@ -1901,19 +1900,6 @@ namespace ExtraChain::Consensus {
         const auto loaded = ShadowConsensus::load(directory_, network.value());
         if (loaded.has_value() && loaded.value()->configuration().mode == ShadowMode::Finality)
             pending_activation_section_ = loaded.value()->configuration().activation_dag_section;
-    }
-
-    void ConsensusService::install_bundled_documents(const ActorId& network_id) {
-        std::lock_guard lock(mutex_);
-        if (consensus_) {
-            // Certification runs on documents it checked against this network
-            return;
-        }
-        apply_bundled_documents(directory_, network_id, bundled_documents(), [this] {
-            light_verifier_.reset();
-            intent_store_.reset();
-            pending_activation_section_.reset();
-        });
     }
 
     std::optional<std::uint64_t> ConsensusService::pending_activation_boundary() const noexcept {

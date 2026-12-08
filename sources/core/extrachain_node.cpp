@@ -1147,10 +1147,6 @@ namespace ExtraChain::Core {
         if (!consensus_service_) {
             return;
         }
-        if (bundled_documents_network_ != actor_index_->network_id()) {
-            bundled_documents_network_ = actor_index_->network_id();
-            consensus_service_->install_bundled_documents(bundled_documents_network_.value());
-        }
         if (actor_index_->network_id().is_zero() && dag_->mode() != DagMode::Light) {
             // Before its genesis section the node only learns where the history without proofs ends; the
             // pending activation is then retried as the history grows
