@@ -215,6 +215,10 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     std::filesystem::create_directories(ChainConst::DAG_PACKS_FOLDER);
     hot_section_store_ =
         std::make_unique<HotSectionStore>(std::filesystem::path(ChainConst::DAG_HOT_FOLDER) / "HotSections.db");
+    // A node that stopped with such copies over its packs comes back without them
+    for (const auto pack : pack_registry_->known_packs()) {
+        drop_hot_copies_under_pack(pack);
+    }
 
     auto settings = Utils::read_settings();
     if (settings.dag_audit_cursor.has_value()) {
@@ -5873,6 +5877,62 @@ bool Dag::accept_received_pack(Pack::PackId id, const Pack::Reader &reader) {
     return mark_pack_history_dirty();
 }
 
+namespace {
+    // Equal apart from the control: a copy that a section sync wrote without it adds nothing to the pack
+    bool same_transactions(const SectionId &id, const std::string &left, const std::string &right) {
+        if (left == right)
+            return true;
+        auto first  = Json::deserialize<Section>(left);
+        auto second = Json::deserialize<Section>(right);
+        if (!first.has_value() || !second.has_value())
+            return false;
+        first.value().id  = id;
+        second.value().id = id;
+        first.value().control.reset();
+        second.value().control.reset();
+        return Json::serialize(first.value()) == Json::serialize(second.value());
+    }
+} // namespace
+
+// A refused pack sends the sync on section by section, and those rows have no controls. Read before the pack, they
+// hid it: the next pack found no control to chain from and was refused on every round, so the node never caught up
+std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
+    if (!hot_section_store_ || !pack_registry_ || id > PACK_SYNC_MAX_ID)
+        return 0;
+    const SectionId pack_first(id * Pack::SECTIONS_PER_PACK);
+    const SectionId pack_last = pack_first + Pack::SECTIONS_PER_PACK - 1;
+    const auto      bounds    = hot_section_store_->bounds();
+    if (!bounds.has_value() || bounds.value().second < pack_first || pack_last < bounds.value().first)
+        return 0;
+
+    WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+    std::size_t       dropped = 0;
+    std::size_t       kept    = 0;
+    for (auto first = pack_first; first <= pack_last; first += Pack::SECTIONS_PER_FRAME) {
+        const auto last = std::min(pack_last, first + Pack::SECTIONS_PER_FRAME - 1);
+        const auto hot  = hot_section_store_->read_range(first, last);
+        if (hot.empty())
+            continue;
+        std::map<SectionId, std::string> packed;
+        for (auto &[section, bytes] : pack_registry_->read_sections(first, last)) {
+            packed.emplace(section, std::move(bytes));
+        }
+        for (const auto &[section, bytes] : hot) {
+            const auto stored = packed.find(section);
+            if (stored == packed.end() || !same_transactions(section, bytes, stored->second)) {
+                ++kept;
+                continue;
+            }
+            if (hot_section_store_->erase_range(section, section))
+                ++dropped;
+        }
+    }
+    if (dropped != 0 || kept != 0) {
+        eLog("[Dag] Pack {}: dropped {} hot copies of its sections, kept {} that differ", id, dropped, kept);
+    }
+    return dropped;
+}
+
 bool Dag::received_pack_matches_history(const Pack::Reader &reader) const {
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
     const auto        first = reader.first_section();
@@ -6017,6 +6077,7 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
         pack_sync_received_offsets_.clear();
     }
     eLog("[Dag] Pack {} installed ({} bytes)", data.pack_id, data.total_size);
+    drop_hot_copies_under_pack(data.pack_id);
     sync_progress_event_.publish(SectionId((data.pack_id + 1) * Pack::SECTIONS_PER_PACK - 1));
     timer_start_event_.publish(30000);
 

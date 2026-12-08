@@ -121,6 +121,10 @@ public:
         return dag.hot_section_store_->get(section);
     }
 
+    static std::size_t drop_hot_copies(Dag& dag, Pack::PackId id) {
+        return dag.drop_hot_copies_under_pack(id);
+    }
+
     static bool erase_hot_section(Dag& dag, const SectionId& section) {
         return dag.hot_section_store_->erase_range(section, section);
     }

@@ -1161,6 +1161,8 @@ private:
     // Validates a received pack and records whether the history must be replayed.
     bool accept_received_pack(Pack::PackId id, const Pack::Reader &reader);
     bool received_pack_matches_history(const Pack::Reader &reader) const;
+    // Drops hot rows that only repeat a pack's transactions; a row with other transactions may be a repair and stays
+    std::size_t drop_hot_copies_under_pack(Pack::PackId id);
 
     std::optional<BigNumberFloat> frozen_token_allocation(const ActorId &actor, const TokenId &token);
 
