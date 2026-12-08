@@ -231,6 +231,10 @@ namespace ExtraChain::Consensus {
                                bool                         page_progress = false,
                                std::optional<std::uint64_t> after_height  = std::nullopt);
         void vote_for_proposal(const Proposal& proposal, std::string_view peer_identifier);
+        // Keeps the proposal while the window of its view is open, or votes at once after it.
+        void offer_proposal(const Proposal& proposal, std::string_view peer_identifier);
+        void vote_for_candidate();
+        void vote_for_own_proposal(const Proposal& proposal);
         void timeout_elapsed();
         void reset_timeout();
         // Sends the certificates that ended the peer's view. Nothing else sends them again.
@@ -413,6 +417,15 @@ namespace ExtraChain::Consensus {
         /// the finalized height they failed at. Copies are dropped until it moves.
         std::map<std::string, std::uint64_t>                          rejected_batches_;
         std::shared_ptr<Core::DeadlineTask>                           timeout_task_;
+        // Several participants can have a proposal seat in a view. A node collects the proposals of the
+        // view for a short window and votes for the one with the lowest rank, so that the votes meet.
+        struct ProposalCandidate {
+            Proposal    proposal;
+            std::string peer;
+            std::string rank;
+        };
+        std::optional<ProposalCandidate>                              proposal_candidate_;
+        std::shared_ptr<Core::DeadlineTask>                           proposal_window_task_;
         std::shared_ptr<Core::DeadlineTask>                           intent_batch_task_;
         std::vector<boost::signals2::scoped_connection>               connections_;
         Core::Event<const FinalizedCheckpoint&>                       finalized_event_;
