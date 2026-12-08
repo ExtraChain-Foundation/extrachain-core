@@ -258,7 +258,10 @@ namespace ExtraChain::Consensus {
         const bool      exists = std::filesystem::exists(path, error);
         if (error)
             return std::unexpected(ConsensusError::StorageFailure);
-        if (exists) {
+        // The snapshot is derived state. One that no longer matches this node's finality (a consensus store reset
+        // under it, a copy from another node) stopped every checkpoint for good; rebuilt from the installed
+        // history as when it is missing, it costs one replay
+        const auto load_snapshot = [&]() -> std::expected<std::pair<MiningSnapshot, std::uint64_t>, ConsensusError> {
             // Read at most the fixed budget, including when the file changes during the read.
             std::ifstream input(path, std::ios::binary);
             if (!input)
@@ -272,17 +275,16 @@ namespace ExtraChain::Consensus {
             const auto decoded = MessagePack::deserialize<MiningSnapshot>(bytes);
             if (!decoded.has_value() || MessagePack::serialize(decoded.value()) != bytes)
                 return std::unexpected(ConsensusError::StorageFailure);
-            snapshot        = decoded.value();
-            const auto root = mining_state_root(snapshot.state);
-            if (snapshot.state.network != network || snapshot.state.section < boundary || root.empty()
-                || snapshot.state.emission_policy_hash != mining_policy_hash(consensus_->mining_policy()))
+            const auto& loaded = decoded.value();
+            const auto  root   = mining_state_root(loaded.state);
+            if (loaded.state.network != network || loaded.state.section < boundary || root.empty()
+                || loaded.state.emission_policy_hash != mining_policy_hash(consensus_->mining_policy()))
                 return std::unexpected(ConsensusError::InvalidRoot);
-            const auto proof = mining_finality(snapshot.state.section);
-            if (!proof.has_value() || snapshot.header_hash != hash_header(proof.value().finalized_proposal.header)
+            const auto proof = mining_finality(loaded.state.section);
+            if (!proof.has_value() || loaded.header_hash != hash_header(proof.value().finalized_proposal.header)
                 || proof.value().finalized_proposal.state.mining_state_root != root)
                 return std::unexpected(ConsensusError::InvalidProof);
             const auto height = proof.value().finalized_proposal.header.height;
-            snapshot_height   = height;
             const auto applied =
                 applied_checkpoint_.has_value()
                     ? applied_checkpoint_.value().height
@@ -290,8 +292,27 @@ namespace ExtraChain::Consensus {
             if (height > applied && height - applied > 1)
                 return std::unexpected(ConsensusError::InvalidHeight);
             if (applied_checkpoint_.has_value() && height == applied
-                && snapshot.header_hash != applied_checkpoint_.value().header_hash)
+                && loaded.header_hash != applied_checkpoint_.value().header_hash)
                 return std::unexpected(ConsensusError::InvalidProof);
+            return std::pair { loaded, height };
+        };
+        if (exists) {
+            const auto loaded = load_snapshot();
+            if (loaded.has_value()) {
+                snapshot        = loaded.value().first;
+                snapshot_height = loaded.value().second;
+            } else if (loaded.error() != ConsensusError::InvalidProof
+                       && loaded.error() != ConsensusError::InvalidHeight) {
+                // A damaged or incompatible file is not silently replaced
+                return std::unexpected(loaded.error());
+            } else {
+                eWarning("[Shadow] The mining snapshot does not match this node's finality (error {}): rebuilding it "
+                         "from the installed history",
+                         std::to_underlying(loaded.error()));
+                auto stale = path;
+                stale += ".stale";
+                std::filesystem::rename(path, stale, error);
+            }
         }
         // Recover a missing or older derived snapshot once from authenticated installed history.
         // This never resets counters when an applied checkpoint already exists.

@@ -910,6 +910,20 @@ int main() {
     TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state.msgpack", "corrupt").has_value());
     ConsensusStateTestFixture::forget(service);
     TEST_REQUIRE(!ConsensusStateTestFixture::parent(service, parent).has_value());
+    {
+        // A whole snapshot this node holds no finality for is rebuilt from the history, as a missing one is
+        auto       decoded = msgpack::unpack(saved.data(), saved.size());
+        const auto hash    = decoded.get().via.array.ptr[0].as<std::string>();
+        auto       foreign = saved;
+        const auto at      = foreign.find(hash);
+        TEST_REQUIRE(!hash.empty() && at != std::string::npos);
+        foreign.replace(at, hash.size(), std::string(hash.size(), 'f'));
+        TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state.msgpack", foreign).has_value());
+        ConsensusStateTestFixture::forget(service);
+        TEST_REQUIRE_EQ(mining_state_root(ConsensusStateTestFixture::parent(service, parent).value()),
+                        mining_state_root(before));
+        TEST_REQUIRE(std::filesystem::exists("consensus/mining-state.msgpack.stale"));
+    }
     TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state.msgpack", saved).has_value());
     TEST_REQUIRE_EQ(mining_state_root(ConsensusStateTestFixture::parent(service, parent).value()),
                     mining_state_root(before));
