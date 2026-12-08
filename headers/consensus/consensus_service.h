@@ -157,6 +157,9 @@ namespace ExtraChain::Consensus {
         // A full node that has no genesis section yet cannot activate, but the installed documents already say
         // up to which section it may take history without proofs. Without that bound it took the whole chain
         void note_pending_activation();
+        // Puts the committee documents this build carries into the profile (apply_bundled_documents) before the
+        // node starts on them; `network_id` is zero while the node has not learned its network
+        void install_bundled_documents(const ActorId& network_id);
         /** @brief The last legacy section that a pending activation needs, if one is pending. */
         [[nodiscard]] std::optional<std::uint64_t> pending_activation_boundary() const noexcept;
         /** @brief The first section that installed Finality documents govern, pending or active */

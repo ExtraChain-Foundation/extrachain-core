@@ -173,6 +173,8 @@ namespace ExtraChain::Core {
         // Last reported Shadow activation wait (boundary) and failure (error code), logged once.
         std::optional<std::uint64_t>                                                   activation_wait_logged_;
         std::optional<std::uint8_t>                                                    activation_error_logged_;
+        // The network the committee documents were last fitted to: a fresh profile learns it from its peers
+        std::optional<ActorId>                                                         bundled_documents_network_;
         std::mutex                                                pending_contracts_mutex_;
         std::unordered_map<std::string, ExtraChain::Contracts::PreparedContractChange> pending_contracts_;
         std::unique_ptr<ExtraChain::Core::NetworkRuntime>                              runtime_;

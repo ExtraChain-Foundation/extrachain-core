@@ -69,6 +69,10 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/ExtraChainEmbeddedContracts.cmake)
 extrachain_generate_embedded_contracts(
   ${CMAKE_CURRENT_BINARY_DIR}/generated
   ${CMAKE_CURRENT_LIST_DIR}/contracts/standard)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/ExtraChainConsensusDocuments.cmake)
+extrachain_generate_consensus_documents(
+  ${CMAKE_CURRENT_BINARY_DIR}/generated
+  ${CMAKE_CURRENT_LIST_DIR}/resources/consensus/test-network)
 
 set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/extrachain_version.h
@@ -169,6 +173,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_engine.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_protocol.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/intent_store.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/bundled_documents.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/light_client.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_service.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_types.h
@@ -270,6 +275,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_transaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_replay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/intent_store.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/bundled_documents.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/light_client.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/balance_snapshot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_service.cpp
