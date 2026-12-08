@@ -83,15 +83,15 @@ reserialization and a matching authenticated finality proof.
 
 ## Peer update
 
-The handshake requires `shadow_consensus_v8` for current Shadow access. v7 builds have the
+The handshake requires `shadow_consensus_v9` for current Shadow access. v8 builds have a
+committee and its documents, and their mining state has no stake. v7 builds have the
 old voting rules and consensus documents. v6 builds count mining epochs in heights and their
 batches have no parent time; intermediate builds advertised `shadow_consensus_v5` with two
-different mining layouts. They must update before participating. Protocol 8 does not rewrite
+different mining layouts. They must update before participating. Protocol 9 does not rewrite
 signed documents of older protocols.
 
-Current nodes also advertise `shadow_consensus_v5`, `shadow_consensus_v6`, and
-`shadow_consensus_v7` so an old node does not block its own outgoing file requests to them. These advertisements permit
-the old data path; only v7 grants Shadow access at the current node. Do not use v5 or v6
+Current nodes also advertise `shadow_consensus_v5` to `shadow_consensus_v8` so an old node does not block its own outgoing file requests to them. These advertisements permit
+the old data path; only v9 grants Shadow access at the current node. Do not use v5 to v8
 for current peer selection or admission. Test both directions with an actual old executable.
 
 Old peers retain the existing restricted data and update paths. They cannot submit

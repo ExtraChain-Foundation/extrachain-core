@@ -48,13 +48,13 @@ def main() -> int:
     arguments = parse_arguments()
     benchmark = require_executable(arguments.build_dir / "extrachain-consensus-benchmark")
     network_test = require_executable(arguments.build_dir / "extrachain-consensus-network-tests")
-    recovery_test = require_executable(arguments.build_dir / "extrachain-shadow-recovery-tests")
+    epoch_test = require_executable(arguments.build_dir / "extrachain-shadow-epoch-tests")
     dag_dfs_command = shlex.split(arguments.dag_dfs_command)
     if not dag_dfs_command:
         raise RuntimeError("dag-dfs-command is empty")
 
     run_checked([str(network_test)], 180)
-    run_checked([str(recovery_test)], 180)
+    run_checked([str(epoch_test)], 180)
     arguments.report.parent.mkdir(parents=True, exist_ok=True)
     dag_log_path = arguments.report.with_suffix(".dag-dfs.log")
     dag_log = dag_log_path.open("w", encoding="utf-8")

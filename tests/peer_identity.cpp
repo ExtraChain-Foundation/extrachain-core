@@ -270,14 +270,16 @@ int main() {
         TEST_REQUIRE(!updated->peer_meta().update_required && updated->peer_meta().authenticated);
         TEST_REQUIRE(updated->peer_meta().supports_shadow_consensus());
         TEST_REQUIRE(updated->identifier() == old.local_node_identifier());
-        // The old v5, v6, and v7 gates must permit their own outgoing file requests to an updated peer.
+        // The old v5 to v8 gates must permit their own outgoing file requests to an updated peer.
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v5"));
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v6"));
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v7"));
         TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v8"));
+        TEST_REQUIRE(full.capabilities.value().contains("shadow_consensus_v9"));
         // Signed old protocol versions get the same restricted data access.
         for (const auto version :
-             { "shadow_consensus_v4", "shadow_consensus_v5", "shadow_consensus_v6", "shadow_consensus_v7" }) {
+             { "shadow_consensus_v4", "shadow_consensus_v5", "shadow_consensus_v6", "shadow_consensus_v7",
+               "shadow_consensus_v8" }) {
             auto signed_old = full;
             signed_old.capabilities = std::set<std::string> { version, "shadow_relay_v1" };
             signed_old.signature = { };

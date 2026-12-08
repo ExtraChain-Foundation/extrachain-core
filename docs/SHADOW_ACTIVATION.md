@@ -1,20 +1,22 @@
 # Activate Shadow on an existing test network
 
 This procedure moves a running legacy network to Shadow finality on the same data
-directories. It uses `extrachain-shadow-bundle`, which generates every committee and
-governance key in one process. That is acceptable for a test network. A production
-network needs independent offline key custody and `extrachain-shadowctl` authorization
-shares instead.
+directories. It uses `extrachain-shadow-bundle`, which makes the start document and the keys of
+the first participants in one process. That is acceptable for a test network only. On the main
+network each participant makes its own keys, and the start document is part of Core. The design is
+in `OPEN_CONSENSUS.md`.
 
-## Plan the committee
+No key has a special right after the start. The start document names the participants of the first
+two epochs. The participants of each later epoch come from the stake state at the end of the epoch
+two epochs before it.
 
-- A committee has 4 to 64 validators. It tolerates `(n - 1) / 3` silent or faulty
-  validators and needs `2n / 3 + 1` votes per height. 4 tolerates one; 7 and 8
-  tolerate two.
-- Each validator is a separate node process with its own data directory, port, and
-  node identifier. Two validators can share a server; that server then counts as two
-  faults when it stops. With 8 validators on 4 servers, one server can stop.
-- Validators run the DAG in full mode (`--dag-mode full` in the console client).
+## Plan the first participants
+
+- A participant set has 4 to 4,096 participants. Each vote step selects seats by VRF sortition from
+  the weights; the test values expect 7,500 seats and need 5,049 seats for a quorum.
+- Each participant is a separate node process with its own data directory, port, and node
+  identifier. Two participants can share a server; that server then stops both.
+- Participants run the DAG in full mode (`--dag-mode full` in the console client).
 - Every other node of the network becomes an observer. Older binaries keep restricted
   data access and do not take part in Shadow.
 
@@ -52,13 +54,13 @@ reach the next one; start the network on the previous binary, submit them, and r
 steps 1 and 2. The transition seal and the corrected legacy transfer path have separate
 checks; a transfer check does not replace the seal checks below.
 
-## 3. Generate the documents
+## 3. Make the start document
 
-Run the ceremony on one machine. It needs:
+Run the tool on one machine. It needs:
 
-- a copy of the stopped data directory of the node whose profile created the network:
-  that profile holds the network actor, which signs the validator set;
-- one directory per validator that contains only that validator's `.settings` file.
+- a copy of the stopped data directory of the node whose profile created the network: its DAG
+  gives the boundary section and the root of that section;
+- one directory per first participant that contains only that participant's `.settings` file.
 
 ```sh
 export EXC_SHADOW_SEED_LOGIN_HASH=<login hash of the network creator profile>
@@ -66,49 +68,55 @@ export EXC_SHADOW_KEYS_DIR=/secure/new-directory
 extrachain-shadow-bundle /path/to/seed-copy homes/v0 homes/v1 ... homes/v7
 ```
 
-The tool writes `consensus/` into each validator directory and keeps every generated
-private key in `EXC_SHADOW_KEYS_DIR` with owner-only permissions:
+The tool writes `consensus/start.msgpack` and `consensus/identity.msgpack` into each participant
+directory. When `EXC_SHADOW_KEYS_DIR` names a new directory, it also keeps the generated keys
+there with owner-only permissions:
 
 | File | Use |
 | --- | --- |
-| `governance-<i>.msgpack` | Five keys, three sign a committee change (`shadowctl sign`). |
-| `recovery-<i>.msgpack` | Five keys, four sign a recovery. |
-| `validator-<i>-actor.msgpack`, `validator-<i>-consensus.msgpack` | Validator account and vote key. |
-| `ceremony.json` | Network, activation section, and the validator list. |
+| `participant-<i>-actor.msgpack` | Account of the participant. |
+| `participant-<i>-consensus.msgpack` | Vote key. |
+| `participant-<i>-vrf.msgpack` | VRF key of the sortition. |
+| `participants.json` | Network, start document hash, and the participant list. |
 
-Store the keys directory offline. Losing it means the committee can never change.
+A lost keys directory stops only the participants of that directory. The other participants and
+the later stake deposits continue the network.
 
 ## 4. Distribute and start
 
-Copy `homes/v<i>/consensus/` to `consensus/` inside validator `i`'s data directory.
-Each observer receives the same documents except `identity.msgpack`. Check each copy:
+Copy `homes/v<i>/consensus/` to `consensus/` inside participant `i`'s data directory.
+Each observer receives only `start.msgpack`. Check each copy:
 
 ```sh
+extrachain-shadowctl verify-start /path/to/data/consensus/start.msgpack
 extrachain-shadowctl verify-config /path/to/data/consensus <network-id>
 ```
 
-Start every validator, then the observers. Each logs
-`Shadow certification enabled for epoch 1 with <n> validators` and then
-`Finalized height <h> at Dag section <s>` while the committee has a quorum. An idle
-committee only logs timeout certificates; heights advance when requests arrive.
+Every node must print the same `start_document_hash`. Start every participant, then the observers.
+Each logs `Shadow certification enabled for epoch 1 with <n> validators` and then
+`Finalized height <h> at Dag section <s>` while the participants have a quorum. An idle
+network only logs timeout certificates; heights advance when requests arrive.
 
 ## Voting
 
-- Each vote has the weight of its validator. A certificate needs more than two thirds of the total
-  weight. All weights are 1 until the network has stake.
-- A view number increases for the whole epoch. Each view selects its leader at random, in
-  proportion to the weights.
+- Each vote step selects seats by VRF sortition in proportion to the weights. A certificate needs
+  `quorum_seats` seats of the step. The weight is the declared stake in the first two epochs; later
+  it is `min(storage, k × stake)` from the stake state.
+- Each participant with a proposal seat can propose. A node votes for the proposal with the lowest
+  rank that it received in the proposal wait time.
 - A block and its ancestors are final after the block starts three directly linked, certified
   blocks with consecutive views.
 - The view timer doubles for each failed view. It starts again at its first value only when three
   consecutive views make a block final.
-- An epoch ends at the block with the epoch change. The next epoch starts at the next height, when
-  that block is final. Later blocks of the old epoch are never final.
-- `spec/consensus/weighted_voting.qnt` is the model of these rules. Run
+- An epoch ends at the first block with a block time after the end of the epoch. The next epoch
+  starts at the next height, when that block is final. Later blocks of the old epoch are never
+  final. Each node keeps the start of each epoch, so that a light client can follow the full
+  history from the start document.
+- `spec/consensus/weighted_voting.qnt` is the model of the lock and finality rules. Run
   `scripts/check_shadow_model.sh` after each change.
 
-Protocol 8 does not read the consensus documents or the `safety.sqlite` files of protocol 7. A
-committee of protocol 7 needs a new ceremony and empty consensus directories.
+Protocol 9 does not read the consensus documents, the `safety.sqlite` files, or the mining state of
+protocol 8. A network of protocol 8 needs a new start document and empty consensus directories.
 
 ## After activation
 
