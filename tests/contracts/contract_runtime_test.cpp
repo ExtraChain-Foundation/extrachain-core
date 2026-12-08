@@ -86,6 +86,10 @@ namespace {
         output.insert(output.end(), value.begin(), value.end());
     }
 
+    void append_boolean(Bytes &output, bool value) {
+        output.push_back(value ? 0xc3 : 0xc2);
+    }
+
     void append_unsigned(Bytes &output, std::uint64_t value) {
         if (value <= 0x7f) {
             output.push_back(static_cast<std::uint8_t>(value));
@@ -208,20 +212,24 @@ namespace {
         return result;
     }
 
+    // Alice has 100 of 700 locked; the owner keeps the mint right with locked mints.
     Bytes legacy_import_argument() {
         Bytes result;
-        append_array(result, 5);
+        append_array(result, 6);
         append_string(result, "5555555555555555555555555555555555555555");
         append_string(result, "1000");
         append_unsigned(result, 0);
         append_unsigned(result, 1);
         append_array(result, 2);
-        append_array(result, 2);
+        append_array(result, 3);
         append_string(result, Alice);
         append_string(result, "700");
-        append_array(result, 2);
+        append_string(result, "100");
+        append_array(result, 3);
         append_string(result, Bob);
         append_string(result, "300");
+        append_string(result, "0");
+        append_boolean(result, true);
         return result;
     }
 
@@ -1083,6 +1091,25 @@ namespace {
         require(!manager.call(std::string(contract_id), Alice, "import_legacy", legacy_import_argument(), 3)
                      .has_value(),
                 "Legacy state was imported twice");
+        const auto amount_of = [&](std::string_view method, std::string_view actor) {
+            const auto value = manager.query(std::string(contract_id), Alice, method, string_argument(actor), 3);
+            require(value.has_value(), "A balance query of the imported token failed");
+            return Reader(value->data).string();
+        };
+        require(amount_of("locked_balance_of", Alice) == "100" && amount_of("locked_balance_of", Bob) == "0",
+                "The import did not keep the locked amounts");
+        require(!manager.call(std::string(contract_id), Alice, "transfer", pair_argument(Bob, 601), 3).has_value(),
+                "A transfer used a locked amount");
+        require(manager.call(std::string(contract_id), Alice, "transfer", pair_argument(Bob, 600), 3).has_value(),
+                "A transfer of the spendable amount failed");
+        require(!manager.call(std::string(contract_id), Bob, "mint", pair_argument(Bob, 50), 4).has_value(),
+                "An actor that is not the owner minted");
+        require(manager.call(std::string(contract_id), Alice, "mint", pair_argument(Bob, 50), 4).has_value(),
+                "The owner of an imported token with the mint right could not mint");
+        require(amount_of("balance_of", Bob) == "950" && amount_of("locked_balance_of", Bob) == "50",
+                "A mint of an imported token is not locked on the receiver");
+        require(!manager.call(std::string(contract_id), Bob, "transfer", pair_argument(Alice, 901), 4).has_value(),
+                "A transfer used a locked minted amount");
         const auto record = manager.inspect(std::string(contract_id));
         require(record.has_value(), "Imported contract record is missing");
         return record->versions.back().revisions.back().state;
@@ -1104,17 +1131,19 @@ namespace {
         const auto first = part * ExtraChain::Contracts::LegacyImportPartHolders;
         const auto last  = std::min(holders, first + ExtraChain::Contracts::LegacyImportPartHolders);
         Bytes      result;
-        append_array(result, 5);
+        append_array(result, 6);
         append_string(result, "5555555555555555555555555555555555555555");
         append_string(result, std::to_string(supply));
         append_unsigned(result, part);
         append_unsigned(result, parts);
         append_array(result, last - first);
         for (auto index = first; index < last; ++index) {
-            append_array(result, 2);
+            append_array(result, 3);
             append_string(result, holder_id(index));
             append_string(result, std::to_string(holder_balance(index)));
+            append_string(result, "0");
         }
+        append_boolean(result, false);
         return result;
     }
 

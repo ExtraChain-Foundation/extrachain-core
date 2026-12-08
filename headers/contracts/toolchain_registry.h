@@ -10,10 +10,14 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <expected>
+#include <mutex>
+#include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <boost/describe/class.hpp>
@@ -37,6 +41,8 @@ namespace ExtraChain::Contracts {
         std::string_view value);
 
     struct ToolchainPackage {
+        // The account that published the package. Any account can publish.
+        std::string   owner_id;
         std::string   platform;
         std::string   architecture;
         std::string   archive_format;
@@ -47,7 +53,7 @@ namespace ExtraChain::Contracts {
     };
     BOOST_DESCRIBE_STRUCT(ToolchainPackage,
                           (),
-                          (platform, architecture, archive_format, file_name, file_id, hash, size))
+                          (owner_id, platform, architecture, archive_format, file_name, file_id, hash, size))
 
     struct ToolchainManifest {
         std::uint32_t                 schema           = 2;
@@ -109,9 +115,21 @@ namespace ExtraChain::Contracts {
         std::string    detail;
     };
 
+    // The BLAKE3 hashes of the toolchain packages that this Core release accepts. Each is the hash
+    // of an archive that builds reproducibly from the open toolchain sources.
+    inline constexpr std::array<std::string_view, 0> ReleaseToolchainHashes {};
+
+    // Any account publishes toolchain packages and manifests in its own namespace. A node uses
+    // only a package whose hash is in ReleaseToolchainHashes or in its settings: the
+    // comma-separated hashes of EXC_ACCEPTED_TOOLCHAINS and the hashes of accept_package.
+    // A manifest counts only with its accepted packages; to withdraw a release, a node removes
+    // its hash.
     class EXTRACHAIN_EXPORT ToolchainRegistry {
     public:
         explicit ToolchainRegistry(ExtraChain::Core::ExtraChainNode* node);
+
+        void accept_package(std::string hash);
+        bool accepted(std::string_view hash) const;
 
         std::expected<ToolchainManifest, ToolchainFailure> manifest(
             ToolchainLanguage language,
@@ -135,7 +153,12 @@ namespace ExtraChain::Contracts {
         std::expected<void, ToolchainFailure> publish_manifest(const ToolchainManifest& manifest) const;
 
     private:
+        // The verified content of a package, also of a package that this node does not accept.
+        std::expected<std::vector<std::uint8_t>, ToolchainFailure> read_package(
+            const ToolchainPackage& package) const;
         ExtraChain::Core::ExtraChainNode* node_;
+        mutable std::mutex                accepted_mutex_;
+        std::set<std::string>             accepted_;
     };
 
 } // namespace ExtraChain::Contracts

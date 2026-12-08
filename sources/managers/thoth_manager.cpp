@@ -49,7 +49,7 @@
 #include "utils/file_io.h"
 
 namespace {
-constexpr std::string_view THOTH_DATABASE = "ThothDevicesV2";
+constexpr std::string_view THOTH_DATABASE         = "ThothDevicesV3";
 constexpr std::size_t      MAX_DEVICE_TOKEN_BYTES = 4096;
 struct StoredDeviceToken {
     int         version = 0;
@@ -82,7 +82,7 @@ ThothManager::ThothManager(ExtraChain::Core::ExtraChainNode* node, std::string a
                 return;
             }
             if (!file_id_.empty()) {
-                this->node->dfs()->request_file(this->node->network_id(), file_id_);
+                this->node->dfs()->request_file(owner_id_, file_id_);
             }
             verify_self_registration();
         });
@@ -93,6 +93,26 @@ ThothManager::ThothManager(ExtraChain::Core::ExtraChainNode* node, std::string a
         }
     });
     revocation_watchdog_->start();
+    if (const char* service = std::getenv("EXC_THOTH_SERVICE"); service != nullptr) {
+        if (const auto actor = ActorId::create(service); actor.has_value())
+            service_id_ = actor.value();
+    }
+}
+
+void ThothManager::set_service_actor(const ActorId& service_id) {
+    std::scoped_lock lock(state_mutex_);
+    if (service_id_ == service_id) {
+        return;
+    }
+    // The registry is encrypted for the service: a new service needs a new write.
+    service_id_           = service_id;
+    force_registry_write_ = true;
+    flush_pending_records();
+}
+
+ActorId ThothManager::service_actor() const {
+    std::scoped_lock lock(state_mutex_);
+    return service_id_;
 }
 
 ThothManager::~ThothManager() {
@@ -120,43 +140,54 @@ void ThothManager::prepare_shutdown() {
 
 void ThothManager::on_registry_file_downloaded(const ActorId& owner_id, const Dfs::DirRow& dir_row) {
     std::scoped_lock lock(state_mutex_);
-    if (owner_id != node->network_id() || dir_row.name != THOTH_DATABASE) {
+    if (dir_row.name != THOTH_DATABASE || dir_row.folder != Dfs::Basic::TEMPLATE_DICTIONARY) {
         return;
     }
-    owner_id_ = node->network_id();
+    if (enabled_) {
+        registry_files_.insert(Dfs::FileLink { .owner_id = owner_id, .file_id = dir_row.file_id });
+        read_registry(owner_id, dir_row.file_id);
+    }
+    if (node->account_controller()->empty() || owner_id != node->account_controller()->system_actor().id()) {
+        return;
+    }
+    owner_id_ = owner_id;
     file_id_  = dir_row.file_id;
-    read_all(!enabled_);
+    read_all(true);
     flush_pending_records();
     verify_self_registration();
 }
 
 void ThothManager::start() {
     std::scoped_lock lock(state_mutex_);
-    enabled_ = true;
-    if (this->read_all(false)) {
-        this->flush_pending_records();
+    if (node->account_controller()->empty()) {
+        return;
     }
+    enabled_    = true;
+    service_id_ = node->account_controller()->system_actor().id();
+    this->read_all(false);
+    this->flush_pending_records();
 }
 
 void ThothManager::stop() {
     std::scoped_lock lock(state_mutex_);
-    enabled_  = false;
-    owner_id_ = ActorId();
-    file_id_.clear();
+    enabled_ = false;
+    registry_files_.clear();
+    infos_.clear();
 }
 
 bool ThothManager::create_thoth_dictionary() {
     std::scoped_lock lock(state_mutex_);
-    auto network_id = node->actor_index()->network_id();
-    if (network_id.is_zero()) {
+    if (node->account_controller()->empty()) {
         return false;
     }
-
-    if (node->dfs()->read_file_status(network_id, std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY).has_value()) {
+    const auto system_id = node->account_controller()->system_actor().id();
+    if (node->dfs()
+            ->read_file_status(system_id, std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY)
+            .has_value()) {
         return true;
     }
 
-    auto store_res = node->dfs()->store_dictionary(network_id, network_id, std::string(THOTH_DATABASE));
+    auto store_res = node->dfs()->store_dictionary(system_id, system_id, std::string(THOTH_DATABASE));
     if (!store_res.has_value()) {
         eCritical("Can't create Thoth device registry, because {}", store_res.error());
         return false;
@@ -167,47 +198,63 @@ bool ThothManager::create_thoth_dictionary() {
 
 bool ThothManager::read_all(bool is_my) {
     std::scoped_lock lock(state_mutex_);
-    auto file_row = node->dfs()->read_file_status(node->network_id(), std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
-    if (!file_row.has_value()) {
-        // TODO: wait for exists
+    if (node->account_controller()->empty()) {
         return false;
     }
-
-    if (file_row->state != Dfs::FileState::Ready) {
-        node->dfs()->add_to_waiting_file(node->network_id(), file_row->file_id);
-        node->dfs()->request_file(node->network_id(), file_row->file_id);
-        return false;
+    if (is_my) {
+        const auto system_id = node->account_controller()->system_actor().id();
+        auto       file_row =
+            node->dfs()->read_file_status(system_id, std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
+        if (!file_row.has_value()) {
+            return false;
+        }
+        owner_id_ = system_id;
+        file_id_  = file_row->file_id;
+        if (file_row->state != Dfs::FileState::Ready) {
+            node->dfs()->add_to_waiting_file(system_id, file_row->file_id);
+            node->dfs()->request_file(system_id, file_row->file_id);
+            return false;
+        }
+        return true;
     }
 
-    auto network_id = node->actor_index()->network_id();
-    if (network_id.is_zero()) {
-        return false;
+    // A push service reads the registry of each account that it keeps.
+    infos_.clear();
+    registry_files_.clear();
+    const auto db = node->dfs()->get_db_instance();
+    for (const auto& owner : Dfs::Tables::DirsFile::ActorSpace::get_owners(db)) {
+        const auto row =
+            Dfs::Tables::DirsFile::ActorSpace::search_file_by_folder_and_name(db,
+                                                                              owner,
+                                                                              Dfs::Basic::TEMPLATE_DICTIONARY,
+                                                                              std::string(THOTH_DATABASE));
+        if (!row.has_value()) {
+            continue;
+        }
+        registry_files_.insert(Dfs::FileLink { .owner_id = owner, .file_id = row->file_id });
+        if (row->state != Dfs::FileState::Ready) {
+            node->dfs()->request_file(owner, row->file_id);
+            continue;
+        }
+        read_registry(owner, row->file_id);
     }
+    return true;
+}
 
-    owner_id_ = node->network_id();
-    file_id_  = file_row->file_id;
-
-    auto security_key =
-        Dfs::DataSecurityActor { .sender_id = is_my ? node->account_controller()->system_actor().id() : ActorId(),
-                                 .receiver_id = node->network_id() };
-
-    auto where =
-        is_my ? fmt::format("where status = '1' AND actor = '{}'", node->account_controller()->system_actor().id())
-              : "where status = '1'";
-    auto rows = node->dfs()->read_vector_rows(owner_id_, file_id_, where, security_key, Dfs::FileType::Dictionary);
+// The rows that the account wrote for this service. A row for another service does not decrypt.
+void ThothManager::read_registry(const ActorId& owner_id, const std::string& file_id) {
+    auto security_key = Dfs::DataSecurityActor { .sender_id = owner_id, .receiver_id = service_id_ };
+    auto rows         = node->dfs()->read_vector_rows(owner_id,
+                                              file_id,
+                                              fmt::format("where status = '1' AND actor = '{}'", owner_id),
+                                              security_key,
+                                              Dfs::FileType::Dictionary);
     if (!rows.has_value()) {
-        return false;
+        return;
     }
-
-    if (!is_my) {
-        infos_.clear();
-    }
-
     for (const auto& row : *rows) {
         apply_thoth_row(row);
     }
-
-    return true;
 }
 
 // One dictionary key per account: opaque, carries no plaintext owner/file_id/token.
@@ -263,31 +310,39 @@ void ThothManager::flush_pending_records() {
         return;
     }
 
-    auto file_row = node->dfs()->read_file_status(node->network_id(), std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
+    if (service_id_.is_zero()) {
+        return; // no push service: keep the records until the application sets one
+    }
+    auto system_id = node->account_controller()->system_actor().id();
+    auto file_row =
+        node->dfs()->read_file_status(system_id, std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
     if (!file_row.has_value()) {
-        return; // registry file absent locally: retry later
+        if (!create_thoth_dictionary()) {
+            return;
+        }
+        file_row =
+            node->dfs()->read_file_status(system_id, std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
+        if (!file_row.has_value()) {
+            return;
+        }
     }
     if (file_row->state != Dfs::FileState::Ready) {
-        node->dfs()->add_to_waiting_file(node->network_id(), file_row->file_id);
-        node->dfs()->request_file(node->network_id(), file_row->file_id);
+        node->dfs()->add_to_waiting_file(system_id, file_row->file_id);
+        node->dfs()->request_file(system_id, file_row->file_id);
         return;
     }
 
-    owner_id_ = node->network_id();
+    owner_id_ = system_id;
     file_id_  = file_row->file_id;
 
     load_or_create_device_id();
 
-    auto system_id    = node->account_controller()->system_actor().id();
     // Same system actor for all of an account's devices: decrypts values written by siblings.
-    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = node->network_id() };
+    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = service_id_ };
 
     ThothRegistry reg;
-    auto row = node->dfs()->read_vector_row(node->network_id(),
-                                            file_id_,
-                                            registry_key(),
-                                            security_key,
-                                            Dfs::FileType::Dictionary);
+    auto          row =
+        node->dfs()->read_vector_row(system_id, file_id_, registry_key(), security_key, Dfs::FileType::Dictionary);
     if (row.has_value()) {
         auto value_it = row->find("value");
         if (value_it != row->end()) {
@@ -378,12 +433,8 @@ void ThothManager::flush_pending_records() {
     }
 
     auto reg_json = Json::serialize(reg);
-    auto res = node->dfs()->dictionary_set_value(node->network_id(),
-                                                 file_id_,
-                                                 registry_key(),
-                                                 reg_json,
-                                                 system_id,
-                                                 security_key);
+    auto res =
+        node->dfs()->dictionary_set_value(system_id, file_id_, registry_key(), reg_json, system_id, security_key);
     if (!res) {
         return; // keep pending, retry later
     }
@@ -401,11 +452,11 @@ void ThothManager::dfs_vector_add_check(const ActorId& owner_id, const std::stri
     std::scoped_lock lock(state_mutex_);
     // Live registry-row update: even pure clients (enabled_ is server-only)
     // must notice immediately when a sibling device revoked this one.
-    if (owner_id == node->network_id() && !node->account_controller()->empty()) {
+    if (!node->account_controller()->empty() && !service_id_.is_zero()
+        && owner_id == node->account_controller()->system_actor().id() && file_id == file_id_) {
         auto id_it = row.find("id");
         if (id_it != row.end() && !registry_key().empty() && id_it->second == registry_key()) {
-            auto system_id    = node->account_controller()->system_actor().id();
-            auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = node->network_id() };
+            auto security_key = Dfs::DataSecurityActor { .sender_id = owner_id, .receiver_id = service_id_ };
             auto current      = node->dfs()->read_vector_row(owner_id, file_id, id_it->second,
                                                              security_key, Dfs::FileType::Dictionary);
             if (current.has_value()) {
@@ -424,8 +475,8 @@ void ThothManager::dfs_vector_add_check(const ActorId& owner_id, const std::stri
         return;
     }
 
-    if (node->network_id() == owner_id_ && file_id == file_id_) {
-        this->network_thoth_record(owner_id_, file_id_, row);
+    if (registry_files_.contains(Dfs::FileLink { .owner_id = owner_id, .file_id = file_id })) {
+        this->service_thoth_record(owner_id, file_id, row);
         return;
     }
 
@@ -455,7 +506,7 @@ void ThothManager::dfs_vector_add_check(const ActorId& owner_id, const std::stri
     }
 }
 
-void ThothManager::network_thoth_record(const ActorId& owner_id, const std::string& file_id, const DbRow& row) {
+void ThothManager::service_thoth_record(const ActorId& owner_id, const std::string& file_id, const DbRow& row) {
     std::scoped_lock lock(state_mutex_);
     auto id_it = row.find("id");
     if (id_it == row.end()) {
@@ -468,12 +519,12 @@ void ThothManager::network_thoth_record(const ActorId& owner_id, const std::stri
         return;
     }
 
+    // Only the account writes its registry.
     auto actor_it = row.find("actor");
-    if (actor_it == row.end()) {
+    if (actor_it == row.end() || actor_it->second != owner_id.to_string()) {
         return;
     }
-    auto security_key = Dfs::DataSecurityActor { .sender_id = ActorId(actor_it->second),
-                                                  .receiver_id = node->network_id() };
+    auto security_key = Dfs::DataSecurityActor { .sender_id = owner_id, .receiver_id = service_id_ };
     auto current = node->dfs()->read_vector_row(owner_id,
                                                  file_id,
                                                  id_it->second,
@@ -795,7 +846,9 @@ std::vector<ThothDeviceInfo> ThothManager::my_devices() {
         return result;
     }
 
-    auto file_row = node->dfs()->read_file_status(node->network_id(), std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
+    auto file_row = node->dfs()->read_file_status(node->account_controller()->system_actor().id(),
+                                                  std::string(THOTH_DATABASE),
+                                                  Dfs::Basic::TEMPLATE_DICTIONARY);
     if (!file_row.has_value() || file_row->state != Dfs::FileState::Ready) {
         return result;
     }
@@ -803,9 +856,9 @@ std::vector<ThothDeviceInfo> ThothManager::my_devices() {
     load_or_create_device_id();
 
     auto system_id    = node->account_controller()->system_actor().id();
-    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = node->network_id() };
+    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = service_id_ };
 
-    auto row = node->dfs()->read_vector_row(node->network_id(),
+    auto row = node->dfs()->read_vector_row(system_id,
                                             file_row->file_id,
                                             registry_key(),
                                             security_key,
@@ -962,7 +1015,9 @@ bool ThothManager::remove_device(const std::string& device_id) {
         return false;
     }
 
-    auto file_row = node->dfs()->read_file_status(node->network_id(), std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
+    auto file_row = node->dfs()->read_file_status(node->account_controller()->system_actor().id(),
+                                                  std::string(THOTH_DATABASE),
+                                                  Dfs::Basic::TEMPLATE_DICTIONARY);
     if (!file_row.has_value() || file_row->state != Dfs::FileState::Ready) {
         return false;
     }
@@ -970,9 +1025,9 @@ bool ThothManager::remove_device(const std::string& device_id) {
     load_or_create_device_id();
 
     auto system_id    = node->account_controller()->system_actor().id();
-    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = node->network_id() };
+    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = service_id_ };
 
-    auto row = node->dfs()->read_vector_row(node->network_id(),
+    auto row = node->dfs()->read_vector_row(system_id,
                                             file_row->file_id,
                                             registry_key(),
                                             security_key,
@@ -1028,7 +1083,7 @@ bool ThothManager::remove_device(const std::string& device_id) {
         reconciled_token_.clear();
     }
 
-    auto res = node->dfs()->dictionary_set_value(node->network_id(),
+    auto res = node->dfs()->dictionary_set_value(system_id,
                                                  file_row->file_id,
                                                  registry_key(),
                                                  Json::serialize(reg),
@@ -1174,15 +1229,20 @@ void ThothManager::verify_self_registration() {
     if (node->account_controller()->empty() || registry_key().empty()) {
         return;
     }
-    auto file_row = node->dfs()->read_file_status(node->network_id(), std::string(THOTH_DATABASE), Dfs::Basic::TEMPLATE_DICTIONARY);
+    auto file_row = node->dfs()->read_file_status(node->account_controller()->system_actor().id(),
+                                                  std::string(THOTH_DATABASE),
+                                                  Dfs::Basic::TEMPLATE_DICTIONARY);
     if (!file_row.has_value() || file_row->state != Dfs::FileState::Ready) {
         return;
     }
     load_or_create_device_id();
     auto system_id    = node->account_controller()->system_actor().id();
-    auto security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = node->network_id() };
-    auto row = node->dfs()->read_vector_row(node->network_id(), file_row->file_id, registry_key(),
-                                            security_key, Dfs::FileType::Dictionary);
+    auto          security_key = Dfs::DataSecurityActor { .sender_id = system_id, .receiver_id = service_id_ };
+    auto          row          = node->dfs()->read_vector_row(system_id,
+                                            file_row->file_id,
+                                            registry_key(),
+                                            security_key,
+                                            Dfs::FileType::Dictionary);
     ThothRegistry reg;
     if (row.has_value()) {
         auto value_it = row->find("value");

@@ -17,7 +17,8 @@ vault: `ExtraChain/stake-storage-consensus.md`.
   and 10% offline weight.
 - The start document holds all parameters. The test network uses test values. The owner sets the
   values of the main network and the ExC distribution before the launch.
-- The ROCC mint right stays for now. ROCC is never stake.
+- The ROCC mint right moves into the ROCC contract with the same formula for now. ROCC is never
+  stake.
 
 ## Parts
 
@@ -32,13 +33,26 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | Removal | Governance, Recovery, `EpochChange`, trust anchor, activation manifest, committee documents, committee ceremony | Done. `extrachain-shadow-bundle` makes only the start document of a stand |
 | Light client | Starts from the start document, follows the epoch history by pages, keeps the full history | Done |
 | Storage weight | Packed filler units, checks by checkers that the sortition selects, weight for each epoch | Done in the first version (see "Storage weight"). Client data with Reed-Solomon parts, slots, repair, and the 10% limit are open |
-| Registries | Tokens, `token_allocations`, names, Thoth and toolchains in protocol state | Open |
+| Registries | Token allocations from the history, ROCC mint in its contract, toolchains by package hash, Thoth in the account namespace, owner-only vectors | Done (see "Network actor") |
 | Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network document waits for the restart of the test network on protocol 9; the main network document waits for the owner values |
 | Test network | Fault cycles, partitions, 1/3 faulty weight, long runs | Open. Core tests cover epoch changes, restarts and a light client |
 
 The test values: epochs of 1 hour, an evidence period of 21 epochs, a penalty of 5%, and a minimum
 stake and `k` for stands. Protocol 9 needs `shadow_consensus_v9` in the handshake. It does not read
 the consensus documents, the safety stores, or the mining state of protocol 8.
+
+## Network actor
+
+The network actor of the genesis has no right in protocol 9. Owner decisions of 2026-12-08:
+
+| Area | Rule |
+| --- | --- |
+| Token allocations | The frozen part of ROCC comes from the history: each mint at or after `FrozenMintSince` (2025-03-31 22:00 UTC) adds to a frozen balance key (`frozen_mint_token()`). A transfer, conversion, or burn of ROCC must leave the frozen part. The network actor no longer writes allocation records |
+| ROCC mint | A native mint needs an intent, so protocol 9 refuses it. The legacy import gives the ROCC contract a mint right for its owner, and each import entry carries its locked part. Each new mint in the contract stays locked on the receiver |
+| Toolchains | Any account publishes a toolchain manifest and package in its own namespace. A node uses only package hashes that its release (`ReleaseToolchainHashes`) or its operator (`EXC_ACCEPTED_TOOLCHAINS`, comma-separated) accepts. Of the accepted manifests, the node uses the highest release sequence |
+| Thoth | Each account keeps its push registry (`ThothDevicesV3`) in its own namespace, encrypted for the account and for the push service actor of the application (`EXC_THOTH_SERVICE`). A node that sends pushes reads the registries of all owners |
+| Vectors | Only the owner writes an `OwnerOnly` vector |
+| Clients | A UI client accepts a transaction result from any peer as advisory and admits the transaction by its own checks. A UI client serves no light snapshots. The genesis namespace is synced first because it holds the shared templates, but it has no write right |
 
 ## Data model
 

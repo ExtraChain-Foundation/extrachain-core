@@ -562,8 +562,6 @@ public:
     Balances calculate_actors_balance(const std::vector<ActorId> &actor_ids,
                                       std::optional<SectionId>    to_section = std::nullopt);
 
-    void invalidate_token_allocations();
-
     /**
      * @brief Add a transaction to the sent transactions list
      *
@@ -831,6 +829,8 @@ private:
         std::optional<bool> receiver_exists;
         std::optional<bool> signature_valid;
         std::optional<BigNumberFloat> sender_balance;
+        // The frozen minted part of sender_balance; see frozen_mint_token.
+        std::optional<BigNumberFloat> sender_frozen;
         // Runs a contract intent on the overlay of its batch, unless this node did it before.
         ExtraChain::Contracts::ContractExecution *contract_execution = nullptr;
         bool                                      contract_executed  = false;
@@ -888,11 +888,6 @@ private:
     std::unordered_map<std::string, Transaction>          failed_transactions_; // Transactions failed
     std::unordered_map<NodeId, std::uint64_t>             last_txs_;
     mutable std::mutex                                    last_txs_mutex_;
-    std::mutex                                            token_allocations_mutex_;
-    ActorId                                               token_allocations_owner_;
-    std::optional<std::string>                            token_allocations_file_id_;
-    bool                                                  token_allocations_cache_loaded_ = false;
-    std::map<std::pair<ActorId, TokenId>, BigNumberFloat> token_allocations_cache_;
     DagCache                                              cache_; // Balance cache for fast calculations
     std::unique_ptr<DagRecoveryJournal>                   recovery_journal_;
     // Incidents of an earlier balance replay are replayed again once per run before a repair
@@ -1164,8 +1159,6 @@ private:
     // Drops hot rows that only repeat a pack's transactions; a row with other transactions may be a repair and stays
     std::size_t drop_hot_copies_under_pack(Pack::PackId id);
 
-    std::optional<BigNumberFloat> frozen_token_allocation(const ActorId &actor, const TokenId &token);
-
     /**
      * @brief Request sections from the network
      *
@@ -1302,7 +1295,6 @@ public:
      * @param actor_id
      */
     void tx_list_log(const ActorId &actor_id, bool ignore_reward = false);
-    void mint_analysis_log();
 
     /**
      * @brief cache_log

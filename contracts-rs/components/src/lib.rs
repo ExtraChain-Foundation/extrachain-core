@@ -292,6 +292,39 @@ impl FungibleLedger {
         self.restore_entry(&storage::actor_bytes_key(BALANCE_TAG, actor), amount)
     }
 
+    /// The locked part of a restored balance. Call it after `restore_balance_bytes`.
+    pub fn restore_locked_bytes(&mut self, actor: &ActorBytes, amount: u128) -> ContractResult<()> {
+        if amount > read_amount(&storage::actor_bytes_key(BALANCE_TAG, actor))? {
+            return Err(ContractError::with_code(
+                ErrorCode::InsufficientBalance,
+                "The locked amount is larger than the balance",
+            ));
+        }
+        if amount != 0 {
+            write_amount(&storage::actor_bytes_key(LOCKED_TAG, actor), amount);
+        }
+        Ok(())
+    }
+
+    /// Adds to the locked part of a balance. The lock event carries the new locked amount.
+    pub fn lock(
+        &mut self,
+        context: &mut Context<'_>,
+        actor: &ActorId,
+        amount: NonZeroAmount,
+    ) -> ContractResult<()> {
+        let locked = self
+            .locked_balance(actor)?
+            .checked_add(amount.get())
+            .ok_or(ContractError::with_code(
+                ErrorCode::Overflow,
+                "The locked amount is too large",
+            ))?;
+        self.set_locked(actor, locked);
+        context.fungible_lock(actor, NonZeroAmount::new(locked)?);
+        Ok(())
+    }
+
     fn restore_entry(&mut self, key: &[u8], amount: NonZeroAmount) -> ContractResult<()> {
         if read_amount(key)? != 0 {
             return Err(ContractError::with_code(

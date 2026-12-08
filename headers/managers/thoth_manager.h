@@ -131,15 +131,24 @@ public:
     ThothManager(ExtraChain::Core::ExtraChainNode* node, std::string application_version);
     ~ThothManager();
 
-    // Creates the current Thoth key-value registry. The legacy "Thoth" vector is not used.
+    // The registry of an account is a dictionary in the namespace of its system actor. Its rows
+    // are encrypted for the account and for the push service actor, so only these two read the
+    // device tokens. The registries of the network actor (ThothDevicesV2) are not read.
     bool create_thoth_dictionary();
+    // Reads this account's registry, or as a push service every registry encrypted for it.
     bool read_all(bool is_my);
     void dfs_vector_add_check(const ActorId& owner_id, const std::string& file_id, const DbRow& row);
-    void network_thoth_record(const ActorId& owner_id, const std::string& file_id, const DbRow& row);
+    void service_thoth_record(const ActorId& owner_id, const std::string& file_id, const DbRow& row);
+
+    // The push service that the registry of this account is encrypted for. The application
+    // sets it; EXC_THOTH_SERVICE is the default. Without a service, no device is registered.
+    void    set_service_actor(const ActorId& service_id);
+    ActorId service_actor() const;
 
     // Registers the token for every chat in the list; called by ChatManager::read_chats().
     void reconcile_tokens_for_chats(const std::vector<Chat::Chat>& chats);
 
+    // Runs this node as a push service: its system actor is the service actor.
     void start();
     void stop();
     void prepare_shutdown();
@@ -185,8 +194,12 @@ private:
     bool          enabled_ = false;
     std::uint16_t port_    = 5425;
 
+    // The registry of this account.
     ActorId                                      owner_id_;
     std::string                                  file_id_;
+    ActorId                                      service_id_;
+    // As a push service: the registries of all accounts.
+    std::set<Dfs::FileLink>                      registry_files_;
     std::map<Dfs::FileLink, std::set<ThothInfo>> infos_;
     std::string                                  usernames_file_id_;
     std::vector<ThothPendingRecord>              pending_records_;
@@ -222,7 +235,7 @@ private:
     // its own deletions if a stale sync copy resurrects the victim.
     std::map<std::string, std::uint64_t> my_revocations_;
     bool my_revocations_loaded_ = false;
-    // Periodic pull of the registry (dirs refresh of the network actor) so a
+    // Periodic pull of the registry (dirs refresh of the account) so a
     // revocation reaches an idle device even without a broadcast (e.g. relay
     // dedup by node identifier). Stopped permanently once revoked.
     std::shared_ptr<ExtraChain::Core::PeriodicTask> revocation_watchdog_;
@@ -247,6 +260,7 @@ private:
 
     void enqueue_thoth_record(const ActorId& owner_id, const std::string& file_id, const std::string& custom);
     void flush_pending_records();
+    void read_registry(const ActorId& owner_id, const std::string& file_id);
     void apply_thoth_row(const DbRow& row);
     void remove_thoth_info(const std::string& id);
     std::string device_id_;

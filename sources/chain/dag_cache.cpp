@@ -27,11 +27,18 @@
 #include "managers/token_manager.h"
 #include "network/network_service.h"
 #include "utils/db_connector.h"
+#include "utils/hash.h"
 #include "utils/msgpack_limits.h"
 #include "consensus/mining_transaction.h"
 #include "consensus/stake_state.h"
 
 #include <msgpack.hpp>
+
+const TokenId& frozen_mint_token() {
+    static const TokenId token(
+        Utils::calculate_hash("EXC_FROZEN_MINT_V1:" + ChainConst::ROCC_TOKEN_ID).substr(0, ActorId::SIZE));
+    return token;
+}
 
 namespace {
     using ContractDelta = std::pair<ActorId, BigNumberFloat>;
@@ -1078,6 +1085,8 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
     // Minting transactions (creates from nothing, adds to receiver)
     if (tx.type() == TransactionType::Minting && !tx.receiver().is_zero() && !tx.token().is_zero()) {
         credit(std::make_pair(tx.receiver(), tx.token()), tx.amount());
+        if (tx.token() == TokenId(ChainConst::ROCC_TOKEN_ID) && tx.timestamp() >= FrozenMintSince)
+            credit(std::make_pair(tx.receiver(), frozen_mint_token()), tx.amount());
         return;
     }
 

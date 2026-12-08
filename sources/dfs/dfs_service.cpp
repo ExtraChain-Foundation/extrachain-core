@@ -194,6 +194,7 @@ DfsService::VectorRowEvent &DfsService::vector_row_removed_event() noexcept {
 }
 
 bool DfsService::is_priority(const ActorId &actor_id) const {
+    // The genesis namespace holds the shared templates. It is synced first, but it has no write right.
     if (actor_id == node->network_id()) {
         return true;
     }

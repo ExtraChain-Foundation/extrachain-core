@@ -179,7 +179,6 @@ namespace ExtraChain::Core {
         std::unique_ptr<SerialExecutor>                                                serial_executor_;
         std::shared_ptr<ExtraChain::Core::DeadlineTask>                                dag_sync_timer_;
         std::shared_ptr<ExtraChain::Core::DeadlineTask>                                dag_peer_info_timer_;
-        std::shared_ptr<ExtraChain::Core::DeadlineTask>                                backfill_timer_;
         std::shared_ptr<ExtraChain::Core::DeadlineTask>                                ready_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                reward_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                info_timer_;
@@ -240,8 +239,6 @@ namespace ExtraChain::Core {
         bool create_subscription_template();
         bool create_token_template();
         bool create_token_vector();
-        bool create_token_allocations();
-        void backfill_token_allocations();
         bool create_renames_template();
         //
         DfsFileStatus create_channels_vector();

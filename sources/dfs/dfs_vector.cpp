@@ -892,10 +892,7 @@ bool DfsVector::authorized(const DbRow &row) {
         return false;
     switch (collection_template_.write_policy()) {
     case Dfs::VectorWritePolicy::OwnerOnly:
-        // TODO: proper DFS permission system
-        // Until it exists anyone adds a row, and may_replace guards the rows already written
-        // return actor.value() == file_actor_id_;
-        return true;
+        return actor.value() == file_actor_id_;
     case Dfs::VectorWritePolicy::ActorNamespace:
         if (!collection_template_.primary.has_value())
             return true;

@@ -44,6 +44,13 @@ constexpr int CACHE_LAG_SECTIONS = 15; // Safe lag between current section and p
 
 using Balances = std::map<std::pair<ActorId, TokenId>, BigNumberFloat>;
 
+// ROCC minted at or after this time (2025-03-31 22:00:00 UTC) stays frozen: the receiver cannot
+// spend it. The chain keeps the frozen amount as the balance of the receiver in the frozen token,
+// so it comes from the history of each node and the account state root covers it.
+constexpr std::uint64_t FrozenMintSince = 1'743'458'400'000;
+// The balance key of the frozen ROCC. It is not a token: no transaction can move it.
+const TokenId& frozen_mint_token();
+
 struct CacheResult {
     bool      result;
     SectionId from;
