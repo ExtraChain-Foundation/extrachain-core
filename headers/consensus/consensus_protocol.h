@@ -29,12 +29,9 @@ namespace ExtraChain::Consensus {
 
     // A committee of n validators tolerates (n - 1) / 3 faults; four is the smallest that tolerates one.
     inline constexpr std::size_t   MinimumCommitteeSize       = 4;
-    inline constexpr std::size_t   MaximumCommitteeSize       = 64;
+    // The participants of one epoch. Sortition selects the members of each step from them.
+    inline constexpr std::size_t   MaximumCommitteeSize       = 4'096;
     inline constexpr std::size_t   DefaultCommitteeSize       = 7;
-    inline constexpr std::size_t   GovernanceSignerCount      = 5;
-    inline constexpr std::uint16_t GovernanceThreshold        = 3;
-    inline constexpr std::uint16_t RecoveryThreshold          = 4;
-    inline constexpr std::uint64_t MinimumRecoveryDelayMillis = 24ULL * 60ULL * 60ULL * 1'000ULL;
     inline constexpr std::size_t   MaximumBootstrapEntries    = 64;
     inline constexpr std::size_t   MaximumBootstrapBytes      = 4ULL * 1024ULL * 1024ULL;
     inline constexpr std::size_t   MaximumContractMetadataBytes = 8ULL * 1024ULL * 1024ULL;
@@ -58,7 +55,13 @@ namespace ExtraChain::Consensus {
         StorageRegister,
         StorageUnregister,
         StorageProof,
-        Cancel
+        Cancel,
+        // Locks native coins as the stake of a participant. The metadata is the signed ValidatorRecord.
+        StakeDeposit,
+        // Ends the stake. The coins come back after the evidence period.
+        StakeExit,
+        // Two signed votes of one participant for two blocks of one view. The metadata is a DoubleVote.
+        StakeEvidence
     };
 
     enum class IntentStatus : std::uint8_t {
@@ -140,73 +143,6 @@ namespace ExtraChain::Consensus {
         MSGPACK_DEFINE(bucket, position, leaves, bucket_roots)
     };
 
-    struct IndexedSignature {
-        std::uint16_t signer_index = 0;
-        std::string   signature;
-
-        MSGPACK_DEFINE(signer_index, signature)
-    };
-
-    struct MultisigPolicy {
-        std::uint16_t            protocol_version = ProtocolVersion;
-        ActorId                  network_id;
-        std::uint16_t            threshold = 0;
-        std::vector<std::string> public_keys;
-        std::string              policy_hash;
-
-        MSGPACK_DEFINE(protocol_version, network_id, threshold, public_keys, policy_hash)
-    };
-
-    struct GovernanceAuthorization {
-        std::uint16_t                 protocol_version = ProtocolVersion;
-        ActorId                       network_id;
-        std::uint64_t                 sequence = 0;
-        std::string                   action_hash;
-        std::vector<IndexedSignature> signatures;
-
-        MSGPACK_DEFINE(protocol_version, network_id, sequence, action_hash, signatures)
-    };
-
-    struct OperatorAttestation {
-        std::string   operator_id_hash;
-        ActorId       actor_id;
-        std::string   node_identifier;
-        std::string   consensus_public_key;
-        std::string   document_hash;
-        std::uint32_t policy_version = 1;
-
-        MSGPACK_DEFINE(operator_id_hash,
-                       actor_id,
-                       node_identifier,
-                       consensus_public_key,
-                       document_hash,
-                       policy_version)
-    };
-
-    struct EpochChangeV1 {
-        std::uint16_t                    protocol_version = ProtocolVersion;
-        ActorId                          network_id;
-        std::uint64_t                    current_epoch     = 0;
-        std::uint64_t                    activation_epoch  = 0;
-        std::uint64_t                    activation_height = 0;
-        std::string                      current_validator_set_hash;
-        std::string                      next_validator_set_hash;
-        std::string                      registry_document_hash;
-        std::vector<OperatorAttestation> operators;
-        GovernanceAuthorization          authorization;
-
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       current_epoch,
-                       activation_epoch,
-                       activation_height,
-                       current_validator_set_hash,
-                       next_validator_set_hash,
-                       registry_document_hash,
-                       operators,
-                       authorization)
-    };
-
     struct EpochBootstrapV1 {
         std::uint16_t protocol_version = ProtocolVersion;
         ActorId       network_id;
@@ -218,8 +154,9 @@ namespace ExtraChain::Consensus {
         std::string   previous_section_root;
         std::string   previous_state_commitment;
         std::string   previous_header_hash;
-        std::string   epoch_change_hash;
         std::string   validator_set_hash;
+        // The block time when the epoch starts: the time of the last block of the previous epoch.
+        std::uint64_t start_time_ms = 0;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -231,88 +168,45 @@ namespace ExtraChain::Consensus {
                        previous_section_root,
                        previous_state_commitment,
                        previous_header_hash,
-                       epoch_change_hash,
-                       validator_set_hash)
+                       validator_set_hash,
+                       start_time_ms)
     };
 
-    struct EpochChangeRequestV1 {
-        std::uint16_t protocol_version = ProtocolVersion;
-        EpochChangeV1 change;
-        ValidatorSet  next_validators;
-
-        MSGPACK_DEFINE(protocol_version, change, next_validators)
-    };
-
-    struct TrustAnchorV1 {
-        std::uint16_t           protocol_version = ProtocolVersion;
-        ActorId                 network_id;
-        ValidatorSet            initial_validators;
-        MultisigPolicy          governance_policy;
-        MultisigPolicy          recovery_policy;
-        std::uint64_t           minimum_recovery_delay_ms = MinimumRecoveryDelayMillis;
-        GovernanceAuthorization authorization;
-
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       initial_validators,
-                       governance_policy,
-                       recovery_policy,
-                       minimum_recovery_delay_ms,
-                       authorization)
-    };
-
-    struct RecoveryDocumentV2 {
-        std::uint16_t                    protocol_version = ProtocolVersion;
-        ActorId                          network_id;
-        std::uint64_t                    recovery_sequence = 0;
-        std::uint64_t                    current_epoch     = 0;
-        std::uint64_t                    activation_epoch  = 0;
-        std::uint64_t                    finalized_height  = 0;
-        std::string                      finalized_header_hash;
-        std::string                      finalized_state_commitment;
-        std::string                      current_validator_set_hash;
-        std::string                      next_validator_set_hash;
-        std::string                      registry_document_hash;
-        std::vector<OperatorAttestation> operators;
-        std::uint64_t                    signed_at_ms      = 0;
-        std::uint64_t                    activate_after_ms = 0;
-        GovernanceAuthorization          authorization;
-
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       recovery_sequence,
-                       current_epoch,
-                       activation_epoch,
-                       finalized_height,
-                       finalized_header_hash,
-                       finalized_state_commitment,
-                       current_validator_set_hash,
-                       next_validator_set_hash,
-                       registry_document_hash,
-                       operators,
-                       signed_at_ms,
-                       activate_after_ms,
-                       authorization)
-    };
-
-    struct ActivationManifestV1 {
-        std::uint16_t           protocol_version = ProtocolVersion;
-        ActorId                 network_id;
-        std::uint64_t           activation_height      = 0;
-        std::uint64_t           activation_dag_section = 0;
-        std::string             validator_set_hash;
-        bool                    require_intent_v2 = true;
+    // The start of the open consensus of a network. Core contains it, so a node needs no documents.
+    // The chain continues: the sections before the activation section stay as they are, and the root
+    // of the last of them is the control hash of that history.
+    struct StartDocumentV1 {
+        std::uint16_t                       protocol_version = ProtocolVersion;
+        ActorId                             network_id;
+        std::uint64_t                       activation_height      = 1;
+        std::uint64_t                       activation_dag_section = 0;
+        std::string                         boundary_section_root;
+        std::uint64_t                       start_time_ms = 0;
+        std::uint64_t                       proposal_timeout_ms = 4'000;
+        std::uint64_t                       maximum_timeout_ms  = 30'000;
+        std::uint64_t                       maximum_batch_bytes = 16ULL * 1024ULL * 1024ULL;
+        SortitionParameters                 sortition;
+        StakeParameters                     stake;
+        std::string                         seed;
+        // The first participants. The weight of each record is its stake in base units; the network
+        // takes the stake from the balance at the activation section.
+        std::vector<ValidatorRecord>        participants;
         std::optional<MiningEmissionPolicy> mining_policy;
-        GovernanceAuthorization authorization;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
                        activation_height,
                        activation_dag_section,
-                       validator_set_hash,
-                       require_intent_v2,
-                       mining_policy,
-                       authorization)
+                       boundary_section_root,
+                       start_time_ms,
+                       proposal_timeout_ms,
+                       maximum_timeout_ms,
+                       maximum_batch_bytes,
+                       sortition,
+                       stake,
+                       seed,
+                       participants,
+                       mining_policy)
     };
 
     struct TransactionInclusionProofV1 {
@@ -327,41 +221,27 @@ namespace ExtraChain::Consensus {
         MSGPACK_DEFINE(protocol_version, network_id, epoch, height, transaction_hash, merkle_proof, finality_proof)
     };
 
-    struct EpochTransitionV1 {
-        std::uint16_t               protocol_version = ProtocolVersion;
-        EpochChangeV1               change;
-        ValidatorSet                next_validators;
-        TransactionInclusionProofV1 proof;
-        EpochBootstrapV1            bootstrap;
-
-        MSGPACK_DEFINE(protocol_version, change, next_validators, proof, bootstrap)
-    };
-
-    enum class EpochStartKind : std::uint8_t {
-        Normal,
-        Recovery
-    };
-
     struct EpochStartV1 {
-        std::uint16_t                     protocol_version = ProtocolVersion;
-        EpochStartKind                    kind             = EpochStartKind::Normal;
-        ValidatorSet                      validators;
-        EpochBootstrapV1                  bootstrap;
-        std::optional<EpochTransitionV1>  normal_transition;
-        std::optional<RecoveryDocumentV2> recovery;
+        std::uint16_t protocol_version = ProtocolVersion;
+        ValidatorSet  validators;
+        // The participants of the next epoch. The state commitment of each block names their hash.
+        ValidatorSet     next_validators;
+        EpochBootstrapV1 bootstrap;
+        // The last block of the previous epoch is final. Not set for the first epoch.
+        std::optional<FinalityProof> previous_end;
 
-        MSGPACK_DEFINE(protocol_version, kind, validators, bootstrap, normal_transition, recovery)
+        MSGPACK_DEFINE(protocol_version, validators, next_validators, bootstrap, previous_end)
     };
 
     struct BootstrapHistoryPageV1 {
         std::uint16_t                protocol_version = ProtocolVersion;
         ActorId                      network_id;
-        std::string                  trust_anchor_hash;
+        std::string                  start_document_hash;
         std::uint64_t                after_epoch = 0;
         std::vector<EpochStartV1>    entries;
         std::optional<std::uint64_t> next_after_epoch;
 
-        MSGPACK_DEFINE(protocol_version, network_id, trust_anchor_hash, after_epoch, entries, next_after_epoch)
+        MSGPACK_DEFINE(protocol_version, network_id, start_document_hash, after_epoch, entries, next_after_epoch)
     };
 
     struct ShadowBootstrapResponse {
@@ -378,14 +258,6 @@ namespace ExtraChain::Consensus {
                        latest_epoch,
                        latest_finalized_height,
                        latest_finalized_header_hash)
-    };
-
-    struct RecoveryRequestV1 {
-        std::uint16_t      protocol_version = ProtocolVersion;
-        RecoveryDocumentV2 recovery;
-        ValidatorSet       next_validators;
-
-        MSGPACK_DEFINE(protocol_version, recovery, next_validators)
     };
 
     struct IntentPoolLimits {
@@ -493,62 +365,15 @@ namespace ExtraChain::Consensus {
                                                const MerkleProof& proof,
                                                std::string_view   expected_root);
 
-    EXTRACHAIN_EXPORT std::expected<MultisigPolicy, ConsensusError> make_multisig_policy(
-        const ActorId&           network_id,
-        std::uint16_t            threshold,
-        std::vector<std::string> public_keys);
-    EXTRACHAIN_EXPORT bool verify_multisig_policy(const MultisigPolicy& policy);
-    EXTRACHAIN_EXPORT std::string authorization_signing_payload(const MultisigPolicy&          policy,
-                                                                const GovernanceAuthorization& authorization);
-    EXTRACHAIN_EXPORT std::expected<GovernanceAuthorization, ConsensusError> make_authorization(
-        const MultisigPolicy& policy,
-        std::uint64_t         sequence,
-        std::string           action_hash);
-    EXTRACHAIN_EXPORT std::expected<IndexedSignature, ConsensusError> sign_authorization(
-        const MultisigPolicy&          policy,
-        const GovernanceAuthorization& authorization,
-        const KeyPrivate&              signer);
-    EXTRACHAIN_EXPORT std::expected<GovernanceAuthorization, ConsensusError> assemble_authorization(
-        const MultisigPolicy&         policy,
-        GovernanceAuthorization       authorization,
-        std::vector<IndexedSignature> signatures);
-    EXTRACHAIN_EXPORT std::expected<GovernanceAuthorization, ConsensusError> authorize_action(
-        const MultisigPolicy&          policy,
-        std::uint64_t                  sequence,
-        std::string                    action_hash,
-        const std::vector<KeyPrivate>& signers);
-    EXTRACHAIN_EXPORT bool verify_authorization(const MultisigPolicy&          policy,
-                                                const GovernanceAuthorization& authorization,
-                                                std::uint64_t                  minimum_sequence);
-    EXTRACHAIN_EXPORT std::string epoch_change_action_hash(const EpochChangeV1& change);
-    EXTRACHAIN_EXPORT bool        verify_epoch_change(const EpochChangeV1&  change,
-                                                      const MultisigPolicy& policy,
-                                                      std::uint64_t         current_height,
-                                                      std::uint64_t         minimum_sequence);
-    EXTRACHAIN_EXPORT std::expected<EpochBootstrapV1, ConsensusError> make_epoch_bootstrap(
-        const EpochChangeV1&               change,
-        const ValidatorSet&                next_validators,
-        const TransactionInclusionProofV1& proof);
     EXTRACHAIN_EXPORT std::string hash_epoch_bootstrap(const EpochBootstrapV1& bootstrap);
     EXTRACHAIN_EXPORT bool        verify_epoch_bootstrap(const EpochBootstrapV1& bootstrap,
-                                                         const ValidatorSet&     next_validators);
-    EXTRACHAIN_EXPORT std::string trust_anchor_action_hash(const TrustAnchorV1& anchor);
-    EXTRACHAIN_EXPORT std::string hash_trust_anchor(const TrustAnchorV1& anchor);
-    EXTRACHAIN_EXPORT bool        verify_trust_anchor(const TrustAnchorV1& anchor);
-    EXTRACHAIN_EXPORT std::string recovery_action_hash(const RecoveryDocumentV2& recovery);
-    EXTRACHAIN_EXPORT bool        verify_recovery_document(const RecoveryDocumentV2& recovery,
-                                                           const MultisigPolicy&     recovery_policy,
-                                                           const ValidatorSet&       current_validators,
-                                                           const ValidatorSet&       next_validators,
-                                                           std::uint64_t             minimum_sequence,
-                                                           std::uint64_t             expected_finalized_height,
-                                                           std::string_view          expected_header_hash,
-                                                           std::string_view          expected_state_commitment);
-    EXTRACHAIN_EXPORT std::string activation_action_hash(const ActivationManifestV1& activation);
-    EXTRACHAIN_EXPORT bool        verify_activation_manifest(const ActivationManifestV1& activation,
-                                                             const MultisigPolicy&       policy,
-                                                             std::uint64_t               current_height,
-                                                             std::uint64_t               minimum_sequence);
+                                                         const ValidatorSet&     validators);
+    // The bootstrap of the next epoch from the finality proof of the last block of an epoch.
+    EXTRACHAIN_EXPORT std::expected<EpochBootstrapV1, ConsensusError> make_epoch_bootstrap(
+        const FinalityProof& end,
+        const ValidatorSet&  next_validators);
+    EXTRACHAIN_EXPORT std::string hash_start_document(const StartDocumentV1& start);
+    EXTRACHAIN_EXPORT bool        verify_start_document(const StartDocumentV1& start);
     EXTRACHAIN_EXPORT std::string hash_state_commitment(const StateCommitmentV2& commitment);
     EXTRACHAIN_EXPORT std::string segmented_state_root(
         std::string_view                                        domain,
@@ -567,4 +392,3 @@ namespace ExtraChain::Consensus {
 
 MSGPACK_ADD_ENUM(ExtraChain::Consensus::IntentOperation)
 MSGPACK_ADD_ENUM(ExtraChain::Consensus::IntentStatus)
-MSGPACK_ADD_ENUM(ExtraChain::Consensus::EpochStartKind)

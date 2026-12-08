@@ -32,13 +32,8 @@ namespace ExtraChain::Consensus {
         constexpr std::string_view IntentDomain         = "EXC_TRANSACTION_INTENT_V2";
         constexpr std::string_view MerkleLeafDomain     = "EXC_SHADOW_TRANSACTION_LEAF_V2";
         constexpr std::string_view MerkleNodeDomain     = "EXC_SHADOW_TRANSACTION_NODE_V2";
-        constexpr std::string_view PolicyDomain         = "EXC_GOVERNANCE_POLICY_V1";
-        constexpr std::string_view AuthorizationDomain  = "EXC_GOVERNANCE_AUTHORIZATION_V1";
-        constexpr std::string_view EpochChangeDomain    = "EXC_EPOCH_CHANGE_V1";
-        constexpr std::string_view EpochBootstrapDomain = "EXC_EPOCH_BOOTSTRAP_V1";
-        constexpr std::string_view RecoveryV2Domain     = "EXC_EMERGENCY_RECOVERY_V2";
-        constexpr std::string_view TrustAnchorDomain    = "EXC_SHADOW_TRUST_ANCHOR_V1";
-        constexpr std::string_view ActivationDomain     = "EXC_SHADOW_ACTIVATION_V1";
+        constexpr std::string_view EpochBootstrapDomain = "EXC_EPOCH_BOOTSTRAP_V2";
+        constexpr std::string_view StartDocumentDomain  = "EXC_CONSENSUS_START_V1";
         constexpr std::string_view StateDomain          = "EXC_STATE_COMMITMENT_V2";
         constexpr std::string_view StateKeyDomain       = "EXC_STATE_KEY_V1";
         constexpr std::string_view StateLeafDomain      = "EXC_STATE_LEAF_V1";
@@ -108,14 +103,32 @@ namespace ExtraChain::Consensus {
             case IntentOperation::ContractCall:
             case IntentOperation::ContractUpgrade:
             case IntentOperation::TokenMigration:
-            case IntentOperation::EpochChange:
             case IntentOperation::StorageRegister:
             case IntentOperation::StorageUnregister:
             case IntentOperation::StorageProof:
             case IntentOperation::Cancel:
+            case IntentOperation::StakeDeposit:
+            case IntentOperation::StakeExit:
+            case IntentOperation::StakeEvidence:
                 return true;
+            case IntentOperation::EpochChange:
+                return false;
             }
             return false;
+        }
+
+        // A deposit burns native coins and has no receiver. The other stake requests move nothing and
+        // go to the network.
+        bool valid_stake_shape(const TransactionIntentV2& intent) {
+            switch (intent.operation) {
+            case IntentOperation::StakeDeposit:
+                return intent.receiver.is_zero() && intent.token.is_zero();
+            case IntentOperation::StakeExit:
+            case IntentOperation::StakeEvidence:
+                return intent.receiver == intent.network_id && intent.token.is_zero() && intent.amount == "0";
+            default:
+                return !intent.receiver.is_zero();
+            }
         }
 
         bool valid_cancel(const TransactionIntentV2& intent, std::string_view metadata) {
@@ -152,68 +165,15 @@ namespace ExtraChain::Consensus {
                 return TransactionType::StorageProof;
             case IntentOperation::Cancel:
                 return TransactionType::IntentCancel;
+            case IntentOperation::StakeDeposit:
+                return TransactionType::Burn;
+            case IntentOperation::StakeExit:
+            case IntentOperation::StakeEvidence:
+                return TransactionType::StakeRequest;
             }
             return std::nullopt;
         }
 
-        std::string unsigned_epoch_change_hash(const EpochChangeV1& change) {
-            return domain_hash(EpochChangeDomain,
-                               std::tuple { change.protocol_version,
-                                            change.network_id,
-                                            change.current_epoch,
-                                            change.activation_epoch,
-                                            change.activation_height,
-                                            change.current_validator_set_hash,
-                                            change.next_validator_set_hash,
-                                            change.registry_document_hash,
-                                            change.operators });
-        }
-
-        std::string unsigned_trust_anchor_hash(const TrustAnchorV1& anchor) {
-            return domain_hash(TrustAnchorDomain,
-                               std::tuple { anchor.protocol_version,
-                                            anchor.network_id,
-                                            hash_validator_set(anchor.initial_validators),
-                                            anchor.governance_policy.policy_hash,
-                                            anchor.recovery_policy.policy_hash,
-                                            anchor.minimum_recovery_delay_ms });
-        }
-
-        std::string unsigned_recovery_hash(const RecoveryDocumentV2& recovery) {
-            auto operators = recovery.operators;
-            std::ranges::sort(operators, {}, [](const OperatorAttestation& item) {
-                return std::tuple { item.operator_id_hash,
-                                    item.actor_id.to_string(),
-                                    item.node_identifier,
-                                    item.consensus_public_key };
-            });
-            return domain_hash(RecoveryV2Domain,
-                               std::tuple { recovery.protocol_version,
-                                            recovery.network_id,
-                                            recovery.recovery_sequence,
-                                            recovery.current_epoch,
-                                            recovery.activation_epoch,
-                                            recovery.finalized_height,
-                                            recovery.finalized_header_hash,
-                                            recovery.finalized_state_commitment,
-                                            recovery.current_validator_set_hash,
-                                            recovery.next_validator_set_hash,
-                                            recovery.registry_document_hash,
-                                            operators,
-                                            recovery.signed_at_ms,
-                                            recovery.activate_after_ms });
-        }
-
-        std::string unsigned_activation_hash(const ActivationManifestV1& activation) {
-            return domain_hash(ActivationDomain,
-                               std::tuple { activation.protocol_version,
-                                            activation.network_id,
-                                            activation.activation_height,
-                                            activation.activation_dag_section,
-                                            activation.validator_set_hash,
-                                            activation.require_intent_v2,
-                                            activation.mining_policy });
-        }
     } // namespace
 
     std::expected<std::string, ConsensusError> contract_intent_request_metadata(std::string_view metadata) {
@@ -296,8 +256,9 @@ namespace ExtraChain::Consensus {
                                                                    const Actor<KeyPrivate>& sender) {
         if (intent.protocol_version != ProtocolVersion || intent.network_id.is_zero() || sender.empty()
             || intent.sender != sender.id() || intent.receiver.is_zero() || !valid_amount(intent.amount)
-            || !valid_operation(intent.operation) || !valid_cancel(intent, metadata)
-            || (intent.operation == IntentOperation::Transfer && !positive_amount(intent.amount))
+            || !valid_operation(intent.operation) || !valid_cancel(intent, metadata) || !valid_stake_shape(intent)
+            || ((intent.operation == IntentOperation::Transfer || intent.operation == IntentOperation::StakeDeposit)
+                && !positive_amount(intent.amount))
             || intent.account_nonce == 0 || intent.account_nonce > MaximumStoredHeight
             || intent.valid_after_height > MaximumStoredHeight || intent.expires_after_height > MaximumStoredHeight
             || intent.expires_after_height <= intent.valid_after_height) {
@@ -323,10 +284,14 @@ namespace ExtraChain::Consensus {
         const bool version = intent.protocol_version == ProtocolVersion
                              || (earlier_protocols && intent.protocol_version != 0
                                  && intent.protocol_version < ProtocolVersion);
+        // An epoch change of the committee era stays valid in the history it is part of.
+        const bool operation = valid_operation(intent.operation)
+                               || (earlier_protocols && intent.operation == IntentOperation::EpochChange);
         return version && !intent.network_id.is_zero() && actor_id.has_value()
-               && actor_id.value() == intent.sender && !intent.receiver.is_zero() && valid_amount(intent.amount)
-               && valid_operation(intent.operation) && valid_cancel(intent, envelope.metadata)
-               && (intent.operation != IntentOperation::Transfer || positive_amount(intent.amount))
+               && actor_id.value() == intent.sender && valid_stake_shape(intent) && valid_amount(intent.amount)
+               && operation && valid_cancel(intent, envelope.metadata)
+               && ((intent.operation != IntentOperation::Transfer && intent.operation != IntentOperation::StakeDeposit)
+                   || positive_amount(intent.amount))
                && intent.account_nonce != 0 && intent.expires_after_height > intent.valid_after_height
                && intent.account_nonce <= MaximumStoredHeight && intent.valid_after_height <= MaximumStoredHeight
                && intent.expires_after_height <= MaximumStoredHeight && !intent.metadata_hash.empty()
@@ -414,15 +379,6 @@ namespace ExtraChain::Consensus {
         const auto envelope = intent_from_transaction(transaction);
         if (!envelope.has_value()) {
             return transaction.hash();
-        }
-        if (envelope.value().intent.operation == IntentOperation::EpochChange) {
-            const auto bytes = Utils::from_base64(envelope.value().metadata);
-            if (bytes.has_value()) {
-                const auto request = MessagePack::deserialize<EpochChangeRequestV1>(bytes.value());
-                if (request.has_value() && request.value().protocol_version == ProtocolVersion) {
-                    return epoch_change_action_hash(request.value().change);
-                }
-            }
         }
         return hash_intent(envelope.value().intent);
     }
@@ -556,12 +512,13 @@ namespace ExtraChain::Consensus {
         const auto                  can_bundle = [](IntentOperation operation) {
             return operation == IntentOperation::Transfer || operation == IntentOperation::StorageRegister
                    || operation == IntentOperation::StorageUnregister || operation == IntentOperation::StorageProof
-                   || operation == IntentOperation::Cancel || is_contract_operation(operation);
+                   || operation == IntentOperation::Cancel || operation == IntentOperation::StakeDeposit
+                   || operation == IntentOperation::StakeExit || operation == IntentOperation::StakeEvidence
+                   || is_contract_operation(operation);
         };
-        std::size_t                    selected_bytes        = 0;
-        bool                           contract_selected     = false;
-        bool                           migration_selected    = false;
-        bool                           epoch_change_selected = false;
+        std::size_t                    selected_bytes     = 0;
+        bool                           contract_selected  = false;
+        bool                           migration_selected = false;
         std::map<ActorId, std::size_t> contract_requests;
         while (!candidates.empty() && result.size() < maximum_count) {
             auto candidate = candidates.top();
@@ -577,8 +534,7 @@ namespace ExtraChain::Consensus {
             // A migration plan reads the applied state of its target contract.
             if ((contract
                  && (migration_selected || contract_requests[candidate.sender] >= MaximumSenderContractRequests))
-                || (migration && (migration_selected || contract_selected))
-                || (intent.operation == IntentOperation::EpochChange && epoch_change_selected)) {
+                || (migration && (migration_selected || contract_selected))) {
                 continue;
             }
             result.push_back(candidate.entry->envelope);
@@ -587,8 +543,7 @@ namespace ExtraChain::Consensus {
                 contract_selected = true;
                 ++contract_requests[candidate.sender];
             }
-            migration_selected    = migration_selected || migration;
-            epoch_change_selected = epoch_change_selected || intent.operation == IntentOperation::EpochChange;
+            migration_selected = migration_selected || migration;
             if (can_bundle(intent.operation) && candidate.nonce < std::numeric_limits<std::uint64_t>::max()) {
                 const auto& queue = by_sender.at(candidate.sender);
                 const auto  next  = queue.find(candidate.nonce + 1);
@@ -825,218 +780,29 @@ namespace ExtraChain::Consensus {
         return sibling_index == proof.siblings.size() && hash == expected_root;
     }
 
-    std::expected<MultisigPolicy, ConsensusError> make_multisig_policy(const ActorId&           network_id,
-                                                                       std::uint16_t            threshold,
-                                                                       std::vector<std::string> public_keys) {
-        std::ranges::sort(public_keys);
-        if (network_id.is_zero() || public_keys.empty() || threshold == 0 || threshold > public_keys.size()
-            || std::ranges::adjacent_find(public_keys) != public_keys.end()
-            || std::ranges::any_of(public_keys, [](const auto& key) {
-                   const auto decoded = ByteArray::fromBase64(key);
-                   return !decoded.has_value() || decoded.value().size() != crypto_sign_PUBLICKEYBYTES;
-               })) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        MultisigPolicy policy {
-            .protocol_version = ProtocolVersion,
-            .network_id       = network_id,
-            .threshold        = threshold,
-            .public_keys      = std::move(public_keys),
-        };
-        policy.policy_hash = domain_hash(PolicyDomain,
-                                         std::tuple { policy.protocol_version,
-                                                      policy.network_id,
-                                                      policy.threshold,
-                                                      policy.public_keys });
-        return policy;
-    }
-
-    bool verify_multisig_policy(const MultisigPolicy& policy) {
-        if (policy.protocol_version != ProtocolVersion || policy.network_id.is_zero() || policy.public_keys.empty()
-            || policy.threshold == 0 || policy.threshold > policy.public_keys.size()
-            || !std::ranges::is_sorted(policy.public_keys)
-            || std::ranges::adjacent_find(policy.public_keys) != policy.public_keys.end()
-            || std::ranges::any_of(policy.public_keys, [](const auto& key) {
-                   const auto decoded = ByteArray::fromBase64(key);
-                   return !decoded.has_value() || decoded.value().size() != crypto_sign_PUBLICKEYBYTES;
-               })) {
-            return false;
-        }
-        return policy.policy_hash
-               == domain_hash(PolicyDomain,
-                              std::tuple { policy.protocol_version,
-                                           policy.network_id,
-                                           policy.threshold,
-                                           policy.public_keys });
-    }
-
-    std::string authorization_signing_payload(const MultisigPolicy&          policy,
-                                              const GovernanceAuthorization& authorization) {
-        return std::string(AuthorizationDomain)
-               + MessagePack::serialize(std::tuple { policy.policy_hash,
-                                                     authorization.protocol_version,
-                                                     authorization.network_id,
-                                                     authorization.sequence,
-                                                     authorization.action_hash });
-    }
-
-    std::expected<GovernanceAuthorization, ConsensusError> make_authorization(const MultisigPolicy& policy,
-                                                                              std::uint64_t         sequence,
-                                                                              std::string           action_hash) {
-        if (sequence == 0 || action_hash.empty() || !verify_multisig_policy(policy)) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        return GovernanceAuthorization {
-            .protocol_version = ProtocolVersion,
-            .network_id       = policy.network_id,
-            .sequence         = sequence,
-            .action_hash      = std::move(action_hash),
-        };
-    }
-
-    std::expected<IndexedSignature, ConsensusError> sign_authorization(
-        const MultisigPolicy&          policy,
-        const GovernanceAuthorization& authorization,
-        const KeyPrivate&              signer) {
-        if (!verify_multisig_policy(policy) || signer.empty() || authorization.protocol_version != ProtocolVersion
-            || authorization.network_id != policy.network_id || authorization.sequence == 0
-            || authorization.action_hash.empty()) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        const auto encoded = Utils::to_base64(signer.public_key());
-        const auto found   = std::ranges::lower_bound(policy.public_keys, encoded);
-        if (found == policy.public_keys.end() || *found != encoded) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        const auto signature = sign_payload(signer, authorization_signing_payload(policy, authorization));
-        if (!signature.has_value()) {
-            return std::unexpected(signature.error());
-        }
-        return IndexedSignature {
-            .signer_index = static_cast<std::uint16_t>(std::distance(policy.public_keys.begin(), found)),
-            .signature    = signature.value(),
-        };
-    }
-
-    std::expected<GovernanceAuthorization, ConsensusError> assemble_authorization(
-        const MultisigPolicy&         policy,
-        GovernanceAuthorization       authorization,
-        std::vector<IndexedSignature> signatures) {
-        authorization.signatures = std::move(signatures);
-        std::ranges::sort(authorization.signatures, {}, &IndexedSignature::signer_index);
-        if (!verify_authorization(policy, authorization, authorization.sequence)) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        return authorization;
-    }
-
-    std::expected<GovernanceAuthorization, ConsensusError> authorize_action(
-        const MultisigPolicy&          policy,
-        std::uint64_t                  sequence,
-        std::string                    action_hash,
-        const std::vector<KeyPrivate>& signers) {
-        auto authorization = make_authorization(policy, sequence, std::move(action_hash));
-        if (!authorization.has_value()) {
-            return std::unexpected(authorization.error());
-        }
-        std::vector<IndexedSignature> signatures;
-        std::set<std::uint16_t>       used;
-        for (const auto& signer : signers) {
-            const auto encoded = Utils::to_base64(signer.public_key());
-            const auto found   = std::ranges::lower_bound(policy.public_keys, encoded);
-            if (found == policy.public_keys.end() || *found != encoded) {
-                continue;
-            }
-            const auto signature = sign_authorization(policy, authorization.value(), signer);
-            if (!signature.has_value()) {
-                return std::unexpected(signature.error());
-            }
-            if (!used.insert(signature.value().signer_index).second) {
-                continue;
-            }
-            signatures.push_back(signature.value());
-        }
-        return assemble_authorization(policy, std::move(authorization.value()), std::move(signatures));
-    }
-
-    bool verify_authorization(const MultisigPolicy&          policy,
-                              const GovernanceAuthorization& authorization,
-                              std::uint64_t                  minimum_sequence) {
-        if (!verify_multisig_policy(policy) || authorization.protocol_version != ProtocolVersion
-            || authorization.network_id != policy.network_id || authorization.sequence < minimum_sequence
-            || authorization.action_hash.empty() || authorization.signatures.size() < policy.threshold
-            || authorization.signatures.size() > policy.public_keys.size()) {
-            return false;
-        }
-        const auto              payload = authorization_signing_payload(policy, authorization);
-        std::set<std::uint16_t> used;
-        for (const auto& item : authorization.signatures) {
-            if (item.signer_index >= policy.public_keys.size() || !used.insert(item.signer_index).second
-                || !verify_payload(policy.public_keys[item.signer_index], payload, item.signature)) {
-                return false;
-            }
-        }
-        return used.size() >= policy.threshold;
-    }
-
-    std::string epoch_change_action_hash(const EpochChangeV1& change) {
-        return unsigned_epoch_change_hash(change);
-    }
-
-    bool verify_epoch_change(const EpochChangeV1&  change,
-                             const MultisigPolicy& policy,
-                             std::uint64_t         current_height,
-                             std::uint64_t         minimum_sequence) {
-        if (change.protocol_version != ProtocolVersion || change.network_id != policy.network_id
-            || policy.public_keys.size() != GovernanceSignerCount || policy.threshold != GovernanceThreshold
-            || change.current_epoch == 0 || change.activation_epoch != change.current_epoch + 2
-            || change.activation_height <= current_height || change.current_validator_set_hash.empty()
-            || change.next_validator_set_hash.empty() || change.registry_document_hash.empty()
-            || change.authorization.action_hash != unsigned_epoch_change_hash(change)
-            || !valid_committee_size(change.operators.size())) {
-            return false;
-        }
-        std::set<std::string> operator_ids;
-        std::set<ActorId>     actor_ids;
-        std::set<std::string> node_ids;
-        std::set<std::string> consensus_keys;
-        for (const auto& item : change.operators) {
-            if (item.operator_id_hash.empty() || item.actor_id.is_zero() || item.node_identifier.empty()
-                || item.consensus_public_key.empty() || item.document_hash.empty() || item.policy_version == 0
-                || !operator_ids.insert(item.operator_id_hash).second || !actor_ids.insert(item.actor_id).second
-                || !node_ids.insert(item.node_identifier).second
-                || !consensus_keys.insert(item.consensus_public_key).second) {
-                return false;
-            }
-        }
-        return verify_authorization(policy, change.authorization, minimum_sequence);
-    }
-
-    std::expected<EpochBootstrapV1, ConsensusError> make_epoch_bootstrap(
-        const EpochChangeV1&               change,
-        const ValidatorSet&                next_validators,
-        const TransactionInclusionProofV1& proof) {
-        const auto& finalized = proof.finality_proof.finalized_proposal;
-        if (proof.transaction_hash != epoch_change_action_hash(change) || proof.height != finalized.header.height
-            || proof.epoch != change.current_epoch || proof.network_id != change.network_id
-            || finalized.header.last_height != proof.height || change.activation_height != proof.height + 1
-            || finalized.batch.last_section == std::numeric_limits<std::uint64_t>::max()
-            || next_validators.network_id != change.network_id || next_validators.epoch != change.activation_epoch
-            || hash_validator_set(next_validators) != change.next_validator_set_hash) {
+    std::expected<EpochBootstrapV1, ConsensusError> make_epoch_bootstrap(const FinalityProof& end,
+                                                                         const ValidatorSet&  next_validators) {
+        const auto& last = end.finalized_proposal;
+        if (last.header.last_height != last.header.height
+            || last.batch.last_section == std::numeric_limits<std::uint64_t>::max()
+            || last.header.height == std::numeric_limits<std::uint64_t>::max()
+            || next_validators.network_id != last.header.network_id
+            || next_validators.epoch != last.header.epoch + 1
+            || last.state.next_validator_set_hash != hash_validator_set(next_validators)) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
         return EpochBootstrapV1 {
-            .network_id                = change.network_id,
-            .previous_epoch            = change.current_epoch,
-            .epoch                     = change.activation_epoch,
-            .activation_height         = change.activation_height,
-            .previous_finalized_height = proof.height,
-            .first_dag_section         = finalized.batch.last_section + 1,
-            .previous_section_root     = finalized.header.section_root,
-            .previous_state_commitment = finalized.header.state_commitment,
-            .previous_header_hash      = hash_header(finalized.header),
-            .epoch_change_hash         = epoch_change_action_hash(change),
+            .network_id                = last.header.network_id,
+            .previous_epoch            = last.header.epoch,
+            .epoch                     = next_validators.epoch,
+            .activation_height         = last.header.height + 1,
+            .previous_finalized_height = last.header.height,
+            .first_dag_section         = last.batch.last_section + 1,
+            .previous_section_root     = last.header.section_root,
+            .previous_state_commitment = last.header.state_commitment,
+            .previous_header_hash      = hash_header(last.header),
             .validator_set_hash        = hash_validator_set(next_validators),
+            .start_time_ms             = last.header.logical_time,
         };
     }
 
@@ -1044,105 +810,50 @@ namespace ExtraChain::Consensus {
         return domain_hash(EpochBootstrapDomain, bootstrap);
     }
 
-    bool verify_epoch_bootstrap(const EpochBootstrapV1& bootstrap, const ValidatorSet& next_validators) {
-        // A normal transition adds two to the epoch, and a recovery adds one.
-        const bool next_epoch =
-            bootstrap.previous_epoch < bootstrap.epoch && bootstrap.epoch - bootstrap.previous_epoch <= 2;
-        return bootstrap.protocol_version == ProtocolVersion && !bootstrap.network_id.is_zero() && next_epoch
+    bool verify_epoch_bootstrap(const EpochBootstrapV1& bootstrap, const ValidatorSet& validators) {
+        // The first epoch starts from the start document: no block comes before it, and a network
+        // that starts at its first section has no section before it either.
+        const bool first    = bootstrap.previous_epoch == 0;
+        const bool previous = first ? bootstrap.previous_state_commitment.empty()
+                                          && bootstrap.previous_header_hash.empty()
+                                          && (bootstrap.first_dag_section == 0)
+                                                 == bootstrap.previous_section_root.empty()
+                                    : bootstrap.first_dag_section != 0 && !bootstrap.previous_section_root.empty()
+                                          && !bootstrap.previous_state_commitment.empty()
+                                          && !bootstrap.previous_header_hash.empty();
+        return bootstrap.protocol_version == ProtocolVersion && !bootstrap.network_id.is_zero()
+               && bootstrap.epoch == bootstrap.previous_epoch + 1 && previous
                && bootstrap.previous_finalized_height < bootstrap.activation_height
                && bootstrap.activation_height - bootstrap.previous_finalized_height == 1
-               && bootstrap.first_dag_section != 0 && !bootstrap.previous_section_root.empty()
-               && !bootstrap.previous_state_commitment.empty() && !bootstrap.previous_header_hash.empty()
-               && !bootstrap.epoch_change_hash.empty() && next_validators.protocol_version == ProtocolVersion
-               && next_validators.network_id == bootstrap.network_id && next_validators.epoch == bootstrap.epoch
-               && bootstrap.validator_set_hash == hash_validator_set(next_validators);
+               && validators.protocol_version == ProtocolVersion && validators.network_id == bootstrap.network_id
+               && validators.epoch == bootstrap.epoch
+               && bootstrap.validator_set_hash == hash_validator_set(validators);
     }
 
-    std::string trust_anchor_action_hash(const TrustAnchorV1& anchor) {
-        return unsigned_trust_anchor_hash(anchor);
+    std::string hash_start_document(const StartDocumentV1& start) {
+        return domain_hash(StartDocumentDomain, start);
     }
 
-    std::string hash_trust_anchor(const TrustAnchorV1& anchor) {
-        return domain_hash(TrustAnchorDomain, anchor);
-    }
-
-    bool verify_trust_anchor(const TrustAnchorV1& anchor) {
-        const auto validators = ValidatorSetView::create(anchor.initial_validators);
-        return anchor.protocol_version == ProtocolVersion && !anchor.network_id.is_zero()
-               && anchor.initial_validators.network_id == anchor.network_id && validators.has_value()
-               && anchor.governance_policy.network_id == anchor.network_id
-               && anchor.recovery_policy.network_id == anchor.network_id
-               && verify_multisig_policy(anchor.governance_policy)
-               && verify_multisig_policy(anchor.recovery_policy)
-               && anchor.governance_policy.public_keys.size() == GovernanceSignerCount
-               && anchor.governance_policy.threshold == GovernanceThreshold
-               && anchor.recovery_policy.public_keys.size() == GovernanceSignerCount
-               && anchor.recovery_policy.threshold == RecoveryThreshold
-               && anchor.minimum_recovery_delay_ms == MinimumRecoveryDelayMillis
-               && anchor.authorization.action_hash == unsigned_trust_anchor_hash(anchor)
-               && verify_authorization(anchor.governance_policy, anchor.authorization, 1);
-    }
-
-    std::string recovery_action_hash(const RecoveryDocumentV2& recovery) {
-        return unsigned_recovery_hash(recovery);
-    }
-
-    bool verify_recovery_document(const RecoveryDocumentV2& recovery,
-                                  const MultisigPolicy&     recovery_policy,
-                                  const ValidatorSet&       current_validators,
-                                  const ValidatorSet&       next_validators,
-                                  std::uint64_t             minimum_sequence,
-                                  std::uint64_t             expected_finalized_height,
-                                  std::string_view          expected_header_hash,
-                                  std::string_view          expected_state_commitment) {
-        const auto next = ValidatorSetView::create_recovery_transition(next_validators, recovery.operators);
-        return recovery.protocol_version == ProtocolVersion && recovery.network_id == recovery_policy.network_id
-               && recovery_policy.public_keys.size() == GovernanceSignerCount
-               && recovery_policy.threshold == RecoveryThreshold
-               && current_validators.protocol_version == ProtocolVersion && !current_validators.validators.empty()
-               && current_validators.network_id == recovery.network_id
-               && current_validators.epoch == recovery.current_epoch
-               && recovery.current_epoch != std::numeric_limits<std::uint64_t>::max()
-               && recovery.activation_epoch == recovery.current_epoch + 1
-               && recovery.current_validator_set_hash == hash_validator_set(current_validators) && next.has_value()
-               && next_validators.network_id == recovery.network_id
-               && next_validators.epoch == recovery.activation_epoch
-               && recovery.next_validator_set_hash == next.value().hash()
-               && recovery.finalized_height == expected_finalized_height
-               && recovery.finalized_header_hash == expected_header_hash
-               && recovery.finalized_state_commitment == expected_state_commitment
-               && !recovery.finalized_header_hash.empty() && !recovery.finalized_state_commitment.empty()
-               && recovery.finalized_height != std::numeric_limits<std::uint64_t>::max()
-               && !recovery.registry_document_hash.empty() && recovery.signed_at_ms != 0
-               && recovery.signed_at_ms <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-               && recovery.activate_after_ms
-                      <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
-               && recovery.activate_after_ms >= recovery.signed_at_ms
-               && recovery.activate_after_ms - recovery.signed_at_ms >= MinimumRecoveryDelayMillis
-               && recovery.authorization.sequence == recovery.recovery_sequence
-               && recovery.recovery_sequence >= minimum_sequence
-               && recovery.authorization.action_hash == unsigned_recovery_hash(recovery)
-               && verify_authorization(recovery_policy, recovery.authorization, minimum_sequence);
-    }
-
-    std::string activation_action_hash(const ActivationManifestV1& activation) {
-        return unsigned_activation_hash(activation);
-    }
-
-    bool verify_activation_manifest(const ActivationManifestV1& activation,
-                                    const MultisigPolicy&       policy,
-                                    std::uint64_t               current_height,
-                                    std::uint64_t               minimum_sequence) {
-        return activation.protocol_version == ProtocolVersion && activation.network_id == policy.network_id
-               && policy.public_keys.size() == GovernanceSignerCount && policy.threshold == GovernanceThreshold
-               && activation.activation_height > current_height && activation.activation_dag_section != 0
-               && activation.activation_dag_section % ShadowSectionInterval == 0
-               && !activation.validator_set_hash.empty() && activation.require_intent_v2
-               // Policy epochs are periods of block time: one before activation is simply never started.
-               && (!activation.mining_policy.has_value()
-                   || mining_policy_total(activation.mining_policy.value()).has_value())
-               && activation.authorization.action_hash == unsigned_activation_hash(activation)
-               && verify_authorization(policy, activation.authorization, minimum_sequence);
+    bool verify_start_document(const StartDocumentV1& start) {
+        const auto& sortition = start.sortition;
+        const auto& stake     = start.stake;
+        if (start.protocol_version != ProtocolVersion || start.network_id.is_zero() || start.activation_height == 0
+            || start.activation_dag_section % ShadowSectionInterval != 0
+            || (start.activation_dag_section == 0) != start.boundary_section_root.empty()
+            || start.seed.size() != 64 || start.proposal_timeout_ms == 0
+            || start.maximum_timeout_ms < start.proposal_timeout_ms || start.maximum_batch_bytes == 0
+            || start.maximum_batch_bytes > MaximumShadowBatchBytes || sortition.expected_seats == 0
+            || sortition.proposal_seats == 0 || 2 * sortition.quorum_seats <= sortition.expected_seats
+            || sortition.quorum_seats > sortition.expected_seats || stake.epoch_duration_ms == 0
+            || stake.penalty_basis_points > 10'000 || stake.storage_factor == 0
+            || !valid_committee_size(start.participants.size())) {
+            return false;
+        }
+        std::set<ActorId> actors;
+        return std::ranges::all_of(start.participants, [&](const ValidatorRecord& record) {
+            return record.weight >= std::max<std::uint64_t>(stake.minimum_stake_units, 1)
+                   && actors.insert(record.actor_id).second && verify_validator_record(record, start.network_id);
+        });
     }
 
     std::string hash_state_commitment(const StateCommitmentV2& commitment) {

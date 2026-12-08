@@ -49,6 +49,7 @@ enum class TransactionType {
     MiningSettlement  = 16,
     IntentCancel      = 17,
     ContractRejected  = 18, ///< An ordered contract request that failed; it only uses its nonce
+    StakeRequest      = 19, ///< The exit of a stake, or evidence of a fault of a participant
     Balance         = 99, ///< Balance query transaction
     Unknown         = 100 ///< Unrecognized transaction type
 };
@@ -56,7 +57,7 @@ MSGPACK_ADD_ENUM(TransactionType)
 
 constexpr bool is_mining_request(TransactionType type) {
     return type == TransactionType::StorageRegister || type == TransactionType::StorageUnregister
-           || type == TransactionType::StorageProof;
+           || type == TransactionType::StorageProof || type == TransactionType::StakeRequest;
 }
 
 constexpr bool is_contract_transaction(TransactionType type) {

@@ -40,16 +40,21 @@ namespace ExtraChain::Consensus {
         return LightClientVerifier(std::move(validators.value()), std::move(bootstrap));
     }
 
-    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::bootstrap(TrustAnchorV1 anchor) {
-        if (!verify_trust_anchor(anchor)) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
+    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::bootstrap(StartDocumentV1 start) {
+        const auto sets = start_validator_sets(start);
+        if (!sets.has_value()) {
+            return std::unexpected(sets.error());
         }
-        auto verifier = create(anchor.initial_validators);
+        auto verifier = create(sets.value().first, make_start_bootstrap(start, sets.value().first));
         if (!verifier.has_value()) {
             return std::unexpected(verifier.error());
         }
-        verifier.value().trust_anchor_ = std::move(anchor);
-        verifier.value().freshness_    = BootstrapFreshness::Unknown;
+        verifier.value().epoch_history_.push_back(EpochStartV1 {
+            .validators      = sets.value().first,
+            .next_validators = sets.value().second,
+            .bootstrap       = make_start_bootstrap(start, sets.value().first),
+        });
+        verifier.value().start_ = std::move(start);
         return verifier;
     }
 
@@ -59,81 +64,41 @@ namespace ExtraChain::Consensus {
             || (state.trusted_height == 0) != state.trusted_header_hash.empty()) {
             return std::unexpected(ConsensusError::InvalidProof);
         }
-        if (!state.trust_anchor.has_value()
-            && (!state.epoch_history.empty() || state.freshness == BootstrapFreshness::Confirmed)) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        auto verifier = [&]() -> std::expected<LightClientVerifier, ConsensusError> {
-            if (!state.trust_anchor.has_value()) {
-                return create(state.active_validators, state.active_bootstrap);
-            }
-            auto anchored = bootstrap(state.trust_anchor.value());
-            if (!anchored.has_value()) {
-                return anchored;
-            }
-            std::size_t offset = 0;
-            while (offset < state.epoch_history.size()) {
-                const auto count = std::min(MaximumBootstrapEntries, state.epoch_history.size() - offset);
-                BootstrapHistoryPageV1 page {
-                    .network_id        = state.network_id,
-                    .trust_anchor_hash = hash_trust_anchor(state.trust_anchor.value()),
-                    .after_epoch       = anchored.value().active_.document().epoch,
-                    .entries           = std::vector<EpochStartV1>(state.epoch_history.begin() + offset,
-                                                         state.epoch_history.begin() + offset + count),
-                };
-                offset += count;
-                if (offset < state.epoch_history.size()) {
-                    page.next_after_epoch = page.entries.back().validators.epoch;
-                }
-                if (!anchored.value().apply_history_page(page).has_value()) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-            }
-            const bool same_bootstrap =
-                state.active_bootstrap.has_value() == anchored.value().active_bootstrap_.has_value()
-                && (!state.active_bootstrap.has_value()
-                    || hash_epoch_bootstrap(state.active_bootstrap.value())
-                           == hash_epoch_bootstrap(anchored.value().active_bootstrap_.value()));
-            if (hash_validator_set(state.active_validators)
-                    != hash_validator_set(anchored.value().active_.document())
-                || !same_bootstrap || state.trusted_height < anchored.value().trusted_height_
-                || (state.trusted_height == anchored.value().trusted_height_
-                    && !anchored.value().trusted_header_hash_.empty()
-                    && state.trusted_header_hash != anchored.value().trusted_header_hash_)) {
+        if (!state.start.has_value()) {
+            if (!state.epoch_history.empty() || state.freshness == BootstrapFreshness::Confirmed) {
                 return std::unexpected(ConsensusError::InvalidProof);
             }
-            return anchored;
-        }();
+            auto verifier = create(state.active_validators, state.active_bootstrap);
+            if (!verifier.has_value()) {
+                return std::unexpected(verifier.error());
+            }
+            verifier.value().trusted_epoch_       = state.trusted_epoch;
+            verifier.value().trusted_height_      = state.trusted_height;
+            verifier.value().trusted_header_hash_ = std::move(state.trusted_header_hash);
+            return verifier;
+        }
+        // An anchored client checks its whole history again from the start document.
+        auto verifier = bootstrap(state.start.value());
         if (!verifier.has_value()) {
             return std::unexpected(verifier.error());
         }
-        if (state.pending_epoch.has_value() != state.pending_policy.has_value()) {
-            return std::unexpected(ConsensusError::InvalidEpoch);
-        }
-        if (state.pending_epoch.has_value()) {
-            const auto& transition = state.pending_epoch.value();
-            const auto  scheduled  = verifier.value().schedule_epoch(transition.change,
-                                                                   transition.next_validators,
-                                                                   state.pending_policy.value(),
-                                                                   transition.proof,
-                                                                   state.pending_minimum_sequence);
-            if (!scheduled.has_value() || !verifier.value().pending_bootstrap_.has_value()
-                || hash_epoch_bootstrap(verifier.value().pending_bootstrap_.value())
-                       != hash_epoch_bootstrap(transition.bootstrap)) {
-                return std::unexpected(ConsensusError::InvalidEpoch);
+        for (std::size_t index = 1; index < state.epoch_history.size(); ++index) {
+            const auto started = verifier.value().start_epoch(state.epoch_history[index]);
+            if (!started.has_value()) {
+                return std::unexpected(started.error());
             }
+        }
+        const bool same_bootstrap =
+            state.active_bootstrap.has_value() && verifier.value().active_bootstrap_.has_value()
+            && hash_epoch_bootstrap(state.active_bootstrap.value())
+                   == hash_epoch_bootstrap(verifier.value().active_bootstrap_.value());
+        if (hash_validator_set(state.active_validators) != verifier.value().active_.hash() || !same_bootstrap
+            || state.trusted_height < verifier.value().trusted_height_) {
+            return std::unexpected(ConsensusError::InvalidProof);
         }
         verifier.value().trusted_epoch_       = state.trusted_epoch;
         verifier.value().trusted_height_      = state.trusted_height;
         verifier.value().trusted_header_hash_ = std::move(state.trusted_header_hash);
-        if (state.trust_anchor.has_value()
-            && (!verify_trust_anchor(state.trust_anchor.value())
-                || state.trust_anchor.value().network_id != verifier.value().active_.document().network_id)) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        verifier.value().trust_anchor_  = std::move(state.trust_anchor);
-        verifier.value().epoch_history_ = std::move(state.epoch_history);
-        verifier.value().freshness_     = BootstrapFreshness::Unknown;
         return verifier;
     }
 
@@ -173,23 +138,6 @@ namespace ExtraChain::Consensus {
         if (height == trusted_height_ && trusted_header_hash_ == header_hash) {
             return {};
         }
-        if (pending_.has_value() && pending_change_.has_value()
-            && proof.finalized_proposal.header.epoch == pending_.value().document().epoch
-            && proof.finalized_proposal.header.height >= pending_change_.value().activation_height) {
-            retain_active_epoch(pending_bootstrap_.value().previous_finalized_height);
-            if (trust_anchor_.has_value())
-                epoch_history_.push_back(EpochStartV1 { .validators        = pending_.value().document(),
-                                                        .bootstrap         = pending_bootstrap_.value(),
-                                                        .normal_transition = pending_transition_.value() });
-            active_           = std::move(pending_.value());
-            active_bootstrap_ = std::move(pending_bootstrap_);
-            pending_.reset();
-            pending_change_.reset();
-            pending_bootstrap_.reset();
-            pending_transition_.reset();
-            pending_policy_.reset();
-            pending_minimum_sequence_ = 0;
-        }
         trusted_epoch_       = proof.finalized_proposal.header.epoch;
         trusted_height_      = height;
         trusted_header_hash_ = header_hash;
@@ -208,46 +156,44 @@ namespace ExtraChain::Consensus {
                && verify_merkle_proof(proof.transaction_hash, proof.merkle_proof, proposal.batch.transaction_root);
     }
 
-    std::expected<void, ConsensusError> LightClientVerifier::schedule_epoch(
-        const EpochChangeV1&               change,
-        ValidatorSet                       next_set,
-        const MultisigPolicy&              policy,
-        const TransactionInclusionProofV1& proof,
-        std::uint64_t                      minimum_sequence) {
-        if (pending_.has_value()
-            || (trust_anchor_.has_value()
-                && policy.policy_hash != trust_anchor_.value().governance_policy.policy_hash)
-            || change.current_epoch != active_.document().epoch
-            || change.current_validator_set_hash != active_.hash()
-            || proof.transaction_hash != epoch_change_action_hash(change)
-            || proof.height >= change.activation_height
-            || (active_bootstrap_.has_value() && proof.height < active_bootstrap_.value().activation_height)
-            || !verify_transaction_proof(proof)) {
+    std::expected<void, ConsensusError> LightClientVerifier::start_epoch(const EpochStartV1& start) {
+        if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()
+            || epoch_history_.empty() == start_.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
-        auto next = ValidatorSetView::create_epoch_transition(std::move(next_set),
-                                                              change,
-                                                              policy,
-                                                              proof.height,
-                                                              minimum_sequence);
-        if (!next.has_value()) {
-            return std::unexpected(next.error());
+        const auto& end  = start.previous_end.value();
+        const auto& last = end.finalized_proposal;
+        const auto  set  = ValidatorSetView::create(start.validators);
+        if (!set.has_value() || last.header.epoch != active_.document().epoch
+            || !Consensus::verify_finality_proof(end, active_, bootstrap_for(last.header.epoch))
+            || last.header.height < trusted_height_
+            || (last.header.height == trusted_height_ && !trusted_header_hash_.empty()
+                && trusted_header_hash_ != hash_header(last.header))
+            || (start_.has_value()
+                && hash_validator_set(start.validators)
+                       != hash_validator_set(epoch_history_.back().next_validators))
+            || start.next_validators.epoch != start.validators.epoch + 1
+            || start.next_validators.seed != next_seed(start.validators.seed, last.sortition_proof)) {
+            return std::unexpected(ConsensusError::InvalidEpoch);
         }
-        const auto bootstrap = make_epoch_bootstrap(change, next.value().document(), proof);
-        if (!bootstrap.has_value()) {
-            return std::unexpected(bootstrap.error());
+        const auto bootstrap = make_epoch_bootstrap(end, start.validators);
+        if (!bootstrap.has_value()
+            || hash_epoch_bootstrap(bootstrap.value()) != hash_epoch_bootstrap(start.bootstrap)) {
+            return std::unexpected(ConsensusError::InvalidEpoch);
         }
-        pending_            = std::move(next.value());
-        pending_change_     = change;
-        pending_bootstrap_  = bootstrap.value();
-        pending_transition_ = EpochTransitionV1 {
-            .change          = change,
-            .next_validators = pending_.value().document(),
-            .proof           = proof,
-            .bootstrap       = bootstrap.value(),
-        };
-        pending_policy_           = policy;
-        pending_minimum_sequence_ = minimum_sequence;
+        historical_validators_.insert_or_assign(active_.document().epoch,
+                                                HistoricalValidators { active_,
+                                                                       active_bootstrap_,
+                                                                       last.header.height });
+        active_              = set.value();
+        active_bootstrap_    = bootstrap.value();
+        trusted_epoch_       = active_.document().epoch;
+        trusted_height_      = last.header.height;
+        trusted_header_hash_ = hash_header(last.header);
+        if (start_.has_value()) {
+            epoch_history_.push_back(start);
+        }
+        freshness_ = BootstrapFreshness::Unknown;
         return {};
     }
 
@@ -255,24 +201,17 @@ namespace ExtraChain::Consensus {
         return active_;
     }
 
-    const std::optional<ValidatorSetView>& LightClientVerifier::pending_validators() const noexcept {
-        return pending_;
-    }
-
     LightClientStateV1 LightClientVerifier::snapshot() const {
         return LightClientStateV1 {
-            .network_id               = active_.document().network_id,
-            .active_validators        = active_.document(),
-            .active_bootstrap         = active_bootstrap_,
-            .pending_epoch            = pending_transition_,
-            .pending_policy           = pending_policy_,
-            .pending_minimum_sequence = pending_minimum_sequence_,
-            .trusted_epoch            = trusted_epoch_,
-            .trusted_height           = trusted_height_,
-            .trusted_header_hash      = trusted_header_hash_,
-            .trust_anchor             = trust_anchor_,
-            .epoch_history            = epoch_history_,
-            .freshness                = freshness_,
+            .network_id          = active_.document().network_id,
+            .active_validators   = active_.document(),
+            .active_bootstrap    = active_bootstrap_,
+            .trusted_epoch       = trusted_epoch_,
+            .trusted_height      = trusted_height_,
+            .trusted_header_hash = trusted_header_hash_,
+            .start               = start_,
+            .epoch_history       = epoch_history_,
+            .freshness           = freshness_,
         };
     }
 
@@ -288,118 +227,25 @@ namespace ExtraChain::Consensus {
 
     std::expected<void, ConsensusError> LightClientVerifier::apply_history_page(
         const BootstrapHistoryPageV1& page) {
-        auto candidate = *this;
-        auto applied   = candidate.apply_history_page_in_place(page);
-        if (!applied.has_value()) {
-            return std::unexpected(applied.error());
-        }
-        *this = std::move(candidate);
-        return {};
-    }
-
-    std::expected<void, ConsensusError> LightClientVerifier::apply_history_page_in_place(
-        const BootstrapHistoryPageV1& page) {
-        if (!trust_anchor_.has_value() || page.protocol_version != ProtocolVersion
-            || page.network_id != trust_anchor_.value().network_id
-            || page.trust_anchor_hash != hash_trust_anchor(trust_anchor_.value())
+        if (!start_.has_value() || page.protocol_version != ProtocolVersion
+            || page.network_id != start_.value().network_id
+            || page.start_document_hash != hash_start_document(start_.value())
             || page.after_epoch != active_.document().epoch || page.entries.size() > MaximumBootstrapEntries
             || MessagePack::serialize(page).size() > MaximumBootstrapBytes) {
             return std::unexpected(ConsensusError::InvalidProof);
         }
-
-        auto governance_sequence = std::uint64_t { 1 };
-        auto recovery_sequence   = std::uint64_t { 1 };
-        for (const auto& prior : epoch_history_) {
-            if (prior.normal_transition.has_value()) {
-                governance_sequence = std::max(governance_sequence,
-                                               prior.normal_transition.value().change.authorization.sequence + 1);
-            }
-            if (prior.recovery.has_value()) {
-                recovery_sequence = std::max(recovery_sequence, prior.recovery.value().recovery_sequence + 1);
-            }
-        }
-
+        auto candidate = *this;
         for (const auto& start : page.entries) {
-            if (start.protocol_version != ProtocolVersion || start.validators.network_id != page.network_id
-                || !verify_epoch_bootstrap(start.bootstrap, start.validators)
-                || start.bootstrap.previous_epoch != active_.document().epoch) {
-                return std::unexpected(ConsensusError::InvalidEpoch);
+            const auto started = candidate.start_epoch(start);
+            if (!started.has_value()) {
+                return std::unexpected(started.error());
             }
-            if (start.kind == EpochStartKind::Normal) {
-                if (!start.normal_transition.has_value() || start.recovery.has_value()) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-                const auto& transition = start.normal_transition.value();
-                const auto  scheduled  = schedule_epoch(transition.change,
-                                                      transition.next_validators,
-                                                      trust_anchor_.value().governance_policy,
-                                                      transition.proof,
-                                                      governance_sequence);
-                if (!scheduled.has_value() || !pending_.has_value() || !pending_bootstrap_.has_value()
-                    || hash_validator_set(start.validators) != pending_.value().hash()
-                    || hash_epoch_bootstrap(start.bootstrap) != hash_epoch_bootstrap(pending_bootstrap_.value())) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-                const auto& finalized = transition.proof.finality_proof.finalized_proposal;
-                if (finalized.header.height < trusted_height_
-                    || (finalized.header.height == trusted_height_ && !trusted_header_hash_.empty()
-                        && trusted_header_hash_ != hash_header(finalized.header))) {
-                    return std::unexpected(ConsensusError::InvalidHeight);
-                }
-                trusted_height_      = finalized.header.height;
-                trusted_header_hash_ = hash_header(finalized.header);
-                retain_active_epoch(start.bootstrap.previous_finalized_height);
-                active_              = std::move(pending_.value());
-                active_bootstrap_    = std::move(pending_bootstrap_);
-                pending_.reset();
-                pending_change_.reset();
-                pending_bootstrap_.reset();
-                pending_transition_.reset();
-                pending_policy_.reset();
-                pending_minimum_sequence_ = 0;
-                governance_sequence       = transition.change.authorization.sequence + 1;
-            } else if (start.kind == EpochStartKind::Recovery) {
-                if (start.normal_transition.has_value() || !start.recovery.has_value()) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-                const auto& recovery = start.recovery.value();
-                if (recovery.finalized_height < trusted_height_
-                    || (recovery.finalized_height == trusted_height_ && !trusted_header_hash_.empty()
-                        && recovery.finalized_header_hash != trusted_header_hash_)
-                    || !verify_recovery_document(recovery,
-                                                 trust_anchor_.value().recovery_policy,
-                                                 active_.document(),
-                                                 start.validators,
-                                                 recovery_sequence,
-                                                 recovery.finalized_height,
-                                                 recovery.finalized_header_hash,
-                                                 recovery.finalized_state_commitment)
-                    || start.bootstrap.previous_finalized_height != recovery.finalized_height
-                    || start.bootstrap.previous_header_hash != recovery.finalized_header_hash
-                    || start.bootstrap.previous_state_commitment != recovery.finalized_state_commitment
-                    || start.bootstrap.epoch_change_hash != recovery_action_hash(recovery)) {
-                    return std::unexpected(ConsensusError::InvalidGovernance);
-                }
-                auto next = ValidatorSetView::create_recovery_transition(start.validators, recovery.operators);
-                if (!next.has_value()) {
-                    return std::unexpected(next.error());
-                }
-                retain_active_epoch(start.bootstrap.previous_finalized_height);
-                active_              = std::move(next.value());
-                active_bootstrap_    = start.bootstrap;
-                trusted_height_      = recovery.finalized_height;
-                trusted_header_hash_ = recovery.finalized_header_hash;
-                recovery_sequence    = recovery.recovery_sequence + 1;
-            } else {
-                return std::unexpected(ConsensusError::InvalidEpoch);
-            }
-            trusted_epoch_ = active_.document().epoch;
-            epoch_history_.push_back(start);
         }
-        if (page.next_after_epoch.has_value() && page.next_after_epoch.value() != active_.document().epoch) {
+        if (page.next_after_epoch.has_value()
+            && page.next_after_epoch.value() != candidate.active_.document().epoch) {
             return std::unexpected(ConsensusError::BootstrapIncomplete);
         }
-        freshness_ = BootstrapFreshness::Unknown;
+        *this = std::move(candidate);
         return {};
     }
 
@@ -427,22 +273,10 @@ namespace ExtraChain::Consensus {
         return freshness_;
     }
 
-    void LightClientVerifier::retain_active_epoch(std::uint64_t finalized_height) {
-        historical_validators_.insert_or_assign(active_.document().epoch,
-                                                HistoricalValidators { active_,
-                                                                       active_bootstrap_,
-                                                                       finalized_height });
-    }
-
     const ValidatorSetView* LightClientVerifier::validators_for(std::uint64_t epoch,
                                                                 std::uint64_t height) const noexcept {
-        if (pending_.has_value() && pending_change_.has_value() && epoch == pending_.value().document().epoch
-            && height >= pending_change_.value().activation_height) {
-            return &pending_.value();
-        }
         if (epoch == active_.document().epoch
-            && (!active_bootstrap_.has_value() || height >= active_bootstrap_.value().activation_height)
-            && (!pending_change_.has_value() || height < pending_change_.value().activation_height)) {
+            && (!active_bootstrap_.has_value() || height >= active_bootstrap_.value().activation_height)) {
             return &active_;
         }
         const auto historical = historical_validators_.find(epoch);
@@ -457,9 +291,6 @@ namespace ExtraChain::Consensus {
         const auto historical = historical_validators_.find(epoch);
         if (historical != historical_validators_.end() && historical->second.bootstrap.has_value())
             return &historical->second.bootstrap.value();
-        if (pending_.has_value() && pending_bootstrap_.has_value() && pending_.value().document().epoch == epoch) {
-            return &pending_bootstrap_.value();
-        }
         return active_bootstrap_.has_value() && active_.document().epoch == epoch ? &active_bootstrap_.value()
                                                                                   : nullptr;
     }

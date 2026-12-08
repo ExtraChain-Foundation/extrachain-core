@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include "consensus/consensus_protocol.h"
@@ -33,6 +34,11 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT bool verify_proposal(const Proposal&         proposal,
                                            const ValidatorSetView& validators,
                                            const EpochBootstrapV1* bootstrap = nullptr);
+    // Whether a block with this time ends its epoch; nothing when the epoch has no duration and the
+    // proposer decides.
+    EXTRACHAIN_EXPORT std::optional<bool> epoch_end_due(const ValidatorSetView& validators,
+                                                        const EpochBootstrapV1* bootstrap,
+                                                        std::uint64_t           block_time);
     // Whether the child directly continues the parent: its certificate, state, sections, and epoch end.
     EXTRACHAIN_EXPORT bool extends_proposal(const Proposal& parent, const Proposal& child);
     // Three directly linked, certified blocks with these views make the first one final.

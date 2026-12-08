@@ -13,45 +13,41 @@
 #include <cstddef>
 #include <expected>
 #include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
-#include "consensus/consensus_types.h"
 #include "consensus/consensus_protocol.h"
+#include "consensus/consensus_types.h"
+#include "consensus/sortition.h"
+#include "consensus/vrf.h"
 
 namespace ExtraChain::Consensus {
-
+    // The participants of one epoch. Nobody signs the set: each node calculates it from the final
+    // stake state, and the state commitment of each block names its hash.
     class EXTRACHAIN_EXPORT ValidatorSetView {
     public:
         static std::expected<ValidatorSetView, ConsensusError> create(ValidatorSet validators);
-        static std::expected<ValidatorSetView, ConsensusError> create_governed(
-            ValidatorSet                            validators,
-            std::string                             registry_document_hash,
-            const std::vector<OperatorAttestation>& operators,
-            const MultisigPolicy&                   policy,
-            const GovernanceAuthorization&          authorization,
-            std::uint64_t                           minimum_sequence);
-        static std::expected<ValidatorSetView, ConsensusError> create_epoch_transition(
-            ValidatorSet          validators,
-            const EpochChangeV1&  change,
-            const MultisigPolicy& policy,
-            std::uint64_t         current_height,
-            std::uint64_t         minimum_sequence);
-        static std::expected<ValidatorSetView, ConsensusError> create_recovery_transition(
-            ValidatorSet                            validators,
-            const std::vector<OperatorAttestation>& operators);
 
         [[nodiscard]] const ValidatorSet&                 document() const noexcept;
         [[nodiscard]] const std::vector<ValidatorRecord>& active() const noexcept;
         [[nodiscard]] const ValidatorRecord*              find(std::string_view validator_id) const noexcept;
         [[nodiscard]] std::optional<std::size_t>          index_of(std::string_view validator_id) const noexcept;
-        // Each view selects its leader at random, in proportion to the weights. A fixed rotation could
-        // put one faulty validator in every third view, and then no block would become final.
-        [[nodiscard]] const ValidatorRecord& leader(std::uint64_t view) const;
-        [[nodiscard]] std::uint64_t          total_weight() const noexcept;
-        // Whether the weight is more than two thirds of the total.
-        [[nodiscard]] bool                                has_quorum(std::uint64_t weight) const noexcept;
+        [[nodiscard]] std::uint64_t                       total_weight() const noexcept;
         [[nodiscard]] const std::string&                  hash() const noexcept;
+
+        [[nodiscard]] std::string   sortition_input(std::uint64_t view, Sortition::Step step) const;
+        [[nodiscard]] std::uint64_t expected_seats(Sortition::Step step) const noexcept;
+        // The seats of a participant in a step, or zero for a proof that is not valid.
+        [[nodiscard]] std::uint64_t seats(const ValidatorRecord& validator,
+                                          std::uint64_t          view,
+                                          Sortition::Step        step,
+                                          std::string_view       proof) const;
+        // The rank of a proposal; empty when the proposer has no proposal seat.
+        [[nodiscard]] std::string proposal_rank(const ValidatorRecord& validator,
+                                                std::uint64_t          view,
+                                                std::string_view       proof) const;
+        [[nodiscard]] bool        has_quorum(std::uint64_t seats) const noexcept;
 
     private:
         ValidatorSetView(ValidatorSet validators, std::vector<ValidatorRecord> active, std::string hash);
@@ -62,27 +58,48 @@ namespace ExtraChain::Consensus {
         std::string                  hash_;
     };
 
+    // The seats and the proof of a participant that has a VRF key.
+    struct SortitionTicket {
+        std::string   proof;
+        std::uint64_t seats = 0;
+    };
+
+    EXTRACHAIN_EXPORT std::optional<SortitionTicket> draw_seats(const ValidatorSetView& validators,
+                                                                 const ValidatorRecord&  validator,
+                                                                 const Vrf::KeyPair&     key,
+                                                                 std::uint64_t           view,
+                                                                 Sortition::Step         step);
+
+    // The record that a participant signs with its account and its consensus key.
     EXTRACHAIN_EXPORT std::expected<ValidatorRecord, ConsensusError> make_validator_record(
         const ActorId&           network_id,
-        std::uint64_t            epoch,
         const Actor<KeyPrivate>& actor,
         const KeyPrivate&        consensus_key,
-        std::string              node_identifier,
-        std::uint64_t            valid_from,
-        std::uint64_t            valid_until = 0);
+        std::string_view         vrf_public_key,
+        std::string              node_identifier);
 
-    EXTRACHAIN_EXPORT std::expected<ValidatorSet, ConsensusError> make_validator_set(
-        const ActorId&               network_id,
-        std::uint64_t                epoch,
-        std::vector<ValidatorRecord> validators,
-        const Actor<KeyPrivate>&     governance_actor);
+    EXTRACHAIN_EXPORT bool verify_validator_record(const ValidatorRecord& record, const ActorId& network_id);
 
-    EXTRACHAIN_EXPORT std::string governed_validator_set_action_hash(
-        const ValidatorSet&                     validators,
-        std::string_view                        registry_document_hash,
-        const std::vector<OperatorAttestation>& operators);
+    EXTRACHAIN_EXPORT ValidatorSet make_validator_set(const ActorId&               network_id,
+                                                      std::uint64_t                epoch,
+                                                      std::vector<ValidatorRecord> validators,
+                                                      std::string                  seed,
+                                                      const SortitionParameters&   parameters,
+                                                      std::uint64_t                epoch_duration_ms = 0);
+
+    // The seed of the epoch after next: R(e + 2) = H(R(e + 1) || y), where y is the VRF output of the
+    // proposal of the last block of epoch e.
+    EXTRACHAIN_EXPORT std::string next_seed(std::string_view seed, std::string_view proposal_proof);
+
+    // The bootstrap of the first epoch: it continues the history at the activation section.
+    EXTRACHAIN_EXPORT EpochBootstrapV1 make_start_bootstrap(const StartDocumentV1& start,
+                                                            const ValidatorSet&    validators);
+
+    // The participants of the first two epochs.
+    EXTRACHAIN_EXPORT std::expected<std::pair<ValidatorSet, ValidatorSet>, ConsensusError> start_validator_sets(
+        const StartDocumentV1& start);
+
     EXTRACHAIN_EXPORT QuorumCertificate make_genesis_certificate(const ValidatorSetView& validators);
     EXTRACHAIN_EXPORT QuorumCertificate make_epoch_genesis_certificate(const ValidatorSetView& validators,
                                                                        const EpochBootstrapV1& bootstrap);
-
 } // namespace ExtraChain::Consensus

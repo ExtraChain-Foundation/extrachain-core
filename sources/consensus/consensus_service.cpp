@@ -54,17 +54,6 @@ namespace ExtraChain::Consensus {
         // it can no longer postpone that validator's next timeout vote.
         constexpr std::uint64_t QuietValidatorMarginMs = 1'250;
 
-        bool contains_epoch_change(const SectionBatchData& batch) {
-            WireFormat::Scope canonical_scope(WireFormat::Mode::Canonical);
-            return std::ranges::any_of(batch.sections, [](const auto& entry) {
-                const auto section = Json::deserialize<Section>(entry.second);
-                return section.has_value()
-                       && std::ranges::any_of(section.value().transactions, [](const auto& transaction) {
-                              return transaction.type() == TransactionType::EpochChange;
-                          });
-            });
-        }
-
         template <typename Map>
         std::vector<std::pair<std::string, std::string>> state_entries(const Map& values) {
             return { values.begin(), values.end() };
@@ -191,7 +180,7 @@ namespace ExtraChain::Consensus {
         if (consensus_) {
             return true;
         }
-        if (!std::filesystem::exists(directory_ / "validator-set.msgpack")) {
+        if (!ShadowConsensus::start_document(directory_, network_id).has_value()) {
             return false;
         }
         auto loaded = ShadowConsensus::load(directory_, network_id, [this](const Proposal& proposal) {
@@ -251,11 +240,17 @@ namespace ExtraChain::Consensus {
             intent_store_.reset();
             return std::unexpected(reconciled.error());
         }
-        const auto epoch_activated = consensus_->activate_scheduled_epoch();
-        if (!epoch_activated.has_value()) {
-            consensus_.reset();
-            intent_store_.reset();
-            return std::unexpected(epoch_activated.error());
+        // The last block of an epoch can be final in a node that stopped before the next epoch started.
+        for (;;) {
+            const auto epoch_started = start_due_epoch();
+            if (!epoch_started.has_value()) {
+                consensus_.reset();
+                intent_store_.reset();
+                return std::unexpected(epoch_started.error());
+            }
+            if (!epoch_started.value()) {
+                break;
+            }
         }
         if (consensus_->engine().identity().has_value()) {
             const auto* local_validator =
@@ -275,18 +270,10 @@ namespace ExtraChain::Consensus {
         }
         authenticator_ = std::make_unique<PeerAuthenticator>(consensus_->engine().validators(),
                                                              consensus_->engine().identity());
-        voting_enabled_ =
-            consensus_->engine().identity().has_value() && !consensus_->pending_recovery().has_value();
+        voting_enabled_    = consensus_->engine().identity().has_value();
         voting_paused_     = false;
         timeout_task_      = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
             timeout_elapsed();
-        });
-        recovery_task_     = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
-            std::lock_guard lock(mutex_);
-            const auto      activated = activate_pending_recovery(wall_clock_millis());
-            if (!activated.has_value()) {
-                eCritical("[Shadow] Scheduled recovery could not be activated");
-            }
         });
         intent_batch_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
             std::lock_guard lock(mutex_);
@@ -315,7 +302,6 @@ namespace ExtraChain::Consensus {
               consensus_->engine().validators().document().epoch,
               consensus_->engine().validators().active().size());
         reset_timeout();
-        schedule_recovery_activation();
         queue_next_checkpoint();
         // The socket subscription above sees only later connections. A node that activates
         // after it connected (a delayed activation) must challenge its current peers, or it
@@ -376,10 +362,6 @@ namespace ExtraChain::Consensus {
             timeout_task_->cancel();
         }
         timeout_task_.reset();
-        if (recovery_task_) {
-            recovery_task_->cancel();
-        }
-        recovery_task_.reset();
         if (intent_batch_task_) {
             intent_batch_task_->cancel();
         }
@@ -580,16 +562,6 @@ namespace ExtraChain::Consensus {
                     });
                 }
                 bootstrap_event_.publish(value.value(), peer_identifier);
-            }
-            break;
-        }
-        case MessageType::ConsensusRecovery: {
-            if (serialized.size() > 1ULL * 1024ULL * 1024ULL) {
-                break;
-            }
-            const auto value = MessagePack::deserialize<RecoveryRequestV1>(serialized);
-            if (status == MessageStatus::NoStatus && value.has_value()) {
-                receive_recovery(value.value(), peer_identifier);
             }
             break;
         }
@@ -1259,20 +1231,21 @@ namespace ExtraChain::Consensus {
                                                      std::string_view              peer_identifier) {
         (void)peer_identifier;
         std::lock_guard lock(mutex_);
-        if (!consensus_ || !consensus_->trust_anchor().has_value() || request.protocol_version != ProtocolVersion
+        if (!consensus_ || request.protocol_version != ProtocolVersion
             || request.network_id != consensus_->engine().validators().document().network_id
-            || request.trust_anchor_hash != hash_trust_anchor(consensus_->trust_anchor().value())
+            || request.start_document_hash != hash_start_document(consensus_->start())
             || request.maximum_entries == 0 || request.maximum_entries > MaximumBootstrapEntries) {
             return;
         }
+        // The first epoch comes from the start document, which the client has already.
         const auto             starts = consensus_->epoch_starts();
         BootstrapHistoryPageV1 page {
-            .network_id        = request.network_id,
-            .trust_anchor_hash = request.trust_anchor_hash,
-            .after_epoch       = request.after_epoch,
+            .network_id          = request.network_id,
+            .start_document_hash = request.start_document_hash,
+            .after_epoch         = request.after_epoch,
         };
         const auto begin = std::ranges::find_if(starts, [&](const EpochStartV1& start) {
-            return start.validators.epoch > request.after_epoch;
+            return start.previous_end.has_value() && start.validators.epoch > request.after_epoch;
         });
         for (auto iterator = begin; iterator != starts.end() && page.entries.size() < request.maximum_entries;
              ++iterator) {
@@ -1316,25 +1289,6 @@ namespace ExtraChain::Consensus {
                                 MessageType::ConsensusBootstrapResponse,
                                 SendMode::Focused,
                                 MessageStatus::Response);
-    }
-
-    void ConsensusService::receive_recovery(const RecoveryRequestV1& request, std::string_view peer_identifier) {
-        (void)peer_identifier;
-        std::lock_guard lock(mutex_);
-        if (!consensus_ || request.protocol_version != ProtocolVersion) {
-            return;
-        }
-        const auto scheduled =
-            consensus_->schedule_recovery(request.recovery, request.next_validators, wall_clock_millis());
-        if (!scheduled.has_value()) {
-            if (scheduled.error() == ConsensusError::RecoveryConflict) {
-                halt_voting();
-                eCritical("[Shadow] Conflicting emergency decisions use the same recovery sequence");
-            }
-            return;
-        }
-        halt_voting();
-        schedule_recovery_activation();
     }
 
     void ConsensusService::receive_intent(const IntentEnvelope& envelope) {
@@ -1500,96 +1454,6 @@ namespace ExtraChain::Consensus {
         }
         intent_pool_.discard_committed(committed_nonces_);
         return {};
-    }
-
-    std::expected<void, ConsensusError> ConsensusService::submit_recovery(const RecoveryDocumentV2& recovery,
-                                                                          ValidatorSet  next_validators,
-                                                                          std::uint64_t now_ms) {
-        std::lock_guard lock(mutex_);
-        if (!consensus_) {
-            return std::unexpected(ConsensusError::NotReady);
-        }
-        const auto request = RecoveryRequestV1 {
-            .recovery        = recovery,
-            .next_validators = next_validators,
-        };
-        const auto scheduled = consensus_->schedule_recovery(recovery, std::move(next_validators), now_ms);
-        if (!scheduled.has_value()) {
-            if (scheduled.error() == ConsensusError::RecoveryConflict) {
-                halt_voting();
-            }
-            return std::unexpected(scheduled.error());
-        }
-        halt_voting();
-        send_to_validators(request, MessageType::ConsensusRecovery);
-        schedule_recovery_activation();
-        return {};
-    }
-
-    std::expected<std::size_t, ConsensusError> ConsensusService::request_bootstrap_history(
-        const TrustAnchorV1& anchor,
-        std::uint64_t        after_epoch) {
-        std::lock_guard lock(mutex_);
-        if (!verify_trust_anchor(anchor) || after_epoch < anchor.initial_validators.epoch) {
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        }
-        const auto peers = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
-        constexpr std::size_t RequiredBootstrapPeers = 3;
-        if (peers.size() < RequiredBootstrapPeers) {
-            return std::unexpected(ConsensusError::DataUnavailable);
-        }
-        const ShadowBootstrapRequest request {
-            .network_id        = anchor.network_id,
-            .trust_anchor_hash = hash_trust_anchor(anchor),
-            .after_epoch       = after_epoch,
-            .maximum_entries   = static_cast<std::uint16_t>(MaximumBootstrapEntries),
-        };
-        for (std::size_t index = 0; index < RequiredBootstrapPeers; ++index) {
-            send_to_peer(request, MessageType::ConsensusBootstrapRequest, peers[index], MessageStatus::Request);
-        }
-        return RequiredBootstrapPeers;
-    }
-
-    std::expected<bool, ConsensusError> ConsensusService::activate_pending_recovery(std::uint64_t now_ms) {
-        if (!consensus_) {
-            return std::unexpected(ConsensusError::NotReady);
-        }
-        const auto activated = consensus_->activate_scheduled_recovery(now_ms);
-        if (!activated.has_value() || !activated.value()) {
-            if (activated.has_value()) {
-                schedule_recovery_activation();
-            }
-            return activated;
-        }
-        authenticator_ = std::make_unique<PeerAuthenticator>(consensus_->engine().validators(),
-                                                             consensus_->engine().identity());
-        nonce_frontier_.reset();
-        known_nonce_frontier_.clear();
-        latest_proposal_.reset();
-        latest_certificate_.reset();
-        latest_timeout_certificate_.reset();
-        observed_timeouts_.clear();
-        pending_checkpoints_.clear();
-        pending_batches_.clear();
-        pending_proposals_.clear();
-        orphan_batches_.clear();
-        voting_enabled_ = consensus_->engine().identity().has_value();
-        voting_paused_  = false;
-        reset_timeout();
-        queue_next_checkpoint();
-        return true;
-    }
-
-    void ConsensusService::schedule_recovery_activation() {
-        if (!consensus_ || !recovery_task_ || !consensus_->pending_recovery().has_value()) {
-            return;
-        }
-        const auto& pending = consensus_->pending_recovery().value();
-        const auto  target =
-            std::max(pending.document.activate_after_ms, pending.first_seen_ms + MinimumRecoveryDelayMillis);
-        const auto now   = wall_clock_millis();
-        const auto delay = target > now ? target - now : 0;
-        recovery_task_->schedule_earlier(std::chrono::milliseconds(delay));
     }
 
     std::expected<std::string, ConsensusError> ConsensusService::accept_intent(const IntentEnvelope& envelope,
@@ -1813,10 +1677,6 @@ namespace ExtraChain::Consensus {
         if (!finalized.has_value()) {
             return std::unexpected(finalized.error());
         }
-        const auto epoch_changes = process_epoch_changes(finalized.value());
-        if (!epoch_changes.has_value()) {
-            return std::unexpected(epoch_changes.error());
-        }
         if (!already_final) {
             const auto mining_committed = persist_mining_state(proof, mining->state);
             if (!mining_committed.has_value())
@@ -1826,9 +1686,9 @@ namespace ExtraChain::Consensus {
         if (!intents_committed.has_value()) {
             return std::unexpected(intents_committed.error());
         }
-        const auto epoch_activated = activate_pending_epoch();
-        if (!epoch_activated.has_value()) {
-            return std::unexpected(epoch_activated.error());
+        const auto epoch_started = advance_epoch();
+        if (!epoch_started.has_value()) {
+            return std::unexpected(epoch_started.error());
         }
         // Only a full DAG can rebuild what is pruned here; a light node keeps its batches.
         if (node_.dag()->mode() == DagMode::Full && proposal.header.height > RetainedStoredBatches) {
@@ -1931,37 +1791,25 @@ namespace ExtraChain::Consensus {
             const auto stored = MessagePack::deserialize<LightClientStateV1>(bytes.value());
             if (!stored.has_value() || stored.value().protocol_version == ProtocolVersion)
                 return loaded;
-            eLog("[Shadow] Light client state uses protocol {}; restarting from the trust anchor",
+            eLog("[Shadow] Light client state uses protocol {}; restarting from the start document",
                  stored.value().protocol_version);
         }
         if (error) {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
-        if (std::filesystem::exists(directory_ / "trust-anchor.msgpack", error)) {
-            const auto bytes = FileIo::read_all(directory_ / "trust-anchor.msgpack");
-            if (!bytes.has_value()) {
+        auto network = node_.network_id();
+        if (network.is_zero()) {
+            const auto installed = ShadowConsensus::installed_network(directory_);
+            if (!installed.has_value()) {
                 return std::unexpected(ConsensusError::StorageUnavailable);
             }
-            const auto anchor = MessagePack::deserialize<TrustAnchorV1>(bytes.value());
-            if (!anchor.has_value()
-                || (!node_.network_id().is_zero() && anchor.value().network_id != node_.network_id())) {
-                return std::unexpected(ConsensusError::InvalidNetwork);
-            }
-            return LightClientVerifier::bootstrap(anchor.value());
+            network = installed.value();
         }
-        if (error) {
-            return std::unexpected(ConsensusError::StorageUnavailable);
-        }
-        const auto bytes = FileIo::read_all(directory_ / "validator-set.msgpack");
-        if (!bytes.has_value()) {
-            return std::unexpected(ConsensusError::StorageUnavailable);
-        }
-        const auto validators = MessagePack::deserialize<ValidatorSet>(bytes.value());
-        if (!validators.has_value()
-            || (!node_.network_id().is_zero() && validators.value().network_id != node_.network_id())) {
+        auto start = ShadowConsensus::start_document(directory_, network);
+        if (!start.has_value()) {
             return std::unexpected(ConsensusError::InvalidNetwork);
         }
-        return LightClientVerifier::create(validators.value());
+        return LightClientVerifier::bootstrap(std::move(start.value()));
     }
 
     void ConsensusService::request_light_history() {
@@ -1970,10 +1818,22 @@ namespace ExtraChain::Consensus {
             return;
         }
         const auto trusted = light_verifier_.value().snapshot();
-        if (trusted.trust_anchor.has_value()) {
+        if (trusted.start.has_value()) {
             last_light_history_request_ = now;
-            static_cast<void>(
-                request_bootstrap_history(trusted.trust_anchor.value(), trusted.active_validators.epoch));
+            const auto  network = trusted.start.value().network_id;
+            const auto  peers   = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
+            if (peers.size() < 3) {
+                return;
+            }
+            const ShadowBootstrapRequest request {
+                .network_id          = network,
+                .start_document_hash = hash_start_document(trusted.start.value()),
+                .after_epoch         = trusted.active_validators.epoch,
+                .maximum_entries     = static_cast<std::uint16_t>(MaximumBootstrapEntries),
+            };
+            for (std::size_t index = 0; index < 3; ++index) {
+                send_to_peer(request, MessageType::ConsensusBootstrapRequest, peers[index], MessageStatus::Request);
+            }
         }
     }
 
@@ -2294,7 +2154,7 @@ namespace ExtraChain::Consensus {
         }
         if (requires_intent_v2()) {
             const auto& safety = consensus_->engine().safety_state();
-            if (!consensus_->engine().is_local_leader() || safety.last_voted_view >= safety.current_view) {
+            if (!consensus_->engine().has_proposal_seat() || safety.last_voted_view >= safety.current_view) {
                 return;
             }
             if (pending_checkpoints_.contains(target)) {
@@ -2484,17 +2344,11 @@ namespace ExtraChain::Consensus {
                          std::to_underlying(state.error()));
                 return;
             }
-            const bool ends_epoch =
-                std::ranges::any_of(intents,
-                                    [](const auto& envelope) {
-                                        return envelope.intent.operation == IntentOperation::EpochChange;
-                                    })
-                && contains_epoch_change(batch.value());
+            // The block time decides the end of the epoch.
             pending_checkpoints_.insert_or_assign(target,
                                                   ShadowCheckpoint {
-                                                      .batch      = batch.value().manifest,
-                                                      .state      = state.value(),
-                                                      .ends_epoch = ends_epoch,
+                                                      .batch = batch.value().manifest,
+                                                      .state = state.value(),
                                                   });
             pending_batches_.insert_or_assign(target, std::move(batch.value()));
             propose_checkpoint();
@@ -2921,12 +2775,15 @@ namespace ExtraChain::Consensus {
             return;
         }
         last_timeout_failure_.reset();
-        const auto accepted = consensus_->engine().accept_timeout_vote(vote.value());
-        if (accepted.has_value() && accepted.value().has_value()
-            && apply_timeout_certificate(accepted.value().value())) {
-            send_to_validators(accepted.value().value(), MessageType::ConsensusTimeoutCertificate);
+        // Without a timeout seat in the view the node only waits for the certificate of the others.
+        if (vote.value().has_value()) {
+            const auto accepted = consensus_->engine().accept_timeout_vote(vote.value().value());
+            if (accepted.has_value() && accepted.value().has_value()
+                && apply_timeout_certificate(accepted.value().value())) {
+                send_to_validators(accepted.value().value(), MessageType::ConsensusTimeoutCertificate);
+            }
+            send_to_validators(vote.value().value(), MessageType::ConsensusTimeoutVote);
         }
-        send_to_validators(vote.value(), MessageType::ConsensusTimeoutVote);
         resend_missed_view_ends(std::chrono::steady_clock::now());
         queue_next_checkpoint();
         reset_timeout();
@@ -3369,6 +3226,7 @@ namespace ExtraChain::Consensus {
             .token_registry_root       = segmented_state_root("tokens", state_entries(token_state)),
             .mining_state_root         = std::move(mining_root),
             .validator_set_hash        = consensus_->engine().validators().hash(),
+            .next_validator_set_hash   = hash_validator_set(consensus_->next_validators()),
         };
     }
 
@@ -3776,21 +3634,9 @@ namespace ExtraChain::Consensus {
         const auto next_nonces = advance_nonces(std::move(nonces.value()), transactions);
         if (!next_nonces.has_value())
             return std::unexpected(next_nonces.error());
-        bool epoch_change_seen = false;
         for (const auto& [envelope, _] : finalized.value()) {
-            if (envelope.intent.operation == IntentOperation::EpochChange) {
-                const auto bytes = Utils::from_base64(envelope.metadata);
-                if (epoch_change_seen || !bytes.has_value()
-                    || envelope.intent.receiver != consensus_->engine().validators().document().network_id) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-                const auto request = MessagePack::deserialize<EpochChangeRequestV1>(bytes.value());
-                if (!request.has_value()
-                    || !consensus_->validate_epoch_request(request.value(), proposal.header.height).has_value()) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-                epoch_change_seen = true;
-            }
+            if (envelope.intent.operation == IntentOperation::EpochChange)
+                return std::unexpected(ConsensusError::InvalidIntent);
             if (envelope.intent.network_id != consensus_->engine().validators().document().network_id)
                 return std::unexpected(ConsensusError::InvalidNetwork);
             if (proposal.header.height < envelope.intent.valid_after_height
@@ -3807,60 +3653,59 @@ namespace ExtraChain::Consensus {
             if (!verify_intent(envelope, Utils::to_base64(actor.value().key().public_key())))
                 return std::unexpected(ConsensusError::InvalidIntent);
         }
-        // The epoch ends exactly at the block with the change. Later blocks of the epoch are never
-        // final, so a request in them would be lost.
-        const bool is_last = proposal.header.last_height == proposal.header.height;
-        if (epoch_change_seen != is_last || (!belongs_to_ledger(proposal) && !finalized.value().empty())) {
+        if (!belongs_to_ledger(proposal) && !finalized.value().empty()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
         return {};
     }
 
-    std::expected<void, ConsensusError> ConsensusService::process_epoch_changes(
-        const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized) {
-        for (const auto& [envelope, receipt] : finalized) {
-            if (envelope.intent.operation != IntentOperation::EpochChange) {
-                continue;
-            }
-            const auto bytes = Utils::from_base64(envelope.metadata);
-            if (!bytes.has_value()) {
-                return std::unexpected(ConsensusError::InvalidEpoch);
-            }
-            const auto request = MessagePack::deserialize<EpochChangeRequestV1>(bytes.value());
-            if (!request.has_value() || request.value().protocol_version != ProtocolVersion
-                || envelope.intent.receiver != consensus_->engine().validators().document().network_id
-                || receipt.status != IntentStatus::Finalized) {
-                return std::unexpected(ConsensusError::InvalidEpoch);
-            }
-            const auto action_hash = epoch_change_action_hash(request.value().change);
-            if (consensus_->pending_epoch().has_value()
-                && consensus_->pending_epoch().value().bootstrap.epoch_change_hash == action_hash) {
-                continue;
-            }
-            const auto proof = consensus_->engine().transaction_inclusion_proof(action_hash);
-            if (!proof.has_value() || !proof.value().has_value()) {
-                return std::unexpected(ConsensusError::InvalidProof);
-            }
-            const auto scheduled = consensus_->schedule_epoch(request.value().change,
-                                                              request.value().next_validators,
-                                                              proof.value().value());
-            if (!scheduled.has_value()) {
-                return std::unexpected(scheduled.error());
-            }
-        }
-        return {};
+    std::expected<ValidatorSet, ConsensusError> ConsensusService::after_next_validators(
+        const Proposal& last) const {
+        const auto& start = consensus_->start();
+        const auto& next  = consensus_->next_validators();
+        auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(start.participants);
+        return make_validator_set(start.network_id,
+                                  next.epoch + 1,
+                                  std::move(participants.value()),
+                                  next_seed(next.seed, last.sortition_proof),
+                                  start.sortition,
+                                  start.stake.epoch_duration_ms);
     }
 
-    std::expected<bool, ConsensusError> ConsensusService::activate_pending_epoch() {
-        const auto activated = consensus_->activate_scheduled_epoch();
-        if (!activated.has_value()) {
-            halt_voting();
-            eCritical("[Shadow] Scheduled epoch activation failed with error {}; voting halted",
-                      std::to_underlying(activated.error()));
-            return std::unexpected(activated.error());
+    std::expected<bool, ConsensusError> ConsensusService::start_due_epoch() {
+        const auto& safety = consensus_->engine().safety_state();
+        if (safety.finalized_height == 0) {
+            return false;
         }
-        if (!activated.value()) {
-            return activated;
+        const auto proofs = consensus_->engine().finality_proofs_after(safety.finalized_height - 1, 1);
+        if (!proofs.has_value()) {
+            return std::unexpected(proofs.error());
+        }
+        if (proofs.value().size() != 1) {
+            return false;
+        }
+        const auto& last = proofs.value().front().finalized_proposal;
+        if (last.header.last_height != last.header.height
+            || last.header.epoch != consensus_->engine().validators().document().epoch) {
+            return false;
+        }
+        auto after_next = after_next_validators(last);
+        if (!after_next.has_value()) {
+            return std::unexpected(after_next.error());
+        }
+        return consensus_->start_next_epoch(std::move(after_next.value()));
+    }
+
+    std::expected<bool, ConsensusError> ConsensusService::advance_epoch() {
+        const auto started = start_due_epoch();
+        if (!started.has_value()) {
+            halt_voting();
+            eCritical("[Shadow] The next epoch could not start: error {}; voting halted",
+                      std::to_underlying(started.error()));
+            return std::unexpected(started.error());
+        }
+        if (!started.value()) {
+            return false;
         }
         if (consensus_->engine().identity().has_value()) {
             const auto* local =
@@ -3882,9 +3727,10 @@ namespace ExtraChain::Consensus {
         pending_proposals_.clear();
         orphan_batches_.clear();
         reset_timeout();
-        eInfo("[Shadow] Activated validator epoch {} at height {}",
+        eInfo("[Shadow] Started epoch {} at height {} with {} participants",
               consensus_->engine().validators().document().epoch,
-              consensus_->engine().genesis_certificate().height + 1);
+              consensus_->engine().genesis_certificate().height + 1,
+              consensus_->engine().validators().active().size());
         return true;
     }
 

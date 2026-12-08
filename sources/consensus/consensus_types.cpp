@@ -54,7 +54,6 @@ namespace ExtraChain::Consensus {
         return domain_payload(ValidatorDomain,
                               std::tuple { record.protocol_version,
                                            record.network_id,
-                                           record.epoch,
                                            record.validator_id,
                                            record.actor_id,
                                            record.actor_public_key,
@@ -62,7 +61,8 @@ namespace ExtraChain::Consensus {
                                            record.node_identifier,
                                            record.valid_from,
                                            record.valid_until,
-                                           record.status });
+                                           record.status,
+                                           record.vrf_public_key });
     }
 
     std::string hash_validator_record(const ValidatorRecord& record) {
@@ -81,7 +81,10 @@ namespace ExtraChain::Consensus {
                                            validators.network_id,
                                            validators.epoch,
                                            records,
-                                           validators.governance_public_key });
+                                           validators.seed,
+                                           validators.expected_seats,
+                                           validators.quorum_seats,
+                                           validators.proposal_seats });
     }
 
     std::string hash_validator_set(const ValidatorSet& validators) {
@@ -160,7 +163,8 @@ namespace ExtraChain::Consensus {
                                            proposal.timeout_certificate.has_value()
                                                ? hash_timeout_certificate(proposal.timeout_certificate.value())
                                                : std::string {},
-                                           proposal.proposer_id });
+                                           proposal.proposer_id,
+                                           proposal.sortition_proof });
     }
 
     std::string vote_signing_payload(const Vote& vote) {
@@ -172,7 +176,9 @@ namespace ExtraChain::Consensus {
                                            vote.view,
                                            vote.phase,
                                            vote.header_hash,
-                                           vote.validator_id });
+                                           vote.validator_id,
+                                           vote.sortition_proof,
+                                           vote.seats });
     }
 
     std::string timeout_vote_signing_payload(const TimeoutVote& vote) {
@@ -182,7 +188,9 @@ namespace ExtraChain::Consensus {
                                            vote.epoch,
                                            vote.view,
                                            vote.highest_certificate.view,
-                                           vote.validator_id });
+                                           vote.validator_id,
+                                           vote.sortition_proof,
+                                           vote.seats });
     }
 
     std::string hash_authentication_challenge(const AuthenticationChallenge& challenge) {

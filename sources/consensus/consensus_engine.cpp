@@ -19,6 +19,7 @@
 
 #include "consensus/voting_rules.h"
 #include "utils/exc_utils.h"
+#include "utils/exc_utils_base64.h"
 
 namespace ExtraChain::Consensus {
     namespace {
@@ -82,7 +83,8 @@ namespace ExtraChain::Consensus {
         if (identity_.has_value()) {
             const auto* record = validators_.find(identity_.value().validator_id);
             if (record == nullptr
-                || validator_id_for(identity_.value().key.public_key()) != record->validator_id) {
+                || validator_id_for(identity_.value().key.public_key()) != record->validator_id
+                || Utils::to_base64(identity_.value().vrf.public_key) != record->vrf_public_key) {
                 return std::unexpected(ConsensusError::NotValidator);
             }
         }
@@ -172,8 +174,9 @@ namespace ExtraChain::Consensus {
         const auto& parent = safety_state_.highest_certificate.value();
         const auto  height = parent.height + 1;
         const auto  view   = safety_state_.current_view;
-        if (!is_local_leader()) {
-            return std::unexpected(ConsensusError::NotLeader);
+        const auto ticket = draw(view, Sortition::Step::Proposal);
+        if (!ticket.has_value()) {
+            return std::unexpected(ConsensusError::NotSelected);
         }
         if (state.protocol_version != ProtocolVersion || state.network_id != validators_.document().network_id
             || state.epoch != validators_.document().epoch || state.height != height || state.section_root.empty()
@@ -214,7 +217,11 @@ namespace ExtraChain::Consensus {
             parent_time = proposals_.at(parent.header_hash).header.logical_time;
             last_height = proposals_.at(parent.header_hash).header.last_height;
         }
-        if (ends_epoch) {
+        // A block time that only the proposer's clock decides must not move the end of the epoch, so
+        // the time is known before the end is.
+        const auto block_time_value = std::max(wall_clock_ms(), std::max(batch.parent_time, parent_time) + 1);
+        const auto due              = epoch_end_due(validators_, bootstrap(), block_time_value);
+        if (due.has_value() ? last_height == 0 && due.value() : ends_epoch) {
             if (last_height != 0)
                 return std::unexpected(ConsensusError::InvalidEpoch);
             last_height = height;
@@ -227,7 +234,7 @@ namespace ExtraChain::Consensus {
         if (batch.parent_time < parent_time || batch.parent_time == std::numeric_limits<std::uint64_t>::max())
             return std::unexpected(ConsensusError::InvalidProposalTime);
         // A clock behind the batch time still yields a later time.
-        const auto                        block_time = std::max(wall_clock_ms(), batch.parent_time + 1);
+        const auto                        block_time = block_time_value;
         const auto                        batch_root = hash_batch_manifest(batch);
         const auto                        commitment = hash_state_commitment(state);
         std::optional<TimeoutCertificate> timeout_certificate;
@@ -264,6 +271,7 @@ namespace ExtraChain::Consensus {
             .parent_certificate  = parent,
             .timeout_certificate = std::move(timeout_certificate),
             .proposer_id         = identity_.value().validator_id,
+            .sortition_proof     = ticket.value().proof,
         };
         const auto signature = sign_payload(identity_.value().key, proposal_signing_payload(proposal));
         if (!signature.has_value()) {
@@ -280,27 +288,39 @@ namespace ExtraChain::Consensus {
         if (!initialized_ || !identity_.has_value() || !safety_state_.highest_certificate.has_value()) {
             return std::unexpected(ConsensusError::NotReady);
         }
+        // A vote after the timeout could lock a certificate that this timeout does not show. The next
+        // proposer would then build on an older one, and this participant would refuse its block.
+        const auto view       = safety_state_.current_view;
+        auto       next_state = safety_state_;
+        if (next_state.last_voted_view < view) {
+            next_state.last_voted_view = view;
+            next_state.last_voted_hash.clear();
+        }
+        const auto ticket = draw(view, Sortition::Step::TimeoutVote);
+        if (!ticket.has_value()) {
+            // Without a seat there is no vote, but this participant still votes in the view no more.
+            const auto persisted = store_->persist_state(next_state);
+            if (!persisted.has_value()) {
+                return std::unexpected(persisted.error());
+            }
+            safety_state_ = std::move(next_state);
+            return std::unexpected(ConsensusError::NotSelected);
+        }
         TimeoutVote vote {
             .protocol_version    = ProtocolVersion,
             .network_id          = validators_.document().network_id,
             .epoch               = validators_.document().epoch,
-            .view                = safety_state_.current_view,
+            .view                = view,
             .highest_certificate = safety_state_.highest_certificate.value(),
             .validator_id        = identity_.value().validator_id,
+            .sortition_proof     = ticket.value().proof,
+            .seats               = ticket.value().seats,
         };
         const auto signature = sign_payload(identity_.value().key, timeout_vote_signing_payload(vote));
         if (!signature.has_value()) {
             return std::unexpected(signature.error());
         }
         vote.signature = signature.value();
-
-        // A vote after the timeout could lock a certificate that this timeout does not show. The next
-        // leader would then build on an older one, and this validator would refuse its block.
-        auto next_state = safety_state_;
-        if (next_state.last_voted_view < vote.view) {
-            next_state.last_voted_view = vote.view;
-            next_state.last_voted_hash.clear();
-        }
         const auto persisted = store_->persist_timeout_vote(vote, next_state);
         if (!persisted.has_value()) {
             return std::unexpected(persisted.error());
@@ -310,7 +330,17 @@ namespace ExtraChain::Consensus {
         return vote;
     }
 
+    std::optional<SortitionTicket> ConsensusEngine::draw(std::uint64_t view, Sortition::Step step) const {
+        const auto* record = validators_.find(identity_.value().validator_id);
+        return record == nullptr ? std::nullopt
+                                 : draw_seats(validators_, *record, identity_.value().vrf, view, step);
+    }
+
     std::expected<Vote, ConsensusError> ConsensusEngine::sign_vote(const Proposal& proposal) const {
+        const auto ticket = draw(proposal.header.view, Sortition::Step::Vote);
+        if (!ticket.has_value()) {
+            return std::unexpected(ConsensusError::NotSelected);
+        }
         Vote vote {
             .protocol_version = ProtocolVersion,
             .network_id       = proposal.header.network_id,
@@ -320,6 +350,8 @@ namespace ExtraChain::Consensus {
             .phase            = Phase::Prepare,
             .header_hash      = hash_header(proposal.header),
             .validator_id     = identity_.value().validator_id,
+            .sortition_proof  = ticket.value().proof,
+            .seats            = ticket.value().seats,
         };
         auto signature = sign_payload(identity_.value().key, vote_signing_payload(vote));
         if (!signature.has_value()) {
@@ -390,20 +422,39 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::InvalidProposalTime);
         }
 
-        auto signed_vote = sign_vote(proposal);
+        auto        next_state = safety_state_;
+        const auto& parent     = proposal.parent_certificate;
+        if (parent.phase != Phase::Genesis) {
+            adopt_certificate(next_state, parent, proposals_.at(parent.header_hash));
+        }
+        next_state.current_view = std::max(next_state.current_view, proposal.header.view);
+        auto signed_vote        = sign_vote(proposal);
+        if (!signed_vote.has_value() && signed_vote.error() == ConsensusError::NotSelected) {
+            // Each participant with weight checks the block and keeps the lock, also without a seat in
+            // this view: it can have seats in the next views.
+            const auto batch = batches_.find(hash_header(proposal.header));
+            if (batch == batches_.end()) {
+                return std::unexpected(ConsensusError::DataUnavailable);
+            }
+            auto persisted = store_->persist_proposal_batch(proposal, batch->second);
+            if (persisted.has_value()) {
+                persisted = store_->persist_state(next_state);
+            }
+            if (!persisted.has_value()) {
+                return std::unexpected(persisted.error());
+            }
+            safety_state_ = std::move(next_state);
+            proposals_.insert_or_assign(hash_header(proposal.header), proposal);
+            remember_certificate(parent);
+            return std::unexpected(ConsensusError::NotSelected);
+        }
         if (!signed_vote.has_value()) {
             return std::unexpected(signed_vote.error());
         }
         auto vote = std::move(signed_vote.value());
 
         // The vote and the lock of its parent certificate are one durable step. Without the lock, a
-        // validator could later vote for an older branch and nothing would prove that fault.
-        auto        next_state = safety_state_;
-        const auto& parent     = proposal.parent_certificate;
-        if (parent.phase != Phase::Genesis) {
-            adopt_certificate(next_state, parent, proposals_.at(parent.header_hash));
-        }
-        next_state.current_view    = std::max(next_state.current_view, vote.view);
+        // participant could later vote for an older branch and nothing would prove that fault.
         next_state.last_voted_view = vote.view;
         next_state.last_voted_hash = vote.header_hash;
         const auto batch           = batches_.find(vote.header_hash);
@@ -559,12 +610,12 @@ namespace ExtraChain::Consensus {
         }
         auto& votes = votes_[vote.header_hash];
         votes.insert_or_assign(vote.validator_id, vote);
-        std::uint64_t weight = 0;
-        for (const auto& [validator_id, _] : votes) {
-            weight += validators_.find(validator_id)->weight;
+        std::uint64_t seats = 0;
+        for (const auto& [_, counted] : votes) {
+            seats += counted.seats;
         }
         if (!identity_.has_value() || proposal->second.proposer_id != identity_.value().validator_id
-            || !validators_.has_quorum(weight)) {
+            || !validators_.has_quorum(seats)) {
             return result;
         }
 
@@ -585,6 +636,8 @@ namespace ExtraChain::Consensus {
             }
             set_bit(certificate.signer_bitmap, index);
             certificate.signatures.push_back(found->second.signature);
+            certificate.sortition_proofs.push_back(found->second.sortition_proof);
+            certificate.seats.push_back(found->second.seats);
         }
         if (!verify_certificate(certificate)) {
             return std::unexpected(ConsensusError::InvalidCertificate);
@@ -616,7 +669,7 @@ namespace ExtraChain::Consensus {
             .view             = vote.view,
             .signer_bitmap    = std::vector<std::uint8_t>((validators_.active().size() + 7) / 8, 0),
         };
-        std::uint64_t weight = 0;
+        std::uint64_t seats = 0;
         for (std::size_t index = 0; index < validators_.active().size(); ++index) {
             const auto& validator = validators_.active()[index];
             const auto  found     = timeout_votes_.find(validator.validator_id);
@@ -630,9 +683,11 @@ namespace ExtraChain::Consensus {
             set_bit(certificate.signer_bitmap, index);
             certificate.highest_views.push_back(highest.view);
             certificate.signatures.push_back(found->second.signature);
-            weight += validator.weight;
+            certificate.sortition_proofs.push_back(found->second.sortition_proof);
+            certificate.seats.push_back(found->second.seats);
+            seats += found->second.seats;
         }
-        return validators_.has_quorum(weight) ? std::optional<TimeoutCertificate>(std::move(certificate))
+        return validators_.has_quorum(seats) ? std::optional<TimeoutCertificate>(std::move(certificate))
                                               : std::nullopt;
     }
 
@@ -910,10 +965,16 @@ namespace ExtraChain::Consensus {
         return doublings;
     }
 
-    bool ConsensusEngine::is_local_leader() const {
+    bool ConsensusEngine::has_proposal_seat() const {
         std::lock_guard lock(mutex_);
-        return identity_.has_value()
-               && validators_.leader(safety_state_.current_view).validator_id == identity_.value().validator_id;
+        return identity_.has_value() && draw(safety_state_.current_view, Sortition::Step::Proposal).has_value();
+    }
+
+    std::string ConsensusEngine::proposal_rank(const Proposal& proposal) const {
+        const auto* proposer = validators_.find(proposal.proposer_id);
+        return proposer == nullptr
+                   ? std::string {}
+                   : validators_.proposal_rank(*proposer, proposal.header.view, proposal.sortition_proof);
     }
 
     std::optional<Proposal> ConsensusEngine::proposal_for(std::string_view header_hash) const {

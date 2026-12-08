@@ -47,20 +47,18 @@ namespace ExtraChain::Consensus {
         if (mining_verifier_.has_value()
             && mining_verifier_.value().active_validators().hash() == validators.hash())
             return &mining_verifier_.value();
-        auto verifier = source->trust_anchor().has_value()
-                            ? LightClientVerifier::bootstrap(source->trust_anchor().value())
-                            : LightClientVerifier::create(validators.document());
+        auto verifier = LightClientVerifier::bootstrap(source->start());
         if (!verifier.has_value())
             return std::unexpected(verifier.error());
-        const auto history = source->epoch_starts();
-        if (!history.empty() && !source->trust_anchor().has_value())
-            return std::unexpected(ConsensusError::InvalidGovernance);
-        for (const auto& start : history) {
+        for (const auto& start : source->epoch_starts()) {
+            // The first epoch comes from the start document itself.
+            if (!start.previous_end.has_value())
+                continue;
             const BootstrapHistoryPageV1 page {
-                .network_id        = validators.document().network_id,
-                .trust_anchor_hash = hash_trust_anchor(source->trust_anchor().value()),
-                .after_epoch       = verifier.value().active_validators().document().epoch,
-                .entries           = { start },
+                .network_id          = validators.document().network_id,
+                .start_document_hash = hash_start_document(source->start()),
+                .after_epoch         = verifier.value().active_validators().document().epoch,
+                .entries             = { start },
             };
             const auto applied = verifier.value().apply_history_page(page);
             if (!applied.has_value())

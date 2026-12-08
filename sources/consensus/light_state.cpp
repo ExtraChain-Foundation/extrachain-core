@@ -219,7 +219,7 @@ namespace ExtraChain::Consensus {
         }
         const auto trusted = light_verifier_.value().snapshot();
         if (snapshot.proof.finalized_proposal.header.epoch > trusted.active_validators.epoch
-            && trusted.trust_anchor.has_value()) {
+            && trusted.start.has_value()) {
             request_light_history();
             return false;
         }

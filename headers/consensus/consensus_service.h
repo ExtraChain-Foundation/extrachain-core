@@ -92,7 +92,6 @@ namespace ExtraChain::Consensus {
         void receive_bootstrap_request(const ShadowBootstrapRequest& request,
                                        const Responder&              responder,
                                        std::string_view              peer_identifier);
-        void receive_recovery(const RecoveryRequestV1& request, std::string_view peer_identifier);
         void receive_intent(const IntentEnvelope& envelope);
 
         std::expected<std::string, ConsensusError> submit_intent(const IntentEnvelope& envelope);
@@ -111,11 +110,6 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError> finalize_intents(
             const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
             std::optional<AppliedCheckpoint>                             checkpoint = std::nullopt);
-        std::expected<void, ConsensusError>        submit_recovery(const RecoveryDocumentV2& recovery,
-                                                                   ValidatorSet              next_validators,
-                                                                   std::uint64_t             now_ms);
-        std::expected<std::size_t, ConsensusError> request_bootstrap_history(const TrustAnchorV1& anchor,
-                                                                             std::uint64_t        after_epoch);
 
         std::expected<BalanceSnapshotV2, ConsensusError> balance_snapshot(
             const LightSnapshotRequestV1& request = {}) const;
@@ -294,11 +288,13 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] std::expected<void, ConsensusError> admit_batch_intents(const Proposal&         proposal,
                                                                               const SectionBatchData& batch);
         void evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch);
-        std::expected<void, ConsensusError> process_epoch_changes(
-            const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized);
-        std::expected<bool, ConsensusError> activate_pending_epoch();
-        std::expected<bool, ConsensusError> activate_pending_recovery(std::uint64_t now_ms);
-        void                                schedule_recovery_activation();
+        // The participants of the epoch after next, from the stake state of the last block of the epoch.
+        [[nodiscard]] std::expected<ValidatorSet, ConsensusError> after_next_validators(
+            const Proposal& last) const;
+        // Starts the next epoch when the last block of the current one is final. True when it started.
+        std::expected<bool, ConsensusError> start_due_epoch();
+        // The same, and the node forgets the votes and blocks of the epoch that ended.
+        std::expected<bool, ConsensusError> advance_epoch();
         [[nodiscard]] std::uint64_t         intent_height() const noexcept;
 
         bool accept_light_history(const BootstrapHistoryPageV1& page);
@@ -417,7 +413,6 @@ namespace ExtraChain::Consensus {
         /// the finalized height they failed at. Copies are dropped until it moves.
         std::map<std::string, std::uint64_t>                          rejected_batches_;
         std::shared_ptr<Core::DeadlineTask>                           timeout_task_;
-        std::shared_ptr<Core::DeadlineTask>                           recovery_task_;
         std::shared_ptr<Core::DeadlineTask>                           intent_batch_task_;
         std::vector<boost::signals2::scoped_connection>               connections_;
         Core::Event<const FinalizedCheckpoint&>                       finalized_event_;
