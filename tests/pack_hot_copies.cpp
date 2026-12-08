@@ -80,7 +80,10 @@ int main() {
             copy.control.reset();
             TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(*dag, copy));
         }
-        // A row with other transactions than its pack may be a repair
+        // A row with another control or other transactions than its pack may be a repair
+        auto controlled    = sections.at(SectionId(9000));
+        controlled.control = std::string(64, 'b');
+        TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(*dag, controlled));
         Transaction transaction;
         transaction.set_section(repaired);
         TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(
@@ -95,6 +98,7 @@ int main() {
         auto *dag  = node->dag();
         TEST_REQUIRE(!DagAdmissionTestFixture::hot_payload(*dag, SectionId(9980)).has_value());
         TEST_REQUIRE(DagAdmissionTestFixture::hot_payload(*dag, repaired).has_value());
+        TEST_REQUIRE(DagAdmissionTestFixture::hot_payload(*dag, SectionId(9000)).has_value());
         TEST_REQUIRE(DagAdmissionTestFixture::pack(*dag, 1, received.value()));
 
         // An installed pack drops the copies of its own range the same way

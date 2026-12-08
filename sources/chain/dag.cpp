@@ -5878,24 +5878,25 @@ bool Dag::accept_received_pack(Pack::PackId id, const Pack::Reader &reader) {
 }
 
 namespace {
-    // Equal apart from the control: a copy that a section sync wrote without it adds nothing to the pack
-    bool same_transactions(const SectionId &id, const std::string &left, const std::string &right) {
-        if (left == right)
+    // The pack's own section, or that section without its control as a section sync writes it. A row with another
+    // control may be a control repair made after packing and stays
+    bool adds_nothing_to_pack(const SectionId &id, const std::string &hot, const std::string &packed) {
+        if (hot == packed)
             return true;
-        auto first  = Json::deserialize<Section>(left);
-        auto second = Json::deserialize<Section>(right);
-        if (!first.has_value() || !second.has_value())
+        auto row  = Json::deserialize<Section>(hot);
+        auto pack = Json::deserialize<Section>(packed);
+        if (!row.has_value() || !pack.has_value() || row.value().control.has_value())
             return false;
-        first.value().id  = id;
-        second.value().id = id;
-        first.value().control.reset();
-        second.value().control.reset();
-        return Json::serialize(first.value()) == Json::serialize(second.value());
+        row.value().id  = id;
+        pack.value().id = id;
+        pack.value().control.reset();
+        return Json::serialize(row.value()) == Json::serialize(pack.value());
     }
 } // namespace
 
 // A refused pack sends the sync on section by section, and those rows have no controls. Read before the pack, they
-// hid it: the next pack found no control to chain from and was refused on every round, so the node never caught up
+// hid it: the next pack found no control to chain from and was refused on every round, so the node never caught up.
+// Only such copies go: a row with other transactions or another control may be a repair
 std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
     if (!hot_section_store_ || !pack_registry_ || id > PACK_SYNC_MAX_ID)
         return 0;
@@ -5919,7 +5920,7 @@ std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
         }
         for (const auto &[section, bytes] : hot) {
             const auto stored = packed.find(section);
-            if (stored == packed.end() || !same_transactions(section, bytes, stored->second)) {
+            if (stored == packed.end() || !adds_nothing_to_pack(section, bytes, stored->second)) {
                 ++kept;
                 continue;
             }
