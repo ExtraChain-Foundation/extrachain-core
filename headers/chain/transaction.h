@@ -50,10 +50,16 @@ enum class TransactionType {
     IntentCancel      = 17,
     ContractRejected  = 18, ///< An ordered contract request that failed; it only uses its nonce
     StakeRequest      = 19, ///< The exit of a stake, or evidence of a fault of a participant
+    StakeRelease      = 20, ///< The stakes that go back to their accounts after the evidence period
     Balance         = 99, ///< Balance query transaction
     Unknown         = 100 ///< Unrecognized transaction type
 };
 MSGPACK_ADD_ENUM(TransactionType)
+
+// Records that the network adds to a batch itself: nobody signs them.
+constexpr bool is_system_record(TransactionType type) {
+    return type == TransactionType::MiningSettlement || type == TransactionType::StakeRelease;
+}
 
 constexpr bool is_mining_request(TransactionType type) {
     return type == TransactionType::StorageRegister || type == TransactionType::StorageUnregister

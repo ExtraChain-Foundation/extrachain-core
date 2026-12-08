@@ -272,6 +272,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_epoch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_policy.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_state.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/stake_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_settlement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_request.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_transaction.cpp

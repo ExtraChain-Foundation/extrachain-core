@@ -111,12 +111,28 @@ namespace ExtraChain::Consensus {
                     && entry.section == transaction.section())
                     return entry.deltas;
         }
-        const auto record = decode_mining_settlement_transaction(transaction);
-        if (!record.has_value())
-            return std::unexpected(record.error());
-        const auto& proposal = record.value().closure.finalized_proposal;
+        // A record of the history before protocol 9 has shorter consensus types: it reads without the
+        // fields that came later, and its commitment hash has the earlier layout.
+        auto       record = decode_mining_settlement_transaction(transaction);
+        const bool legacy = !record.has_value();
+        if (legacy) {
+            const auto bytes = Utils::from_base64(transaction.meta().value());
+            if (!bytes.has_value() || bytes.value().size() > MaximumMiningSettlementBytes
+                || !MessagePack::has_bounded_structure(bytes.value(), 262144, MaximumMiningRegistrations, 32))
+                return std::unexpected(record.error());
+            const auto earlier = MessagePack::deserialize<MiningSettlementRecord>(bytes.value());
+            const auto section = earlier.has_value() ? mining_settlement_section(earlier.value().witness.epoch)
+                                                     : std::nullopt;
+            if (!earlier.has_value() || earlier.value().witness.epoch.network != transaction.receiver()
+                || !section.has_value() || transaction.section() != SectionId(section.value()))
+                return std::unexpected(record.error());
+            record = earlier.value();
+        }
+        const auto& proposal   = record.value().closure.finalized_proposal;
+        const auto  commitment = legacy ? hash_legacy_state_commitment(proposal.state)
+                                        : hash_state_commitment(proposal.state);
         if (!verify_mining_epoch_witness(record.value().witness, proposal.state.mining_state_root)
-            || hash_state_commitment(proposal.state) != proposal.header.state_commitment)
+            || commitment != proposal.header.state_commitment)
             return std::unexpected(ConsensusError::InvalidProof);
         auto       epoch   = record.value().witness.epoch;
         const auto settled = settle_mining_epoch(epoch, proposal.header.dag_section);

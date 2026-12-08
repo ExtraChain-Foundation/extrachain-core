@@ -375,6 +375,9 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT std::string hash_start_document(const StartDocumentV1& start);
     EXTRACHAIN_EXPORT bool        verify_start_document(const StartDocumentV1& start);
     EXTRACHAIN_EXPORT std::string hash_state_commitment(const StateCommitmentV2& commitment);
+    // The hash of protocol 8 and earlier, whose commitment had no next participants. Settlements in the
+    // history before the start document use it.
+    EXTRACHAIN_EXPORT std::string hash_legacy_state_commitment(const StateCommitmentV2& commitment);
     EXTRACHAIN_EXPORT std::string segmented_state_root(
         std::string_view                                        domain,
         const std::vector<std::pair<std::string, std::string>>& entries);

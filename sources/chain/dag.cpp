@@ -2405,7 +2405,7 @@ bool Dag::validate_repair_transaction(const Transaction                        &
         }
         return prove == TransactionProveError::NoError;
     }
-    if (transaction.type() == TransactionType::MiningSettlement) {
+    if (is_system_record(transaction.type())) {
         const std::set<Transaction> empty;
         const auto                  frontier = transaction.section();
         const auto                  prove    = prove_transaction(transaction, empty, &pending, &frontier);
@@ -2781,7 +2781,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
                               std::string                                               header_hash,
                               std::optional<std::string>                                previous_section_bytes,
                               std::string                                               previous_section_root,
-                              std::optional<Transaction>                                settlement,
+                              std::vector<Transaction>                                  system_records,
                               std::vector<std::string>                                 *rejected_contracts,
                               std::vector<std::string>                                 *deferred_contracts,
                               const std::vector<Transaction>                           &staged_ancestors,
@@ -2790,8 +2790,8 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     constexpr std::size_t MaximumTransactionsPerSection = 256;
     if (first_section < SectionId(0) || last_section < first_section
         || last_section - first_section >= CONTROL_INTERVAL
-        || intents.size() + static_cast<std::size_t>(settlement.has_value())
-               > MaximumTransactionsPerSection
+        || system_records.size() > 2
+        || intents.size() + system_records.size() > MaximumTransactionsPerSection
                      * static_cast<std::size_t>(
                          (last_section - first_section + SectionId(1)).to_int().value_or(0))) {
         return std::unexpected(ConsensusError::DataTooLarge);
@@ -2828,11 +2828,12 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         sections.push_back(Section { .id = section_id, .transactions = {}, .control = std::nullopt });
     }
 
-    if (settlement.has_value()) {
-        if (settlement.value().section() != first_section
-            || !decode_mining_settlement_transaction(settlement.value()).has_value())
+    for (const auto &record : system_records) {
+        const bool valid = record.type() == TransactionType::MiningSettlement
+                               ? decode_mining_settlement_transaction(record).has_value()
+                               : decode_stake_release_transaction(record).has_value();
+        if (record.section() != first_section || !valid || !sections.front().transactions.insert(record).second)
             return std::unexpected(ConsensusError::InvalidProof);
-        sections.front().transactions.insert(settlement.value());
     }
     std::uint64_t encoded_payload_bytes = 0;
     for (const auto &section : sections) {
@@ -2852,7 +2853,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     for (std::size_t index = 0; index < intents.size(); ++index) {
         if (blocked_senders.contains(intents[index].intent.sender))
             continue;
-        const auto position      = included + static_cast<std::size_t>(settlement.has_value());
+        const auto position      = included + system_records.size();
         const auto section_index = position / MaximumTransactionsPerSection;
         auto       materialized =
             materialize_intent(intents[index],
@@ -2889,7 +2890,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         const auto added_bytes =
             Json::serialize(materialized.value()).size() + static_cast<std::size_t>(!transactions.empty());
         if (added_bytes > maximum_payload_bytes - encoded_payload_bytes) {
-            if (included == 0 && !settlement.has_value())
+            if (included == 0 && system_records.empty())
                 return std::unexpected(ConsensusError::DataTooLarge);
             break;
         }
@@ -3499,7 +3500,7 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     // Validate transaction amount
     if (tx.amount() == BigNumberFloat(0) && !is_contract_transaction(tx.type())
         && !is_token_migration_transaction(tx.type()) && !is_epoch_change_transaction(tx.type())
-        && !is_mining_request(tx.type()) && tx.type() != TransactionType::MiningSettlement
+        && !is_mining_request(tx.type()) && !is_system_record(tx.type())
         && tx.type() != TransactionType::IntentCancel && tx.type() != TransactionType::ContractRejected) {
         return TransactionProveError::AmountZero;
     }
@@ -3547,7 +3548,7 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
         return TransactionProveError::Duplicate;
     }
 
-    if (tx.type() == TransactionType::MiningSettlement)
+    if (is_system_record(tx.type()))
         return node->consensus() != nullptr && node->consensus()->verify_mining_transaction(tx)
                    ? TransactionProveError::NoError
                    : TransactionProveError::MiningProofRequired;
@@ -6195,10 +6196,10 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                     }
                     continue;
                 }
-                if (tx.type() == TransactionType::MiningSettlement) {
+                if (is_system_record(tx.type())) {
                     if ((node->consensus() == nullptr || !node->consensus()->verify_mining_transaction(tx))
                         && !legacy_settlement(tx, activation)) {
-                        return reject("invalid mining settlement proof");
+                        return reject("invalid system record");
                     }
                     continue;
                 }

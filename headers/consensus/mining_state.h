@@ -2,6 +2,7 @@
 
 #include "consensus/mining_epoch.h"
 #include "consensus/mining_policy.h"
+#include "consensus/stake_state.h"
 
 namespace ExtraChain::Consensus {
     struct MiningRegisteredDataset {
@@ -22,6 +23,9 @@ namespace ExtraChain::Consensus {
         // The first epoch that has not started. Epochs start in block-time order, frozen or not (a period
         // without budget starts one too); a period no height reached never starts.
         std::uint64_t next_epoch = 0;
+        // The stake of each account, and the rules of the stake from the start document.
+        std::map<std::string, StakeEntry> stakes;
+        StakeParameters                   stake;
 
         MSGPACK_DEFINE(network,
                        section,
@@ -30,7 +34,9 @@ namespace ExtraChain::Consensus {
                        emission_policy_hash,
                        registrations,
                        epochs,
-                       next_epoch)
+                       next_epoch,
+                       stakes,
+                       stake)
     };
 
     // Reads the finality proof that the branch of the next height gives for a section. No proof means

@@ -2270,6 +2270,26 @@ namespace ExtraChain::Consensus {
                          std::to_underlying(ancestors.error()));
                 return;
             }
+            // The stakes whose evidence period ended at the batch time go back in its first section.
+            std::vector<Transaction> system_records;
+            if (settlement.value().has_value())
+                system_records.push_back(settlement.value().value());
+            {
+                auto       released_state = *parent_mining.value();
+                const auto released       = release_stakes(released_state, parent_time);
+                if (!released.empty()) {
+                    auto release = make_stake_release_transaction(
+                        consensus_->engine().validators().document().network_id,
+                        target - ShadowSectionInterval + 1,
+                        released);
+                    if (!release.has_value()) {
+                        eWarning("[Shadow] The stake release is not valid: {}",
+                                 std::to_underlying(release.error()));
+                        return;
+                    }
+                    system_records.push_back(std::move(release.value()));
+                }
+            }
             std::vector<std::string> rejected_contracts;
             std::vector<std::string> deferred_contracts;
             auto                     batch = node_.dag()->build_shadow_intent_batch(first,
@@ -2280,7 +2300,7 @@ namespace ExtraChain::Consensus {
                                                                                     {},
                                                                 std::move(previous_section_bytes),
                                                                 std::move(previous_section_root),
-                                                                settlement.value(),
+                                                                std::move(system_records),
                                                                 &rejected_contracts,
                                                                 &deferred_contracts,
                                                                 ancestors.value(),
@@ -3065,13 +3085,19 @@ namespace ExtraChain::Consensus {
             }
         }
         for (const auto& transaction : transactions) {
-            if (transaction.type() != TransactionType::MiningSettlement)
-                continue;
-            const auto deltas = mining_settlement_deltas(transaction);
-            if (!deltas.has_value())
-                return std::unexpected(deltas.error());
-            for (const auto& [provider, _] : *deltas.value())
-                actors.push_back(provider);
+            if (transaction.type() == TransactionType::MiningSettlement) {
+                const auto deltas = mining_settlement_deltas(transaction);
+                if (!deltas.has_value())
+                    return std::unexpected(deltas.error());
+                for (const auto& [provider, _] : *deltas.value())
+                    actors.push_back(provider);
+            } else if (transaction.type() == TransactionType::StakeRelease) {
+                const auto deltas = stake_release_deltas(transaction);
+                if (!deltas.has_value())
+                    return std::unexpected(deltas.error());
+                for (const auto& [account, _] : deltas.value())
+                    actors.push_back(account);
+            }
         }
         std::ranges::sort(actors, {}, &ActorId::to_string);
         actors.erase(std::unique(actors.begin(), actors.end()), actors.end());
@@ -3599,15 +3625,17 @@ namespace ExtraChain::Consensus {
         if (!finalized.has_value()) {
             return std::unexpected(finalized.error());
         }
-        std::size_t system_records = 0;
+        std::size_t                       system_records = 0;
+        std::set<TransactionType>         record_types;
         for (const auto& [_, bytes] : batch.sections) {
             const auto section = Json::deserialize<Section>(bytes);
             if (!section.has_value())
                 return std::unexpected(ConsensusError::InvalidIntent);
             for (const auto& transaction : section.value().transactions) {
-                if (transaction.type() != TransactionType::MiningSettlement)
+                if (!is_system_record(transaction.type()))
                     continue;
-                if (++system_records > 1 || !verify_mining_transaction(transaction))
+                ++system_records;
+                if (!record_types.insert(transaction.type()).second || !verify_mining_transaction(transaction))
                     return std::unexpected(ConsensusError::InvalidProof);
             }
         }
@@ -3663,7 +3691,20 @@ namespace ExtraChain::Consensus {
         const Proposal& last) const {
         const auto& start = consensus_->start();
         const auto& next  = consensus_->next_validators();
-        auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(start.participants);
+        // The last block's own state is final now. When the stake state gives nobody, the participants
+        // stay, so that the network does not stop.
+        const auto initialized = initialize_mining_state();
+        if (!initialized.has_value()) {
+            return std::unexpected(initialized.error());
+        }
+        if (finalized_mining_.value().header_hash != hash_header(last.header)) {
+            return std::unexpected(ConsensusError::DataUnavailable);
+        }
+        auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(
+            stake_participants(finalized_mining_.value().state, next.epoch + 1));
+        if (participants.value().empty()) {
+            participants = next.validators;
+        }
         return make_validator_set(start.network_id,
                                   next.epoch + 1,
                                   std::move(participants.value()),

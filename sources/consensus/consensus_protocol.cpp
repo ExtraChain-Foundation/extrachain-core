@@ -860,6 +860,21 @@ namespace ExtraChain::Consensus {
         return domain_hash(StateDomain, commitment);
     }
 
+    std::string hash_legacy_state_commitment(const StateCommitmentV2& commitment) {
+        return domain_hash(StateDomain,
+                           std::tuple { commitment.protocol_version,
+                                        commitment.network_id,
+                                        commitment.epoch,
+                                        commitment.height,
+                                        commitment.previous_state_commitment,
+                                        commitment.section_root,
+                                        commitment.account_state_root,
+                                        commitment.contract_state_root,
+                                        commitment.token_registry_root,
+                                        commitment.mining_state_root,
+                                        commitment.validator_set_hash });
+    }
+
     namespace {
         using StateBuckets = std::array<std::vector<std::pair<std::string, std::string>>, 256>;
 

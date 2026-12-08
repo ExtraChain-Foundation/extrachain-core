@@ -29,6 +29,7 @@
 #include "utils/db_connector.h"
 #include "utils/msgpack_limits.h"
 #include "consensus/mining_transaction.h"
+#include "consensus/stake_state.h"
 
 #include <msgpack.hpp>
 
@@ -36,8 +37,7 @@ namespace {
     using ContractDelta = std::pair<ActorId, BigNumberFloat>;
 
     bool invalid_spending_balance(const Transaction& transaction, const Balances& balances) {
-        if (transaction.type() == TransactionType::Reward
-            || transaction.type() == TransactionType::MiningSettlement
+        if (transaction.type() == TransactionType::Reward || is_system_record(transaction.type())
             || is_contract_transaction(transaction.type())) {
             return false;
         }
@@ -507,7 +507,7 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
 
     const auto affects_actors = [&actor_ids](const Transaction& tx) {
         // Contract effects can change accounts outside the transaction endpoints.
-        if (is_contract_transaction(tx.type()) || tx.type() == TransactionType::MiningSettlement) {
+        if (is_contract_transaction(tx.type()) || is_system_record(tx.type())) {
             return true;
         }
         for (const auto& actor_id : actor_ids) {
@@ -1050,6 +1050,13 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
         if (deltas.has_value())
             for (const auto& [provider, amount] : *deltas.value())
                 credit({ provider, TokenId { } }, amount);
+        return;
+    }
+    if (tx.type() == TransactionType::StakeRelease) {
+        const auto deltas = ExtraChain::Consensus::stake_release_deltas(tx);
+        if (deltas.has_value())
+            for (const auto& [account, amount] : deltas.value())
+                credit({ account, TokenId { } }, amount);
         return;
     }
     if (is_contract_transaction(tx.type())) {
