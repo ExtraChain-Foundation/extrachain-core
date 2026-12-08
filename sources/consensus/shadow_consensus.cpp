@@ -12,6 +12,7 @@
 
 #include <fmt/format.h>
 
+#include "consensus/builtin_start_documents.h"
 #include "consensus/voting_rules.h"
 #include "utils/file_io.h"
 #include "utils/serialization.h"
@@ -146,13 +147,32 @@ namespace ExtraChain::Consensus {
                 .maximum_batch_bytes    = start.maximum_batch_bytes,
             };
         }
+
+        // The start document of the network that this build joins, as resources/consensus has it.
+        std::optional<StartDocumentV1> carried_start_document() {
+#if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
+            const auto& bytes = Builtin::test_network_start;
+#else
+            const auto& bytes = Builtin::main_network_start;
+#endif
+            if (bytes.empty())
+                return std::nullopt;
+            static const auto document = [&]() -> std::optional<StartDocumentV1> {
+                auto decoded = MessagePack::deserialize<StartDocumentV1>(
+                    std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+                if (!decoded.has_value() || !verify_start_document(decoded.value()))
+                    return std::nullopt;
+                return std::move(decoded.value());
+            }();
+            return document;
+        }
     } // namespace
 
     std::optional<StartDocumentV1> builtin_start_document(const ActorId& network_id) {
-        // The networks whose participants signed their records go here. Until then a network starts from
-        // the start.msgpack of its test configuration.
-        static_cast<void>(network_id);
-        return std::nullopt;
+        auto document = carried_start_document();
+        if (!document.has_value() || document.value().network_id != network_id)
+            return std::nullopt;
+        return document;
     }
 
     ShadowConsensus::ShadowConsensus(std::filesystem::path              directory,
@@ -186,8 +206,13 @@ namespace ExtraChain::Consensus {
     std::expected<ActorId, ConsensusError> ShadowConsensus::installed_network(
         const std::filesystem::path& directory) {
         const auto start = read_document<StartDocumentV1>(directory / StartDocumentFile);
-        if (!start.has_value())
-            return std::unexpected(start.error());
+        if (!start.has_value()) {
+            // A node that has not learned its network yet takes the network of the built-in document.
+            const auto carried = carried_start_document();
+            if (!carried.has_value())
+                return std::unexpected(start.error());
+            return carried.value().network_id;
+        }
         return start.value().network_id;
     }
 

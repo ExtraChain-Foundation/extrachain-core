@@ -85,7 +85,8 @@ the later stake deposits continue the network.
 ## 4. Distribute and start
 
 Copy `homes/v<i>/consensus/` to `consensus/` inside participant `i`'s data directory.
-Each observer receives only `start.msgpack`. Check each copy:
+Each observer receives only `start.msgpack`. To make clients that need no document, put the same
+file into `resources/consensus/test-network/start.msgpack` of the Core build. Check each copy:
 
 ```sh
 extrachain-shadowctl verify-start /path/to/data/consensus/start.msgpack

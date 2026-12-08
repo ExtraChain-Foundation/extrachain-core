@@ -26,14 +26,14 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | VRF | ECVRF-EDWARDS25519-SHA512-ELL2 (RFC 9381), `consensus/vrf.h` | Done, RFC vectors pass |
 | Seats | Binomial seats from a VRF output, proposal rank, `consensus/sortition.h` | Done |
 | Votes by seats | VRF proof and seats in votes, timeout votes, proposals and certificates; quorum by seats; proposal with the lowest rank after a short window | Done |
-| Start document | Network, boundary section and its root, start time, sortition, stake rules, first participants, mining schedule; `extrachain-shadowctl verify-start` | Done. `builtin_start_document` is empty until the owner gives the main network values |
+| Start document | Network, boundary section and its root, start time, sortition, stake rules, first participants, mining schedule; `extrachain-shadowctl verify-start` | Done |
 | Stake state | Deposit, exit request, release after the evidence period, penalty by evidence; part of the mining state root | Done |
 | Epochs | An epoch ends at the first block after its end time. The set of epoch `e + 2` comes from the final stake state of epoch `e`; `R(e+2) = H(R(e+1) ‖ y)` of the last block | Done |
 | Removal | Governance, Recovery, `EpochChange`, trust anchor, activation manifest, committee documents, committee ceremony | Done. `extrachain-shadow-bundle` makes only the start document of a stand |
 | Light client | Starts from the start document, follows the epoch history by pages, keeps the full history | Done |
 | Storage weight | Slots, packing, checks, weight for each epoch, repair, 10% limit | Open. The weight after the bootstrap epochs uses the storage that mining proves now. The packing function and the answer time need the owner |
 | Registries | Tokens, `token_allocations`, names, Thoth and toolchains in protocol state | Open |
-| Clients | Console and RaccoonLine install no documents | Open: they need the built-in start document |
+| Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network document waits for the restart of the test network on protocol 9; the main network document waits for the owner values |
 | Test network | Fault cycles, partitions, 1/3 faulty weight, long runs | Open. Core tests cover epoch changes, restarts and a light client |
 
 The test values: epochs of 1 hour, an evidence period of 21 epochs, a penalty of 5%, and a minimum

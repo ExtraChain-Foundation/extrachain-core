@@ -100,6 +100,8 @@ int main() {
         OpenConsensus::install(root, start, &participants.front());
         auto shadow = ShadowConsensus::load(root, network.id());
         check("the node loads its start document", shadow.has_value());
+        check("a document of the build belongs only to its own network",
+              !builtin_start_document(network.id()).has_value());
         check("no epoch starts before the last block is final",
               shadow.value()->start_next_epoch(shadow.value()->next_validators()).value_or(true) == false);
 

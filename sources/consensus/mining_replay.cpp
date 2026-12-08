@@ -15,7 +15,7 @@ namespace ExtraChain::Consensus {
         state.value().stake = stake;
         // Policy epochs are periods of block time, so one before activation is simply never started.
         if (policy.has_value() && !mining_policy_total(policy.value()).has_value())
-            return std::unexpected(ConsensusError::InvalidGovernance);
+            return std::unexpected(ConsensusError::InvalidPolicy);
         state.value().emission_policy_hash = mining_policy_hash(policy);
         return state.value();
     }
@@ -97,7 +97,7 @@ namespace ExtraChain::Consensus {
                             ? apply_stake_request(state, envelope, batch.manifest.parent_time)
                         : policy.has_value() ? apply_mining_request(state, envelope)
                                              : std::expected<void, ConsensusError> { std::unexpected(
-                                                   ConsensusError::InvalidGovernance) };
+                                                   ConsensusError::InvalidPolicy) };
                     if (!applied.has_value()) {
                         if (invalid_request != nullptr)
                             *invalid_request = hash_intent(envelope.intent);
