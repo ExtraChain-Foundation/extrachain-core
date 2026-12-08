@@ -289,6 +289,7 @@ namespace ExtraChain::Consensus {
             }
             queue_next_checkpoint();
         });
+        start_storage_work();
         connections_.emplace_back(node_.network()->socket_activated_event().subscribe(
             [this](const std::string&, const std::string& identifier) {
                 peer_connected(identifier);
@@ -364,6 +365,7 @@ namespace ExtraChain::Consensus {
         committed_nonces_.clear();
         nonce_frontier_.reset();
         known_nonce_frontier_.clear();
+        stop_storage_work();
         if (timeout_task_) {
             timeout_task_->cancel();
         }
@@ -548,6 +550,20 @@ namespace ExtraChain::Consensus {
             const auto value = MessagePack::deserialize<IntentEnvelope>(serialized);
             if (status == MessageStatus::NoStatus && value.has_value()) {
                 receive_intent(value.value());
+            }
+            break;
+        }
+        case MessageType::ConsensusStorageChallenge: {
+            const auto value = MessagePack::deserialize<PackedChallenge>(serialized);
+            if (status == MessageStatus::Request && value.has_value()) {
+                receive_storage_challenge(value.value(), responder);
+            }
+            break;
+        }
+        case MessageType::ConsensusStorageAnswer: {
+            const auto value = MessagePack::deserialize<PackedAnswer>(serialized);
+            if (status == MessageStatus::Response && value.has_value()) {
+                receive_storage_answer(value.value());
             }
             break;
         }
@@ -2938,6 +2954,12 @@ namespace ExtraChain::Consensus {
         responder.add_identifier(identifier);
         node_.network()->send_message(payload, message_type, SendMode::Focused, status, responder);
     }
+
+    // The storage checks send their challenges from consensus_service_storage.cpp.
+    template void ConsensusService::send_to_peer(const PackedChallenge&,
+                                                 MessageType,
+                                                 const std::string&,
+                                                 MessageStatus);
 
     void ConsensusService::send_to_validators(const auto& payload, MessageType message_type) {
         send_to_validators(payload, message_type, MessageStatus::NoStatus);

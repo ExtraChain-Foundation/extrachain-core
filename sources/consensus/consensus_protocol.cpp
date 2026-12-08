@@ -110,6 +110,8 @@ namespace ExtraChain::Consensus {
             case IntentOperation::StakeDeposit:
             case IntentOperation::StakeExit:
             case IntentOperation::StakeEvidence:
+            case IntentOperation::StorageUnits:
+            case IntentOperation::StorageAttest:
                 return true;
             case IntentOperation::EpochChange:
                 return false;
@@ -125,6 +127,8 @@ namespace ExtraChain::Consensus {
                 return intent.receiver.is_zero() && intent.token.is_zero();
             case IntentOperation::StakeExit:
             case IntentOperation::StakeEvidence:
+            case IntentOperation::StorageUnits:
+            case IntentOperation::StorageAttest:
                 return intent.receiver == intent.network_id && intent.token.is_zero() && intent.amount == "0";
             default:
                 return !intent.receiver.is_zero();
@@ -169,6 +173,8 @@ namespace ExtraChain::Consensus {
                 return TransactionType::Burn;
             case IntentOperation::StakeExit:
             case IntentOperation::StakeEvidence:
+            case IntentOperation::StorageUnits:
+            case IntentOperation::StorageAttest:
                 return TransactionType::StakeRequest;
             }
             return std::nullopt;
@@ -514,6 +520,7 @@ namespace ExtraChain::Consensus {
                    || operation == IntentOperation::StorageUnregister || operation == IntentOperation::StorageProof
                    || operation == IntentOperation::Cancel || operation == IntentOperation::StakeDeposit
                    || operation == IntentOperation::StakeExit || operation == IntentOperation::StakeEvidence
+                   || operation == IntentOperation::StorageUnits || operation == IntentOperation::StorageAttest
                    || is_contract_operation(operation);
         };
         std::size_t                    selected_bytes     = 0;

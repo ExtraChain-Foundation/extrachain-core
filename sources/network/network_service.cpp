@@ -2183,7 +2183,9 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::ConsensusIntent:
     case MessageType::ConsensusBootstrapRequest:
     case MessageType::ConsensusBootstrapResponse:
-    case MessageType::ConsensusRecovery: {
+    case MessageType::ConsensusRecovery:
+    case MessageType::ConsensusStorageChallenge:
+    case MessageType::ConsensusStorageAnswer: {
         if (node->consensus() != nullptr) {
             node->consensus()->receive_network_message(type, status, serialized, responder, identifier);
         }

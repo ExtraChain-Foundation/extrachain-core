@@ -210,13 +210,36 @@ namespace ExtraChain::Consensus {
         std::uint64_t storage_factor = 1;
         // During these first epochs the weight is the stake alone.
         std::uint64_t bootstrap_epochs = 0;
+        // A packed storage unit: `packing_lanes` RandomX scratchpads of 2 MiB after `packing_programs`
+        // programs (consensus/storage_packing.h). The defaults are the test values of stage 4.
+        std::uint32_t packing_lanes    = 32;
+        std::uint32_t packing_programs = 16'384;
+        // Each check round, checkers that the sortition selects for a participant ask it for blocks of
+        // one unit. A checker accepts an answer that comes within the answer time and the network
+        // allowance; a unit takes longer to make again.
+        std::uint64_t check_round_ms   = 30ULL * 60ULL * 1'000ULL;
+        std::uint64_t check_answer_ms  = 1'000;
+        std::uint64_t check_network_ms = 1'000;
+        std::uint64_t checker_seats    = 64;
+        std::uint32_t check_blocks     = 4;
+        // A participant keeps its units only while more than this part of the checker seats, in units of
+        // 0.01 %, accept its answers.
+        std::uint64_t check_pass_basis_points = 6'667;
 
         MSGPACK_DEFINE(epoch_duration_ms,
                        evidence_epochs,
                        penalty_basis_points,
                        minimum_stake_units,
                        storage_factor,
-                       bootstrap_epochs)
+                       bootstrap_epochs,
+                       packing_lanes,
+                       packing_programs,
+                       check_round_ms,
+                       check_answer_ms,
+                       check_network_ms,
+                       checker_seats,
+                       check_blocks,
+                       check_pass_basis_points)
     };
 
     struct ConsensusHeader {

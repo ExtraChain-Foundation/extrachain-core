@@ -132,6 +132,8 @@ enum class MessageType {
     ConsensusBootstrapResponse  = 133,
     ConsensusRecovery           = 134,
     ConsensusRelay              = 135,
+    ConsensusStorageChallenge   = 136,
+    ConsensusStorageAnswer      = 137,
 
     Unknown = 250
 };

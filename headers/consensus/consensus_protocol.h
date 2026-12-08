@@ -61,7 +61,11 @@ namespace ExtraChain::Consensus {
         // Ends the stake. The coins come back after the evidence period.
         StakeExit,
         // Two signed votes of one participant for two blocks of one view. The metadata is a DoubleVote.
-        StakeEvidence
+        StakeEvidence,
+        // The packed units that the stake of the sender keeps. The metadata is the decimal count.
+        StorageUnits,
+        // The result of one storage check of a checker. The metadata is a StorageAttestation.
+        StorageAttest
     };
 
     enum class IntentStatus : std::uint8_t {

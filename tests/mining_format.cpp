@@ -17,7 +17,11 @@ namespace {
         constexpr std::size_t StateOffset = 3 + 64;
         TEST_REQUIRE(snapshot.size() > StateOffset && snapshot[StateOffset] == char(0x98));
         snapshot[StateOffset] = char(0x9a);
-        return snapshot + std::string("\x80\x96\xce\x00\x36\xee\x80\x15\xcd\x01\xf4\x00\x01\x00", 14);
+        return snapshot
+               + std::string(
+                   "\x80\x9e\xce\x00\x36\xee\x80\x15\xcd\x01\xf4\x00\x01\x00\x20\xcd\x40\x00\xce\x00\x1b"
+                   "\x77\x40\xcd\x03\xe8\xcd\x03\xe8\x40\x04\xcd\x1a\x0b",
+                   34);
     }
 
     void check_fixture(const std::string& encoded_epoch,

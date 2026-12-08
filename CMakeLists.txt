@@ -173,6 +173,8 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_engine.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_protocol.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/intent_store.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/storage_packing.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/storage_checks.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/light_client.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_service.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_types.h
@@ -277,6 +279,9 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_transaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/mining_replay.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/intent_store.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/storage_packing.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/storage_checks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_service_storage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/light_client.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/balance_snapshot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_service.cpp
@@ -418,6 +423,25 @@ set(bip3x_USE_OPENSSL_RANDOM
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../extrachain-3rdparty/bip3x
                  ${CMAKE_CURRENT_BINARY_DIR}/bip3x)
 
+# RandomX 1.2.1 packs the storage units of the consensus. Core uses VM methods outside its C API, so the
+# version is fixed in extrachain-3rdparty.
+set(EXTRACHAIN_RANDOMX_DIR ${CMAKE_CURRENT_LIST_DIR}/../extrachain-3rdparty/RandomX)
+if(NOT EXISTS ${EXTRACHAIN_RANDOMX_DIR}/src/randomx.h)
+  message(FATAL_ERROR "RandomX 1.2.1 is missing from extrachain-3rdparty")
+endif()
+add_subdirectory(${EXTRACHAIN_RANDOMX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/randomx EXCLUDE_FROM_ALL)
+# RandomX marks its assembler sources as C. With the policies of Core, CMake then gives `-x c` to the
+# compiler, so they are compiled as assembler here.
+if(NOT MSVC)
+  enable_language(ASM)
+  set_source_files_properties(${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_x86_static.S
+                              ${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_a64_static.S
+                              ${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_rv64_static.S
+                              TARGET_DIRECTORY randomx PROPERTIES LANGUAGE ASM)
+endif()
+target_include_directories(extrachain-core
+  PRIVATE ${EXTRACHAIN_RANDOMX_DIR}/src)
+
 target_include_directories(
   extrachain-core
   PUBLIC ${CMAKE_CURRENT_LIST_DIR}/../extrachain-3rdparty/bip3x/include)
@@ -430,6 +454,7 @@ target_link_libraries(
   msgpack-cxx
   fmt::fmt-header-only
   BLAKE3::blake3
+  randomx
   unofficial::hash-library
   magic_enum::magic_enum
   Boost::boost
