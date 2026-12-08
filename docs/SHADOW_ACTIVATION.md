@@ -101,7 +101,8 @@ network only logs timeout certificates; heights advance when requests arrive.
 ## Voting
 
 - Each vote step selects seats by VRF sortition in proportion to the weights. A certificate needs
-  `quorum_seats` seats of the step. The weight is the declared stake in the first two epochs; later
+  `quorum_seats` seats of the step, or the same share of the total weight when the total weight is
+  below the expected seats. The weight is the declared stake in the first two epochs; later
   it is `min(storage, k × stake)` from the stake state.
 - Each participant with a proposal seat can propose. A node votes for the proposal with the lowest
   rank that it received in the proposal wait time.

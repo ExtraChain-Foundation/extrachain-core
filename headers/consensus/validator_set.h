@@ -48,6 +48,7 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] std::string proposal_rank(const ValidatorRecord& validator,
                                                 std::uint64_t          view,
                                                 std::string_view       proof) const;
+        // Below the expected seats each unit of weight is a seat, so the quorum is the same share of the weight.
         [[nodiscard]] bool        has_quorum(std::uint64_t seats) const noexcept;
 
     private:
@@ -58,6 +59,7 @@ namespace ExtraChain::Consensus {
         ValidatorSet                 validators_;
         std::vector<ValidatorRecord> active_;
         std::uint64_t                total_weight_ = 0;
+        std::uint64_t                quorum_seats_ = 0;
         std::string                  hash_;
         // Each certificate repeats the proofs of its signers. A proof is checked once; the copies of a
         // view share the results.

@@ -91,6 +91,14 @@ namespace ExtraChain::Consensus {
         for (const auto& validator : active_) {
             total_weight_ += validator.weight;
         }
+        // Four participants of 1 ExC have 4 seats in all: a fixed quorum of 5,049 would stop the chain
+        quorum_seats_ = validators_.quorum_seats;
+        if (total_weight_ < validators_.expected_seats) {
+            const auto scaled = (static_cast<unsigned __int128>(total_weight_) * validators_.quorum_seats
+                                 + validators_.expected_seats - 1)
+                                / validators_.expected_seats;
+            quorum_seats_ = static_cast<std::uint64_t>(scaled);
+        }
     }
 
     std::expected<ValidatorSetView, ConsensusError> ValidatorSetView::create(ValidatorSet validators) {
@@ -197,7 +205,7 @@ namespace ExtraChain::Consensus {
     }
 
     bool ValidatorSetView::has_quorum(std::uint64_t seats) const noexcept {
-        return seats >= validators_.quorum_seats;
+        return seats >= quorum_seats_;
     }
 
     std::optional<SortitionTicket> draw_seats(const ValidatorSetView& validators,

@@ -65,7 +65,8 @@ The network actor of the genesis has no right in protocol 9. Owner decisions of 
   epoch is calculated from the final stake state, not signed by a key. It has no `governance_*` fields.
 - `Vote` and `TimeoutVote` get `sortition_proof` and `seats`. The signature covers both.
 - `QuorumCertificate` and `TimeoutCertificate` get one proof and one seat count for each signer.
-  A certificate needs `quorum_seats` seats.
+  A certificate needs `quorum_seats` seats. When the total weight is below the expected seats, each unit
+  of weight is a seat, and the quorum is the same share of the total weight.
 - `Proposal` gets `sortition_proof`. Each participant with a proposal seat can propose. A node
   votes for the proposal with the lowest rank that it received in the proposal wait time.
 - Each participant with weight checks each proposal and timeout of a view and keeps the lock on
