@@ -8,6 +8,8 @@
  * or (at your option) any later version.
  */
 
+#include <unordered_map>
+#include <mutex>
 #include "consensus/validator_set.h"
 
 #include <algorithm>
@@ -73,12 +75,19 @@ namespace ExtraChain::Consensus {
                                  record.consensus_signature);
     }
 
+    struct ValidatorSetView::SeatCache {
+        static constexpr std::size_t                   MaximumEntries = 65'536;
+        std::mutex                                     mutex;
+        std::unordered_map<std::string, std::uint64_t> seats;
+    };
+
     ValidatorSetView::ValidatorSetView(ValidatorSet                 validators,
                                        std::vector<ValidatorRecord> active,
                                        std::string                  hash)
         : validators_(std::move(validators))
         , active_(std::move(active))
-        , hash_(std::move(hash)) {
+        , hash_(std::move(hash))
+        , seat_cache_(std::make_shared<SeatCache>()) {
         for (const auto& validator : active_) {
             total_weight_ += validator.weight;
         }
@@ -154,15 +163,27 @@ namespace ExtraChain::Consensus {
                                           std::uint64_t          view,
                                           Sortition::Step        step,
                                           std::string_view       proof) const {
-        const auto key = raw_vrf_key(validator.vrf_public_key);
-        if (!key.has_value()) {
-            return 0;
+        auto cache_key = validator.validator_id;
+        cache_key.append(1, ':').append(std::to_string(view)).append(1, ':');
+        cache_key.append(std::to_string(static_cast<int>(step))).append(1, ':').append(proof);
+        {
+            std::lock_guard lock(seat_cache_->mutex);
+            const auto      known = seat_cache_->seats.find(cache_key);
+            if (known != seat_cache_->seats.end())
+                return known->second;
         }
-        const auto output = Vrf::verify(key.value(), sortition_input(view, step), proof);
-        if (!output.has_value()) {
-            return 0;
+        std::uint64_t result = 0;
+        const auto    key    = raw_vrf_key(validator.vrf_public_key);
+        if (key.has_value()) {
+            const auto output = Vrf::verify(key.value(), sortition_input(view, step), proof);
+            if (output.has_value())
+                result = Sortition::seats(output.value(), validator.weight, total_weight_, expected_seats(step));
         }
-        return Sortition::seats(output.value(), validator.weight, total_weight_, expected_seats(step));
+        std::lock_guard lock(seat_cache_->mutex);
+        if (seat_cache_->seats.size() >= SeatCache::MaximumEntries)
+            seat_cache_->seats.clear();
+        seat_cache_->seats.emplace(std::move(cache_key), result);
+        return result;
     }
 
     std::string ValidatorSetView::proposal_rank(const ValidatorRecord& validator,
@@ -272,7 +293,8 @@ namespace ExtraChain::Consensus {
             .epoch                     = 1,
             .activation_height         = start.activation_height,
             .previous_finalized_height = start.activation_height - 1,
-            .first_dag_section         = start.activation_dag_section,
+            // The first block covers the sections after the boundary up to the activation section.
+            .first_dag_section = start.activation_dag_section - ShadowSectionInterval + 1,
             .previous_section_root     = start.boundary_section_root,
             .validator_set_hash        = hash_validator_set(validators),
             .start_time_ms             = start.start_time_ms,

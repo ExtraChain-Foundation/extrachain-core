@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <string>
@@ -50,12 +51,17 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] bool        has_quorum(std::uint64_t seats) const noexcept;
 
     private:
+        struct SeatCache;
+
         ValidatorSetView(ValidatorSet validators, std::vector<ValidatorRecord> active, std::string hash);
 
         ValidatorSet                 validators_;
         std::vector<ValidatorRecord> active_;
         std::uint64_t                total_weight_ = 0;
         std::string                  hash_;
+        // Each certificate repeats the proofs of its signers. A proof is checked once; the copies of a
+        // view share the results.
+        std::shared_ptr<SeatCache> seat_cache_;
     };
 
     // The seats and the proof of a participant that has a VRF key.

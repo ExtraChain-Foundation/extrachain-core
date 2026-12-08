@@ -838,8 +838,8 @@ namespace ExtraChain::Consensus {
         const auto& sortition = start.sortition;
         const auto& stake     = start.stake;
         if (start.protocol_version != ProtocolVersion || start.network_id.is_zero() || start.activation_height == 0
-            || start.activation_dag_section % ShadowSectionInterval != 0
-            || (start.activation_dag_section == 0) != start.boundary_section_root.empty()
+            || start.activation_dag_section < ShadowSectionInterval
+            || start.activation_dag_section % ShadowSectionInterval != 0 || start.boundary_section_root.empty()
             || start.seed.size() != 64 || start.proposal_timeout_ms == 0
             || start.maximum_timeout_ms < start.proposal_timeout_ms || start.maximum_batch_bytes == 0
             || start.maximum_batch_bytes > MaximumShadowBatchBytes || sortition.expected_seats == 0

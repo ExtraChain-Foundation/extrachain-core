@@ -113,10 +113,11 @@ namespace ExtraChain::Consensus::Vrf {
 
             // A root of a square: p = 5 (mod 8), so a^((p+3)/8) is a root of a or of -a.
             Integer square_root(const Integer& value) {
-                const auto a    = reduce(value);
-                auto       root = power(a, (p() + 3) / 8);
+                static const Integer root_of_minus_one = power(2, (p() - 1) / 4);
+                const auto           a                 = reduce(value);
+                auto                 root              = power(a, (p() + 3) / 8);
                 if (reduce(root * root) != a)
-                    root = reduce(root * power(2, (p() - 1) / 4));
+                    root = reduce(root * root_of_minus_one);
                 return root;
             }
 
@@ -133,28 +134,14 @@ namespace ExtraChain::Consensus::Vrf {
             }
         } // namespace Field
 
-        struct EdwardsPoint {
-            Field::Integer x;
-            Field::Integer y;
-        };
-
-        // edwards25519 is -x^2 + y^2 = 1 + d x^2 y^2. The addition law is complete: a = -1 is a square and d
-        // is not, so it also doubles a point and accepts the points of small order.
-        EdwardsPoint add(const EdwardsPoint& first, const EdwardsPoint& second) {
-            static const Field::Integer d = Field::reduce(-121665 * Field::inverse(121666));
-            const auto product = Field::reduce(d * first.x * second.x * first.y * second.y);
-            return { Field::reduce((first.x * second.y + first.y * second.x) * Field::inverse(1 + product)),
-                     Field::reduce((first.y * second.y + first.x * second.x) * Field::inverse(1 - product)) };
-        }
-
-        Point encode(const EdwardsPoint& point) {
+        Point encode(const Field::Integer& x, const Field::Integer& y) {
             Point bytes {};
-            auto  y = point.y;
+            auto  value = y;
             for (auto& byte : bytes) {
-                byte = static_cast<unsigned char>(y & 0xff);
-                y >>= 8;
+                byte = static_cast<unsigned char>(value & 0xff);
+                value >>= 8;
             }
-            if (Field::sign(point.x))
+            if (Field::sign(x))
                 bytes[31] |= 0x80;
             return bytes;
         }
@@ -176,15 +163,24 @@ namespace ExtraChain::Consensus::Vrf {
             const auto s      = square ? x1 : reduce(-x1 - J);
             const auto t      = Field::root_with_sign(square ? gx1 : curve(s), square);
 
-            EdwardsPoint point { 0, 1 };
+            // The identity when a denominator is zero, as in the exceptional case of RFC 9380.
+            Field::Integer x = 0;
+            Field::Integer y = 1;
             if (t != 0 && reduce(s + 1) != 0) {
-                static const auto c1 = Field::root_with_sign(-486664, false);
-                point         = EdwardsPoint { .x = reduce(c1 * s * Field::inverse(t)),
-                                               .y = reduce((s - 1) * Field::inverse(s + 1)) };
+                static const auto c1      = Field::root_with_sign(-486664, false);
+                const auto        inverse = Field::inverse(reduce(t * (s + 1)));
+                x                         = reduce(c1 * s * (s + 1) * inverse);
+                y                         = reduce((s - 1) * t * inverse);
             }
-            const auto doubled = add(point, point);
-            const auto times4  = add(doubled, doubled);
-            return encode(add(times4, times4));
+            // The point is on the curve, so the complete addition of libsodium doubles it three times.
+            Point point = encode(x, y);
+            for (int doubling = 0; doubling < 3; ++doubling) {
+                Point doubled {};
+                if (crypto_core_ed25519_add(doubled.data(), point.data(), point.data()) != 0)
+                    return Point {};
+                point = doubled;
+            }
+            return point;
         }
 
         // encode_to_curve of the edwards25519_XMD:SHA-512_ELL2_NU_ suite.
