@@ -54,6 +54,8 @@ namespace ExtraChain::Consensus {
 
         static std::expected<void, ConsensusError> write_identity(const std::filesystem::path& directory,
                                                                   const IdentityDocument&      identity);
+        // New keys of a participant: a vote key and a VRF key that only this node has.
+        static IdentityDocument make_identity();
         // Only for a test network: a network in Core uses the document Core contains.
         static std::expected<void, ConsensusError> write_start_document(const std::filesystem::path& directory,
                                                                         const StartDocumentV1&       start);
@@ -88,6 +90,11 @@ namespace ExtraChain::Consensus {
         // The participants of the next epoch.
         [[nodiscard]] const ValidatorSet&                        next_validators() const noexcept;
         [[nodiscard]] std::vector<EpochStartV1>                  epoch_starts() const;
+        // The keys of this node, also while no epoch has it as a participant.
+        [[nodiscard]] const std::optional<IdentityDocument>& identity() const noexcept;
+        // Writes the keys of this node. They are used from the first epoch that has the node as a
+        // participant. A node keeps its first keys.
+        std::expected<void, ConsensusError> adopt_identity(const IdentityDocument& identity);
 
     private:
         ShadowConsensus(std::filesystem::path              directory,

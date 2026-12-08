@@ -290,8 +290,8 @@ int main(int argc, char* argv[]) {
     node->cleanUp();
     node.reset();
 
-    // A stand weight is a number of stake units; one unit of EXC_SHADOW_WEIGHTS is StandWeightUnits.
-    constexpr std::uint64_t StandWeightUnits = 1'000'000;
+    // One unit of EXC_SHADOW_WEIGHTS is one ExC of stake of the first participant.
+    constexpr std::uint64_t    StandWeightUnits = NativeCoinUnits;
     std::vector<std::uint64_t> weights(node_count, 1);
     if (const char* text = std::getenv("EXC_SHADOW_WEIGHTS"); text != nullptr) {
         std::istringstream input(text);
@@ -334,6 +334,16 @@ int main(int argc, char* argv[]) {
         .seed                   = Utils::calculate_hash(network_id.to_string() + Utils::generate_random_hex(32)),
     };
     start.stake.minimum_stake_units = StandWeightUnits;
+    // The first participants need time to pack and prove storage: until then the weight is the stake.
+    start.stake.bootstrap_epochs = 24;
+    if (const char* text = std::getenv("EXC_SHADOW_BOOTSTRAP_EPOCHS"); text != nullptr) {
+        const auto epochs = std::strtoull(text, nullptr, 10);
+        if (epochs == 0 || epochs > 10'000) {
+            std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_BOOTSTRAP_EPOCHS must be from 1 to 10000\n");
+            return 64;
+        }
+        start.stake.bootstrap_epochs = epochs;
+    }
     if (mining_test) {
         // Explicit fixtures: 32 ExC, or 1,000 ExC across the long test. Neither is a production schedule.
         const MiningEmissionSegment segment = long_test_flag == nullptr

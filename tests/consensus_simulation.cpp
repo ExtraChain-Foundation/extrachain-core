@@ -32,6 +32,16 @@ namespace {
         std::uint64_t minimum_blocks     = 5;
         std::uint64_t timeout_ms         = 4'000;
         std::uint64_t maximum_timeout_ms = 30'000;
+        // Attacks. These validators send and get no message in the trouble time.
+        std::set<std::size_t> offline;
+        // These validators never propose a block: they censor all transactions of their views.
+        std::set<std::size_t> withhold;
+        // These validators start only when the trouble time ends: they enter a running network.
+        std::set<std::size_t> late;
+        // These validators stop for all time in the middle of the trouble time: they leave the network.
+        std::set<std::size_t> leave;
+        // Less than a quorum is online in the trouble time, so no block can become final then.
+        bool stall = false;
     };
 
     struct Block {
@@ -57,8 +67,19 @@ namespace {
                 if (scenario_.twins.contains(index))
                     nodes_.push_back(Node { .validator = index, .faulty = true });
             }
-            for (std::size_t node = 0; node < nodes_.size(); ++node)
-                start(node);
+            for (std::size_t node = 0; node < nodes_.size(); ++node) {
+                if (scenario_.late.contains(nodes_[node].validator))
+                    schedule_global(scenario_.trouble_ms, [this, node] {
+                        start(node);
+                    });
+                else
+                    start(node);
+                if (scenario_.leave.contains(nodes_[node].validator))
+                    schedule_global(scenario_.trouble_ms / 2, [this, node] {
+                        nodes_[node].gone = true;
+                        ++nodes_[node].incarnation;
+                    });
+            }
         }
 
         void run() {
@@ -69,12 +90,15 @@ namespace {
                 plan_restart();
             run_until(scenario_.trouble_ms);
             std::map<std::size_t, std::uint64_t> healed;
-            for (std::size_t node = 0; node < nodes_.size(); ++node)
+            for (std::size_t node = 0; node < nodes_.size(); ++node) {
                 healed[node] = height(node);
+                TEST_REQUIRE_MESSAGE(!scenario_.stall || nodes_[node].faulty || healed[node] == 0,
+                                     "a block became final without a quorum");
+            }
             run_until(end);
             std::uint64_t highest = 0;
             for (std::size_t node = 0; node < nodes_.size(); ++node) {
-                if (nodes_[node].faulty)
+                if (!counted(node))
                     continue;
                 highest = std::max(highest, height(node));
                 TEST_REQUIRE_MESSAGE(height(node) >= healed.at(node) + scenario_.minimum_blocks,
@@ -85,7 +109,7 @@ namespace {
             // node must still reach every height that another one had.
             run_until(end + CatchUpMs);
             for (std::size_t node = 0; node < nodes_.size(); ++node)
-                TEST_REQUIRE_MESSAGE(nodes_[node].faulty || height(node) >= highest,
+                TEST_REQUIRE_MESSAGE(!counted(node) || height(node) >= highest,
                                      "node " + std::to_string(node) + " does not reach height "
                                          + std::to_string(highest));
             check_proofs();
@@ -103,6 +127,7 @@ namespace {
         struct Node {
             std::size_t                          validator = 0;
             bool                                 faulty    = false;
+            bool                                 gone      = false;
             std::unique_ptr<ConsensusEngine>     engine;
             std::uint64_t                        incarnation   = 0;
             std::uint64_t                        timer         = 0;
@@ -151,7 +176,16 @@ namespace {
         }
 
         [[nodiscard]] std::uint64_t height(std::size_t node) const {
-            return nodes_[node].engine->safety_state().finalized_height;
+            return nodes_[node].engine ? nodes_[node].engine->safety_state().finalized_height : 0;
+        }
+
+        // The checks of progress and proofs are for the correct validators that stay in the network.
+        [[nodiscard]] bool counted(std::size_t node) const {
+            return !nodes_[node].faulty && !nodes_[node].gone;
+        }
+
+        [[nodiscard]] bool offline(std::size_t node) const {
+            return !healthy() && scenario_.offline.contains(nodes_[node].validator);
         }
 
         void schedule(std::size_t node, std::uint64_t delay, std::function<void()> action) {
@@ -173,6 +207,10 @@ namespace {
             if (now_ + wait >= scenario_.trouble_ms)
                 return;
             schedule_global(wait, [this, node] {
+                if (!nodes_[node].engine || nodes_[node].gone) {
+                    plan_restart();
+                    return;
+                }
                 // The node loses its memory and all messages on the way to it.
                 const auto before = nodes_[node].engine->safety_state();
                 ++nodes_[node].incarnation;
@@ -205,6 +243,8 @@ namespace {
         }
 
         void send(std::size_t from, std::size_t to, Message message) {
+            if (!nodes_[to].engine || nodes_[from].gone || nodes_[to].gone || offline(from) || offline(to))
+                return;
             if (!healthy() && (nodes_[from].group != nodes_[to].group || pick(0, 99) < scenario_.loss_percent)) {
                 return;
             }
@@ -248,7 +288,7 @@ namespace {
             auto&       self  = nodes_[node];
             const auto& state = self.engine->safety_state();
             if (committee_.leader(state.current_view) != self.validator || self.proposed_view >= state.current_view
-                || state.last_voted_view >= state.current_view) {
+                || state.last_voted_view >= state.current_view || scenario_.withhold.contains(self.validator)) {
                 return;
             }
             auto made = propose(*self.engine, "node-" + std::to_string(node));
@@ -372,7 +412,7 @@ namespace {
 
         void check_proofs() {
             for (std::size_t node = 0; node < nodes_.size(); ++node) {
-                if (nodes_[node].faulty)
+                if (!counted(node))
                     continue;
                 for (std::uint64_t after = 0; after < height(node);) {
                     const auto proofs = nodes_[node].engine->finality_proofs_after(after, 32);
@@ -554,6 +594,25 @@ int main(int argc, char** argv) {
           .restart        = false,
           .check_ms       = 5'000,
           .minimum_blocks = 8 },
+        // Attacks of stage 9. The faulty weight is 33 of 100: the correct weight is exactly a quorum.
+        { .name = "faulty weight of one third", .weights = { 33, 17, 17, 17, 16 }, .twins = { 0 } },
+        { .name    = "one isolated validator",
+          .weights = { 1, 1, 1, 1, 1, 1, 1 },
+          .split   = false,
+          .restart = false,
+          .offline = { 3 } },
+        { .name    = "mass failure of three of seven",
+          .weights = { 1, 1, 1, 1, 1, 1, 1 },
+          .split   = false,
+          .offline = { 1, 2, 3 },
+          .stall   = true },
+        { .name     = "two censoring leaders",
+          .weights  = { 1, 1, 1, 1, 1, 1, 1 },
+          .split    = false,
+          .restart  = false,
+          .withhold = { 1, 4 } },
+        { .name = "two validators enter", .weights = { 1, 1, 1, 1, 1, 1, 1 }, .split = false, .late = { 5, 6 } },
+        { .name = "one validator leaves", .weights = { 1, 1, 1, 1, 1, 1, 1 }, .leave = { 6 } },
     };
     TestSupport::Runner runner;
     for (const auto& scenario : scenarios) {

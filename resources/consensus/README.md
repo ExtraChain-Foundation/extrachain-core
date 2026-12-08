@@ -7,5 +7,5 @@ network document. A node of that network then needs no `consensus/start.msgpack`
 and a document in the profile cannot replace the built-in one.
 
 Neither file exists yet. The test network needs a new start document of protocol 9 at its next
-boundary section (`docs/SHADOW_ACTIVATION.md`). The main network document needs the values of the
+boundary section (`docs/TEST_NETWORK.md`). The main network document needs the values of the
 owner (`docs/OPEN_CONSENSUS.md`).

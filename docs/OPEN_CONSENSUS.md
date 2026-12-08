@@ -17,6 +17,9 @@ vault: `ExtraChain/stake-storage-consensus.md`.
   and 10% offline weight.
 - The start document holds all parameters. The test network uses test values. The owner sets the
   values of the main network and the ExC distribution before the launch.
+- The first participants have the stake that the start document declares, in the stake state from the
+  start. It is part of the ExC distribution. Without it, the first deposit would replace all of them.
+- Each account enters and leaves by its own signed requests. No permission is necessary.
 - The ROCC mint right moves into the ROCC contract with the same formula for now. ROCC is never
   stake.
 
@@ -35,7 +38,8 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | Storage weight | Packed filler units, checks by checkers that the sortition selects, weight for each epoch | Done in the first version (see "Storage weight"). Client data with Reed-Solomon parts, slots, repair, and the 10% limit are open |
 | Registries | Token allocations from the history, ROCC mint in its contract, toolchains by package hash, Thoth in the account namespace, owner-only vectors | Done (see "Network actor") |
 | Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network document waits for the restart of the test network on protocol 9; the main network document waits for the owner values |
-| Test network | Fault cycles, partitions, 1/3 faulty weight, long runs | Open. Core tests cover epoch changes, restarts and a light client |
+| Entry and exit | `ConsensusService::submit_stake_deposit`, `submit_stake_exit`, `stake_status`; the node makes its own keys at the first deposit | Done in Core (`stake-entry`). The console and the applications do not call it yet. See `OPERATOR_GUIDE.md` |
+| Test network | Attacks: 1/3 faulty weight, isolation, censorship, mass failure, entry, exit; start values and checks | Short tests done (`consensus-simulation`, `stake-entry`, `TEST_NETWORK.md`). Long runs and real partitions are open |
 
 The test values: epochs of 1 hour, an evidence period of 21 epochs, a penalty of 5%, and a minimum
 stake and `k` for stands. Protocol 9 needs `shadow_consensus_v9` in the handshake. It does not read

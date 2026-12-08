@@ -254,8 +254,11 @@ namespace ExtraChain::Consensus {
             return std::unexpected(verifier.error());
         const auto& network  = consensus_->engine().validators().document().network_id;
         const auto  boundary = consensus_->configuration().activation_dag_section;
-        const auto  initial  = configure_mining_state(network, boundary, consensus_->mining_policy(),
-                                                    consensus_->start().stake);
+        const auto  initial  = configure_mining_state(network,
+                                                    boundary,
+                                                    consensus_->mining_policy(),
+                                                    consensus_->start().stake,
+                                                    consensus_->start().participants);
         if (!initial.has_value())
             return std::unexpected(initial.error());
         MiningSnapshot  snapshot { { }, initial.value() };

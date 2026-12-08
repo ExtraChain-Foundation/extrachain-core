@@ -43,6 +43,14 @@ namespace ExtraChain::Consensus {
     // The base units of a decimal amount of the native coin, or nothing for more than eight decimals.
     [[nodiscard]] std::optional<std::uint64_t> native_units(std::string_view amount);
 
+    // The metadata of a deposit: the record of the participant, signed by its account. It names the vote
+    // key, the VRF key, and the node of the participant.
+    std::expected<std::string, ConsensusError> stake_deposit_metadata(const ActorId&           network,
+                                                                      const Actor<KeyPrivate>& account,
+                                                                      const KeyPrivate&        vote_key,
+                                                                      std::string_view         vrf_public_key,
+                                                                      std::string              node_identifier);
+
     // A deposit: the Burn transaction of a StakeDeposit intent.
     std::expected<void, ConsensusError> apply_stake_deposit(MiningState& state, const IntentEnvelope& envelope);
     // An exit or evidence of a fault; `parent_time` is the block time that the batch carries.

@@ -91,6 +91,18 @@ namespace ExtraChain::Consensus {
         return units;
     }
 
+    std::expected<std::string, ConsensusError> stake_deposit_metadata(const ActorId&           network,
+                                                                      const Actor<KeyPrivate>& account,
+                                                                      const KeyPrivate&        vote_key,
+                                                                      std::string_view         vrf_public_key,
+                                                                      std::string              node_identifier) {
+        const auto record =
+            make_validator_record(network, account, vote_key, vrf_public_key, std::move(node_identifier));
+        if (!record.has_value())
+            return std::unexpected(record.error());
+        return Utils::to_base64(MessagePack::serialize(record.value()));
+    }
+
     std::expected<void, ConsensusError> apply_stake_deposit(MiningState& state, const IntentEnvelope& envelope) {
         const auto& intent = envelope.intent;
         if (intent.operation != IntentOperation::StakeDeposit || intent.network_id != state.network

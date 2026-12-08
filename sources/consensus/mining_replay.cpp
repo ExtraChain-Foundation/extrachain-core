@@ -8,11 +8,21 @@ namespace ExtraChain::Consensus {
         const ActorId&                             network,
         std::uint64_t                              boundary,
         const std::optional<MiningEmissionPolicy>& policy,
-        const StakeParameters&                     stake) {
+        const StakeParameters&                     stake,
+        const std::vector<ValidatorRecord>&        participants) {
         auto state = create_mining_state(network, boundary);
         if (!state.has_value())
             return std::unexpected(state.error());
         state.value().stake = stake;
+        for (const auto& participant : participants) {
+            auto& entry = state.value().stakes[participant.actor_id.to_string()];
+            if (entry.units != 0)
+                return std::unexpected(ConsensusError::InvalidValidatorSet);
+            entry.record        = participant;
+            entry.record.epoch  = 0;
+            entry.record.weight = 1;
+            entry.units         = participant.weight;
+        }
         // Policy epochs are periods of block time, so one before activation is simply never started.
         if (policy.has_value() && !mining_policy_total(policy.value()).has_value())
             return std::unexpected(ConsensusError::InvalidPolicy);
