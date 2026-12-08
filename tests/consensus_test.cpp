@@ -10,45 +10,37 @@
 #include "utils/db_connector.h"
 #include "utils/exc_utils.h"
 #include "utils/exc_utils_base64.h"
+#include "open_consensus_support.h"
 
 namespace {
     using namespace ExtraChain::Consensus;
 
+    // Participants with one seat each in every step, so a quorum is more than two thirds of them.
     struct Fixture {
-        std::size_t                    validator_count;
-        Actor<KeyPrivate>              governance;
-        std::vector<Actor<KeyPrivate>> actors;
-        std::vector<KeyPrivate>        keys;
-        ValidatorSet                   validator_set;
-        ValidatorSetView               view;
+        Actor<KeyPrivate>                       network;
+        std::vector<OpenConsensus::Participant> participants;
+        ValidatorSet                            validator_set;
+        ValidatorSetView                        view;
 
         explicit Fixture(std::size_t count = 4)
-            : validator_count(count)
-            , view(make_view()) {
+            : view(make_view(count)) {
+        }
+
+        [[nodiscard]] const KeyPrivate& key(std::size_t index) const {
+            return participants.at(index).key;
+        }
+
+        [[nodiscard]] std::size_t leader(std::uint64_t view_number) const {
+            return OpenConsensus::leader(view, participants, view_number);
         }
 
     private:
-        ValidatorSetView make_view() {
-            governance.create(ActorType::Service);
-            for (std::size_t index = 0; index < validator_count; ++index) {
-                Actor<KeyPrivate> actor;
-                actor.create(ActorType::Service);
-                KeyPrivate key;
-                key.generate_random();
-                const auto record =
-                    make_validator_record(governance.id(), 1, actor, key, "validator-" + std::to_string(index), 0);
-                if (!record.has_value()) {
-                    throw std::runtime_error("cannot create validator record");
-                }
-                actors.push_back(actor);
-                keys.push_back(key);
-                validator_set.validators.push_back(record.value());
-            }
-            const auto signed_set = make_validator_set(governance.id(), 1, validator_set.validators, governance);
-            if (!signed_set.has_value()) {
-                throw std::runtime_error("cannot create validator set");
-            }
-            validator_set      = signed_set.value();
+        ValidatorSetView make_view(std::size_t count) {
+            network.create(ActorType::Service);
+            for (std::size_t index = 0; index < count; ++index)
+                participants.push_back(
+                    OpenConsensus::random_participant(network.id(), "validator-" + std::to_string(index)));
+            validator_set      = OpenConsensus::make_set(network.id(), 1, participants);
             const auto created = ValidatorSetView::create(validator_set);
             if (!created.has_value()) {
                 throw std::runtime_error("cannot validate validator set");
@@ -58,8 +50,8 @@ namespace {
     };
 
     std::size_t identity_index(const Fixture& fixture, std::string_view validator_id) {
-        for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
-            if (validator_id_for(fixture.keys[index].public_key()) == validator_id) {
+        for (std::size_t index = 0; index < fixture.participants.size(); ++index) {
+            if (fixture.participants[index].validator_id() == validator_id) {
                 return index;
             }
         }
@@ -147,29 +139,34 @@ int main() {
     auto reordered = fixture.validator_set;
     std::ranges::reverse(reordered.validators);
     const auto reordered_view = ValidatorSetView::create(reordered);
-    check("validator-set signature is independent of record order", reordered_view.has_value());
+    check("the set hash is independent of record order",
+          reordered_view.has_value() && reordered_view.value().hash() == fixture.view.hash());
 
     auto       duplicate_records = fixture.validator_set.validators;
     KeyPrivate duplicate_key;
     duplicate_key.generate_random();
-    const auto duplicate_record =
-        make_validator_record(fixture.governance.id(), 1, fixture.actors[0], duplicate_key, "duplicate-actor", 0);
+    const auto duplicate_record = make_validator_record(fixture.network.id(),
+                                                        fixture.participants[0].actor,
+                                                        duplicate_key,
+                                                        Vrf::generate_key().public_key,
+                                                        "duplicate-actor");
     const auto original_actor =
-        std::ranges::find(duplicate_records, fixture.actors[0].id(), &ValidatorRecord::actor_id);
+        std::ranges::find(duplicate_records, fixture.participants[0].actor.id(), &ValidatorRecord::actor_id);
     const auto replacement_index = original_actor == duplicate_records.begin() ? std::size_t(1) : std::size_t(0);
     duplicate_records[replacement_index] = duplicate_record.value();
-    const auto duplicate_set =
-        make_validator_set(fixture.governance.id(), 1, duplicate_records, fixture.governance);
-    check("duplicate active actor is rejected",
-          duplicate_set.has_value() && !ValidatorSetView::create(duplicate_set.value()).has_value());
+    const auto duplicate_set             = make_validator_set(fixture.network.id(),
+                                                  1,
+                                                  duplicate_records,
+                                                  fixture.validator_set.seed,
+                                                  OpenConsensus::full_seats(4));
+    check("duplicate active actor is rejected", !ValidatorSetView::create(duplicate_set).has_value());
 
     const auto        authenticated_index  = std::size_t(0);
-    const auto        authenticated_id     = validator_id_for(fixture.keys[authenticated_index].public_key());
+    const auto        authenticated_id     = fixture.participants[authenticated_index].validator_id();
     const auto*       authenticated_record = fixture.view.find(authenticated_id);
     PeerAuthenticator challenger(fixture.view);
     PeerAuthenticator responder(fixture.view,
-                                ValidatorIdentity { .validator_id = authenticated_id,
-                                                    .key          = fixture.keys[authenticated_index] });
+                                fixture.participants[authenticated_index].identity());
     const auto challenge = challenger.create_challenge("challenger-node", authenticated_record->node_identifier);
     const auto response  = responder.answer_challenge(challenge.value(), authenticated_record->node_identifier);
     const auto authentication =
@@ -191,112 +188,54 @@ int main() {
     std::filesystem::create_directories(root);
 
     {
+        // A participant of the start document votes; any other node only checks.
+        auto start          = OpenConsensus::make_start(fixture.network.id(), fixture.participants);
+        start.mining_policy = MiningEmissionPolicy { 11, { { 10, 7 }, { 10, 3 } } };
         const auto validator_directory = root / "configured-validator";
-        const auto validator_id        = validator_id_for(fixture.keys.front().public_key());
-        check("signed validator set is written atomically",
-              ShadowConsensus::write_validator_set(validator_directory, fixture.validator_set).has_value());
+        check("the start document is written atomically",
+              ShadowConsensus::write_start_document(validator_directory, start).has_value());
         check("private consensus identity is written atomically",
-              ShadowConsensus::write_identity(validator_directory,
-                                              IdentityDocument { .validator_id = validator_id,
-                                                                 .key          = fixture.keys.front() })
+              ShadowConsensus::write_identity(validator_directory, fixture.participants.front().identity_document())
                   .has_value());
-        const auto configured_validator = ShadowConsensus::load(validator_directory, fixture.governance.id());
-        check("configured validator loads in voting mode",
+        const auto configured_validator = ShadowConsensus::load(validator_directory, fixture.network.id());
+        check("a participant loads in voting mode",
               configured_validator.has_value() && configured_validator.value()->engine().identity().has_value());
+        check("the start document gives the first set",
+              configured_validator.has_value()
+                  && configured_validator.value()->engine().validators().document().epoch == 1
+                  && configured_validator.value()->engine().epoch_bootstrap().has_value());
+        check("the start document restores the mining schedule",
+              configured_validator.has_value() && configured_validator.value()->mining_policy().has_value()
+                  && mining_policy_budget(configured_validator.value()->mining_policy().value(), 11).value() == 7
+                  && mining_policy_budget(configured_validator.value()->mining_policy().value(), 21).value() == 3);
 
         const auto observer_directory = root / "observer";
-        check("observer receives the signed validator set",
-              ShadowConsensus::write_validator_set(observer_directory, fixture.validator_set).has_value());
-        const auto observer = ShadowConsensus::load(observer_directory, fixture.governance.id());
+        check("an observer receives the start document",
+              ShadowConsensus::write_start_document(observer_directory, start).has_value());
+        check("an observer knows the network of its start document",
+              ShadowConsensus::installed_network(observer_directory).value_or(ActorId {}) == fixture.network.id());
+        const auto observer = ShadowConsensus::load(observer_directory, fixture.network.id());
         check("observer loads without a private validator key",
               observer.has_value() && !observer.value()->engine().identity().has_value());
-        Fixture    finality_fixture(7);
-        const auto finality_directory = root / "finality-validator";
-        check("finality configuration is written atomically",
-              ShadowConsensus::write_configuration(finality_directory,
-                                                   ShadowConfiguration { .mode              = ShadowMode::Finality,
-                                                                         .activation_height = 10,
-                                                                         .activation_dag_section = 200 })
-                  .has_value());
-        check("finality configuration requires an activation section",
-              !ShadowConsensus::write_configuration(finality_directory,
-                                                    ShadowConfiguration { .mode = ShadowMode::Finality,
-                                                                          .activation_height      = 1,
-                                                                          .activation_dag_section = 0 })
-                   .has_value());
-        check("finality receives the signed validator set",
-              ShadowConsensus::write_validator_set(finality_directory, finality_fixture.validator_set)
-                  .has_value());
-        check("finality cannot load without a governed activation",
-              !ShadowConsensus::load(finality_directory, finality_fixture.governance.id()).has_value());
-        std::vector<KeyPrivate>  governance_keys(5);
-        std::vector<std::string> governance_public_keys;
-        for (auto& key : governance_keys) {
-            key.generate_random();
-            governance_public_keys.push_back(Utils::to_base64(key.public_key()));
-        }
-        const auto governance_policy =
-            make_multisig_policy(finality_fixture.governance.id(), GovernanceThreshold, governance_public_keys);
-        std::vector<KeyPrivate>  recovery_keys(5);
-        std::vector<std::string> recovery_public_keys;
-        for (auto& key : recovery_keys) {
-            key.generate_random();
-            recovery_public_keys.push_back(Utils::to_base64(key.public_key()));
-        }
-        const auto recovery_policy =
-            make_multisig_policy(finality_fixture.governance.id(), RecoveryThreshold, recovery_public_keys);
-        check("governance policy is written atomically",
-              governance_policy.has_value()
-                  && ShadowConsensus::write_governance_policy(finality_directory, governance_policy.value())
-                         .has_value());
-        check("recovery policy is written atomically",
-              recovery_policy.has_value()
-                  && ShadowConsensus::write_recovery_policy(finality_directory, recovery_policy.value())
-                         .has_value());
-        TrustAnchorV1 anchor {
-            .network_id         = finality_fixture.governance.id(),
-            .initial_validators = finality_fixture.validator_set,
-            .governance_policy  = governance_policy.value(),
-            .recovery_policy    = recovery_policy.value(),
-        };
-        anchor.authorization = authorize_action(governance_policy.value(),
-                                                1,
-                                                trust_anchor_action_hash(anchor),
-                                                { governance_keys[0], governance_keys[1], governance_keys[2] })
-                                   .value();
-        check("trust anchor is written atomically",
-              ShadowConsensus::write_trust_anchor(finality_directory, anchor).has_value());
-        ActivationManifestV1 manifest {
-            .network_id             = finality_fixture.governance.id(),
-            .activation_height      = 10,
-            .activation_dag_section = 200,
-            .validator_set_hash     = finality_fixture.view.hash(),
-            .mining_policy          = MiningEmissionPolicy { 11, { { 10, 7 }, { 10, 3 } } },
-        };
-        const auto manifest_authorization =
-            authorize_action(governance_policy.value(),
-                             1,
-                             activation_action_hash(manifest),
-                             { governance_keys[0], governance_keys[1], governance_keys[2] });
-        manifest.authorization = manifest_authorization.value();
-        check("activation manifest is written atomically",
-              ShadowConsensus::write_activation_manifest(finality_directory, manifest, governance_policy.value())
-                  .has_value());
-        const auto finality = ShadowConsensus::load(finality_directory, finality_fixture.governance.id());
-        check("finality loads only after governed activation", finality.has_value());
-        check("finality restores the signed mining schedule",
-              finality.has_value() && finality.value()->mining_policy().has_value()
-                  && mining_policy_budget(finality.value()->mining_policy().value(), 11).value() == 7
-                  && mining_policy_budget(finality.value()->mining_policy().value(), 21).value() == 3);
+        check("a node does not load the start document of another network",
+              !ShadowConsensus::load(observer_directory, fixture.participants.front().actor.id()).has_value());
+
+        auto without_boundary                  = start;
+        without_boundary.boundary_section_root = {};
+        auto unaligned                         = start;
+        unaligned.activation_dag_section       = ShadowSectionInterval + 1;
+        auto without_end                       = start;
+        without_end.stake.epoch_duration_ms    = 0;
+        check("a start document needs a boundary section, an aligned activation and an epoch end",
+              verify_start_document(start) && !verify_start_document(without_boundary)
+                  && !verify_start_document(unaligned) && !verify_start_document(without_end));
     }
 
     std::vector<std::unique_ptr<ConsensusEngine>> engines;
-    for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
+    for (std::size_t index = 0; index < fixture.participants.size(); ++index) {
         auto engine =
             std::make_unique<ConsensusEngine>(fixture.view,
-                                              ValidatorIdentity { .validator_id = validator_id_for(
-                                                                      fixture.keys[index].public_key()),
-                                                                  .key = fixture.keys[index] },
+                                              fixture.participants[index].identity(),
                                               std::make_unique<SafetyStore>(
                                                   root / ("validator-" + std::to_string(index) + ".sqlite")));
         check("validator engine initializes", engine->initialize().has_value());
@@ -342,14 +281,13 @@ int main() {
     std::vector<QuorumCertificate>     chain_certificates;
     for (std::uint64_t height = 1; height <= 4; ++height) {
         // View 1 timed out, so each block has a view one above its height.
-        const auto& leader_record = fixture.view.leader(height + 1);
-        const auto  leader_index  = identity_index(fixture, leader_record.validator_id);
+        const auto leader_index = fixture.leader(height + 1);
         auto        proposal =
             engines[leader_index]->make_proposal(batch_manifest(height),
                                                  state_commitment(*engines[leader_index],
                                                                   height,
                                                                   "section-root-" + std::to_string(height)));
-        check("scheduled leader creates proposal", proposal.has_value());
+            check("the leader of the view creates a proposal", proposal.has_value());
         if (!proposal.has_value()) {
             break;
         }
@@ -453,9 +391,7 @@ int main() {
     std::size_t stale_validator_calls = 0;
     auto        stale_validator =
         std::make_unique<ConsensusEngine>(fixture.view,
-                                          ValidatorIdentity {
-                                              .validator_id = validator_id_for(fixture.keys.front().public_key()),
-                                              .key          = fixture.keys.front() },
+                                          fixture.participants.front().identity(),
                                           std::make_unique<SafetyStore>(certified_observer_path),
                                           [&](const Proposal&) -> std::expected<void, ConsensusError> {
                                               ++stale_validator_calls;
@@ -578,10 +514,9 @@ int main() {
     check("batch lookup treats a peer hash as data", !engines.front()->batch_for("' OR 1=1 --").has_value());
 
     const auto validator_path  = root / "durable-validator.sqlite";
-    const auto validator_index = (identity_index(fixture, last_proposal.proposer_id) + 1) % fixture.keys.size();
-    const auto validator_identity =
-        ValidatorIdentity { .validator_id = validator_id_for(fixture.keys[validator_index].public_key()),
-                            .key          = fixture.keys[validator_index] };
+    const auto validator_index =
+        (identity_index(fixture, last_proposal.proposer_id) + 1) % fixture.participants.size();
+    const auto validator_identity = fixture.participants[validator_index].identity();
     auto restarted_validator = std::make_unique<ConsensusEngine>(fixture.view,
                                                                  validator_identity,
                                                                  std::make_unique<SafetyStore>(validator_path));
@@ -665,16 +600,16 @@ int main() {
 
     auto wrong_network_vote = Vote {
         .protocol_version = ProtocolVersion,
-        .network_id       = fixture.actors.front().id(),
+        .network_id       = fixture.participants.front().actor.id(),
         .epoch            = fixture.view.document().epoch,
         .height           = last_proposal.header.height,
         .view             = last_proposal.header.view,
         .phase            = Phase::Prepare,
         .header_hash      = hash_header(last_proposal.header),
-        .validator_id     = validator_id_for(fixture.keys.front().public_key()),
+        .validator_id     = fixture.participants.front().validator_id(),
     };
     wrong_network_vote.signature =
-        sign_payload(fixture.keys.front(), vote_signing_payload(wrong_network_vote)).value();
+        sign_payload(fixture.key(0), vote_signing_payload(wrong_network_vote)).value();
     check("vote for another network is rejected",
           !engines[leader_index]->accept_vote(wrong_network_vote).has_value());
 
@@ -685,7 +620,7 @@ int main() {
     auto wrong_epoch_proposal = last_proposal;
     wrong_epoch_proposal.header.epoch += 1;
     wrong_epoch_proposal.signature =
-        sign_payload(fixture.keys[leader_index], proposal_signing_payload(wrong_epoch_proposal)).value();
+        sign_payload(fixture.key(leader_index), proposal_signing_payload(wrong_epoch_proposal)).value();
     check("proposal for another epoch is rejected",
           !engines.front()->accept_proposal(wrong_epoch_proposal).has_value());
 
@@ -697,25 +632,22 @@ int main() {
                                   + conflicting_proposal.header.batch_root + fixture.view.hash(),
                               Utils::HashAlgorithm::Blake3);
     conflicting_proposal.signature =
-        sign_payload(fixture.keys[leader_index], proposal_signing_payload(conflicting_proposal)).value();
-    check("conflicting proposal from the scheduled leader is rejected",
+        sign_payload(fixture.key(leader_index), proposal_signing_payload(conflicting_proposal)).value();
+    check("conflicting proposal from the same proposer is rejected",
           !engines.front()->accept_proposal(conflicting_proposal).has_value());
 
     const auto voter_index = (leader_index + 1) % engines.size();
-    Vote       first_vote {
-              .protocol_version = ProtocolVersion,
-              .network_id       = fixture.view.document().network_id,
-              .epoch            = fixture.view.document().epoch,
-              .height           = last_proposal.header.height + 1,
-              .view             = last_proposal.header.view + 1,
-              .phase            = Phase::Prepare,
-              .header_hash      = "branch-a",
-              .validator_id     = validator_id_for(fixture.keys[voter_index].public_key()),
-    };
-    first_vote.signature    = sign_payload(fixture.keys[voter_index], vote_signing_payload(first_vote)).value();
-    auto second_vote        = first_vote;
+    const auto first_vote  = OpenConsensus::signed_vote(fixture.view,
+                                                        fixture.participants[voter_index],
+                                                        Vote { .network_id  = fixture.view.document().network_id,
+                                                               .epoch       = fixture.view.document().epoch,
+                                                               .height      = last_proposal.header.height + 1,
+                                                               .view        = last_proposal.header.view + 1,
+                                                               .phase       = Phase::Prepare,
+                                                               .header_hash = "branch-a" });
+    auto       second_vote = first_vote;
     second_vote.header_hash = "branch-b";
-    second_vote.signature   = sign_payload(fixture.keys[voter_index], vote_signing_payload(second_vote)).value();
+    second_vote = OpenConsensus::signed_vote(fixture.view, fixture.participants[voter_index], second_vote);
     const auto first_observation  = engines[leader_index]->accept_vote(first_vote);
     const auto second_observation = engines[leader_index]->accept_vote(second_vote);
     check("unknown proposal vote is not accepted", !first_observation.has_value());
@@ -727,9 +659,7 @@ int main() {
     engines[restart_index].reset();
     auto restarted =
         std::make_unique<ConsensusEngine>(fixture.view,
-                                          ValidatorIdentity { .validator_id = validator_id_for(
-                                                                  fixture.keys[restart_index].public_key()),
-                                                              .key = fixture.keys[restart_index] },
+                                          fixture.participants[restart_index].identity(),
                                           std::make_unique<SafetyStore>(root / "validator-0.sqlite"));
     check("validator restarts from durable safety state", restarted->initialize().has_value());
     check("restart restores the last vote view and the lock",
@@ -755,15 +685,14 @@ int main() {
         // Validators that know different highest certificates must still end a view together. They
         // once had to name the same certificate, so their timeout votes could stay split for good.
         std::vector<std::unique_ptr<ConsensusEngine>> split;
-        for (std::size_t index = 0; index < fixture.keys.size(); ++index) {
+        for (std::size_t index = 0; index < fixture.participants.size(); ++index) {
             split.push_back(std::make_unique<ConsensusEngine>(
                 fixture.view,
-                ValidatorIdentity { .validator_id = validator_id_for(fixture.keys[index].public_key()),
-                                    .key          = fixture.keys[index] },
+                fixture.participants[index].identity(),
                 std::make_unique<SafetyStore>(root / ("split-" + std::to_string(index) + ".sqlite"))));
             check("split validator initializes", split.back()->initialize().has_value());
         }
-        const auto first = identity_index(fixture, fixture.view.leader(1).validator_id);
+        const auto first = fixture.leader(1);
         const auto made =
             split[first]->make_proposal(batch_manifest(1), state_commitment(*split[first], 1, "split-root"));
         check("split leader proposes", made.has_value());
@@ -827,11 +756,11 @@ int main() {
         auto renewed                 = old_vote;
         renewed.view                 = 3;
         renewed.highest_certificate  = certificate.value();
-        const auto& signer           = fixture.keys[others[0]];
-        renewed.signature            = sign_payload(signer, timeout_vote_signing_payload(renewed)).value();
+        const auto& signer           = fixture.participants[others[0]];
+        renewed                      = OpenConsensus::signed_timeout_vote(fixture.view, signer, renewed);
         auto outdated                = renewed;
         outdated.highest_certificate = old_vote.highest_certificate;
-        outdated.signature           = sign_payload(signer, timeout_vote_signing_payload(outdated)).value();
+        outdated                     = OpenConsensus::signed_timeout_vote(fixture.view, signer, outdated);
         check("a validator can repeat a timeout vote with a newer certificate",
               split[receiver]->accept_timeout_vote(outdated).has_value()
                   && split[receiver]->accept_timeout_vote(renewed).has_value()

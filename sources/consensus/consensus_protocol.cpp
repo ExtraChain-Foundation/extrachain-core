@@ -846,7 +846,8 @@ namespace ExtraChain::Consensus {
             || sortition.proposal_seats == 0 || 2 * sortition.quorum_seats <= sortition.expected_seats
             || sortition.quorum_seats > sortition.expected_seats || stake.epoch_duration_ms == 0
             || stake.penalty_basis_points > 10'000 || stake.storage_factor == 0
-            || !valid_committee_size(start.participants.size())) {
+            || !valid_committee_size(start.participants.size())
+            || (start.mining_policy.has_value() && !mining_policy_total(start.mining_policy.value()).has_value())) {
             return false;
         }
         std::set<ActorId> actors;

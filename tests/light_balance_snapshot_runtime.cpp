@@ -6,6 +6,7 @@
 #include "test_support.h"
 #include "consensus/balance_snapshot.h"
 #include "consensus/consensus_service.h"
+#include "consensus/shadow_consensus.h"
 #include "utils/file_io.h"
 #include <atomic>
 #include <future>
@@ -61,7 +62,7 @@ namespace {
 
 bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV2 &snapshot,
                                    const ExtraChain::Consensus::BalanceSnapshotV2 &newer,
-                                   const ExtraChain::Consensus::ValidatorSet      &validators) {
+                                   const ExtraChain::Consensus::StartDocumentV1   &start) {
     using namespace ExtraChain::Consensus;
     struct Home {
         std::filesystem::path original  = std::filesystem::current_path();
@@ -82,10 +83,8 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
         auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
         node->process();
         node->account_controller()->create_profile("light-snapshot", ActorType::User, account);
-        node->actor_index()->set_network_id(validators.network_id);
-        std::filesystem::create_directories("consensus");
-        TEST_REQUIRE(FileIo::write_atomic("consensus/validator-set.msgpack", MessagePack::serialize(validators))
-                         .has_value());
+        node->actor_index()->set_network_id(start.network_id);
+        TEST_REQUIRE(ShadowConsensus::write_start_document("consensus", start).has_value());
         auto &dag = *node->dag();
         dag.set_mode(DagMode::Full);
         const Balances initial { { { account.id(), ActorId { } }, BigNumberFloat(7) } };
@@ -145,7 +144,7 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
         TEST_REQUIRE(dag.state_projection_ready());
         TEST_REQUIRE(dag.cache().section() == SectionId(snapshot.proof.finalized_proposal.header.dag_section));
         TEST_REQUIRE(dag.cache().read_cached_balances().second == snapshot.balances);
-        TEST_REQUIRE(node->network_id() == validators.network_id);
+        TEST_REQUIRE(node->network_id() == start.network_id);
         TEST_REQUIRE(!dag.read_section(SectionId(0)).has_value());
         dag.network_response_light(MessagePack::serialize(forged), response);
         TEST_REQUIRE(dag.cache().read_cached_balances().second == snapshot.balances);
@@ -192,14 +191,14 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
         const auto wrong_network = node->consensus()->activate(account.id());
         TEST_REQUIRE(!wrong_network.has_value() && wrong_network.error() == ConsensusError::InvalidNetwork);
         TEST_REQUIRE(node->network_id().is_zero());
-        const auto activated = node->consensus()->activate(validators.network_id);
+        const auto activated = node->consensus()->activate(start.network_id);
         TEST_REQUIRE(activated.has_value() && !activated.value());
-        TEST_REQUIRE(node->network_id() == validators.network_id);
+        TEST_REQUIRE(node->network_id() == start.network_id);
         TEST_REQUIRE(node->consensus()->requires_intent_v2());
         const TransactionIntentV2 transfer {
-            .network_id = validators.network_id,
+            .network_id = start.network_id,
             .sender     = account.id(),
-            .receiver   = validators.network_id,
+            .receiver   = start.network_id,
             .token      = ActorId { },
             .amount     = "1",
             .operation  = IntentOperation::Transfer,
@@ -227,7 +226,7 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
         }
         node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
         node->process();
-        const auto upgraded = node->consensus()->activate(validators.network_id);
+        const auto upgraded = node->consensus()->activate(start.network_id);
         TEST_REQUIRE(upgraded.has_value() && !upgraded.value());
         TEST_REQUIRE(node->consensus()->accept_balance_snapshot(newer));
         node->cleanUp();

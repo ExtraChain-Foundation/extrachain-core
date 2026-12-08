@@ -36,7 +36,7 @@
 
 namespace ExtraChain::Consensus {
     namespace {
-        // Finalized batches kept whole in safety.sqlite below the applied checkpoint. Older
+        // Finalized batches kept whole in the safety store below the applied checkpoint. Older
         // ones keep only their manifest and are rebuilt from the DAG on request; keeping every
         // batch whole duplicated the chain there (5 GB per node per hour with mining proofs).
         constexpr std::uint64_t RetainedStoredBatches = 64;

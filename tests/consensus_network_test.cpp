@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "consensus/consensus_engine.h"
@@ -20,74 +22,44 @@
 #include "consensus/validator_set.h"
 #include "consensus/voting_rules.h"
 #include "utils/exc_utils.h"
+#include "open_consensus_support.h"
 
 bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV2& snapshot,
                                    const ExtraChain::Consensus::BalanceSnapshotV2& newer,
-                                   const ExtraChain::Consensus::ValidatorSet&      validators);
+                                   const ExtraChain::Consensus::StartDocumentV1&   start);
 
 namespace {
     using namespace ExtraChain::Consensus;
 
+    // Seven participants with one seat each in every step: five seats are a quorum.
     struct Committee {
-        Actor<KeyPrivate>              governance;
-        std::vector<Actor<KeyPrivate>> actors;
-        std::vector<KeyPrivate>        keys;
-        ValidatorSet                   document;
-        ValidatorSetView               view;
+        std::vector<OpenConsensus::Participant> participants;
 
-        Committee()
-            : view(create(1)) {
+        explicit Committee(const ActorId& network) {
+            for (std::size_t index = 0; index < 7; ++index)
+                participants.push_back(
+                    OpenConsensus::random_participant(network, "validator-" + std::to_string(index)));
         }
 
-        Committee(const Actor<KeyPrivate>& network, std::uint64_t epoch)
-            : governance(network)
-            , view(create(epoch)) {
-        }
-
-        ValidatorSetView create(std::uint64_t epoch) {
-            if (governance.empty()) {
-                governance.create(ActorType::Service);
-            }
-            std::vector<ValidatorRecord> records;
-            for (std::size_t index = 0; index < 7; ++index) {
-                Actor<KeyPrivate> actor;
-                actor.create(ActorType::Service);
-                KeyPrivate key;
-                key.generate_random();
-                auto record = make_validator_record(governance.id(),
-                                                    epoch,
-                                                    actor,
-                                                    key,
-                                                    "validator-" + std::to_string(index),
-                                                    0);
-                if (!record.has_value()) {
-                    std::abort();
-                }
-                actors.push_back(actor);
-                keys.push_back(key);
-                records.push_back(record.value());
-            }
-            auto validator_set = make_validator_set(governance.id(), epoch, std::move(records), governance);
-            if (!validator_set.has_value()) {
-                std::abort();
-            }
-            document    = validator_set.value();
-            auto result = ValidatorSetView::create(document);
-            if (!result.has_value()) {
-                std::abort();
-            }
-            return result.value();
-        }
-
-        std::size_t index_for(std::string_view validator_id) const {
-            for (std::size_t index = 0; index < keys.size(); ++index) {
-                if (validator_id_for(keys[index].public_key()) == validator_id) {
-                    return index;
-                }
-            }
-            std::abort();
+        [[nodiscard]] std::size_t leader(const ValidatorSetView& view, std::uint64_t view_number) const {
+            return OpenConsensus::leader(view, participants, view_number);
         }
     };
+
+    std::uint64_t wall_clock_ms() {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                              std::chrono::system_clock::now().time_since_epoch())
+                                              .count());
+    }
+
+    // A batch time for a block at or after `target`. Voters accept a block time up to the drift ahead of
+    // their clocks, so the test waits only until the target is that near.
+    std::uint64_t reach_time(std::uint64_t target) {
+        constexpr std::uint64_t Margin = 1'000;
+        while (wall_clock_ms() + MaximumBlockClockDriftMs < target + Margin)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return target;
+    }
 
     SectionBatchData batch_data(const Proposal& proposal) {
         std::vector<std::pair<std::uint64_t, std::string>> sections;
@@ -103,7 +75,7 @@ namespace {
         };
     }
 
-    SectionBatchManifest batch_manifest(std::uint64_t height, std::string extra_hash = {}) {
+    SectionBatchManifest batch_manifest(std::uint64_t height) {
         const auto                                         first = (height - 1) * ShadowSectionInterval + 1;
         std::vector<std::pair<std::uint64_t, std::string>> sections;
         std::uint64_t                                      payload_bytes = 0;
@@ -116,9 +88,6 @@ namespace {
             "network-transaction-" + std::to_string(height) + "-a",
             "network-transaction-" + std::to_string(height) + "-b",
         };
-        if (!extra_hash.empty()) {
-            hashes.push_back(std::move(extra_hash));
-        }
         return SectionBatchManifest {
             .first_section      = first,
             .last_section       = first + ShadowSectionInterval - 1,
@@ -133,8 +102,7 @@ namespace {
 
     SectionBatchManifest epoch_batch_manifest(std::uint64_t height,
                                               std::uint64_t first,
-                                              std::string   previous_root,
-                                              std::string   extra_hash = {}) {
+                                              std::string   previous_root) {
         std::vector<std::pair<std::uint64_t, std::string>> sections;
         std::uint64_t                                      payload_bytes = 0;
         for (auto section = first; section < first + ShadowSectionInterval; ++section) {
@@ -146,9 +114,6 @@ namespace {
             "epoch-transaction-" + std::to_string(height) + "-a",
             "epoch-transaction-" + std::to_string(height) + "-b",
         };
-        if (!extra_hash.empty()) {
-            hashes.push_back(std::move(extra_hash));
-        }
         return SectionBatchManifest {
             .first_section         = first,
             .last_section          = first + ShadowSectionInterval - 1,
@@ -160,7 +125,11 @@ namespace {
         };
     }
 
-    StateCommitmentV2 state_commitment(ConsensusEngine& engine, std::uint64_t height, std::string section_root) {
+    // `next_set_hash` names the participants of the next epoch.
+    StateCommitmentV2 state_commitment(ConsensusEngine& engine,
+                                       std::uint64_t    height,
+                                       std::string      section_root,
+                                       std::string      next_set_hash) {
         std::string previous;
         const auto& parent = engine.safety_state().highest_certificate;
         if (parent.has_value() && parent.value().phase != Phase::Genesis) {
@@ -178,7 +147,8 @@ namespace {
                 { { { engine.validators().document().network_id, ActorId { } }, BigNumberFloat(25) } }),
             .contract_state_root = "contract-root-" + std::to_string(height),
             .token_registry_root = "token-root-" + std::to_string(height),
-            .validator_set_hash  = engine.validators().hash(),
+            .validator_set_hash      = engine.validators().hash(),
+            .next_validator_set_hash = std::move(next_set_hash),
         };
     }
 } // namespace
@@ -193,85 +163,43 @@ int main() {
         result ? ++passed : ++failed;
     };
 
-    Committee                committee;
-    Committee                next_committee(committee.governance, 3);
-    Committee                third_committee(committee.governance, 5);
-    std::vector<KeyPrivate>  governance_keys(5);
-    std::vector<std::string> governance_public_keys;
-    for (auto& key : governance_keys) {
-        key.generate_random();
-        governance_public_keys.push_back(Utils::to_base64(key.public_key()));
-    }
-    const auto governance_policy =
-        make_multisig_policy(committee.governance.id(), GovernanceThreshold, governance_public_keys);
-    EpochChangeV1 epoch_change {
-        .network_id                 = committee.governance.id(),
-        .current_epoch              = 1,
-        .activation_epoch           = 3,
-        .activation_height          = 11,
-        .current_validator_set_hash = committee.view.hash(),
-        .next_validator_set_hash    = next_committee.view.hash(),
-        .registry_document_hash     = Utils::calculate_hash("network-epoch-3-registry"),
-    };
-    for (std::size_t index = 0; index < next_committee.actors.size(); ++index) {
-        epoch_change.operators.push_back(OperatorAttestation {
-            .operator_id_hash     = Utils::calculate_hash("network-operator-" + std::to_string(index)),
-            .actor_id             = next_committee.actors[index].id(),
-            .node_identifier      = "validator-" + std::to_string(index),
-            .consensus_public_key = Utils::to_base64(next_committee.keys[index].public_key()),
-            .document_hash        = Utils::calculate_hash("network-attestation-" + std::to_string(index)),
-        });
-    }
-    epoch_change.authorization = authorize_action(governance_policy.value(),
-                                                  20,
-                                                  epoch_change_action_hash(epoch_change),
-                                                  { governance_keys[0], governance_keys[1], governance_keys[2] })
-                                     .value();
-    const auto    epoch_action_hash = epoch_change_action_hash(epoch_change);
-    EpochChangeV1 third_epoch_change {
-        .network_id                 = committee.governance.id(),
-        .current_epoch              = 3,
-        .activation_epoch           = 5,
-        .activation_height          = 12,
-        .current_validator_set_hash = next_committee.view.hash(),
-        .next_validator_set_hash    = third_committee.view.hash(),
-        .registry_document_hash     = Utils::calculate_hash("network-epoch-5-registry"),
-    };
-    for (std::size_t index = 0; index < third_committee.actors.size(); ++index) {
-        third_epoch_change.operators.push_back(OperatorAttestation {
-            .operator_id_hash     = Utils::calculate_hash("network-epoch-5-operator-" + std::to_string(index)),
-            .actor_id             = third_committee.actors[index].id(),
-            .node_identifier      = "validator-" + std::to_string(index),
-            .consensus_public_key = Utils::to_base64(third_committee.keys[index].public_key()),
-            .document_hash        = Utils::calculate_hash("network-epoch-5-attestation-" + std::to_string(index)),
-        });
-    }
-    third_epoch_change.authorization =
-        authorize_action(governance_policy.value(),
-                         21,
-                         epoch_change_action_hash(third_epoch_change),
-                         { governance_keys[0], governance_keys[1], governance_keys[2] })
-            .value();
-    const auto third_epoch_action_hash = epoch_change_action_hash(third_epoch_change);
+    Actor<KeyPrivate> network;
+    network.create(ActorType::Service);
+    // The participants of the start document are those of the first two epochs; the third epoch has others.
+    const Committee committee(network.id());
+    const Committee third_committee(network.id());
+    // Epochs end by block time. The first one ends at height 10 and the second one at its first block,
+    // height 11: the test dates these two blocks, and the other blocks have the clock time. The epoch is
+    // long enough for the first nine heights on a loaded machine.
+    constexpr std::uint64_t EpochDurationMs = 20'000;
+    auto start = OpenConsensus::make_start(network.id(), committee.participants, ShadowSectionInterval, "activation-root");
+    start.start_time_ms           = wall_clock_ms();
+    start.stake.epoch_duration_ms = EpochDurationMs;
+    const auto sets            = start_validator_sets(start);
+    check("the start document gives the sets of the first two epochs", sets.has_value());
+    if (!sets.has_value())
+        return 1;
+    const auto view            = ValidatorSetView::create(sets.value().first).value();
+    const auto start_bootstrap = make_start_bootstrap(start, sets.value().first);
+    const auto second_set_hash = hash_validator_set(sets.value().second);
     const auto root =
         std::filesystem::temp_directory_path() / ("extrachain-shadow-network-" + Utils::generate_random_hex(8));
     std::filesystem::create_directories(root);
 
     std::vector<std::unique_ptr<ConsensusEngine>> engines;
     const auto                                    make_engine = [&](std::size_t index) {
-        auto engine =
-            std::make_unique<ConsensusEngine>(committee.view,
-                                              ValidatorIdentity { .validator_id = validator_id_for(
-                                                                      committee.keys[index].public_key()),
-                                                                                                     .key = committee.keys[index] },
-                                              std::make_unique<SafetyStore>(
-                                                  root / ("validator-" + std::to_string(index) + ".sqlite")));
+        auto engine = std::make_unique<ConsensusEngine>(
+            view,
+            committee.participants[index].identity(),
+            std::make_unique<SafetyStore>(root / ("validator-" + std::to_string(index) + ".sqlite")),
+            ConsensusEngine::ProposalValidator {},
+            start_bootstrap);
         if (!engine->initialize().has_value()) {
             std::abort();
         }
         return engine;
     };
-    for (std::size_t index = 0; index < committee.keys.size(); ++index) {
+    for (std::size_t index = 0; index < committee.participants.size(); ++index) {
         engines.push_back(make_engine(index));
     }
 
@@ -281,10 +209,10 @@ int main() {
     const auto reward_dataset = commit_storage_dataset(17, reward_reader).value();
     // One-millisecond epochs make every height start one, which keeps this chain's schedule in sections.
     const MiningEmissionPolicy certified_policy { 0, { { 1, 10 } }, 1, 1 };
-    auto certified_mining = configure_mining_state(committee.governance.id(), 0, certified_policy).value();
+    auto certified_mining = configure_mining_state(network.id(), 0, certified_policy).value();
     check("certified mining registers immutable bytes before its epoch",
-          register_storage_provider(certified_mining, committee.governance.id(), reward_dataset).has_value());
-    auto       mining_verifier = LightClientVerifier::create(committee.document).value();
+          register_storage_provider(certified_mining, network.id(), reward_dataset).has_value());
+    auto       mining_verifier = LightClientVerifier::bootstrap(start).value();
     const auto mining_finality = [&](std::uint64_t section) -> std::expected<FinalityProof, ConsensusError> {
         const auto proofs = engines.front()->finality_proofs_after(section / ShadowSectionInterval - 1, 1);
         if (!proofs.has_value() || proofs.value().size() != 1
@@ -300,8 +228,7 @@ int main() {
     bool quorum_guard_checked = false;
     for (std::uint64_t height = 1; height <= 13; ++height) {
         const auto parent_time = height == 1 ? 0 : block_times.at(height - 1);
-        const auto& leader       = committee.view.leader(height);
-        const auto  leader_index = committee.index_for(leader.validator_id);
+        const auto leader_index = committee.leader(view, height);
         for (auto section = (height - 1) * ShadowSectionInterval + 1; section <= height * ShadowSectionInterval;
              ++section) {
             const auto payouts = advance_mining_state(certified_mining,
@@ -316,14 +243,14 @@ int main() {
             for (const auto& [provider, units] : payouts.value())
                 certified_payouts[provider] += units;
             if (section == 81) {
-                const auto proof = make_storage_proof(committee.governance.id(),
-                                                      committee.governance.id(),
+                const auto proof = make_storage_proof(network.id(),
+                                                      network.id(),
                                                       reward_dataset,
                                                       certified_mining.epochs.at(0).challenge.value(),
                                                       reward_reader)
                                        .value();
                 check("certified mining accepts the challenged bytes in its proof window",
-                      submit_mining_proof(certified_mining, 0, committee.governance.id(), proof)
+                      submit_mining_proof(certified_mining, 0, network.id(), proof)
                           .has_value());
             }
         }
@@ -333,18 +260,19 @@ int main() {
             before_settlement = certified_mining;
         if (height == 9)
             after_settlement_root = mining_state_root(certified_mining);
-        auto projected_state =
-            state_commitment(*engines[leader_index], height, "network-root-" + std::to_string(height));
+        auto projected_state = state_commitment(
+            *engines[leader_index], height, "network-root-" + std::to_string(height), second_set_hash);
         projected_state.mining_state_root = mining_state_root(certified_mining);
-        const auto proposal =
-            engines[leader_index]->make_proposal(batch_manifest(height,
-                                                                height == 10 ? epoch_action_hash : std::string {}),
-                                                 std::move(projected_state),
-                                                 height == 10);
-        check("scheduled leader proposes a canonical network batch", proposal.has_value());
+        auto manifest                     = batch_manifest(height);
+        if (height == 10)
+            manifest.parent_time = reach_time(std::max(start.start_time_ms + EpochDurationMs, parent_time));
+        const auto proposal = engines[leader_index]->make_proposal(std::move(manifest), std::move(projected_state));
+        check("the leader of the view proposes a canonical network batch", proposal.has_value());
         if (!proposal.has_value()) {
             break;
         }
+        check("the first block at the end time of the epoch is its last block",
+              proposal.value().header.last_height == (height < 10 ? 0 : 10));
         block_times[height] = proposal.value().header.logical_time;
 
         const auto               data = batch_data(proposal.value());
@@ -412,7 +340,7 @@ int main() {
     const auto             checked_payouts = verify_mining_settlement(settlement, 161, mining_verifier);
     check("settlement derives exact payouts from a certified mining root",
           checked_payouts.has_value() && checked_payouts.value() == certified_payouts
-              && certified_payouts.at(committee.governance.id().to_string()) == 10);
+              && certified_payouts.at(network.id().to_string()) == 10);
     const auto settlement_transaction = make_mining_settlement_transaction(settlement).value();
     const auto settlement_batch       = [&](const std::optional<Transaction>& record) {
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
@@ -468,7 +396,7 @@ int main() {
                                mining_verifier)
                .has_value());
     check("native system transaction verifies without an actor mint signature",
-          verify_mining_settlement_transaction(settlement_transaction, committee.governance.id(), mining_verifier)
+          verify_mining_settlement_transaction(settlement_transaction, network.id(), mining_verifier)
                   .value()
               == certified_payouts);
     DagCache native_cache(nullptr, nullptr);
@@ -476,31 +404,40 @@ int main() {
     native_cache.process_transaction(settlement_transaction, native_balances);
     check("native balance replay credits exact ExC units",
           native_balances.size() == 1
-              && native_balances.at({ committee.governance.id(), ActorId { } })
+              && native_balances.at({ network.id(), ActorId { } })
                      == BigNumberFloat::create("0.00000010").value());
-    auto  alternative_settlement          = settlement;
-    auto& alternative_certificate         = alternative_settlement.closure.decision_certificate;
-    alternative_certificate.signer_bitmap = { 0x1f };
-    alternative_certificate.signatures.clear();
-    for (std::size_t index = 0; index < 5; ++index) {
-        const auto& validator = committee.view.active()[index];
-        Vote        vote { .network_id   = alternative_certificate.network_id,
-                           .epoch        = alternative_certificate.epoch,
-                           .height       = alternative_certificate.height,
-                           .view         = alternative_certificate.view,
-                           .phase        = alternative_certificate.phase,
-                           .header_hash  = alternative_certificate.header_hash,
-                           .validator_id = validator.validator_id };
-        const auto  signature = committee.keys[committee.index_for(validator.validator_id)].sign(
-            ByteArray(vote_signing_payload(vote)).toBytes());
-        alternative_certificate.signatures.push_back(Utils::to_base64(signature.value()));
+    auto alternative_settlement = settlement;
+    {
+        auto&       alternative = alternative_settlement.closure.decision_certificate;
+        const Vote  decision { .network_id  = alternative.network_id,
+                               .epoch       = alternative.epoch,
+                               .height      = alternative.height,
+                               .view        = alternative.view,
+                               .phase       = alternative.phase,
+                               .header_hash = alternative.header_hash };
+        const auto  subset = alternative.signer_bitmap == std::vector<std::uint8_t> { 0x1f } ? 0x3e : 0x1f;
+        alternative.signer_bitmap = { static_cast<std::uint8_t>(subset) };
+        alternative.signatures.clear();
+        alternative.sortition_proofs.clear();
+        alternative.seats.clear();
+        for (std::size_t position = 0; position < view.active().size(); ++position) {
+            if ((subset & (1U << position)) == 0)
+                continue;
+            const auto signed_vote = OpenConsensus::signed_vote(
+                view,
+                OpenConsensus::participant_of(committee.participants, view.active()[position].validator_id),
+                decision);
+            alternative.signatures.push_back(signed_vote.signature);
+            alternative.sortition_proofs.push_back(signed_vote.sortition_proof);
+            alternative.seats.push_back(signed_vote.seats);
+        }
     }
     const auto alternative_transaction = make_mining_settlement_transaction(alternative_settlement).value();
     check("different valid quorum subsets cannot change the settlement identity",
           alternative_transaction.meta() != settlement_transaction.meta()
               && alternative_transaction.hash() == settlement_transaction.hash()
               && verify_mining_settlement_transaction(alternative_transaction,
-                                                      committee.governance.id(),
+                                                      network.id(),
                                                       mining_verifier)
                          .value()
                      == certified_payouts);
@@ -509,13 +446,13 @@ int main() {
     const auto credit       = BigNumberFloat::create("0.00000010").value();
     const auto first_deltas = mining_settlement_deltas(settlement_transaction);
     check("a repeated settlement uses the same decoded result",
-          first_deltas.has_value() && first_deltas.value()->at(committee.governance.id()) == credit
+          first_deltas.has_value() && first_deltas.value()->at(network.id()) == credit
               && mining_settlement_deltas(settlement_transaction).value() == first_deltas.value());
     const auto other_settlement = [&](std::uint64_t added_units) {
         auto epoch = settlement.witness.epoch;
         epoch.budget_units += added_units;
         epoch.datasets.begin()->second.units += added_units;
-        auto state = create_mining_state(committee.governance.id(), 0).value();
+        auto state = create_mining_state(network.id(), 0).value();
         state.epochs.emplace(epoch.epoch, epoch);
         MiningSettlementRecord record { make_mining_epoch_witness(state, epoch.epoch).value(),
                                         settlement.closure };
@@ -528,10 +465,10 @@ int main() {
     const auto other_deltas      = mining_settlement_deltas(other_transaction);
     check("a settlement with the same hash and another record has its own result",
           other_transaction.hash() == settlement_transaction.hash() && other_deltas.has_value()
-              && other_deltas.value()->at(committee.governance.id())
+              && other_deltas.value()->at(network.id())
                      == BigNumberFloat::create("0.00000017").value()
               && !verify_mining_settlement_transaction(other_transaction,
-                                                       committee.governance.id(),
+                                                       network.id(),
                                                        mining_verifier)
                       .has_value());
     for (const bool change_network : { false, true }) {
@@ -555,9 +492,9 @@ int main() {
         if (mutation == 0)
             invalid_transaction.set_amount(BigNumberFloat(1));
         if (mutation == 1)
-            invalid_transaction.set_sender(committee.governance.id());
+            invalid_transaction.set_sender(network.id());
         if (mutation == 2)
-            invalid_transaction.set_token(committee.governance.id());
+            invalid_transaction.set_token(network.id());
         if (mutation == 3)
             invalid_transaction.set_timestamp(1);
         if (mutation == 4)
@@ -569,12 +506,12 @@ int main() {
         invalid_transaction.update_hash();
         check("native system transaction rejects altered canonical fields",
               !verify_mining_settlement_transaction(invalid_transaction,
-                                                    committee.governance.id(),
+                                                    network.id(),
                                                     mining_verifier)
                    .has_value());
         native_cache.process_transaction(invalid_transaction, native_balances);
         check("invalid native record has no balance replay effect",
-              native_balances.at({ committee.governance.id(), ActorId { } })
+              native_balances.at({ network.id(), ActorId { } })
                   == BigNumberFloat::create("0.00000010").value());
     }
     check("settlement rejects the wrong section",
@@ -596,14 +533,14 @@ int main() {
         for (const std::uint64_t section : { std::uint64_t(0), std::uint64_t(161), UINT64_MAX }) {
             Transaction forged;
             forged.set_type(TransactionType::MiningSettlement);
-            forged.set_receiver(committee.governance.id());
+            forged.set_receiver(network.id());
             forged.set_section(SectionId(section));
             forged.set_meta(Utils::to_base64(MessagePack::serialize(beyond)));
             forged.update_hash();
             check("forged settlement for an impossible epoch is refused on every path",
                   !decode_mining_settlement_transaction(forged).has_value()
                       && !verify_mining_settlement_transaction(forged,
-                                                               committee.governance.id(),
+                                                               network.id(),
                                                                mining_verifier)
                               .has_value()
                       && !mining_settlement_deltas(forged).has_value());
@@ -637,25 +574,13 @@ int main() {
     check("old finalized network transaction has an inclusion proof",
           inclusion.has_value() && inclusion.value().has_value()
               && engines.front()->verify_transaction_inclusion_proof(inclusion.value().value()));
-    TrustAnchorV1 mining_anchor {
-        .network_id         = committee.governance.id(),
-        .initial_validators = committee.document,
-        .governance_policy  = governance_policy.value(),
-        .recovery_policy =
-            make_multisig_policy(committee.governance.id(), RecoveryThreshold, governance_public_keys).value()
-    };
-    mining_anchor.authorization = authorize_action(governance_policy.value(),
-                                                   1,
-                                                   trust_anchor_action_hash(mining_anchor),
-                                                   { governance_keys[0], governance_keys[1], governance_keys[2] })
-                                      .value();
-    auto light_client           = LightClientVerifier::bootstrap(mining_anchor);
-    check("light client starts from the trusted validator set", light_client.has_value());
+    auto light_client = LightClientVerifier::bootstrap(start);
+    check("light client starts from the start document", light_client.has_value());
     check("light client verifies finality and transaction inclusion without DAG state",
           light_client.has_value() && inclusion.has_value() && inclusion.value().has_value()
               && light_client.value().verify_transaction_proof(inclusion.value().value()));
     BalanceSnapshotV2 balance_snapshot {
-        .balances = { { { committee.governance.id(), ActorId {} }, BigNumberFloat(25) } },
+        .balances = { { { network.id(), ActorId {} }, BigNumberFloat(25) } },
         .proof    = inclusion.value().value().finality_proof,
     };
     check("light client verifies balances against the certified state root",
@@ -683,9 +608,9 @@ int main() {
         return "a";
     };
     const auto dataset    = commit_storage_dataset(1, storage_reader).value();
-    const auto dataset_id = storage_dataset_id(committee.governance.id(), dataset).value();
+    const auto dataset_id = storage_dataset_id(network.id(), dataset).value();
     auto       mining =
-        freeze_mining_epoch(committee.governance.id(), 0, 10, { { committee.governance.id(), dataset, 0 } }, 1)
+        freeze_mining_epoch(network.id(), 0, 10, { { network.id(), dataset, 0 } }, 1)
             .value();
     check("mining has no window before the next epoch names its challenge",
           !open_mining_proof_window(mining, newer_snapshot.proof, light_client.value(), 1000).has_value());
@@ -700,14 +625,14 @@ int main() {
           open_mining_proof_window(mining, newer_snapshot.proof, light_client.value(), 1000).has_value()
               && mining.proof_first_section == 81 && mining.proof_last_section == 0
               && mining.proof_closes_ms == 1000);
-    const auto storage_proof = make_storage_proof(committee.governance.id(),
-                                                  committee.governance.id(),
+    const auto storage_proof = make_storage_proof(network.id(),
+                                                  network.id(),
                                                   dataset,
                                                   mining.challenge.value(),
                                                   storage_reader)
                                    .value();
     check("mining accepts the registered provider within the verified window",
-          accept_mining_proof(mining, committee.governance.id(), 81, storage_proof).has_value());
+          accept_mining_proof(mining, network.id(), 81, storage_proof).has_value());
     const auto closing_proofs = engines.front()->finality_proofs_after(5, 1);
     check("mining window closure has a finality proof",
           closing_proofs.has_value() && closing_proofs.value().size() == 1);
@@ -722,14 +647,14 @@ int main() {
           !settle_mining_epoch(mining, bad_closing_checkpoint, light_client.value()).has_value());
     check("mining settles only after authenticated window finality",
           settle_mining_epoch(mining, closing_proofs.value().front(), light_client.value()).has_value()
-              && mining.rewards.at(committee.governance.id().to_string()) == 10);
-    auto       ledger         = create_mining_state(committee.governance.id(), 0).value();
-    const auto other_provider = committee.actors.front().id();
+              && mining.rewards.at(network.id().to_string()) == 10);
+    auto       ledger         = create_mining_state(network.id(), 0).value();
+    const auto other_provider = committee.participants.front().actor.id();
     check("mining registry accepts a provider before the epoch",
-          register_storage_provider(ledger, committee.governance.id(), dataset).has_value());
+          register_storage_provider(ledger, network.id(), dataset).has_value());
     const auto registered_root = mining_state_root(ledger);
     check("mining registry rejects duplicate aliases without a state change",
-          !register_storage_provider(ledger, committee.governance.id(), dataset).has_value()
+          !register_storage_provider(ledger, network.id(), dataset).has_value()
               && mining_state_root(ledger) == registered_root);
     const MiningFinalityReader read_finality =
         [&](std::uint64_t section) -> std::expected<std::optional<FinalityProof>, ConsensusError> {
@@ -754,17 +679,17 @@ int main() {
                   register_storage_provider(ledger, other_provider, dataset).has_value());
         if (section == 20)
             check("mining withdrawal leaves the active epoch snapshot intact",
-                  unregister_storage_provider(ledger, committee.governance.id(), dataset_id).has_value()
+                  unregister_storage_provider(ledger, network.id(), dataset_id).has_value()
                       && ledger.epochs.at(0)
                              .datasets.at(dataset_id)
-                             .providers.contains(committee.governance.id().to_string()));
+                             .providers.contains(network.id().to_string()));
     }
     check("mining freezes eligibility independently for successive epochs",
           ledger.reserved_units == 12 && ledger.epochs.size() == 2
               && !ledger.epochs.at(0).datasets.at(dataset_id).providers.contains(other_provider.to_string())
               && !ledger.epochs.at(1)
                       .datasets.at(dataset_id)
-                      .providers.contains(committee.governance.id().to_string()));
+                      .providers.contains(network.id().to_string()));
     const auto saved_ledger       = MessagePack::serialize(ledger);
     const auto root_before_window = mining_state_root(ledger);
     check("missing finality leaves the entire mining transition unchanged",
@@ -833,8 +758,8 @@ int main() {
                     payouts[provider] += amount;
             if (section == 81 || section == 101) {
                 const auto epoch    = section == 81 ? 0 : 1;
-                const auto provider = epoch == 0 ? committee.governance.id() : other_provider;
-                const auto proof    = make_storage_proof(committee.governance.id(),
+                const auto provider = epoch == 0 ? network.id() : other_provider;
+                const auto proof    = make_storage_proof(network.id(),
                                                          provider,
                                                          dataset,
                                                          ledger.epochs.at(epoch).challenge.value(),
@@ -855,7 +780,7 @@ int main() {
         }
         check("mining settles both epochs and prunes completed proof records",
               ledger.epochs.empty() && ledger.minted_units == 12 && ledger.reserved_units == 12
-                  && payouts[committee.governance.id().to_string()] == 7
+                  && payouts[network.id().to_string()] == 7
                   && payouts[other_provider.to_string()] == 5);
         if (replay == 0) {
             expected_payouts     = payouts;
@@ -870,7 +795,7 @@ int main() {
           !advance_mining_state(ledger, 181, parent_time(181), ledger_policy, read_finality, light_client.value())
                    .has_value()
               && mining_state_root(ledger) == settled_root);
-    auto                       capped = create_mining_state(committee.governance.id(), 0).value();
+    auto                       capped = create_mining_state(network.id(), 0).value();
     const MiningEmissionPolicy cap_policy { 0, { { 1, MaximumMiningEmissionUnits } }, 1, 1 };
     check("an unused epoch consumes its reservation without emission",
           advance_mining_state(capped, 1, 0, cap_policy, { }, light_client.value()).has_value()
@@ -901,9 +826,9 @@ int main() {
         const auto                 block_time = [](std::uint64_t section) {
             return (section - 1) / ShadowSectionInterval * 15'000;
         };
-        auto timed = create_mining_state(committee.governance.id(), 0).value();
+        auto timed = create_mining_state(network.id(), 0).value();
         check("timed mining registers a provider before its first epoch",
-              register_storage_provider(timed, committee.governance.id(), dataset).has_value());
+              register_storage_provider(timed, network.id(), dataset).has_value());
         MiningPayouts timed_payouts;
         std::size_t   frozen_epochs = 0;
         for (std::uint64_t section = 1; section <= 221; ++section) {
@@ -928,14 +853,14 @@ int main() {
                       frozen.challenge.has_value() && frozen.proof_first_section == section
                           && frozen.proof_last_section == 0
                           && frozen.proof_closes_ms == block_time(section) + 10'000);
-                const auto proof = make_storage_proof(committee.governance.id(),
-                                                      committee.governance.id(),
+                const auto proof = make_storage_proof(network.id(),
+                                                      network.id(),
                                                       dataset,
                                                       frozen.challenge.value(),
                                                       storage_reader)
                                        .value();
                 check("the frozen provider proves within the timed window",
-                      submit_mining_proof(timed, epoch, committee.governance.id(), proof).has_value());
+                      submit_mining_proof(timed, epoch, network.id(), proof).has_value());
             }
             if (section == 121)
                 check("block time closes the window on the height that reaches it",
@@ -943,7 +868,7 @@ int main() {
         }
         check("each thirty-second epoch is frozen once and settles from its own window",
               frozen_epochs == 4 && timed.reserved_units == 24 && timed.minted_units == 12
-                  && timed_payouts.at(committee.governance.id().to_string()) == 12
+                  && timed_payouts.at(network.id().to_string()) == 12
                   && !timed.epochs.contains(0) && !timed.epochs.contains(1));
     }
 
@@ -959,9 +884,9 @@ int main() {
                 return height;
             return moved && height < 9 ? 104 : 1000;
         };
-        auto paused = create_mining_state(committee.governance.id(), 0).value();
+        auto paused = create_mining_state(network.id(), 0).value();
         check("paused mining registers a provider before its first epoch",
-              register_storage_provider(paused, committee.governance.id(), dataset).has_value());
+              register_storage_provider(paused, network.id(), dataset).has_value());
         std::map<std::uint64_t, MiningPayouts> paused_payouts;
         for (std::uint64_t section = 1; section <= 201; ++section) {
             const auto advanced = advance_mining_state(paused,
@@ -977,14 +902,14 @@ int main() {
                 paused_payouts[section] = advanced.value();
             if (section == 81 || section == 101) {
                 const auto epoch = section == 81 ? 0 : 1;
-                const auto proof = make_storage_proof(committee.governance.id(),
-                                                      committee.governance.id(),
+                const auto proof = make_storage_proof(network.id(),
+                                                      network.id(),
                                                       dataset,
                                                       paused.epochs.at(epoch).challenge.value(),
                                                       storage_reader)
                                        .value();
                 check("the frozen provider proves each paused epoch",
-                      submit_mining_proof(paused, epoch, committee.governance.id(), proof).has_value());
+                      submit_mining_proof(paused, epoch, network.id(), proof).has_value());
             }
         }
         if (moved) {
@@ -992,69 +917,89 @@ int main() {
                   paused_payouts.empty() && paused.epochs.at(0).proof_last_section == 200
                       && paused.epochs.at(1).proof_last_section == 220);
         } else {
-            const MiningPayouts one { { committee.governance.id().to_string(), 6 } };
+            const MiningPayouts one { { network.id().to_string(), 6 } };
             check("two windows that a pause ends are paid at different heights",
                   paused_payouts == std::map<std::uint64_t, MiningPayouts> { { 181, one }, { 201, one } }
                       && paused.epochs.empty() && paused.minted_units == 12);
         }
     }
     check("runtime accepts only requested certified light balances and rejects rollback",
-          test_balance_snapshot_runtime(balance_snapshot, newer_snapshot, committee.document));
+          test_balance_snapshot_runtime(balance_snapshot, newer_snapshot, start));
     auto changed_inclusion             = inclusion.value().value();
     changed_inclusion.transaction_hash = "network-transaction-changed";
     check("light client rejects a changed transaction proof",
           light_client.has_value() && !light_client.value().verify_transaction_proof(changed_inclusion));
 
-    const auto epoch_inclusion = engines.front()->transaction_inclusion_proof(epoch_action_hash);
-    check("finalized epoch action has an inclusion proof",
-          epoch_inclusion.has_value() && epoch_inclusion.value().has_value());
-    const auto epoch_scheduled = light_client.value().schedule_epoch(epoch_change,
-                                                                     next_committee.document,
-                                                                     governance_policy.value(),
-                                                                     epoch_inclusion.value().value(),
-                                                                     20);
-    check("light client accepts the governed two-step epoch", epoch_scheduled.has_value());
+    // The final last block of an epoch starts the next one. The start document names the participants of
+    // the second epoch; the seed of the third one comes from the last block of the first one.
+    const auto first_end_proofs = engines.front()->finality_proofs_after(9, 1);
+    check("the last block of the first epoch is final",
+          first_end_proofs.has_value() && first_end_proofs.value().size() == 1
+              && first_end_proofs.value().front().finalized_proposal.header.height == 10
+              && first_end_proofs.value().front().finalized_proposal.header.last_height == 10);
+    const auto& first_end = first_end_proofs.value().front();
+    const auto  third_set = make_validator_set(network.id(),
+                                              3,
+                                              OpenConsensus::records_of(third_committee.participants),
+                                              next_seed(sets.value().second.seed,
+                                                        first_end.finalized_proposal.sortition_proof),
+                                              start.sortition,
+                                              1ULL << 40);
+    const auto  bootstrap = make_epoch_bootstrap(first_end, sets.value().second);
+    check("epoch handover starts from the last block of the old epoch",
+          bootstrap.has_value()
+              && bootstrap.value().previous_header_hash == hash_header(first_end.finalized_proposal.header)
+              && bootstrap.value().start_time_ms == first_end.finalized_proposal.header.logical_time);
+    auto early_handover                               = first_end;
+    early_handover.finalized_proposal.header.last_height = 0;
+    check("epoch handover needs a block that ends the epoch",
+          !make_epoch_bootstrap(early_handover, sets.value().second).has_value());
+    check("epoch handover needs the participants that the last block names",
+          !make_epoch_bootstrap(first_end, third_set).has_value());
+    const EpochStartV1 second_start { .validators      = sets.value().second,
+                                      .next_validators = third_set,
+                                      .bootstrap       = bootstrap.value(),
+                                      .previous_end    = first_end };
+    auto               other_seed = second_start;
+    other_seed.next_validators.seed = Utils::calculate_hash("another seed");
+    check("light client refuses next participants of another seed",
+          !light_client.value().start_epoch(other_seed).has_value());
+    auto without_end = second_start;
+    without_end.previous_end.reset();
+    check("light client refuses an epoch without the final end of the previous one",
+          !light_client.value().start_epoch(without_end).has_value());
+    check("light client starts the second epoch from the final last block",
+          light_client.value().start_epoch(second_start).has_value()
+              && light_client.value().active_validators().document().epoch == 2);
+    auto                   paged = LightClientVerifier::bootstrap(start);
+    BootstrapHistoryPageV1 history { .network_id          = network.id(),
+                                     .start_document_hash = hash_start_document(start),
+                                     .after_epoch         = 1,
+                                     .entries             = { second_start } };
+    check("a new light client takes the second epoch from a history page",
+          paged.has_value() && paged.value().apply_history_page(history).has_value()
+              && paged.value().active_validators().document().epoch == 2);
     const auto light_client_state_path = root / "light-client.msgpack";
-    check("light client writes its pending trust chain atomically",
+    check("light client writes its trust chain atomically",
           light_client.value().save(light_client_state_path).has_value());
     auto restored_light_client = LightClientVerifier::load(light_client_state_path);
-    check("light client restores its pending trust chain",
-          restored_light_client.has_value() && restored_light_client.value().pending_validators().has_value()
-              && restored_light_client.value().pending_validators().value().document().epoch == 3);
+    check("light client restores the second epoch",
+          restored_light_client.has_value()
+              && restored_light_client.value().active_validators().document().epoch == 2);
     if (restored_light_client.has_value()) {
         light_client = std::move(restored_light_client);
     }
-    const auto bootstrap =
-        make_epoch_bootstrap(epoch_change, next_committee.document, epoch_inclusion.value().value());
-    check("epoch handover starts from the last block of the old epoch",
-          bootstrap.has_value()
-              && bootstrap.value().previous_header_hash
-                     == hash_header(epoch_inclusion.value().value().finality_proof.finalized_proposal.header));
-    auto early_handover                                                 = epoch_inclusion.value().value();
-    early_handover.finality_proof.finalized_proposal.header.last_height = 0;
-    check("epoch handover needs a block that ends the epoch",
-          !make_epoch_bootstrap(epoch_change, next_committee.document, early_handover).has_value());
-    const auto next_view = ValidatorSetView::create_epoch_transition(next_committee.document,
-                                                                     epoch_change,
-                                                                     governance_policy.value(),
-                                                                     10,
-                                                                     20);
-    check("next committee is valid for the governed handover", next_view.has_value());
+    const auto next_view = ValidatorSetView::create(sets.value().second);
+    check("the second set is valid", next_view.has_value());
 
     std::vector<std::unique_ptr<ConsensusEngine>> next_engines;
-    for (std::size_t index = 0; index < next_committee.keys.size(); ++index) {
-        auto engine =
-            std::make_unique<ConsensusEngine>(next_view.value(),
-                                              ValidatorIdentity {
-                                                  .validator_id =
-                                                      validator_id_for(next_committee.keys[index].public_key()),
-                                                  .key = next_committee.keys[index],
-                                              },
-                                              std::make_unique<SafetyStore>(
-                                                  root
-                                                  / ("epoch-3-validator-" + std::to_string(index) + ".sqlite")),
-                                              ConsensusEngine::ProposalValidator {},
-                                              bootstrap.value());
+    for (std::size_t index = 0; index < committee.participants.size(); ++index) {
+        auto engine = std::make_unique<ConsensusEngine>(
+            next_view.value(),
+            committee.participants[index].identity(),
+            std::make_unique<SafetyStore>(root / ("epoch-2-validator-" + std::to_string(index) + ".sqlite")),
+            ConsensusEngine::ProposalValidator {},
+            bootstrap.value());
         check("next-epoch validator starts at the global handover height", engine->initialize().has_value());
         next_engines.push_back(std::move(engine));
     }
@@ -1063,55 +1008,77 @@ int main() {
               return engine->genesis_certificate().height == 10;
           }));
 
-    auto next_first    = bootstrap.value().first_dag_section;
-    auto previous_root = bootstrap.value().previous_section_root;
-    for (std::uint64_t height = 11; height <= 13; ++height) {
-        const auto& leader       = next_view.value().leader(height - 10);
-        const auto  leader_index = next_committee.index_for(leader.validator_id);
-        const auto  proposal =
-            next_engines[leader_index]->make_proposal(epoch_batch_manifest(height,
-                                                                           next_first,
-                                                                           previous_root,
-                                                                           height == 11 ? third_epoch_action_hash
-                                                                                        : std::string {}),
-                                                      state_commitment(*next_engines[leader_index],
-                                                                       height,
-                                                                       "epoch-root-" + std::to_string(height)),
-                                                      height == 11);
-        check("new epoch proposes on the global chain", proposal.has_value());
-        const auto                       data = batch_data(proposal.value());
-        std::optional<QuorumCertificate> certificate;
-        for (std::size_t index = 0; index < next_engines.size(); ++index) {
-            if (index != leader_index) {
-                check("new epoch observes the handover proposal",
-                      next_engines[index]->observe_proposal(proposal.value()).has_value());
-            }
-            check("new epoch stages handover data", next_engines[index]->stage_batch(data).has_value());
-            const auto vote = next_engines[index]->accept_proposal(proposal.value());
-            check("new epoch validator votes", vote.has_value());
-            if (vote.has_value()) {
-                const auto accepted = next_engines[leader_index]->accept_vote(vote.value());
-                if (accepted.has_value() && accepted.value().certificate.has_value()) {
-                    certificate = accepted.value().certificate;
+    // A run of one epoch's validators. `end_time` dates the first block, the last block of an epoch that
+    // ends there; zero leaves every block at the clock time.
+    const auto run_epoch = [&](std::vector<std::unique_ptr<ConsensusEngine>>& epoch_engines,
+                               const ValidatorSetView&                        epoch_view,
+                               const Committee&                               epoch_committee,
+                               const EpochBootstrapV1&                        epoch_bootstrap,
+                               const std::string&                             next_set_hash,
+                               std::uint64_t                                  end_time,
+                               const std::string&                             name) {
+        auto first         = epoch_bootstrap.first_dag_section;
+        auto previous_root = epoch_bootstrap.previous_section_root;
+        for (auto height = epoch_bootstrap.activation_height; height < epoch_bootstrap.activation_height + 3;
+             ++height) {
+            const auto leader_index =
+                epoch_committee.leader(epoch_view, height - epoch_bootstrap.previous_finalized_height);
+            auto manifest = epoch_batch_manifest(height, first, previous_root);
+            if (end_time != 0 && height == epoch_bootstrap.activation_height)
+                manifest.parent_time = reach_time(end_time);
+            const auto proposal = epoch_engines[leader_index]->make_proposal(
+                std::move(manifest),
+                state_commitment(*epoch_engines[leader_index], height, name + std::to_string(height), next_set_hash));
+            check("new epoch proposes on the global chain", proposal.has_value());
+            if (!proposal.has_value())
+                return;
+            check("an epoch ends only at the first block at its end time",
+                  proposal.value().header.last_height
+                      == (end_time != 0 ? epoch_bootstrap.activation_height : std::uint64_t(0)));
+            const auto                       data = batch_data(proposal.value());
+            std::optional<QuorumCertificate> certificate;
+            for (std::size_t index = 0; index < epoch_engines.size(); ++index) {
+                if (index != leader_index) {
+                    check("new epoch observes the proposal",
+                          epoch_engines[index]->observe_proposal(proposal.value()).has_value());
+                }
+                check("new epoch stages the data", epoch_engines[index]->stage_batch(data).has_value());
+                const auto vote = epoch_engines[index]->accept_proposal(proposal.value());
+                check("new epoch validator votes", vote.has_value());
+                if (vote.has_value()) {
+                    const auto accepted = epoch_engines[leader_index]->accept_vote(vote.value());
+                    if (accepted.has_value() && accepted.value().certificate.has_value()) {
+                        certificate = accepted.value().certificate;
+                    }
                 }
             }
+            check("new epoch forms a five-of-seven certificate", certificate.has_value());
+            if (!certificate.has_value())
+                return;
+            for (auto& engine : epoch_engines) {
+                check("new epoch accepts its certificate", engine->accept_certificate(certificate.value()).has_value());
+            }
+            first += ShadowSectionInterval;
+            previous_root = name + std::to_string(height);
         }
-        check("new epoch forms a five-of-seven certificate", certificate.has_value());
-        for (auto& engine : next_engines) {
-            check("new epoch accepts its certificate",
-                  engine->accept_certificate(certificate.value()).has_value());
-        }
-        next_first += ShadowSectionInterval;
-        previous_root = "epoch-root-" + std::to_string(height);
-    }
+    };
+    // The second epoch ends at its first block, height 11.
+    run_epoch(next_engines,
+              next_view.value(),
+              committee,
+              bootstrap.value(),
+              hash_validator_set(third_set),
+              bootstrap.value().start_time_ms + EpochDurationMs,
+              "epoch-root-");
 
     const auto new_epoch_inclusion = next_engines.front()->transaction_inclusion_proof("epoch-transaction-11-a");
     check("new epoch creates a finality proof",
           new_epoch_inclusion.has_value() && new_epoch_inclusion.value().has_value());
-    check("light client verifies and activates the new epoch",
+    check("light client verifies blocks of the new epoch",
           new_epoch_inclusion.has_value() && new_epoch_inclusion.value().has_value()
               && light_client.value().advance(new_epoch_inclusion.value().value().finality_proof).has_value()
-              && light_client.value().active_validators().document().epoch == 3);
+              && light_client.value().active_validators().document().epoch == 2
+              && light_client.value().trusted_height() == 11);
     const auto abandoned_tail = engines.front()->finality_proof_for_section(220);
     check("old committee makes nothing final beyond the handover anchor",
           abandoned_tail.has_value() && !abandoned_tail.value().has_value());
@@ -1129,122 +1096,87 @@ int main() {
               && !mining_verifier.verify_finality_proof(tail_proof)
               && !light_client.value().verify_finality_proof(tail_proof));
     check("light client retains old finalized mining proofs after a validator change",
-          verify_mining_settlement_transaction(settlement_transaction,
-                                               committee.governance.id(),
-                                               light_client.value())
+          verify_mining_settlement_transaction(settlement_transaction, network.id(), light_client.value())
               .has_value());
     check("light client rejects a finalized proof below its trusted height",
           inclusion.has_value() && inclusion.value().has_value()
               && !light_client.value().advance(inclusion.value().value().finality_proof).has_value());
-    check("light client saves the promoted trust chain",
-          light_client.value().save(light_client_state_path).has_value());
+    check("light client saves the new epoch", light_client.value().save(light_client_state_path).has_value());
     auto promoted_light_client = LightClientVerifier::load(light_client_state_path);
-    check("light client restores the promoted epoch and trusted height",
+    check("light client restores the new epoch and trusted height",
           promoted_light_client.has_value()
-              && promoted_light_client.value().active_validators().document().epoch == 3
+              && promoted_light_client.value().active_validators().document().epoch == 2
               && promoted_light_client.value().trusted_height() == 11);
-    check("light client restores the old mining proof authority from signed transition history",
-          promoted_light_client.has_value() && promoted_light_client.value().snapshot().epoch_history.size() == 1
+    check("light client restores the old mining proof authority from the epoch history",
+          promoted_light_client.has_value() && promoted_light_client.value().snapshot().epoch_history.size() == 2
               && verify_mining_settlement_transaction(settlement_transaction,
-                                                      committee.governance.id(),
+                                                      network.id(),
                                                       promoted_light_client.value())
                      .has_value()
               && !promoted_light_client.value().advance(settlement.closure).has_value());
-    const auto third_epoch_inclusion = next_engines.front()->transaction_inclusion_proof(third_epoch_action_hash);
-    check("second governed epoch action has an inclusion proof",
-          third_epoch_inclusion.has_value() && third_epoch_inclusion.value().has_value());
-    check("light client schedules a second validator transition",
-          third_epoch_inclusion.has_value() && third_epoch_inclusion.value().has_value()
-              && light_client.value()
-                     .schedule_epoch(third_epoch_change,
-                                     third_committee.document,
-                                     governance_policy.value(),
-                                     third_epoch_inclusion.value().value(),
-                                     21)
-                     .has_value());
-    check("light client persists trust across two validator transitions",
-          light_client.value().save(light_client_state_path).has_value()
-              && LightClientVerifier::load(light_client_state_path).has_value());
 
-    const auto third_bootstrap =
-        make_epoch_bootstrap(third_epoch_change, third_committee.document, third_epoch_inclusion.value().value());
-    const auto third_view = ValidatorSetView::create_epoch_transition(third_committee.document,
-                                                                      third_epoch_change,
-                                                                      governance_policy.value(),
-                                                                      11,
-                                                                      21);
+    // The third epoch has other participants.
+    const auto second_end_proofs = next_engines.front()->finality_proofs_after(10, 1);
+    check("the last block of the second epoch is final",
+          second_end_proofs.has_value() && second_end_proofs.value().size() == 1
+              && second_end_proofs.value().front().finalized_proposal.header.last_height == 11);
+    const auto& second_end = second_end_proofs.value().front();
+    const auto  fourth_set = make_validator_set(network.id(),
+                                               4,
+                                               OpenConsensus::records_of(third_committee.participants),
+                                               next_seed(third_set.seed, second_end.finalized_proposal.sortition_proof),
+                                               start.sortition,
+                                               1ULL << 40);
+    const auto  third_bootstrap = make_epoch_bootstrap(second_end, third_set);
+    const auto  third_view      = ValidatorSetView::create(third_set);
     check("second handover has a valid bootstrap and validator set",
           third_bootstrap.has_value() && third_view.has_value());
+    check("light client starts the third epoch",
+          light_client.value()
+              .start_epoch(EpochStartV1 { .validators      = third_set,
+                                          .next_validators = fourth_set,
+                                          .bootstrap       = third_bootstrap.value(),
+                                          .previous_end    = second_end })
+              .has_value());
+    check("light client persists trust across two epoch changes",
+          light_client.value().save(light_client_state_path).has_value()
+              && LightClientVerifier::load(light_client_state_path).has_value());
     std::vector<std::unique_ptr<ConsensusEngine>> third_engines;
-    for (std::size_t index = 0; index < third_committee.keys.size(); ++index) {
-        auto engine =
-            std::make_unique<ConsensusEngine>(third_view.value(),
-                                              ValidatorIdentity {
-                                                  .validator_id =
-                                                      validator_id_for(third_committee.keys[index].public_key()),
-                                                  .key = third_committee.keys[index],
-                                              },
-                                              std::make_unique<SafetyStore>(
-                                                  root
-                                                  / ("epoch-5-validator-" + std::to_string(index) + ".sqlite")),
-                                              ConsensusEngine::ProposalValidator {},
-                                              third_bootstrap.value());
+    for (std::size_t index = 0; index < third_committee.participants.size(); ++index) {
+        auto engine = std::make_unique<ConsensusEngine>(
+            third_view.value(),
+            third_committee.participants[index].identity(),
+            std::make_unique<SafetyStore>(root / ("epoch-3-validator-" + std::to_string(index) + ".sqlite")),
+            ConsensusEngine::ProposalValidator {},
+            third_bootstrap.value());
         check("second handover validator starts at the global height", engine->initialize().has_value());
         third_engines.push_back(std::move(engine));
     }
+    run_epoch(third_engines,
+              third_view.value(),
+              third_committee,
+              third_bootstrap.value(),
+              hash_validator_set(fourth_set),
+              0,
+              "epoch-3-root-");
 
-    auto third_first         = third_bootstrap.value().first_dag_section;
-    auto third_previous_root = third_bootstrap.value().previous_section_root;
-    for (std::uint64_t height = 12; height <= 14; ++height) {
-        const auto& leader       = third_view.value().leader(height - 11);
-        const auto  leader_index = third_committee.index_for(leader.validator_id);
-        const auto  proposal =
-            third_engines[leader_index]->make_proposal(epoch_batch_manifest(height,
-                                                                            third_first,
-                                                                            third_previous_root),
-                                                       state_commitment(*third_engines[leader_index],
-                                                                        height,
-                                                                        "epoch-5-root-" + std::to_string(height)));
-        check("second handover proposes on the global chain", proposal.has_value());
-        const auto                       data = batch_data(proposal.value());
-        std::optional<QuorumCertificate> certificate;
-        for (std::size_t index = 0; index < third_engines.size(); ++index) {
-            if (index != leader_index) {
-                check("second handover observes the proposal",
-                      third_engines[index]->observe_proposal(proposal.value()).has_value());
-            }
-            check("second handover stages data", third_engines[index]->stage_batch(data).has_value());
-            const auto vote = third_engines[index]->accept_proposal(proposal.value());
-            check("second handover validator votes", vote.has_value());
-            if (vote.has_value()) {
-                const auto accepted = third_engines[leader_index]->accept_vote(vote.value());
-                if (accepted.has_value() && accepted.value().certificate.has_value()) {
-                    certificate = accepted.value().certificate;
-                }
-            }
-        }
-        check("second handover forms a five-of-seven certificate", certificate.has_value());
-        for (auto& engine : third_engines) {
-            check("second handover accepts its certificate",
-                  engine->accept_certificate(certificate.value()).has_value());
-        }
-        third_first += ShadowSectionInterval;
-        third_previous_root = "epoch-5-root-" + std::to_string(height);
-    }
-
-    const auto epoch_five_inclusion = third_engines.front()->transaction_inclusion_proof("epoch-transaction-12-a");
-    check("second transition creates a finality proof",
-          epoch_five_inclusion.has_value() && epoch_five_inclusion.value().has_value());
-    check("light client activates the second validator transition",
-          epoch_five_inclusion.has_value() && epoch_five_inclusion.value().has_value()
-              && light_client.value().advance(epoch_five_inclusion.value().value().finality_proof).has_value()
-              && light_client.value().active_validators().document().epoch == 5
+    const auto epoch_three_inclusion =
+        third_engines.front()->transaction_inclusion_proof("epoch-transaction-12-a");
+    check("second epoch change creates a finality proof",
+          epoch_three_inclusion.has_value() && epoch_three_inclusion.value().has_value());
+    check("light client verifies blocks of the third epoch",
+          epoch_three_inclusion.has_value() && epoch_three_inclusion.value().has_value()
+              && light_client.value().advance(epoch_three_inclusion.value().value().finality_proof).has_value()
+              && light_client.value().active_validators().document().epoch == 3
               && light_client.value().trusted_height() == 12);
-    const auto saved_epoch_five  = light_client.value().save(light_client_state_path);
-    const auto loaded_epoch_five = LightClientVerifier::load(light_client_state_path);
-    check("light client restores trust after two completed transitions",
-          saved_epoch_five.has_value() && loaded_epoch_five.has_value()
-              && loaded_epoch_five.value().active_validators().document().epoch == 5);
+    const auto saved_epoch_three  = light_client.value().save(light_client_state_path);
+    const auto loaded_epoch_three = LightClientVerifier::load(light_client_state_path);
+    auto skipped = light_client.value().snapshot();
+    skipped.epoch_history.resize(1);
+    check("light state cannot skip the epoch history", !LightClientVerifier::restore(std::move(skipped)).has_value());
+    check("light client restores trust after two epoch changes",
+          saved_epoch_three.has_value() && loaded_epoch_three.has_value()
+              && loaded_epoch_three.value().active_validators().document().epoch == 3);
 
     third_engines.clear();
     next_engines.clear();

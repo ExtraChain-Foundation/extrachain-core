@@ -50,15 +50,15 @@ int main() {
         TEST_REQUIRE(node->dag()->mode() == DagMode::Full);
         // What the full consensus kept goes with the chain; the light state stays
         std::filesystem::create_directories("consensus");
-        for (const auto* name : { "safety.sqlite", "mining-state.msgpack", "light-state.msgpack" })
+        for (const auto* name : { "safety-epoch-1.sqlite", "mining-state-v2.msgpack", "light-state.msgpack" })
             std::ofstream(std::filesystem::path("consensus") / name) << "kept";
         node->stop_mining();
         TEST_REQUIRE(node->dag()->mode() == DagMode::Light);
         TEST_REQUIRE(!Utils::read_settings().mining.value_or(true));
-        for (int wait = 0; wait < 100 && std::filesystem::exists("consensus/safety.sqlite"); ++wait)
+        for (int wait = 0; wait < 100 && std::filesystem::exists("consensus/safety-epoch-1.sqlite"); ++wait)
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        TEST_REQUIRE(!std::filesystem::exists("consensus/safety.sqlite"));
-        TEST_REQUIRE(!std::filesystem::exists("consensus/mining-state.msgpack"));
+        TEST_REQUIRE(!std::filesystem::exists("consensus/safety-epoch-1.sqlite"));
+        TEST_REQUIRE(!std::filesystem::exists("consensus/mining-state-v2.msgpack"));
         TEST_REQUIRE(std::filesystem::exists("consensus/light-state.msgpack"));
     }
     {

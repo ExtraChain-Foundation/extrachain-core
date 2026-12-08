@@ -11,6 +11,15 @@ namespace {
         return std::string(value, Size - 1);
     }
 
+    // Protocol 9 adds the stake entries and the stake rules after the eight fields of the state in a
+    // snapshot: an empty map and the six default rules. A snapshot without them decodes with no stake.
+    std::string with_stake(std::string snapshot) {
+        constexpr std::size_t StateOffset = 3 + 64;
+        TEST_REQUIRE(snapshot.size() > StateOffset && snapshot[StateOffset] == char(0x98));
+        snapshot[StateOffset] = char(0x9a);
+        return snapshot + std::string("\x80\x96\xce\x00\x36\xee\x80\x15\xcd\x01\xf4\x00\x01\x00", 14);
+    }
+
     void check_fixture(const std::string& encoded_epoch,
                        const std::string& encoded_snapshot,
                        const std::string& encoded_witness,
@@ -50,7 +59,9 @@ namespace {
         TEST_REQUIRE_EQ(snapshot.value().second.epochs.size(), std::size_t(1));
         TEST_REQUIRE_EQ(snapshot.value().second.next_epoch, std::uint64_t(8));
         TEST_REQUIRE_EQ(MessagePack::serialize(snapshot.value().second.epochs.at(0)), encoded_epoch);
-        TEST_REQUIRE_EQ(MessagePack::serialize(snapshot.value()), encoded_snapshot);
+        TEST_REQUIRE(snapshot.value().second.stakes.empty());
+        TEST_REQUIRE_EQ(MessagePack::serialize(snapshot.value().second.stake), MessagePack::serialize(StakeParameters {}));
+        TEST_REQUIRE_EQ(MessagePack::serialize(snapshot.value()), with_stake(encoded_snapshot));
         TEST_REQUIRE_EQ(mining_state_root(snapshot.value().second), state_root);
         const auto witness = MessagePack::deserialize<MiningEpochWitness>(encoded_witness);
         TEST_REQUIRE(witness.has_value());

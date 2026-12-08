@@ -15,6 +15,7 @@
 #include "consensus/validator_set.h"
 #include "utils/exc_utils.h"
 #include "utils/exc_utils_base64.h"
+#include "open_consensus_support.h"
 
 namespace {
     using namespace ExtraChain::Consensus;
@@ -23,23 +24,6 @@ namespace {
         Actor<KeyPrivate> actor;
         actor.create(type);
         return actor;
-    }
-
-    std::vector<KeyPrivate> make_keys(std::size_t count) {
-        std::vector<KeyPrivate> result(count);
-        for (auto& key : result) {
-            key.generate_random();
-        }
-        return result;
-    }
-
-    std::vector<std::string> public_keys(const std::vector<KeyPrivate>& keys) {
-        std::vector<std::string> result;
-        result.reserve(keys.size());
-        for (const auto& key : keys) {
-            result.push_back(Utils::to_base64(key.public_key()));
-        }
-        return result;
     }
 } // namespace
 
@@ -745,378 +729,120 @@ int main() {
     changed_proof.siblings.front()[0] = changed_proof.siblings.front()[0] == '0' ? '1' : '0';
     check("Merkle proof rejects a changed branch", !verify_merkle_proof(leaves[2], changed_proof, root));
 
-    auto       governance_keys   = make_keys(5);
-    const auto governance_policy = make_multisig_policy(network.id(), 3, public_keys(governance_keys));
-    check("governance policy accepts three of five", governance_policy.has_value());
-    auto changed_policy      = governance_policy.value();
-    changed_policy.threshold = 2;
-    check("changed governance policy hash is rejected", !verify_multisig_policy(changed_policy));
-    const auto authorization = authorize_action(governance_policy.value(),
-                                                7,
-                                                "validator-set-change",
-                                                { governance_keys[0], governance_keys[1], governance_keys[2] });
-    check("three governance keys authorize an action", authorization.has_value());
-    check("governance authorization verifies",
-          verify_authorization(governance_policy.value(), authorization.value(), 7));
-    check("old governance sequence is rejected",
-          !verify_authorization(governance_policy.value(), authorization.value(), 8));
-    const auto unsigned_authorization =
-        make_authorization(governance_policy.value(), 8, "offline-validator-set-change");
-    const auto first_share =
-        sign_authorization(governance_policy.value(), unsigned_authorization.value(), governance_keys[0]);
-    const auto second_share =
-        sign_authorization(governance_policy.value(), unsigned_authorization.value(), governance_keys[1]);
-    const auto third_share =
-        sign_authorization(governance_policy.value(), unsigned_authorization.value(), governance_keys[2]);
-    check("operators create independent authorization shares",
-          first_share.has_value() && second_share.has_value() && third_share.has_value());
-    const auto assembled_authorization =
-        assemble_authorization(governance_policy.value(),
-                               unsigned_authorization.value(),
-                               { third_share.value(), first_share.value(), second_share.value() });
-    check("independent authorization shares assemble in canonical order",
-          assembled_authorization.has_value()
-              && verify_authorization(governance_policy.value(), assembled_authorization.value(), 8)
-              && assembled_authorization.value().signatures[0].signer_index
-                     < assembled_authorization.value().signatures[1].signer_index);
-    check("an incomplete offline authorization is rejected",
-          !assemble_authorization(governance_policy.value(),
-                                  unsigned_authorization.value(),
-                                  { first_share.value(), second_share.value() })
-               .has_value());
-    auto outsider_key = KeyPrivate {};
-    outsider_key.generate_random();
-    check("a key outside the policy cannot sign an authorization",
-          !sign_authorization(governance_policy.value(), unsigned_authorization.value(), outsider_key)
-               .has_value());
-    check("two governance keys cannot authorize an action",
-          !authorize_action(governance_policy.value(),
-                            8,
-                            "insufficient",
-                            { governance_keys[0], governance_keys[1] })
-               .has_value());
+    // The start document: the participants of the first two epochs, their sortition and the epoch rules.
+    std::vector<OpenConsensus::Participant> participants;
+    for (std::size_t index = 0; index < 7; ++index)
+        participants.push_back(OpenConsensus::random_participant(network.id(), "node-" + std::to_string(index)));
+    auto start                    = OpenConsensus::make_start(network.id(), participants, 4'000, "section-3999");
+    start.stake.epoch_duration_ms = 3'600'000;
+    check("a start document verifies", verify_start_document(start));
+    const auto start_hash    = hash_start_document(start);
+    auto       changed_start = start;
+    changed_start.sortition.quorum_seats -= 1;
+    check("the start document hash binds the sortition", hash_start_document(changed_start) != start_hash);
+    const auto refused = [&](const auto& change) {
+        auto copy = start;
+        change(copy);
+        return !verify_start_document(copy);
+    };
+    check("a start document needs an aligned activation after the first interval",
+          refused([](StartDocumentV1& copy) { copy.activation_dag_section = 4'001; })
+              && refused([](StartDocumentV1& copy) { copy.activation_dag_section = 0; }));
+    check("a start document needs the root of its boundary section",
+          refused([](StartDocumentV1& copy) { copy.boundary_section_root.clear(); }));
+    check("a start document needs a seed", refused([](StartDocumentV1& copy) { copy.seed.clear(); }));
+    check("a start document needs a quorum of more than half of the seats",
+          refused([](StartDocumentV1& copy) { copy.sortition.quorum_seats = copy.sortition.expected_seats / 2; })
+              && refused([](StartDocumentV1& copy) {
+                     copy.sortition.quorum_seats = copy.sortition.expected_seats + 1;
+                 }));
+    check("a start document needs an epoch end",
+          refused([](StartDocumentV1& copy) { copy.stake.epoch_duration_ms = 0; }));
+    check("a penalty cannot exceed the whole stake",
+          refused([](StartDocumentV1& copy) { copy.stake.penalty_basis_points = 10'001; }));
+    check("each participant needs the minimum stake",
+          refused([](StartDocumentV1& copy) { copy.stake.minimum_stake_units = 2; }));
+    check("a participant cannot appear twice",
+          refused([](StartDocumentV1& copy) { copy.participants.push_back(copy.participants.front()); }));
+    check("a participant record must be signed for this network", refused([&](StartDocumentV1& copy) {
+              copy.participants.front().node_identifier = "another-node";
+          }));
 
-    ActivationManifestV1 activation {
-        .network_id             = network.id(),
-        .activation_height      = 2'000,
-        .activation_dag_section = 4'000,
-        .validator_set_hash     = "activation-set",
-    };
-    const auto activation_authorization =
-        authorize_action(governance_policy.value(),
-                         9,
-                         activation_action_hash(activation),
-                         { governance_keys[0], governance_keys[1], governance_keys[2] });
-    activation.authorization = activation_authorization.value();
-    check("future aligned Shadow activation verifies",
-          verify_activation_manifest(activation, governance_policy.value(), 1'500, 9));
-    auto mining_activation          = activation;
-    mining_activation.mining_policy = MiningEmissionPolicy { 201, { { 10, 7 }, { 10, 3 } } };
-    check("adding an unsigned mining policy invalidates activation",
-          !verify_activation_manifest(mining_activation, governance_policy.value(), 1'500, 9));
-    const auto sign_mining_activation = [&] {
-        mining_activation.authorization =
-            authorize_action(governance_policy.value(),
-                             9,
-                             activation_action_hash(mining_activation),
-                             { governance_keys[0], governance_keys[1], governance_keys[2] })
-                .value();
-    };
-    sign_mining_activation();
-    check("signed mining policy verifies",
-          verify_activation_manifest(mining_activation, governance_policy.value(), 1'500, 9));
-    mining_activation.mining_policy.value().segments.front().units_per_epoch += 1;
-    check("a changed emission rate invalidates activation",
-          !verify_activation_manifest(mining_activation, governance_policy.value(), 1'500, 9));
-    mining_activation.mining_policy.value().segments.front().units_per_epoch -= 1;
-    mining_activation.mining_policy.value().epoch_ms = 0;
-    sign_mining_activation();
-    check("even signed mining needs epochs of some block time",
-          !verify_activation_manifest(mining_activation, governance_policy.value(), 1'500, 9));
-    mining_activation.mining_policy.value().epoch_ms                         = DefaultMiningEpochMs;
-    mining_activation.mining_policy.value().segments.front().units_per_epoch = MaximumMiningEmissionUnits;
-    sign_mining_activation();
-    check("even signed mining cannot exceed the total cap",
-          !verify_activation_manifest(mining_activation, governance_policy.value(), 1'500, 9));
-    const auto weak_governance_policy = make_multisig_policy(network.id(), 2, public_keys(governance_keys));
-    check("activation rejects a policy weaker than three of five",
-          !verify_activation_manifest(activation, weak_governance_policy.value(), 1'500, 9));
-    activation.activation_dag_section = 4'001;
-    check("unaligned Shadow activation is rejected",
-          !verify_activation_manifest(activation, governance_policy.value(), 1'500, 9));
+    auto mining_start          = start;
+    mining_start.mining_policy = MiningEmissionPolicy { 201, { { 10, 7 }, { 10, 3 } } };
+    check("a start document with a mining schedule verifies",
+          verify_start_document(mining_start) && hash_start_document(mining_start) != start_hash);
+    auto changed_rate = mining_start;
+    changed_rate.mining_policy.value().segments.front().units_per_epoch += 1;
+    check("the start document hash binds the emission rate",
+          hash_start_document(changed_rate) != hash_start_document(mining_start));
+    check("mining needs epochs of some block time", refused([](StartDocumentV1& copy) {
+              copy.mining_policy                   = MiningEmissionPolicy { 201, { { 10, 7 } } };
+              copy.mining_policy.value().epoch_ms = 0;
+          }));
+    check("mining cannot exceed the total cap", refused([](StartDocumentV1& copy) {
+              copy.mining_policy = MiningEmissionPolicy { 201, { { 10, MaximumMiningEmissionUnits } } };
+          }));
 
-    EpochChangeV1 change {
-        .network_id                 = network.id(),
-        .current_epoch              = 4,
-        .activation_epoch           = 6,
-        .activation_height          = 1'000,
-        .current_validator_set_hash = "current-set",
-        .next_validator_set_hash    = "next-set",
-        .registry_document_hash     = "exdfs-registry",
-    };
-    std::vector<Actor<KeyPrivate>> operators;
-    std::vector<KeyPrivate>        consensus_keys;
-    for (std::size_t index = 0; index < 7; ++index) {
-        operators.push_back(make_actor());
-        KeyPrivate key;
-        key.generate_random();
-        consensus_keys.push_back(key);
-        change.operators.push_back(OperatorAttestation {
-            .operator_id_hash     = Utils::calculate_hash("operator-" + std::to_string(index)),
-            .actor_id             = operators.back().id(),
-            .node_identifier      = "node-" + std::to_string(index),
-            .consensus_public_key = Utils::to_base64(consensus_keys.back().public_key()),
-            .document_hash        = Utils::calculate_hash("attestation-" + std::to_string(index)),
-        });
-    }
-    const auto change_authorization =
-        authorize_action(governance_policy.value(),
-                         8,
-                         epoch_change_action_hash(change),
-                         { governance_keys[0], governance_keys[1], governance_keys[2] });
-    change.authorization = change_authorization.value();
-    check("two-step epoch change verifies", verify_epoch_change(change, governance_policy.value(), 900, 8));
-    auto duplicate_operator                          = change;
-    duplicate_operator.operators[1].operator_id_hash = duplicate_operator.operators[0].operator_id_hash;
-    duplicate_operator.authorization.action_hash     = epoch_change_action_hash(duplicate_operator);
-    check("duplicate operator identity is rejected",
-          !verify_epoch_change(duplicate_operator, governance_policy.value(), 900, 8));
+    const auto sets = start_validator_sets(start);
+    check("the start document gives the sets of the first two epochs",
+          sets.has_value() && sets.value().first.epoch == 1 && sets.value().second.epoch == 2
+              && sets.value().first.seed == start.seed && sets.value().second.seed != start.seed
+              && sets.value().first.validators.size() == participants.size()
+              && sets.value().second.validators.size() == participants.size());
+    check("the first epoch starts after the boundary section",
+          sets.has_value()
+              && make_start_bootstrap(start, sets.value().first).first_dag_section == 4'000 - ShadowSectionInterval + 1
+              && make_start_bootstrap(start, sets.value().first).previous_section_root == "section-3999");
 
-    ValidatorSet governed_set {
-        .network_id = network.id(),
-        .epoch      = 6,
-    };
-    for (std::size_t index = 0; index < operators.size(); ++index) {
-        const auto record = make_validator_record(network.id(),
-                                                  6,
-                                                  operators[index],
-                                                  consensus_keys[index],
-                                                  "node-" + std::to_string(index),
-                                                  0);
-        governed_set.validators.push_back(record.value());
-    }
-    const auto governed_action =
-        governed_validator_set_action_hash(governed_set, change.registry_document_hash, change.operators);
-    const auto governed_authorization =
-        authorize_action(governance_policy.value(),
-                         10,
-                         governed_action,
-                         { governance_keys[0], governance_keys[1], governance_keys[2] });
-    const auto governed_view = ValidatorSetView::create_governed(governed_set,
-                                                                 change.registry_document_hash,
-                                                                 change.operators,
-                                                                 governance_policy.value(),
-                                                                 governed_authorization.value(),
-                                                                 10);
-    check("multisig creates a governed validator set without a network-actor signature",
-          governed_view.has_value() && governed_view.value().active().size() == 7);
-    check("governed validator set rejects a repeated authorization sequence",
-          !ValidatorSetView::create_governed(governed_set,
-                                             change.registry_document_hash,
-                                             change.operators,
-                                             governance_policy.value(),
-                                             governed_authorization.value(),
-                                             11)
-               .has_value());
-
-    auto transition_change                    = change;
-    transition_change.next_validator_set_hash = hash_validator_set(governed_set);
-    transition_change.authorization =
-        authorize_action(governance_policy.value(),
-                         11,
-                         epoch_change_action_hash(transition_change),
-                         { governance_keys[0], governance_keys[1], governance_keys[2] })
-            .value();
-    const auto transitioned_view = ValidatorSetView::create_epoch_transition(governed_set,
-                                                                             transition_change,
-                                                                             governance_policy.value(),
-                                                                             900,
-                                                                             11);
-    check("finalized epoch data creates the next seven-validator view",
-          transitioned_view.has_value() && transitioned_view.value().document().epoch == 6);
-
-    auto       recovery_keys   = make_keys(5);
-    const auto recovery_policy = make_multisig_policy(network.id(), 4, public_keys(recovery_keys));
-    const auto make_epoch_set  = [&](std::uint64_t epoch) {
-        std::vector<ValidatorRecord> records;
-        for (std::size_t index = 0; index < operators.size(); ++index) {
-            records.push_back(make_validator_record(network.id(),
-                                                    epoch,
-                                                    operators[index],
-                                                    consensus_keys[index],
-                                                    "node-" + std::to_string(index),
-                                                    0)
-                                  .value());
-        }
-        return make_validator_set(network.id(), epoch, std::move(records), network).value();
-    };
-    const auto current_set  = make_epoch_set(4);
-    auto       recovery_set = make_epoch_set(5);
-    recovery_set.governance_public_key.clear();
-    recovery_set.governance_signature.clear();
-    TrustAnchorV1 anchor {
-        .network_id         = network.id(),
-        .initial_validators = current_set,
-        .governance_policy  = governance_policy.value(),
-        .recovery_policy    = recovery_policy.value(),
-    };
-    anchor.authorization = authorize_action(governance_policy.value(),
-                                            1,
-                                            trust_anchor_action_hash(anchor),
-                                            { governance_keys[0], governance_keys[1], governance_keys[2] })
-                               .value();
-    check("signed trust anchor verifies", verify_trust_anchor(anchor));
-
-    RecoveryDocumentV2 recovery_v2 {
-        .network_id                 = network.id(),
-        .recovery_sequence          = 1,
-        .current_epoch              = 4,
-        .activation_epoch           = 5,
-        .finalized_height           = 700,
-        .finalized_header_hash      = "header-700",
-        .finalized_state_commitment = "state-700",
-        .current_validator_set_hash = hash_validator_set(current_set),
-        .next_validator_set_hash    = hash_validator_set(recovery_set),
-        .registry_document_hash     = "recovery-registry-v2",
-        .operators                  = change.operators,
-        .signed_at_ms               = 1'000,
-        .activate_after_ms          = 1'000 + MinimumRecoveryDelayMillis,
-    };
-    recovery_v2.authorization =
-        authorize_action(recovery_policy.value(),
-                         1,
-                         recovery_action_hash(recovery_v2),
-                         { recovery_keys[0], recovery_keys[1], recovery_keys[2], recovery_keys[3] })
-            .value();
-    check("recovery v2 binds the exact finalized state and both validator sets",
-          verify_recovery_document(recovery_v2,
-                                   recovery_policy.value(),
-                                   current_set,
-                                   recovery_set,
-                                   1,
-                                   700,
-                                   "header-700",
-                                   "state-700"));
-    check("recovery v2 rejects another state commitment",
-          !verify_recovery_document(recovery_v2,
-                                    recovery_policy.value(),
-                                    current_set,
-                                    recovery_set,
-                                    1,
-                                    700,
-                                    "header-700",
-                                    "state-699"));
-    check("three of five keys cannot authorize recovery",
-          !authorize_action(recovery_policy.value(),
-                            2,
-                            recovery_action_hash(recovery_v2),
-                            { recovery_keys[0], recovery_keys[1], recovery_keys[2] })
-               .has_value());
-    auto short_recovery_delay              = recovery_v2;
-    short_recovery_delay.recovery_sequence = 2;
-    short_recovery_delay.activate_after_ms = short_recovery_delay.signed_at_ms + MinimumRecoveryDelayMillis - 1;
-    short_recovery_delay.authorization =
-        authorize_action(recovery_policy.value(),
-                         2,
-                         recovery_action_hash(short_recovery_delay),
-                         { recovery_keys[0], recovery_keys[1], recovery_keys[2], recovery_keys[3] })
-            .value();
-    check("recovery v2 rejects a delay shorter than 24 hours",
-          !verify_recovery_document(short_recovery_delay,
-                                    recovery_policy.value(),
-                                    current_set,
-                                    recovery_set,
-                                    2,
-                                    700,
-                                    "header-700",
-                                    "state-700"));
-    auto duplicate_recovery_operator              = recovery_v2;
-    duplicate_recovery_operator.recovery_sequence = 2;
-    duplicate_recovery_operator.operators[1].operator_id_hash =
-        duplicate_recovery_operator.operators[0].operator_id_hash;
-    duplicate_recovery_operator.authorization =
-        authorize_action(recovery_policy.value(),
-                         2,
-                         recovery_action_hash(duplicate_recovery_operator),
-                         { recovery_keys[0], recovery_keys[1], recovery_keys[2], recovery_keys[3] })
-            .value();
-    check("recovery v2 rejects a repeated operator identity",
-          !verify_recovery_document(duplicate_recovery_operator,
-                                    recovery_policy.value(),
-                                    current_set,
-                                    recovery_set,
-                                    2,
-                                    700,
-                                    "header-700",
-                                    "state-700"));
-
-    EpochBootstrapV1 recovery_bootstrap {
-        .network_id                = network.id(),
-        .previous_epoch            = 4,
-        .epoch                     = 5,
-        .activation_height         = 701,
-        .previous_finalized_height = 700,
-        .first_dag_section         = 14'001,
-        .previous_section_root     = "section-700",
-        .previous_state_commitment = "state-700",
-        .previous_header_hash      = "header-700",
-        .epoch_change_hash         = recovery_action_hash(recovery_v2),
-        .validator_set_hash        = hash_validator_set(recovery_set),
-    };
-    EpochStartV1 recovery_start {
-        .kind       = EpochStartKind::Recovery,
-        .validators = recovery_set,
-        .bootstrap  = recovery_bootstrap,
-        .recovery   = recovery_v2,
-    };
-    auto light = LightClientVerifier::bootstrap(anchor);
-    check("light client starts from the governed trust anchor", light.has_value());
-    BootstrapHistoryPageV1 recovery_page {
-        .network_id        = network.id(),
-        .trust_anchor_hash = hash_trust_anchor(anchor),
-        .after_epoch       = 4,
-        .entries           = { recovery_start },
-    };
-    auto partial_light                     = LightClientVerifier::bootstrap(anchor);
-    auto invalid_start                     = recovery_start;
-    invalid_start.bootstrap.previous_epoch = 4;
-    auto invalid_page                      = recovery_page;
-    invalid_page.entries                   = { recovery_start, invalid_start };
-    check("invalid history page does not apply a valid prefix",
-          partial_light.has_value() && !partial_light.value().apply_history_page(invalid_page).has_value()
-              && partial_light.value().active_validators().document().epoch == 4
-              && partial_light.value().snapshot().epoch_history.empty());
-    auto changed_start                           = recovery_start;
-    changed_start.bootstrap.previous_header_hash = "another-header";
-    auto changed_page                            = recovery_page;
-    changed_page.entries                         = { changed_start };
-    check("light client rejects a recovery that starts from another block",
-          !partial_light.value().apply_history_page(changed_page).has_value());
-    check("light client applies the signed recovery history",
-          light.has_value() && light.value().apply_history_page(recovery_page).has_value());
+    auto light = LightClientVerifier::bootstrap(start);
+    check("light client starts from the start document",
+          light.has_value() && light.value().active_validators().document().epoch == 1
+              && light.value().snapshot().epoch_history.size() == 1);
+    auto without_boundary                  = start;
+    without_boundary.boundary_section_root = {};
+    check("light client refuses an invalid start document",
+          !LightClientVerifier::bootstrap(without_boundary).has_value());
+    BootstrapHistoryPageV1 page { .network_id = network.id(), .start_document_hash = start_hash, .after_epoch = 1 };
+    check("an empty history page keeps the first epoch",
+          light.has_value() && light.value().apply_history_page(page).has_value()
+              && light.value().active_validators().document().epoch == 1);
+    auto other_document                = page;
+    other_document.start_document_hash = hash_start_document(mining_start);
+    check("a history page of another start document is refused",
+          !light.value().apply_history_page(other_document).has_value());
+    auto without_end    = page;
+    without_end.entries = { EpochStartV1 { .validators      = sets.value().second,
+                                           .next_validators = sets.value().second,
+                                           .bootstrap = make_start_bootstrap(start, sets.value().second) } };
+    check("a history page refuses an epoch without the final end of the previous one",
+          !light.value().apply_history_page(without_end).has_value()
+              && light.value().active_validators().document().epoch == 1
+              && light.value().snapshot().epoch_history.size() == 1);
+    auto incomplete             = page;
+    incomplete.next_after_epoch = 2;
+    const auto incomplete_apply = light.value().apply_history_page(incomplete);
+    check("a page that names a later epoch than it reaches is incomplete",
+          !incomplete_apply.has_value() && incomplete_apply.error() == ConsensusError::BootstrapIncomplete);
     check("one peer cannot declare the bootstrap current",
-          light.has_value()
-              && !light.value().confirm_freshness({ { "peer-a", 5, 700, "header-700" } }).has_value());
+          !light.value().confirm_freshness({ { "peer-a", 1, 0, "" } }).has_value());
+    check("one peer cannot count twice",
+          !light.value()
+               .confirm_freshness({ { "peer-a", 1, 0, "" }, { "peer-a", 1, 0, "" }, { "peer-b", 1, 0, "" } })
+               .has_value());
     check("two matching results from three distinct peers confirm freshness",
-          light.has_value()
-              && light.value()
-                     .confirm_freshness({ { "peer-a", 5, 700, "header-700" },
-                                          { "peer-b", 5, 700, "header-700" },
-                                          { "peer-c", 5, 699, "header-699" } })
-                     .has_value()
+          light.value()
+                  .confirm_freshness({ { "peer-a", 1, 0, "" }, { "peer-b", 1, 0, "" }, { "peer-c", 1, 1, "header-1" } })
+                  .has_value()
               && light.value().freshness() == BootstrapFreshness::Confirmed);
     const auto light_state_path = std::filesystem::temp_directory_path()
                                   / ("shadow-light-bootstrap-" + Utils::generate_random_hex(8) + ".msgpack");
     const auto light_saved  = light.value().save(light_state_path);
     const auto light_loaded = LightClientVerifier::load(light_state_path);
-    check("saved light state replays its history from the trust anchor",
+    check("saved light state starts again from the start document",
           light_saved.has_value() && light_loaded.has_value()
-              && light_loaded.value().active_validators().document().epoch == 5
+              && light_loaded.value().active_validators().document().epoch == 1
               && light_loaded.value().freshness() == BootstrapFreshness::Unknown);
-    auto incomplete_light_state = light.value().snapshot();
-    incomplete_light_state.epoch_history.clear();
-    check("light state cannot skip the signed epoch history",
-          !LightClientVerifier::restore(std::move(incomplete_light_state)).has_value());
     std::filesystem::remove(light_state_path);
 
     StateCommitmentV2 commitment {
@@ -1129,10 +855,14 @@ int main() {
         .contract_state_root       = "contracts",
         .token_registry_root       = "tokens",
         .validator_set_hash        = "validators",
+        .next_validator_set_hash   = "next-validators",
     };
     const auto commitment_hash    = hash_state_commitment(commitment);
     commitment.account_state_root = "changed";
     check("state commitment binds all state roots", commitment_hash != hash_state_commitment(commitment));
+    commitment.account_state_root      = "accounts";
+    commitment.next_validator_set_hash = "other-validators";
+    check("state commitment binds the next participants", commitment_hash != hash_state_commitment(commitment));
     const std::vector<std::pair<std::string, std::string>> state_entries {
         { "alice", "10" },
         { "bob", "20" },

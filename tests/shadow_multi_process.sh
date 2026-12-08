@@ -167,11 +167,11 @@ for index in $(seq 0 6); do
     fi
 done
 
-printf '=== protocol failure, epoch, recovery, and light-client checks ===\n'
+printf '=== protocol failure, epoch, and light-client checks ===\n'
 "$BUILD_DIR/extrachain-consensus-network-tests" >"$WORK/network.log" 2>&1 \
     || fail "committee protocol checks failed"
-"$BUILD_DIR/extrachain-shadow-recovery-tests" >"$WORK/recovery.log" 2>&1 \
-    || fail "recovery checks failed"
+"$BUILD_DIR/extrachain-shadow-epoch-tests" >"$WORK/epoch.log" 2>&1 \
+    || fail "epoch checks failed"
 
 printf 'PASS: seven processes finalized %s intents with one audited balance snapshot\n' "$INTENT_COUNT"
 printf 'stand data: %s\n' "$WORK"
