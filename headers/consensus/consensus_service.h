@@ -397,6 +397,9 @@ namespace ExtraChain::Consensus {
         // Senders of intents submitted by this process; their pending intents are sent again.
         std::set<ActorId>                                             local_senders_;
         std::map<std::string, std::chrono::steady_clock::time_point>  deferred_contract_intents_;
+        // The transfers that this leader writes as refused: the balance did not cover them
+        static constexpr std::size_t                                  MaximumRefusedTransfers = 4096;
+        std::set<std::string>                                         refused_transfers_;
         bool                                                          pending_intents_restored_ = false;
         std::map<ActorId, std::uint64_t>                              committed_nonces_;
         struct NonceFrontier {

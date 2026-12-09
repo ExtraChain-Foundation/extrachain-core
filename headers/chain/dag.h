@@ -640,11 +640,14 @@ public:
                               std::vector<std::string>       *rejected_contracts     = nullptr,
                               std::vector<std::string>       *deferred_contracts     = nullptr,
                               const std::vector<Transaction> &staged_ancestors       = {},
-                              const std::string              &parent_hash            = {});
+                              const std::string              &parent_hash            = {},
+                              const std::set<std::string>    *refused_transfers      = nullptr);
     std::expected<std::string, ExtraChain::Consensus::ConsensusError> shadow_batch_section_root(
         const ExtraChain::Consensus::SectionBatchData &batch) const;
+    // A transfer that the balance does not cover goes to `refused` when the batch can hold it as refused
     std::vector<Transaction> unprovable_batch_transactions(const ExtraChain::Consensus::SectionBatchData &batch,
-                                                           const std::set<Transaction> &staged_ancestors);
+                                                           const std::set<Transaction> &staged_ancestors,
+                                                           std::vector<Transaction>    *refused = nullptr);
     std::expected<void, ExtraChain::Consensus::ConsensusError> validate_shadow_batch(
         const ExtraChain::Consensus::Proposal         &proposal,
         const ExtraChain::Consensus::SectionBatchData &batch,

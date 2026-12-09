@@ -344,6 +344,8 @@ namespace ExtraChain::Consensus {
                                                       std::string_view   sender_public_key,
                                                       bool               earlier_protocols = false);
     EXTRACHAIN_EXPORT std::string consensus_transaction_hash(const Transaction& transaction);
+    // The batch leaf of a refused transfer: a proof of it tells a light client the refusal from a final transfer
+    EXTRACHAIN_EXPORT std::string rejected_intent_leaf(std::string_view intent_hash);
 
     EXTRACHAIN_EXPORT std::string merkle_root(const std::vector<std::string>& values);
     EXTRACHAIN_EXPORT std::expected<MerkleProof, ConsensusError> make_merkle_proof(

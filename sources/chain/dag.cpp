@@ -2668,7 +2668,8 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_sync_candidate(
 }
 
 std::vector<Transaction> Dag::unprovable_batch_transactions(const ExtraChain::Consensus::SectionBatchData &batch,
-                                                            const std::set<Transaction> &staged_ancestors) {
+                                                            const std::set<Transaction> &staged_ancestors,
+                                                            std::vector<Transaction>    *refused) {
     std::set<Transaction>    accepted_transactions = staged_ancestors;
     std::vector<Transaction> unprovable;
     auto overlay = contract_overlay_after({}, ExtraChain::Contracts::execution_order(staged_ancestors));
@@ -2703,6 +2704,16 @@ std::vector<Transaction> Dag::unprovable_batch_transactions(const ExtraChain::Co
                 if (dependency_missing)
                     return {};
                 contract_failed = contract_failed || contract_intent;
+                if (refused != nullptr && transaction.type() == TransactionType::Regular
+                    && transaction.consensus_intent().has_value()) {
+                    auto rejection = transaction;
+                    rejection.set_type(TransactionType::TransferRejected);
+                    rejection.update_hash();
+                    if (validate_repair_transaction(rejection, accepted_transactions, false)) {
+                        refused->push_back(transaction);
+                        continue;
+                    }
+                }
                 unprovable.push_back(transaction);
             }
         }
@@ -2786,7 +2797,8 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
                               std::vector<std::string>                                 *rejected_contracts,
                               std::vector<std::string>                                 *deferred_contracts,
                               const std::vector<Transaction>                           &staged_ancestors,
-                              const std::string                                        &parent_hash) {
+                              const std::string                                        &parent_hash,
+                              const std::set<std::string>                              *refused_transfers) {
     using namespace ExtraChain::Consensus;
     constexpr std::size_t MaximumTransactionsPerSection = 256;
     if (first_section < SectionId(0) || last_section < first_section
@@ -2863,6 +2875,12 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
                                previous_hashes);
         if (!materialized.has_value()) {
             return std::unexpected(materialized.error());
+        }
+        // The balance did not cover this transfer when the batch was checked: it goes in as refused
+        if (refused_transfers != nullptr && intents[index].intent.operation == IntentOperation::Transfer
+            && refused_transfers->contains(hash_intent(intents[index].intent))) {
+            materialized.value().set_type(TransactionType::TransferRejected);
+            materialized.value().update_hash();
         }
         if (is_contract_operation(intents[index].intent.operation)) {
             // The next batch takes the requests that do not fit in the contract budget.
@@ -3050,6 +3068,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::validate_shadow_
         for (const auto &transaction : section.transactions) {
             actors.push_back(transaction.sender());
             needs_balances |= transaction.type() == TransactionType::Regular
+                              || transaction.type() == TransactionType::TransferRejected
                               || transaction.type() == TransactionType::Burn
                               || transaction.type() == TransactionType::Repeatable
                               || transaction.type() == TransactionType::Conversion
@@ -3606,6 +3625,31 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
         if (facts != nullptr && facts->contract_executed)
             return TransactionProveError::NoError;
         return node->verify_contract_rejection(tx, facts == nullptr ? nullptr : facts->contract_execution);
+    }
+
+    if (tx.type() == TransactionType::TransferRejected) {
+        if (!tx.consensus_intent().has_value() || !verify_stored_hash())
+            return TransactionProveError::InvalidSignature;
+        // A leader refuses a transfer only when the balance does not cover it on this state too
+        auto transfer = tx;
+        transfer.set_type(TransactionType::Regular);
+        transfer.update_hash();
+        std::optional<TransactionValidationFacts> transfer_facts;
+        if (facts != nullptr) {
+            transfer_facts                  = *facts;
+            transfer_facts->hash            = transfer.hash();
+            transfer_facts->hash_valid      = true;
+            transfer_facts->signature_valid = true;
+        }
+        const auto result = prove_transaction_with_facts(transfer,
+                                                         transactions,
+                                                         pending_transactions,
+                                                         pending_hashes,
+                                                         validation_frontier,
+                                                         transfer_facts.has_value() ? &transfer_facts.value() : nullptr,
+                                                         false);
+        return result == TransactionProveError::SenderBalanceBelowZero ? TransactionProveError::NoError
+                                                                        : TransactionProveError::TransferCovered;
     }
 
     if (is_mining_request(tx.type())) {
@@ -6168,7 +6212,8 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                     }
                     continue;
                 }
-                if ((tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected)
+                if ((tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected
+                     || tx.type() == TransactionType::TransferRejected)
                     && !tx.consensus_intent().has_value())
                     return reject("missing cancellation or rejection intent");
                 if (Utils::is_container_empty(tx.signature()))

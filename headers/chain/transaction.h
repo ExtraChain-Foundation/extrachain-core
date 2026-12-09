@@ -51,6 +51,7 @@ enum class TransactionType {
     ContractRejected  = 18, ///< An ordered contract request that failed; it only uses its nonce
     StakeRequest      = 19, ///< The exit of a stake, or evidence of a fault of a participant
     StakeRelease      = 20, ///< The stakes that go back to their accounts after the evidence period
+    TransferRejected  = 21, ///< An ordered transfer that the balance did not cover; it only uses its nonce
     Balance         = 99, ///< Balance query transaction
     Unknown         = 100 ///< Unrecognized transaction type
 };
@@ -145,7 +146,8 @@ enum class TransactionProveError {
     StateUnavailable,
     IntentRequired, ///< Legacy transaction arrived after the V2 activation point
     MiningProofRequired,
-    ContractCallFailed ///< An ordered contract request fails on each node
+    ContractCallFailed, ///< An ordered contract request fails on each node
+    TransferCovered     ///< A transfer written as refused that the balance covers
 };
 
 /**

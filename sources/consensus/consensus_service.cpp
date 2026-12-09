@@ -1563,19 +1563,24 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(proof.error());
             if (proof.value().has_value()) {
                 const auto& inclusion = proof.value().value();
-                if (!light_verifier_.has_value() || inclusion.transaction_hash != intent_hash
+                const bool  refused   = inclusion.transaction_hash == rejected_intent_leaf(intent_hash);
+                if (!light_verifier_.has_value() || (inclusion.transaction_hash != intent_hash && !refused)
                     || inclusion.height > light_verifier_.value().trusted_height()
                     || !light_verifier_.value().verify_transaction_proof(inclusion))
                     return std::unexpected(ConsensusError::InvalidProof);
                 return std::optional<IntentReceipt> { IntentReceipt {
                     .intent_hash      = std::string(intent_hash),
-                    .status           = IntentStatus::Finalized,
+                    .status           = refused ? IntentStatus::Rejected : IntentStatus::Finalized,
                     .consensus_height = inclusion.height,
+                    .error            = refused ? ConsensusError::InsufficientFunds : ConsensusError::NotReady,
                 } };
             }
+            // Only a proof gives a light client a final answer
             const auto receipt = intent_store_->receipt(intent_hash);
             if (receipt.has_value() && receipt.value().has_value()
-                && receipt.value().value().status == IntentStatus::Finalized)
+                && (receipt.value().value().status == IntentStatus::Finalized
+                    || (receipt.value().value().status == IntentStatus::Rejected
+                        && receipt.value().value().error == ConsensusError::InsufficientFunds)))
                 return std::unexpected(ConsensusError::InvalidProof);
             return receipt;
         }
@@ -1616,6 +1621,8 @@ namespace ExtraChain::Consensus {
             applied_checkpoint_ = std::move(checkpoint);
         }
         intent_pool_.discard_committed(committed_nonces_);
+        for (const auto& [envelope, _] : ordered)
+            refused_transfers_.erase(hash_intent(envelope.intent));
         return {};
     }
 
@@ -2523,7 +2530,8 @@ namespace ExtraChain::Consensus {
                                                                 &rejected_contracts,
                                                                 &deferred_contracts,
                                                                 ancestors.value(),
-                                                                highest.header_hash);
+                                                                highest.header_hash,
+                                                                &refused_transfers_);
             if (!rejected_contracts.empty()) {
                 if (!intent_store_
                     || !intent_store_->reject(rejected_contracts, ConsensusError::InvalidIntent).has_value()) {
@@ -3871,8 +3879,10 @@ namespace ExtraChain::Consensus {
                 if (!envelope.has_value()) {
                     return std::unexpected(envelope.error());
                 }
-                // A failed contract request uses its nonce, so its sender can continue.
-                const bool failed = transaction.type() == TransactionType::ContractRejected;
+                // A failed contract request or a transfer beyond the balance uses its nonce, so its sender can
+                // continue.
+                const bool refused = transaction.type() == TransactionType::TransferRejected;
+                const bool failed  = refused || transaction.type() == TransactionType::ContractRejected;
                 result.emplace_back(envelope.value(),
                                     IntentReceipt {
                                         .intent_hash = hash_intent(envelope.value().intent),
@@ -3880,7 +3890,9 @@ namespace ExtraChain::Consensus {
                                         .consensus_height = proposal.header.height,
                                         .dag_section      = section,
                                         .position         = position,
-                                        .error = failed ? ConsensusError::InvalidIntent : ConsensusError::NotReady,
+                                        .error            = refused  ? ConsensusError::InsufficientFunds
+                                                            : failed ? ConsensusError::InvalidIntent
+                                                                     : ConsensusError::NotReady,
                                     });
                 ++position;
             }
@@ -3895,7 +3907,20 @@ namespace ExtraChain::Consensus {
             // would evict valid work.
             return;
         }
-        const auto               unprovable = node_.dag()->unprovable_batch_transactions(batch, ancestors.value());
+        std::vector<Transaction> refused;
+        const auto               unprovable =
+            node_.dag()->unprovable_batch_transactions(batch, ancestors.value(), &refused);
+        // A transfer beyond the balance goes in the batch as refused: it uses its nonce on every node, and the
+        // sender learns it from finality
+        // An expired request leaves its mark here: the set is cleared when it gets large
+        if (refused_transfers_.size() > MaximumRefusedTransfers)
+            refused_transfers_.clear();
+        for (const auto& transaction : refused) {
+            const auto envelope = intent_from_transaction(transaction);
+            if (envelope.has_value())
+                refused_transfers_.insert(hash_intent(envelope.value().intent));
+        }
+        bool                     rebuild = !refused.empty();
         std::vector<std::string> rejected;
         rejected.reserve(unprovable.size());
         for (const auto& transaction : unprovable) {
@@ -3906,9 +3931,22 @@ namespace ExtraChain::Consensus {
             if (!envelope.has_value()) {
                 continue;
             }
+            // The balance covers a transfer refused before, so it goes in as it is
+            if (transaction.type() == TransactionType::TransferRejected) {
+                rebuild = refused_transfers_.erase(hash_intent(envelope.value().intent)) > 0 || rebuild;
+                continue;
+            }
             rejected.push_back(hash_intent(envelope.value().intent));
         }
         if (rejected.empty()) {
+            if (!rebuild)
+                return;
+            pending_checkpoints_.erase(proposal.batch.last_section);
+            pending_batches_.erase(proposal.batch.last_section);
+            eInfo("[Shadow] {} transfers beyond the balance go in as refused; batch for section {} will be rebuilt",
+                  refused.size(),
+                  proposal.batch.last_section);
+            queue_next_checkpoint();
             return;
         }
         if (!intent_store_) {

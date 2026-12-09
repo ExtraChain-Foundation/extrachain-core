@@ -253,7 +253,9 @@ std::string Transaction::hash() const {
 }
 
 std::string Transaction::request_hash() const {
-    return ExtraChain::Consensus::consensus_transaction_hash(*this);
+    // A refused transfer is the same request: only its leaf in the batch differs
+    const auto envelope = ExtraChain::Consensus::intent_from_transaction(*this);
+    return envelope.has_value() ? ExtraChain::Consensus::hash_intent(envelope.value().intent) : hash();
 }
 
 TokenId Transaction::token() const {

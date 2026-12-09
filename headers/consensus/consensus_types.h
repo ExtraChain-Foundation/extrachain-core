@@ -93,7 +93,9 @@ namespace ExtraChain::Consensus {
         InvalidProposalTime,
         ConflictingFinality,
         // The sortition gave this participant no seat in the step.
-        NotSelected
+        NotSelected,
+        // The balance of the sender does not cover the transfer.
+        InsufficientFunds
     };
 
     struct SectionBatchManifest {

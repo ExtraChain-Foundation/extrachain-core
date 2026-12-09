@@ -583,8 +583,18 @@ namespace ExtraChain::Consensus {
                                     { { "sender", actor.to_string() }, { "nonce", std::to_string(nonce) } }))
                 return fail(ConsensusError::StorageFailure);
         }
+        // A refused transfer is proven by its own leaf; the requests of this client name it
+        std::map<std::string, std::string> refused_leaves;
+        if (!receipts.empty()) {
+            for (const auto& row : database_->select("SELECT hash FROM consensus_intents")) {
+                if (row.contains("hash"))
+                    refused_leaves.emplace(rejected_intent_leaf(row.at("hash")), row.at("hash"));
+            }
+        }
         for (const auto& proof : receipts) {
-            const auto& hash    = proof.transaction_hash;
+            const auto  leaf    = refused_leaves.find(proof.transaction_hash);
+            const bool  refused = leaf != refused_leaves.end();
+            const auto& hash    = refused ? leaf->second : proof.transaction_hash;
             const auto  pending = database_->select("SELECT payload FROM consensus_intents WHERE hash = ?",
                                                    "consensus_intents",
                                                     { { "hash", hash } });
@@ -602,8 +612,9 @@ namespace ExtraChain::Consensus {
             // Inclusion proves finality. DAG coordinates stay unknown without a section-body proof.
             const IntentReceipt receipt {
                 .intent_hash      = hash,
-                .status           = IntentStatus::Finalized,
+                .status           = refused ? IntentStatus::Rejected : IntentStatus::Finalized,
                 .consensus_height = proof.height,
+                .error            = refused ? ConsensusError::InsufficientFunds : ConsensusError::NotReady,
             };
             if (!database_->replace("consensus_intent_receipts",
                                     { { "hash", hash }, { "payload", encode(receipt) } })

@@ -374,7 +374,9 @@ namespace ExtraChain::Consensus {
                && signature.value().size() == crypto_sign_BYTES
                && (transaction.type() == type.value()
                    || (transaction.type() == TransactionType::ContractRejected
-                       && is_contract_operation(envelope.value().intent.operation)))
+                       && is_contract_operation(envelope.value().intent.operation))
+                   || (transaction.type() == TransactionType::TransferRejected
+                       && envelope.value().intent.operation == IntentOperation::Transfer))
                && transaction.sender() == envelope.value().intent.sender
                && transaction.receiver() == envelope.value().intent.receiver
                && transaction.token() == envelope.value().intent.token && transaction.amount() == amount.value()
@@ -387,7 +389,13 @@ namespace ExtraChain::Consensus {
         if (!envelope.has_value()) {
             return transaction.hash();
         }
-        return hash_intent(envelope.value().intent);
+        const auto hash = hash_intent(envelope.value().intent);
+        return transaction.type() == TransactionType::TransferRejected ? rejected_intent_leaf(hash) : hash;
+    }
+
+    std::string rejected_intent_leaf(std::string_view intent_hash) {
+        return Utils::calculate_hash("extrachain-rejected-intent:" + std::string(intent_hash),
+                                     Utils::HashAlgorithm::Blake3);
     }
 
     IntentPool::IntentPool(IntentPoolLimits limits)

@@ -471,6 +471,70 @@ int main(int argc, char *argv[]) {
         TEST_REQUIRE(changed.has_value());
         check_transaction_proof(changed.value(), false);
         check_transaction_proof(materialized.value(), true);
+
+        // The account holds 1.02: a leader writes a transfer of 5 as refused, it moves nothing and uses its nonce
+        const auto beyond_intent = make_intent(
+            TransactionIntentV2 {
+                .network_id           = actor.id(),
+                .sender               = actor.id(),
+                .receiver             = receiver_account->id(),
+                .token                = actor.id(),
+                .amount               = "5",
+                .operation            = IntentOperation::Transfer,
+                .account_nonce        = 2,
+                .valid_after_height   = 1,
+                .expires_after_height = 100,
+            },
+            "proof-facts",
+            actor);
+        TEST_REQUIRE(beyond_intent.has_value());
+        const IntentEnvelope beyond_envelope { .intent = beyond_intent.value(), .metadata = "proof-facts" };
+        const auto           beyond_hash = hash_intent(beyond_envelope.intent);
+        const auto           beyond      = materialize_intent(beyond_envelope, 61, 61, {});
+        TEST_REQUIRE(beyond.has_value());
+        check_transaction_proof(beyond.value(), false);
+        auto refused = beyond.value();
+        refused.set_type(TransactionType::TransferRejected);
+        refused.update_hash();
+        check_transaction_proof(refused, true);
+        TEST_REQUIRE_EQ(consensus_transaction_hash(refused), rejected_intent_leaf(beyond_hash));
+        TEST_REQUIRE_EQ(refused.request_hash(), beyond_hash);
+        const auto before_refusal = node->dag()->calculate_actors_balance({ actor.id() });
+        Balances   after_refusal  = before_refusal;
+        node->dag()->cache().process_transaction(refused, after_refusal);
+        TEST_REQUIRE(after_refusal == before_refusal);
+        // A covered transfer cannot be written as refused: a leader would censor it
+        auto covered = materialized.value();
+        covered.set_type(TransactionType::TransferRejected);
+        covered.update_hash();
+        check_transaction_proof(covered, false);
+        // The check of its own batch tells the leader which transfers go in as refused
+        auto                     beyond_batch = make_single_transaction_batch(beyond.value(), "canonical-parent-root");
+        std::vector<Transaction> refused_transfers;
+        TEST_REQUIRE(node->dag()->unprovable_batch_transactions(beyond_batch, {}, &refused_transfers).empty());
+        TEST_REQUIRE_EQ(refused_transfers.size(), std::size_t(1));
+        TEST_REQUIRE(node->dag()->unprovable_batch_transactions(beyond_batch, {}).size() == 1);
+        const std::set<std::string> refused_hashes { beyond_hash };
+        const auto                  rebuilt = node->dag()->build_shadow_intent_batch(SectionId(61),
+                                                                    SectionId(61),
+                                                                    61,
+                                                                    { beyond_envelope },
+                                                                    16ULL * 1024ULL * 1024ULL,
+                                                                    { },
+                                                                    speculative_parent,
+                                                                    "speculative-parent-root",
+                                                                    { },
+                                                                    nullptr,
+                                                                    nullptr,
+                                                                    { },
+                                                                    { },
+                                                                    &refused_hashes);
+        TEST_REQUIRE(rebuilt.has_value());
+        TEST_REQUIRE(rebuilt.value().manifest.transaction_hashes
+                     == std::vector<std::string> { rejected_intent_leaf(beyond_hash) });
+        const auto rebuilt_section = Json::deserialize<Section>(rebuilt.value().sections.front().second);
+        TEST_REQUIRE(rebuilt_section.has_value() && rebuilt_section.value().transactions.size() == 1);
+        TEST_REQUIRE_EQ(rebuilt_section.value().transactions.begin()->type(), TransactionType::TransferRejected);
     }
 
     auto altered_transfer = staged_transfer;
