@@ -186,10 +186,20 @@ int main() {
     TEST_REQUIRE(!service->active() && service->activation_pending());
     TEST_REQUIRE_EQ(peer->challenges.load(), 0U);
 
+    // A phone updated in place kept the intent store of protocol 8, applied far above this start: it never activated
+    {
+        IntentStore stale(directory / "consensus" / "intent-pool.sqlite");
+        TEST_REQUIRE(stale.open().has_value());
+        TEST_REQUIRE(
+            stale.commit_finalized({}, AppliedCheckpoint { .height = 11'160, .header_hash = std::string(64, 'a') })
+                .has_value());
+    }
+
     // The legacy history reaches the boundary: the next attempt activates.
     save_rewards(*dag, actor, static_cast<int>(Boundary / 2) + 1, static_cast<int>(Boundary + 5));
     node->activate_consensus();
     TEST_REQUIRE(service->active());
+    TEST_REQUIRE(std::filesystem::exists(directory / "consensus" / "intent-pool.sqlite.stale"));
     TEST_REQUIRE(!service->voting());
     TEST_REQUIRE(!service->activation_pending());
     TEST_REQUIRE(!service->pending_activation_boundary().has_value());
