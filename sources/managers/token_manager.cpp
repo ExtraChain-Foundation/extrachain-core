@@ -549,6 +549,10 @@ bool TokenManager::is_contract_token(const TokenId &token_id, std::optional<Sect
     if (const auto imported = node->dag()->cache().token_import(token_id); imported.has_value()) {
         return !before.has_value() || imported->section < before.value();
     }
+    // The native coin has no contract: looking for one read the whole chain, 20 s per transfer on a phone
+    if (token_id == TokenId(ChainConst::ROCC_TOKEN_ID)) {
+        return false;
+    }
     const auto contract = node->contract_manager()->inspect(token_id.to_string());
     return contract.has_value() && contract->kind == ExtraChain::Contracts::FungibleTokenKind;
 }
@@ -559,6 +563,9 @@ std::optional<ActorId> TokenManager::token_contract(const TokenId &token_id) con
     }
     if (const auto imported = node->dag()->cache().token_import(token_id); imported.has_value()) {
         return imported->contract_id;
+    }
+    if (token_id == TokenId(ChainConst::ROCC_TOKEN_ID)) {
+        return std::nullopt;
     }
     const auto contract = node->contract_manager()->inspect(token_id.to_string());
     return contract.has_value() && contract->kind == ExtraChain::Contracts::FungibleTokenKind
