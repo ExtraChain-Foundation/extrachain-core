@@ -165,6 +165,8 @@ namespace ExtraChain::Consensus {
          * still follows the committee after a start, and the intent then waits until it expires.
          */
         void               resend_local_intents();
+        // Asks a validator again when the final height has not moved for a minute or final heights lack batches
+        void               retry_stalled_sync();
         [[nodiscard]] bool voting() const noexcept;
         [[nodiscard]] bool controls_section(std::uint64_t section) const;
         [[nodiscard]] bool requires_intent_v2() const noexcept;
@@ -206,6 +208,8 @@ namespace ExtraChain::Consensus {
         void learn_certified_blocks(const ShadowSyncResponse& response, std::string_view peer_identifier);
         std::expected<void, ConsensusError> apply_finality_proof(const FinalityProof& proof);
         std::expected<void, ConsensusError> reconcile_finalized_checkpoint();
+        // Stages the batches of final heights this node lacks, checked against its own proofs, and replays them.
+        void recover_missing_batches(const ShadowSyncResponse& response, std::string_view peer_identifier);
         bool                                apply_timeout_certificate(const TimeoutCertificate& certificate);
         void                                propose_checkpoint();
         void                                discard_stale_checkpoints(std::uint64_t next_section);
@@ -400,6 +404,9 @@ namespace ExtraChain::Consensus {
         // The last frontier that could be computed, kept across finalized heights for local requests.
         mutable std::map<ActorId, std::uint64_t>                      known_nonce_frontier_;
         std::optional<AppliedCheckpoint>                              applied_checkpoint_;
+        // The applied height above which final heights lack their batches: a node that stopped with proofs but
+        // without payloads failed to activate and, inactive, never asked for them
+        std::optional<std::uint64_t>                                  missing_batches_after_;
         std::unique_ptr<PeerAuthenticator>                            authenticator_;
         std::optional<Proposal>                                       latest_proposal_;
         std::optional<QuorumCertificate>                              latest_certificate_;
@@ -434,6 +441,8 @@ namespace ExtraChain::Consensus {
         };
         std::map<std::string, OrphanBatch>                            orphan_batches_;
         std::chrono::steady_clock::time_point                         last_sync_request_ {};
+        std::uint64_t                                                 stalled_sync_height_ = 0;
+        std::chrono::steady_clock::time_point stalled_sync_since_ = std::chrono::steady_clock::now();
         std::string                                                   last_sync_peer_;
         std::chrono::steady_clock::time_point                         last_light_history_request_ { };
         /// Batches that failed validation or admission, keyed by header hash, with

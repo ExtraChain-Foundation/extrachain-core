@@ -3168,6 +3168,10 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
             }
             if (!current.has_value() || current->revision < expected.first
                 || (current->revision == expected.first && current->state_hash != expected.second)) {
+                eWarning("[Dag] Contract {} of a final batch is at revision {}, the batch needs {}",
+                         contract_id,
+                         current.has_value() ? current->revision : 0,
+                         expected.first);
                 return std::unexpected(ConsensusError::StorageFailure);
             }
         }
@@ -3209,6 +3213,11 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
 
     const auto validated = validate_shadow_batch(proposal, batch, maximum_batch_bytes);
     if (!validated.has_value()) {
+        eWarning("[Dag] Final batch {} (sections {}..{}) failed validation: {}",
+                 batch.header_hash.substr(0, 12),
+                 batch.manifest.first_section,
+                 batch.manifest.last_section,
+                 std::to_underlying(validated.error()));
         return std::unexpected(validated.error());
     }
     if (!is_admission_worker()) {
@@ -3248,6 +3257,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
         if (!hot_section_store_ || !hot_section_store_->is_open()
             || !hot_section_store_->commit_batch(sections, std::pair { committed_first, committed_last })) {
+            eWarning("[Dag] Final sections {}..{} were not written to the hot store", first.to_string(), last.to_string());
             return std::unexpected(ConsensusError::StorageFailure);
         }
     }

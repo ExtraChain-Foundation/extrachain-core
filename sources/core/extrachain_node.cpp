@@ -2892,6 +2892,7 @@ namespace ExtraChain::Core {
             return;
         }
         // A client that mines runs the full DAG without the node watchdog: it retries the waiting documents here
+        consensus_service_->retry_stalled_sync();
         if (consensus_service_->activation_pending()) {
             boost::asio::post(serial_executor(), [this] {
                 if (consensus_service_ && consensus_service_->activation_pending()) {
@@ -2905,6 +2906,22 @@ namespace ExtraChain::Core {
         if (actor_index_) {
             actor_index_->continue_sync();
         }
+        // An application build has no DAG watchdog thread: a stalled finality sync is retried here
+        if (consensus_service_) {
+            consensus_service_->retry_stalled_sync();
+        }
+#ifdef IS_APP_CLIENT
+        // So were a pending activation and the resend of own intents: a validator that ran the application build
+        // stayed with a pending activation until it was restarted by hand
+        boost::asio::post(serial_executor(), [this] {
+            if (consensus_service_ && consensus_service_->activation_pending()) {
+                activate_consensus();
+            }
+            if (consensus_service_) {
+                consensus_service_->resend_local_intents();
+            }
+        });
+#endif
         // Q_OS_LINUX is a Qt macro, so the Qt-free node build never compiled this call.
 #if defined(__linux__) && !defined(__ANDROID__) && defined(__GLIBC__)
         malloc_trim(0);
@@ -3279,6 +3296,7 @@ namespace ExtraChain::Core {
         }
         if (consensus_service_) {
             consensus_service_->resend_local_intents();
+            consensus_service_->retry_stalled_sync();
         }
     }
 
