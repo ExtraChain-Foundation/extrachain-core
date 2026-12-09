@@ -233,6 +233,8 @@ namespace ExtraChain::Consensus {
         void vote_for_proposal(const Proposal& proposal, std::string_view peer_identifier);
         // Keeps the proposal while the window of its view is open, or votes at once after it.
         void offer_proposal(const Proposal& proposal, std::string_view peer_identifier);
+        // Keeps the lowest rank of the view as the proposal arrives, before its batch is fetched and validated.
+        void note_proposal_rank(const Proposal& proposal);
         void vote_for_candidate();
         void vote_for_own_proposal(const Proposal& proposal);
         void timeout_elapsed();
@@ -445,6 +447,13 @@ namespace ExtraChain::Consensus {
             std::string rank;
         };
         std::optional<ProposalCandidate>                              proposal_candidate_;
+        // Nodes validate the batches of a view in different orders: the vote waits for the lowest rank seen, so that
+        // four proposers do not split the votes one each
+        struct SeenRank {
+            std::uint64_t view = 0;
+            std::string   rank;
+        };
+        std::optional<SeenRank>                                       lowest_seen_rank_;
         std::shared_ptr<Core::DeadlineTask>                           proposal_window_task_;
         std::shared_ptr<Core::DeadlineTask>                           intent_batch_task_;
         std::vector<boost::signals2::scoped_connection>               connections_;

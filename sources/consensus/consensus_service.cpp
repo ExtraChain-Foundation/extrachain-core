@@ -50,6 +50,8 @@ namespace ExtraChain::Consensus {
 
         // The longest wait for the proposals of a view; a quarter of the proposal timeout when that is shorter.
         constexpr std::uint64_t ProposalWindowMs = 250;
+        // How often a closed window looks again for the batch of a lower rank that is still in validation
+        constexpr std::uint64_t ProposalPollMs = 50;
 
         // reset_timeout adds up to 250 ms of jitter; one more second covers delivery. A validator
         // that has not voted for this long is past its own timeout, so a certificate resent after
@@ -689,6 +691,9 @@ namespace ExtraChain::Consensus {
             }
             return;
         }
+        if (voting_enabled_ && consensus_->engine().safety_state().last_voted_view < proposal.header.view) {
+            note_proposal_rank(proposal);
+        }
         pending_proposals_.insert_or_assign(hash_header(proposal.header), proposal);
         std::string missing_ancestor;
         const auto  available = validate_proposal(proposal, &missing_ancestor);
@@ -885,7 +890,7 @@ namespace ExtraChain::Consensus {
             if (pending != pending_proposals_.end()) {
                 // The payload is already ours; retry the vote itself, which is cheap,
                 // rather than the validation that produced it.
-                vote_for_proposal(pending->second, peer_identifier);
+                offer_proposal(pending->second, peer_identifier);
             }
             return;
         }
@@ -971,7 +976,8 @@ namespace ExtraChain::Consensus {
             pending_proposals_.erase(batch.header_hash);
         } else if (const auto pending = pending_proposals_.find(batch.header_hash);
                    pending != pending_proposals_.end()) {
-            vote_for_proposal(pending->second, peer_identifier);
+            // A remote batch nearly always arrives after its proposal: the vote goes through the window too
+            offer_proposal(pending->second, peer_identifier);
         }
         // An ancestor can unblock pending requests on followers and observers too.
         queue_next_checkpoint();
@@ -2719,6 +2725,7 @@ namespace ExtraChain::Consensus {
             }
             return;
         }
+        note_proposal_rank(proposal);
         if (proposal_candidate_.has_value() && proposal_candidate_.value().proposal.header.view == proposal.header.view) {
             if (rank < proposal_candidate_.value().rank) {
                 proposal_candidate_ = ProposalCandidate { proposal, std::string(peer_identifier), rank };
@@ -2732,9 +2739,35 @@ namespace ExtraChain::Consensus {
         proposal_window_task_->schedule_earlier(std::chrono::milliseconds(window));
     }
 
+    void ConsensusService::note_proposal_rank(const Proposal& proposal) {
+        if (proposal.header.view != consensus_->engine().safety_state().current_view) {
+            return;
+        }
+        auto rank = consensus_->engine().proposal_rank(proposal);
+        if (rank.empty()) {
+            return;
+        }
+        if (!lowest_seen_rank_.has_value() || lowest_seen_rank_.value().view != proposal.header.view
+            || rank < lowest_seen_rank_.value().rank) {
+            lowest_seen_rank_ = SeenRank { proposal.header.view, std::move(rank) };
+        }
+    }
+
     void ConsensusService::vote_for_candidate() {
         if (!consensus_ || !proposal_candidate_.has_value()) {
             return;
+        }
+        // A lower rank of this view is still on its way or in validation: wait for it up to half of the view timeout
+        const auto& waiting = proposal_candidate_.value();
+        if (lowest_seen_rank_.has_value() && lowest_seen_rank_.value().view == waiting.proposal.header.view
+            && lowest_seen_rank_.value().rank < waiting.rank
+            && waiting.proposal.header.view == consensus_->engine().safety_state().current_view) {
+            const auto limit = std::chrono::milliseconds(
+                view_timeout_ms(consensus_->configuration(), consensus_->engine().timer_doublings()) / 2);
+            if (std::chrono::steady_clock::now() - view_opened_ < limit) {
+                proposal_window_task_->schedule_after(std::chrono::milliseconds(ProposalPollMs));
+                return;
+            }
         }
         auto candidate = std::move(proposal_candidate_.value());
         proposal_candidate_.reset();
@@ -2806,9 +2839,11 @@ namespace ExtraChain::Consensus {
                     .count());
             return;
         }
+        // Only the proposer makes the certificate, and the batch may have come from another validator
+        const auto* proposer = consensus_->engine().validators().find(proposal.proposer_id);
         send_to_peer(vote.value(),
                      MessageType::ConsensusVote,
-                     std::string(peer_identifier),
+                     proposer != nullptr ? proposer->node_identifier : std::string(peer_identifier),
                      MessageStatus::NoStatus);
         eInfo("[Shadow] Voted height {} view {} at +{} ms",
               proposal.header.height,
