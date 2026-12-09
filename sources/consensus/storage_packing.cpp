@@ -10,6 +10,8 @@
 
 #include "consensus/storage_packing.h"
 
+#if defined(EXTRACHAIN_STORAGE_PACKING)
+
 #include <array>
 #include <cfenv>
 #include <cstring>
@@ -173,3 +175,30 @@ namespace ExtraChain::Consensus::Packing {
         return result;
     }
 } // namespace ExtraChain::Consensus::Packing
+
+#else
+
+// A build without RandomX, as the mobile applications are, neither packs nor checks units
+namespace ExtraChain::Consensus::Packing {
+    struct Engine::State { };
+
+    Engine::Engine()
+        : state_(std::make_unique<State>()) {
+    }
+
+    Engine::~Engine() = default;
+
+    std::expected<std::unique_ptr<Engine>, std::string> Engine::create(Mode, std::uint32_t) {
+        return std::unexpected("storage packing is not in this build");
+    }
+
+    std::expected<std::string, std::string> Engine::unit(std::uint32_t,
+                                                         std::uint32_t,
+                                                         std::string_view,
+                                                         std::string_view,
+                                                         std::uint64_t) const {
+        return std::unexpected("storage packing is not in this build");
+    }
+} // namespace ExtraChain::Consensus::Packing
+
+#endif

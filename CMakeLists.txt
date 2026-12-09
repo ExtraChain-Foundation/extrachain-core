@@ -424,23 +424,35 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../extrachain-3rdparty/bip3x
                  ${CMAKE_CURRENT_BINARY_DIR}/bip3x)
 
 # RandomX 1.2.1 packs the storage units of the consensus. Core uses VM methods outside its C API, so the
-# version is fixed in extrachain-3rdparty.
-set(EXTRACHAIN_RANDOMX_DIR ${CMAKE_CURRENT_LIST_DIR}/../extrachain-3rdparty/RandomX)
-if(NOT EXISTS ${EXTRACHAIN_RANDOMX_DIR}/src/randomx.h)
-  message(FATAL_ERROR "RandomX 1.2.1 is missing from extrachain-3rdparty")
+# version is fixed in extrachain-3rdparty. The mobile applications neither pack nor check units, and the arm64
+# JIT of RandomX does not link into their shared library.
+if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+  set(EXTRACHAIN_STORAGE_PACKING_DEFAULT OFF)
+else()
+  set(EXTRACHAIN_STORAGE_PACKING_DEFAULT ON)
 endif()
-add_subdirectory(${EXTRACHAIN_RANDOMX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/randomx EXCLUDE_FROM_ALL)
-# RandomX marks its assembler sources as C. With the policies of Core, CMake then gives `-x c` to the
-# compiler, so they are compiled as assembler here.
-if(NOT MSVC)
-  enable_language(ASM)
-  set_source_files_properties(${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_x86_static.S
-                              ${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_a64_static.S
-                              ${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_rv64_static.S
-                              TARGET_DIRECTORY randomx PROPERTIES LANGUAGE ASM)
+option(EXTRACHAIN_STORAGE_PACKING "Pack and check the storage units of the consensus with RandomX"
+       ${EXTRACHAIN_STORAGE_PACKING_DEFAULT})
+if(EXTRACHAIN_STORAGE_PACKING)
+  set(EXTRACHAIN_RANDOMX_DIR ${CMAKE_CURRENT_LIST_DIR}/../extrachain-3rdparty/RandomX)
+  if(NOT EXISTS ${EXTRACHAIN_RANDOMX_DIR}/src/randomx.h)
+    message(FATAL_ERROR "RandomX 1.2.1 is missing from extrachain-3rdparty")
+  endif()
+  add_subdirectory(${EXTRACHAIN_RANDOMX_DIR} ${CMAKE_CURRENT_BINARY_DIR}/randomx EXCLUDE_FROM_ALL)
+  # RandomX marks its assembler sources as C. With the policies of Core, CMake then gives `-x c` to the
+  # compiler, so they are compiled as assembler here.
+  if(NOT MSVC)
+    enable_language(ASM)
+    set_source_files_properties(${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_x86_static.S
+                                ${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_a64_static.S
+                                ${EXTRACHAIN_RANDOMX_DIR}/src/jit_compiler_rv64_static.S
+                                TARGET_DIRECTORY randomx PROPERTIES LANGUAGE ASM)
+  endif()
+  target_include_directories(extrachain-core
+    PRIVATE ${EXTRACHAIN_RANDOMX_DIR}/src)
+  target_compile_definitions(extrachain-core PRIVATE EXTRACHAIN_STORAGE_PACKING)
+  target_link_libraries(extrachain-core PUBLIC randomx)
 endif()
-target_include_directories(extrachain-core
-  PRIVATE ${EXTRACHAIN_RANDOMX_DIR}/src)
 
 target_include_directories(
   extrachain-core
@@ -454,7 +466,6 @@ target_link_libraries(
   msgpack-cxx
   fmt::fmt-header-only
   BLAKE3::blake3
-  randomx
   unofficial::hash-library
   magic_enum::magic_enum
   Boost::boost
