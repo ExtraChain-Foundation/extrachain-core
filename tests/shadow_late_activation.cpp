@@ -241,12 +241,27 @@ int main() {
     service->resend_local_intents();
     TEST_REQUIRE_EQ(peer->intents.load(), after_remote + 1);
 
+    // The rewards gave 26: a transfer beyond it, with the transfers still on their way, is refused before signing
+    transfer.set_amount(BigNumberFloat("27"));
+    const auto beyond = node->send_transaction(transfer, actor);
+    TEST_REQUIRE(!beyond.has_value());
+    TEST_REQUIRE_EQ(beyond.error(), TransactionError::InsufficientFunds);
+    transfer.set_amount(BigNumberFloat("20"));
+    TEST_REQUIRE_MESSAGE(node->send_transaction(transfer, actor).has_value(), "a covered transfer is sent");
+    transfer.set_amount(BigNumberFloat("7"));
+    const auto pending_beyond = node->send_transaction(transfer, actor);
+    TEST_REQUIRE(!pending_beyond.has_value());
+    TEST_REQUIRE_EQ(pending_beyond.error(), TransactionError::InsufficientFunds);
+    transfer.set_amount(BigNumberFloat("6"));
+    TEST_REQUIRE_MESSAGE(node->send_transaction(transfer, actor).has_value(), "the rest of the balance is sent");
+    const auto after_transfers = peer->intents.load();
+
     // A deactivated service has no pending activation left.
     service->deactivate();
     TEST_REQUIRE(!service->active());
     TEST_REQUIRE(!service->activation_pending());
     service->resend_local_intents();
-    TEST_REQUIRE_EQ(peer->intents.load(), after_remote + 1);
+    TEST_REQUIRE_EQ(peer->intents.load(), after_transfers);
 
     {
         auto connections = *node->network()->connections();

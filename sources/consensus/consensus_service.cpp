@@ -1528,6 +1528,23 @@ namespace ExtraChain::Consensus {
         }
     }
 
+    BigNumberFloat ConsensusService::pending_transfers(const ActorId& sender, const ActorId& token) {
+        std::lock_guard lock(mutex_);
+        // A light client keeps its requests in the store until they are final
+        static_cast<void>(restore_pending_intents());
+        const auto     committed = committed_nonces_.find(sender);
+        BigNumberFloat total(0);
+        for (const auto& intent :
+             intent_pool_.pending_after(sender, committed == committed_nonces_.end() ? 0 : committed->second)) {
+            if (intent.operation != IntentOperation::Transfer || intent.token != token)
+                continue;
+            const auto amount = BigNumberFloat::create(intent.amount);
+            if (amount.has_value())
+                total += amount.value();
+        }
+        return total;
+    }
+
     std::vector<IntentEnvelope> ConsensusService::ready_intents(std::size_t maximum_count,
                                                                 std::size_t maximum_bytes) const {
         std::lock_guard lock(mutex_);

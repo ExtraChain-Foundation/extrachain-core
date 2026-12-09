@@ -106,6 +106,8 @@ namespace ExtraChain::Consensus {
             TransactionIntentV2      intent,
             std::string              metadata,
             const Actor<KeyPrivate>& sender);
+        // What the transfers of a sender that are not final yet take from its balance of the token
+        [[nodiscard]] BigNumberFloat pending_transfers(const ActorId& sender, const ActorId& token);
         [[nodiscard]] std::vector<IntentEnvelope>  ready_intents(std::size_t maximum_count,
                                                                  std::size_t maximum_bytes) const;
         [[nodiscard]] std::expected<std::optional<IntentReceipt>, ConsensusError> intent_receipt(
