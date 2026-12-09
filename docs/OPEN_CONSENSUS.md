@@ -37,7 +37,7 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | Light client | Starts from the start document, follows the epoch history by pages, keeps the full history | Done |
 | Storage weight | Packed filler units, checks by checkers that the sortition selects, weight for each epoch | Done in the first version (see "Storage weight"). Client data with Reed-Solomon parts, slots, repair, and the 10% limit are open |
 | Registries | Token allocations from the history, ROCC mint in its contract, toolchains by package hash, Thoth in the account namespace, owner-only vectors | Done (see "Network actor") |
-| Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network document waits for the restart of the test network on protocol 9; the main network document waits for the owner values |
+| Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network carries its document since its restart on protocol 9; the main network document waits for the owner values |
 | Entry and exit | `ConsensusService::submit_stake_deposit`, `submit_stake_exit`, `stake_status`; the node makes its own keys at the first deposit | Done in Core (`stake-entry`). The console and the applications do not call it yet. See `OPERATOR_GUIDE.md` |
 | Test network | Attacks: 1/3 faulty weight, isolation, censorship, mass failure, entry, exit; start values and checks | Short tests done (`consensus-simulation`, `stake-entry`, `TEST_NETWORK.md`). Long runs and real partitions are open |
 
