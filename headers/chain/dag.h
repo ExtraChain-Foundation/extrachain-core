@@ -1146,6 +1146,15 @@ private:
     std::unordered_set<std::uint64_t> pack_sync_received_offsets_;
     std::string                       pack_sync_peer_;
     std::optional<SectionId>          pack_sync_fallback_from_;
+    // The first pack that failed its check, the consensus epoch then and the time: it and later packs wait
+    struct FailedPack {
+        Pack::PackId                          id    = 0;
+        std::uint64_t                         epoch = 0;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::optional<FailedPack> failed_pack_;
+    // The consensus epoch this node is in, 0 without consensus
+    std::uint64_t consensus_epoch() const;
 
     // Pull next pack from pack_sync_pending_ and send DagPackRequest.
     // Called after each pack is received (or after PackList arrives).

@@ -142,6 +142,8 @@ namespace ExtraChain::Consensus {
         // Fill an unused local nonce before already signed pending requests. No asset effect.
         std::expected<bool, ConsensusError> repair_local_nonce_gap(const Actor<KeyPrivate>& sender);
         [[nodiscard]] bool verify_mining_transaction(const Transaction& transaction) const;
+        // The epoch of the running committee, 0 before the activation
+        [[nodiscard]] std::uint64_t epoch() const;
         [[nodiscard]] bool active() const noexcept;
         /**
          * @brief True while Finality documents are installed but the local DAG cannot start them yet.

@@ -5722,8 +5722,17 @@ void Dag::network_pack_list_response(const PackList &list, const Responder &resp
     }
     std::sort(missing.begin(), missing.end()); // ascending — sync history forward
 
+    const auto epoch = consensus_epoch();
     {
         std::lock_guard<std::mutex> lock(pack_sync_mutex_);
+        if (failed_pack_.has_value()
+            && (failed_pack_->epoch != epoch
+                || std::chrono::steady_clock::now() - failed_pack_->at >= std::chrono::minutes(10))) {
+            failed_pack_.reset();
+        }
+        if (failed_pack_.has_value()) {
+            std::erase_if(missing, [&](Pack::PackId id) { return id >= failed_pack_->id; });
+        }
         pack_sync_pending_       = std::move(missing);
         pack_sync_in_flight_     = false;
         pack_sync_peer_          = peer_id;
@@ -5885,6 +5894,10 @@ bool Dag::mark_pack_history_dirty() {
     }
     pack_history_dirty_ = true;
     return true;
+}
+
+std::uint64_t Dag::consensus_epoch() const {
+    return node->consensus() != nullptr ? node->consensus()->epoch() : 0;
 }
 
 bool Dag::accept_received_pack(Pack::PackId id, const Pack::Reader &reader) {
@@ -6079,6 +6092,7 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
                                       });
     if (!finalized.has_value()) {
         eWarning("[Dag] Pack {} finalization failed: error {}", data.pack_id, static_cast<int>(finalized.error()));
+        const auto epoch = consensus_epoch();
         {
             std::lock_guard<std::mutex> lock(pack_sync_mutex_);
             pack_sync_in_flight_ = false;
@@ -6087,6 +6101,11 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
             const SectionId failed_from(data.pack_id * Pack::SECTIONS_PER_PACK);
             if (!pack_sync_fallback_from_.has_value() || failed_from < *pack_sync_fallback_from_)
                 pack_sync_fallback_from_ = failed_from;
+            // A node behind by an epoch cannot check the records of the next one, and every later pack failed the
+            // same way: a phone downloaded ~900 MB in 90 minutes to throw it away. The sections go on from here, and
+            // the packs from this one wait for the next epoch or ten minutes
+            pack_sync_pending_.clear();
+            failed_pack_ = FailedPack { .id = data.pack_id, .epoch = epoch, .at = std::chrono::steady_clock::now() };
         }
         issue_next_pack_request(responder);
         return;

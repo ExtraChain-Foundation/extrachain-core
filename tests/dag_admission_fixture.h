@@ -137,4 +137,11 @@ public:
         std::lock_guard lock(dag.pack_sync_mutex_);
         return dag.pack_history_dirty_;
     }
+
+    // The pack in flight, if any, and the packs after it
+    static std::pair<std::optional<Pack::PackId>, std::vector<Pack::PackId>> pack_queue(Dag& dag) {
+        std::lock_guard lock(dag.pack_sync_mutex_);
+        return { dag.pack_sync_in_flight_ ? std::optional(dag.pack_sync_current_id_) : std::nullopt,
+                 dag.pack_sync_pending_ };
+    }
 };

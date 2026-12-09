@@ -279,6 +279,40 @@ int main(int argc, char** argv) {
     auto peer = std::make_shared<Peer>(*node->network());
     node->network()->connections()->insert(peer);
     const std::string_view scenario = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+    if (scenario == "packs") {
+        // A pack that fails its check stops the round, and in the same epoch neither it nor a later pack is asked
+        // again: a phone behind by an epoch could not check the next one and downloaded every later pack for nothing
+        peer->enable_pack_sync();
+        Responder response(node->network());
+        response.add_identifier(peer->identifier());
+        const auto info = [](Pack::PackId id) {
+            return PackInfo { .pack_id       = id,
+                              .first_section = SectionId(id * Pack::SECTIONS_PER_PACK),
+                              .last_section  = SectionId((id + 1) * Pack::SECTIONS_PER_PACK - 1) };
+        };
+        const PackList list { .packs = { info(7), info(8), info(9) } };
+        dag.network_pack_list_response(list, response);
+        auto queue = DagAdmissionTestFixture::pack_queue(dag);
+        TEST_REQUIRE(queue.first == std::optional<Pack::PackId>(7));
+        TEST_REQUIRE_EQ(queue.second.size(), std::size_t(2));
+        dag.network_pack_data_response(PackData { .pack_id = 7, .offset = 0, .total_size = 4, .bytes = "junk" },
+                                       response);
+        queue = DagAdmissionTestFixture::pack_queue(dag);
+        TEST_REQUIRE(!queue.first.has_value() && queue.second.empty());
+        dag.network_pack_list_response(list, response);
+        queue = DagAdmissionTestFixture::pack_queue(dag);
+        TEST_REQUIRE(!queue.first.has_value() && queue.second.empty());
+        // An earlier pack is still asked for
+        dag.network_pack_list_response(PackList { .packs = { info(6), info(7) } }, response);
+        TEST_REQUIRE(DagAdmissionTestFixture::pack_queue(dag).first == std::optional<Pack::PackId>(6));
+        node->cleanUp();
+        peer.reset();
+        node.reset();
+        std::filesystem::current_path(original);
+        std::filesystem::remove_all(home);
+        std::puts("PASS");
+        return 0;
+    }
     if (scenario == "controls" || scenario == "tip" || scenario == "light") {
         const bool tip = scenario == "tip";
         if (scenario == "controls") {

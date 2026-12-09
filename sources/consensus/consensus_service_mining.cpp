@@ -188,6 +188,11 @@ namespace ExtraChain::Consensus {
         return accept_intent(envelope, true);
     }
 
+    std::uint64_t ConsensusService::epoch() const {
+        std::lock_guard lock(mutex_);
+        return consensus_ ? consensus_->engine().validators().document().epoch : 0;
+    }
+
     bool ConsensusService::verify_mining_transaction(const Transaction& transaction) const {
         std::lock_guard lock(mutex_);
         const auto      network =
