@@ -1441,11 +1441,25 @@ namespace ExtraChain::Consensus {
         std::lock_guard lock(mutex_);
         if (node_.dag()->mode() == DagMode::Light)
             return;
-        const auto      accepted = accept_intent(envelope, !relay_context_.has_value());
-        if (!accepted.has_value() && accepted.error() != ConsensusError::DuplicateIntent) {
-            eWarning("[Shadow] Intent {} was rejected with error {}",
-                     hash_intent(envelope.intent),
-                     std::to_underlying(accepted.error()));
+        const auto accepted = accept_intent(envelope, !relay_context_.has_value());
+        if (accepted.has_value() || accepted.error() == ConsensusError::DuplicateIntent)
+            return;
+        const auto hash = hash_intent(envelope.intent);
+        if (!refused_admissions_.contains(hash)) {
+            eWarning("[Shadow] Intent {} was rejected with error {}", hash, std::to_underlying(accepted.error()));
+            return;
+        }
+        // A spammer sends a thousand of them a second: a line for each filled the log
+        ++refused_admission_count_;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - refused_admission_logged_ >= RefusedAdmissionTime) {
+            eInfo("[Shadow] The pool refused {} requests beyond the balance or the mining state, the last {} with "
+                  "error {}",
+                  refused_admission_count_,
+                  hash,
+                  std::to_underlying(accepted.error()));
+            refused_admission_count_  = 0;
+            refused_admission_logged_ = now;
         }
     }
 
@@ -1699,6 +1713,13 @@ namespace ExtraChain::Consensus {
             consensus_ ? consensus_->engine().validators().document().network_id : node_.network_id();
         if (envelope.intent.network_id != network)
             return std::unexpected(ConsensusError::InvalidNetwork);
+        const auto hash = hash_intent(envelope.intent);
+        // A sender sends its requests again on every tick: a refused one costs no signature check for a minute
+        if (const auto refused = refused_admissions_.find(hash); refused != refused_admissions_.end()) {
+            if (std::chrono::steady_clock::now() - refused->second.second < RefusedAdmissionTime)
+                return std::unexpected(refused->second.first);
+            refused_admissions_.erase(refused);
+        }
         const auto restored = restore_pending_intents();
         if (!restored.has_value())
             return std::unexpected(restored.error());
@@ -1706,7 +1727,6 @@ namespace ExtraChain::Consensus {
         if (!actor.has_value()) {
             return std::unexpected(ConsensusError::DataUnavailable);
         }
-        const auto hash     = hash_intent(envelope.intent);
         const auto accepted = intent_pool_.submit(envelope,
                                                   Utils::to_base64(actor.value().key().public_key()),
                                                   committed_nonces_[envelope.intent.sender],
@@ -1720,6 +1740,10 @@ namespace ExtraChain::Consensus {
         const auto admitted = admit_request(envelope);
         if (!admitted.has_value()) {
             intent_pool_.erase({ hash });
+            if (refused_admissions_.size() >= MaximumRefusedAdmissions)
+                refused_admissions_.clear();
+            refused_admissions_.insert_or_assign(hash,
+                                                 std::pair { admitted.error(), std::chrono::steady_clock::now() });
             return std::unexpected(admitted.error());
         }
         const auto stored = intent_store_->put(envelope);

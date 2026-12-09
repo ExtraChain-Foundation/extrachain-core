@@ -273,6 +273,11 @@ int main() {
     TEST_REQUIRE_EQ(empty_refused.error(), ConsensusError::InsufficientFunds);
     for (const auto& pooled : service->ready_intents(64, 8 * 1024 * 1024))
         TEST_REQUIRE(hash_intent(pooled.intent) != hash_intent(from_empty.value()));
+    // A copy sent again is refused at once
+    const auto refused_again =
+        ConsensusStateTestFixture::accept_remote(*service, IntentEnvelope { from_empty.value(), "" });
+    TEST_REQUIRE(!refused_again.has_value());
+    TEST_REQUIRE_EQ(refused_again.error(), ConsensusError::InsufficientFunds);
     const auto after_transfers = peer->intents.load();
 
     // A deactivated service has no pending activation left.

@@ -403,6 +403,13 @@ namespace ExtraChain::Consensus {
         // The requests that this leader writes as refused: the balance or the mining state did not take them
         static constexpr std::size_t                                  MaximumRefusedRequests = 4096;
         std::set<std::string>                                         refused_requests_;
+        // The requests that the pool refused lately: a copy sent again is refused at once, and the log counts them
+        static constexpr std::size_t                                  MaximumRefusedAdmissions = 16384;
+        static constexpr std::chrono::seconds                         RefusedAdmissionTime { 60 };
+        using RefusedAdmission = std::pair<ConsensusError, std::chrono::steady_clock::time_point>;
+        std::map<std::string, RefusedAdmission>                       refused_admissions_;
+        std::size_t                                                   refused_admission_count_ = 0;
+        std::chrono::steady_clock::time_point                         refused_admission_logged_ {};
         bool                                                          pending_intents_restored_ = false;
         std::map<ActorId, std::uint64_t>                              committed_nonces_;
         struct NonceFrontier {
