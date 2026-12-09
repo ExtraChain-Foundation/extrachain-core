@@ -216,6 +216,32 @@ namespace ExtraChain::Consensus {
             }
         }
         consensus_    = std::move(loaded.value());
+        // A store of protocol 8 names a height this start has not reached: a phone updated in place never activated.
+        // It is set aside, as the transition set aside the whole folder of each validator
+        {
+            std::optional<std::uint64_t> stale_height;
+            {
+                IntentStore earlier(directory_ / "intent-pool.sqlite");
+                if (earlier.open().has_value()) {
+                    const auto applied = earlier.load_applied_checkpoint();
+                    if (applied.has_value() && applied.value().has_value()
+                        && applied.value().value().height > consensus_->engine().safety_state().finalized_height) {
+                        stale_height = applied.value().value().height;
+                    }
+                }
+            }
+            if (stale_height.has_value()) {
+                for (const std::string name : { "intent-pool.sqlite", "intent-pool.sqlite-wal", "intent-pool.sqlite-shm" }) {
+                    std::error_code error;
+                    if (std::filesystem::exists(directory_ / name, error)) {
+                        std::filesystem::rename(directory_ / name, directory_ / (name + ".stale"), error);
+                    }
+                }
+                eWarning("[Shadow] The intent store applied height {}, above the final height {} here: set aside",
+                         stale_height.value(),
+                         consensus_->engine().safety_state().finalized_height);
+            }
+        }
         intent_store_ = std::make_unique<IntentStore>(directory_ / "intent-pool.sqlite");
         if (!intent_store_->open().has_value()) {
             consensus_.reset();
