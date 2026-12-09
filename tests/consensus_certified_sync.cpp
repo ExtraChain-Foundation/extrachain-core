@@ -3,6 +3,7 @@
 #include "consensus_cluster.h"
 #include "open_consensus_support.h"
 #include "core/extrachain_node.h"
+#include "utils/db_connector.h"
 
 namespace ExtraChain::Consensus {
     class ConsensusStateTestFixture {
@@ -25,6 +26,10 @@ namespace ExtraChain::Consensus {
         }
         static void receive(ConsensusService& service, const ShadowSyncResponse& response) {
             service.receive_sync_response(response, "peer");
+        }
+        // The peer of the last sync request, as when the node asked it
+        static std::string& sync_peer(ConsensusService& service) {
+            return service.last_sync_peer_;
         }
     };
 } // namespace ExtraChain::Consensus
@@ -154,6 +159,10 @@ int main() {
         std::vector<std::unique_ptr<ConsensusEngine>> validators;
         for (std::size_t index = 0; index < committee.size(); ++index)
             validators.push_back(committee.engine(index, stores.file(std::to_string(index))));
+        // Follows the committee, and later loses the batches of its final blocks
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory / "lost", committee.start()).has_value());
+        auto lost = ShadowConsensus::load(directory / "lost", committee.document().network_id);
+        TEST_REQUIRE(lost.has_value());
         std::vector<SectionBatchData> batches;
         const auto                    add_block = [&] {
             auto&      leader = *validators[committee.leader(validators.front()->safety_state().current_view)];
@@ -203,6 +212,8 @@ int main() {
             }
             for (auto& engine : validators)
                 TEST_REQUIRE(engine->accept_certificate(certificate.value()).has_value());
+            store_block(lost.value()->engine(), proposal.value(), batches.back());
+            TEST_REQUIRE(lost.value()->engine().accept_certificate(certificate.value()).has_value());
         };
         add_block();
         std::optional<TimeoutCertificate> timeout;
@@ -214,6 +225,7 @@ int main() {
         }
         for (auto& engine : validators)
             TEST_REQUIRE(engine->accept_timeout_certificate(timeout.value()).has_value());
+        TEST_REQUIRE(lost.value()->engine().accept_timeout_certificate(timeout.value()).has_value());
         for (int count = 0; count < 5; ++count)
             add_block();
 
@@ -245,7 +257,50 @@ int main() {
         TEST_REQUIRE_EQ(behind.safety_state().finalized_height, std::uint64_t(4));
         // The parent of the kept batch came in the reply, so no other request is necessary.
         TEST_REQUIRE(behind.has_batch(batches[4].header_hash));
+
+        // An answer without the next height and without a tip: the peer has later heights it could not serve.
+        // The next peer is asked at once, as many times as there are peers, instead of after a minute
+        const ShadowSyncResponse empty { .network_id = committee.document().network_id, .epoch = 1 };
+        for (std::size_t answer = 0; answer < 4; ++answer) {
+            ConsensusStateTestFixture::sync_peer(service) = "peer";
+            ConsensusStateTestFixture::receive(service, empty);
+            TEST_REQUIRE(ConsensusStateTestFixture::sync_peer(service) != "peer");
+        }
+        ConsensusStateTestFixture::sync_peer(service) = "peer";
+        ConsensusStateTestFixture::receive(service, empty);
+        TEST_REQUIRE(ConsensusStateTestFixture::sync_peer(service) == "peer");
+        // With a tip the peer has nothing later: the node is at the top, and nobody else is asked
+        auto at_top          = empty;
+        at_top.certified_tip = proofs.value().back().decision_certificate;
+        ConsensusStateTestFixture::receive(service, at_top);
+        TEST_REQUIRE(ConsensusStateTestFixture::sync_peer(service) == "peer");
         service.deactivate();
+
+        // A node whose own proposal lost a height finalized the winner without its batch. Its sync answer stopped
+        // before that height, and the phone that asked waited a minute: the DAG and the signed proposal serve it
+        TEST_REQUIRE_EQ(lost.value()->engine().safety_state().finalized_height, std::uint64_t(4));
+        lost.value().reset();
+        {
+            DbConnector database(directory / "lost" / "safety-epoch-1.sqlite");
+            TEST_REQUIRE(database.open(false));
+            TEST_REQUIRE(database.query("DELETE FROM consensus_batches"));
+            TEST_REQUIRE(database.query("DELETE FROM consensus_batch_manifests"));
+        }
+        auto reloaded = ShadowConsensus::load(directory / "lost", committee.document().network_id);
+        TEST_REQUIRE(reloaded.has_value());
+        TEST_REQUIRE(!reloaded.value()->engine().has_batch(batches[0].header_hash));
+        ConsensusService lost_service(*node, directory / "lost");
+        ConsensusStateTestFixture::attach(lost_service, std::move(reloaded.value()));
+        const auto served = ConsensusStateTestFixture::respond(
+            lost_service,
+            ShadowSyncRequest { .network_id = committee.document().network_id, .epoch = 1, .finalized_height = 0 });
+        TEST_REQUIRE(served.has_value());
+        TEST_REQUIRE_EQ(served.value().proofs.size(), std::size_t(4));
+        for (std::size_t index = 0; index < 4; ++index) {
+            TEST_REQUIRE(served.value().batches[index].header_hash == batches[index].header_hash);
+            TEST_REQUIRE(served.value().batches[index].sections == batches[index].sections);
+        }
+        lost_service.deactivate();
     }
     node->cleanUp();
     node.reset();

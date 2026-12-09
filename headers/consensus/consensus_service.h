@@ -460,6 +460,10 @@ namespace ExtraChain::Consensus {
         std::uint64_t                                                 stalled_sync_height_ = 0;
         std::chrono::steady_clock::time_point stalled_sync_since_ = std::chrono::steady_clock::now();
         std::string                                                   last_sync_peer_;
+        // Sync answers without the next height, counted per finalized height: each asks the next peer at once
+        static constexpr std::size_t                                  MaximumEmptySyncAnswers = 4;
+        std::uint64_t                                                 empty_sync_height_      = 0;
+        std::size_t                                                   empty_sync_answers_     = 0;
         std::chrono::steady_clock::time_point                         last_light_history_request_ { };
         /// Batches that failed validation or admission, keyed by header hash, with
         /// the finalized height they failed at. Copies are dropped until it moves.

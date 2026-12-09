@@ -1153,7 +1153,11 @@ namespace ExtraChain::Consensus {
         } else if (auto stored = past->load_batch_manifest(header_hash); stored.has_value()) {
             manifest = std::move(stored.value());
         }
-        if (!manifest.has_value() || hash_batch_manifest(manifest.value()) != proposal.header.batch_root)
+        // A node whose own proposal lost the height never stored the batch of the winner: the signed proposal
+        // carries the same manifest. Without it the answer stopped there, and a phone waited a minute
+        if (!manifest.has_value())
+            manifest = proposal.batch;
+        if (hash_batch_manifest(manifest.value()) != proposal.header.batch_root)
             return std::nullopt;
         auto rebuilt = node_.dag()->build_shadow_batch(SectionId(manifest.value().first_section),
                                                        SectionId(manifest.value().last_section),
@@ -1332,6 +1336,18 @@ namespace ExtraChain::Consensus {
         if (!response.proofs.empty() && peer_identifier == last_sync_peer_ && finalized_height > initial_height
             && pipelined != finalized_height) {
             request_sync_from(peer_identifier, true);
+        } else if (response.proofs.empty() && !response.certified_tip.has_value()
+                   && peer_identifier == last_sync_peer_) {
+            // Neither a proof nor a tip: the peer has later heights but could not serve the next one. A phone
+            // waited a minute for the stall retry at every such hole, so the next peer is asked now, once per peer
+            if (finalized_height != empty_sync_height_) {
+                empty_sync_height_  = finalized_height;
+                empty_sync_answers_ = 0;
+            }
+            if (++empty_sync_answers_ <= MaximumEmptySyncAnswers) {
+                last_sync_request_ = { };
+                request_sync_from({ });
+            }
         }
     }
 
