@@ -178,6 +178,16 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] Core::Event<const FinalizedCheckpoint&>&                       finalized_event() noexcept;
         [[nodiscard]] Core::Event<const ShadowBootstrapResponse&, std::string_view>& bootstrap_event() noexcept;
 
+        // The system account of the node enters the participants with its own signed deposit. No
+        // permission is necessary: each node checks the deposit by the stake rules. The first deposit
+        // makes the vote and VRF keys of the node (consensus/identity.msgpack). The stake gives weight
+        // from the epoch after the next one. The applications call these three.
+        std::expected<std::string, ConsensusError> submit_stake_deposit(std::string amount);
+        // The stake goes back to the account after the evidence period.
+        std::expected<std::string, ConsensusError> submit_stake_exit();
+        // The stake of the system account of this node in the final state.
+        [[nodiscard]] std::optional<StakeEntry> stake_status() const;
+
     private:
         struct RelayContext {
             std::string validator_id;
@@ -303,15 +313,6 @@ namespace ExtraChain::Consensus {
             const Proposal& last) const;
         // Starts the next epoch when the last block of the current one is final. True when it started.
         std::expected<bool, ConsensusError> start_due_epoch();
-        // The system account of the node enters the participants with its own signed deposit. No
-        // permission is necessary: each node checks the deposit by the stake rules. The first deposit
-        // makes the vote and VRF keys of the node (consensus/identity.msgpack). The stake gives weight
-        // from the epoch after the next one.
-        std::expected<std::string, ConsensusError> submit_stake_deposit(std::string amount);
-        // The stake goes back to the account after the evidence period.
-        std::expected<std::string, ConsensusError> submit_stake_exit();
-        // The stake of the system account of this node in the final state.
-        [[nodiscard]] std::optional<StakeEntry> stake_status() const;
         // The same, and the node forgets the votes and blocks of the epoch that ended.
         std::expected<bool, ConsensusError> advance_epoch();
         [[nodiscard]] std::uint64_t         intent_height() const noexcept;
