@@ -3833,6 +3833,11 @@ namespace ExtraChain::Consensus {
             return false;
         }
         auto after_next = after_next_validators(last);
+        // Heights become final in groups: the last block of the epoch can be final before its own mining state is
+        // installed, which halted three of four participants for good at the end of epoch 1. Its checkpoint retries
+        if (!after_next.has_value() && after_next.error() == ConsensusError::DataUnavailable) {
+            return false;
+        }
         if (!after_next.has_value()) {
             return std::unexpected(after_next.error());
         }
