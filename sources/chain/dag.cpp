@@ -1402,13 +1402,12 @@ std::expected<SectionId, ExtraChain::Consensus::ConsensusError> Dag::prepare_sha
         }
     }
 
-    // A fresh observer can receive later sections before loading its finality proofs.
-    // Replay only the governed prefix; a later cache is not a valid starting point.
-    if (requested_boundary.has_value() && (cache_.section() > boundary || !state_projection_ready())) {
-        cache_.reset_db();
-        if (!cache_.init_db() || cache_.section() != SectionId(-1)) {
-            return fail(ConsensusError::StorageFailure);
-        }
+    // A fresh observer can receive later sections before loading its finality proofs, and the cache of an older
+    // binary lacks the rules of this one (the frozen part of ROCC): three of four validators kept such a cache and
+    // committed other balances than every node that built its own. The prefix is replayed by these rules.
+    cache_.reset_db();
+    if (!cache_.init_db() || cache_.section() != SectionId(-1)) {
+        return fail(ConsensusError::StorageFailure);
     }
     const auto violation = cache_.validate_state_to(boundary);
     if (violation.has_value()) {

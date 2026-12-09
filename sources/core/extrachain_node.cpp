@@ -2906,20 +2906,11 @@ namespace ExtraChain::Core {
         if (actor_index_) {
             actor_index_->continue_sync();
         }
-        // An application build has no DAG watchdog thread: a stalled finality sync is retried here
-        if (consensus_service_) {
-            consensus_service_->retry_stalled_sync();
-        }
 #ifdef IS_APP_CLIENT
-        // So were a pending activation and the resend of own intents: a validator that ran the application build
-        // stayed with a pending activation until it was restarted by hand
+        // A full node of the application build has no DAG watchdog thread, and nothing else rebuilt a lost balance
+        // cache, retried a pending activation or a stalled finality sync: its tick runs here
         boost::asio::post(serial_executor(), [this] {
-            if (consensus_service_ && consensus_service_->activation_pending()) {
-                activate_consensus();
-            }
-            if (consensus_service_) {
-                consensus_service_->resend_local_intents();
-            }
+            dagWatchdogTick();
         });
 #endif
         // Q_OS_LINUX is a Qt macro, so the Qt-free node build never compiled this call.
