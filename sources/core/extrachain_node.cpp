@@ -2995,7 +2995,8 @@ namespace ExtraChain::Core {
     #endif
 #endif
 
-        if (dag_->current_section_ >= 0 && dag_->status() == DagStatus::Ready
+        // A light DAG keeps no sections: its current section comes from the balance snapshot
+        if (dag_->mode() == DagMode::Full && dag_->current_section_ >= 0 && dag_->status() == DagStatus::Ready
             && !dag_->read_section(dag_->current_section()).has_value()) {
             eCritical("[Dag] No physical section");
         }
