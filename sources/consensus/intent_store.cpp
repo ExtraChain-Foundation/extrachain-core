@@ -610,11 +610,14 @@ namespace ExtraChain::Consensus {
                 || nonce->second < envelope.value().intent.account_nonce)
                 return fail(ConsensusError::InvalidProof);
             // Inclusion proves finality. DAG coordinates stay unknown without a section-body proof.
+            const auto          operation = envelope.value().intent.operation;
             const IntentReceipt receipt {
                 .intent_hash      = hash,
                 .status           = refused ? IntentStatus::Rejected : IntentStatus::Finalized,
                 .consensus_height = proof.height,
-                .error            = refused ? ConsensusError::InsufficientFunds : ConsensusError::NotReady,
+                .error            = !refused                               ? ConsensusError::NotReady
+                                    : operation == IntentOperation::Transfer ? ConsensusError::InsufficientFunds
+                                                                             : ConsensusError::InvalidProof,
             };
             if (!database_->replace("consensus_intent_receipts",
                                     { { "hash", hash }, { "payload", encode(receipt) } })

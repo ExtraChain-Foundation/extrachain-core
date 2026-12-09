@@ -388,6 +388,54 @@ int main() {
                                                        mining_verifier)
                                        .value())
                      == after_settlement_root);
+    {
+        // An account without a stake cannot leave: a batch holds its exit only as refused, which changes nothing
+        Actor<KeyPrivate> leaving;
+        leaving.create(ActorType::User);
+        const auto exit_intent = make_intent(TransactionIntentV2 { .network_id           = network.id(),
+                                                                   .sender               = leaving.id(),
+                                                                   .receiver             = network.id(),
+                                                                   .amount               = "0",
+                                                                   .operation            = IntentOperation::StakeExit,
+                                                                   .account_nonce        = 1,
+                                                                   .expires_after_height = 1000 },
+                                             "",
+                                             leaving);
+        check("stake exit request is signed", exit_intent.has_value());
+        const IntentEnvelope exit_envelope { exit_intent.value(), "" };
+        auto exit_request = materialize_intent(exit_envelope, 161, block_times.at(8), {}).value();
+        auto refused_exit = exit_request;
+        refused_exit.set_type(TransactionType::MiningRejected);
+        refused_exit.update_hash();
+        const auto with_request = [&](const Transaction& request) {
+            auto              batch = settlement_batch(settlement_transaction);
+            WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+            auto              first = Json::deserialize<Section>(batch.sections.front().second).value();
+            first.transactions.insert(request);
+            batch.sections.front().second = Json::serialize(first);
+            return batch;
+        };
+        std::string invalid_request;
+        check("mining replay names a request that the state refuses",
+              !replay_mining_batch(before_settlement.value(),
+                                   certified_policy,
+                                   with_request(exit_request),
+                                   mining_finality,
+                                   mining_verifier,
+                                   &invalid_request)
+                       .has_value()
+                  && invalid_request == hash_intent(exit_envelope.intent));
+        const auto refused_replay = replay_mining_batch(before_settlement.value(),
+                                                        certified_policy,
+                                                        with_request(refused_exit),
+                                                        mining_finality,
+                                                        mining_verifier);
+        check("a refused request replays without changing the mining state",
+              refused_replay.has_value() && mining_state_root(refused_replay.value()) == after_settlement_root);
+        check("a refused request is a leaf of its own",
+              consensus_transaction_hash(refused_exit) == rejected_intent_leaf(hash_intent(exit_envelope.intent))
+                  && refused_exit.request_hash() == hash_intent(exit_envelope.intent));
+    }
     check("mining batch cannot be applied twice",
           !replay_mining_batch(replayed.value(),
                                certified_policy,

@@ -2798,7 +2798,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
                               std::vector<std::string>                                 *deferred_contracts,
                               const std::vector<Transaction>                           &staged_ancestors,
                               const std::string                                        &parent_hash,
-                              const std::set<std::string>                              *refused_transfers) {
+                              const std::set<std::string>                              *refused_requests) {
     using namespace ExtraChain::Consensus;
     constexpr std::size_t MaximumTransactionsPerSection = 256;
     if (first_section < SectionId(0) || last_section < first_section
@@ -2876,10 +2876,13 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         if (!materialized.has_value()) {
             return std::unexpected(materialized.error());
         }
-        // The balance did not cover this transfer when the batch was checked: it goes in as refused
-        if (refused_transfers != nullptr && intents[index].intent.operation == IntentOperation::Transfer
-            && refused_transfers->contains(hash_intent(intents[index].intent))) {
-            materialized.value().set_type(TransactionType::TransferRejected);
+        // The balance or the mining state refused this request when the batch was checked: it goes in as refused
+        const auto operation = intents[index].intent.operation;
+        if (refused_requests != nullptr
+            && (operation == IntentOperation::Transfer || is_mining_state_operation(operation))
+            && refused_requests->contains(hash_intent(intents[index].intent))) {
+            materialized.value().set_type(operation == IntentOperation::Transfer ? TransactionType::TransferRejected
+                                                                                 : TransactionType::MiningRejected);
             materialized.value().update_hash();
         }
         if (is_contract_operation(intents[index].intent.operation)) {
@@ -3531,7 +3534,8 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     if (tx.amount() == BigNumberFloat(0) && !is_contract_transaction(tx.type())
         && !is_token_migration_transaction(tx.type()) && !is_epoch_change_transaction(tx.type())
         && !is_mining_request(tx.type()) && !is_system_record(tx.type())
-        && tx.type() != TransactionType::IntentCancel && tx.type() != TransactionType::ContractRejected) {
+        && tx.type() != TransactionType::IntentCancel && tx.type() != TransactionType::ContractRejected
+        && tx.type() != TransactionType::MiningRejected) {
         return TransactionProveError::AmountZero;
     }
 
@@ -3614,7 +3618,8 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
         return result.has_value() && *result;
     };
 
-    if (tx.type() == TransactionType::IntentCancel) {
+    // The mining state replay checks that a refused request fails there
+    if (tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::MiningRejected) {
         return tx.consensus_intent().has_value() && verify_stored_hash() ? TransactionProveError::NoError
                                                                          : TransactionProveError::InvalidSignature;
     }
@@ -6213,7 +6218,8 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                     continue;
                 }
                 if ((tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected
-                     || tx.type() == TransactionType::TransferRejected)
+                     || tx.type() == TransactionType::TransferRejected
+                     || tx.type() == TransactionType::MiningRejected)
                     && !tx.consensus_intent().has_value())
                     return reject("missing cancellation or rejection intent");
                 if (Utils::is_container_empty(tx.signature()))

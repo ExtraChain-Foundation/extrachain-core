@@ -258,6 +258,26 @@ namespace ExtraChain::Consensus {
             TEST_REQUIRE(service.intent_store_->expire({ hash }).has_value());
             service.intent_pool_.erase({ hash });
         }
+        // The batch that this leader builds next holds the request as refused
+        static bool refuses(ConsensusService& service, const std::string& hash) {
+            std::lock_guard lock(service.mutex_);
+            if (!service.refused_requests_.contains(hash))
+                return false;
+            service.queue_next_checkpoint();
+            WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+            for (const auto& [_, batch] : service.pending_batches_) {
+                for (const auto& [section, bytes] : batch.sections) {
+                    const auto decoded = Json::deserialize<Section>(bytes);
+                    if (!decoded.has_value())
+                        continue;
+                    for (const auto& transaction : decoded.value().transactions) {
+                        if (transaction.type() == TransactionType::MiningRejected && transaction.request_hash() == hash)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
         static auto ready(ConsensusService& service) {
             std::lock_guard lock(service.mutex_);
             return service.has_unfinalized_intents() ? std::vector<IntentEnvelope> { }
@@ -976,14 +996,15 @@ int main() {
         TEST_REQUIRE(MessagePack::serialize(rebuilt.value()) == MessagePack::serialize(stored.value()));
         TEST_REQUIRE(archive.batch_for(hash_header(proofs.value().back().finalized_proposal.header)).has_value());
     }
-    // A repeated registration is signed and structurally valid, but must not poison the leader's queue.
+    // A repeated registration is signed and structurally valid, but must not poison the leader's queue: the next
+    // batch holds it as refused, so it uses its nonce and the requests after it do not wait for it to expire
     const auto repeated          = request(IntentOperation::StorageRegister, dataset, 3, 261, 14);
     const auto repeated_envelope = intent_from_transaction(repeated).value();
     const auto submitted         = service.submit_intent(repeated_envelope);
     TEST_REQUIRE(submitted.has_value());
-    const auto receipt = service.intent_receipt(submitted.value());
-    TEST_REQUIRE(receipt.has_value() && receipt.value().has_value()
-                 && receipt.value().value().status == IntentStatus::Rejected);
+    TEST_REQUIRE(ConsensusStateTestFixture::refuses(service, submitted.value()));
+    // The rest goes on without it
+    ConsensusStateTestFixture::expire(service, submitted.value());
     TEST_REQUIRE(service.ready_intents(10, 1024 * 1024).empty());
     TEST_REQUIRE(std::filesystem::remove(alias_path.native()));
     node->dfs()->notify_local_removed(provider.id(), alias_row.file_id);

@@ -52,6 +52,7 @@ enum class TransactionType {
     StakeRequest      = 19, ///< The exit of a stake, or evidence of a fault of a participant
     StakeRelease      = 20, ///< The stakes that go back to their accounts after the evidence period
     TransferRejected  = 21, ///< An ordered transfer that the balance did not cover; it only uses its nonce
+    MiningRejected    = 22, ///< An ordered mining or stake request that the mining state refused; it only uses its nonce
     Balance         = 99, ///< Balance query transaction
     Unknown         = 100 ///< Unrecognized transaction type
 };

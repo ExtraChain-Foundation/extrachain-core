@@ -76,6 +76,23 @@ namespace ExtraChain::Consensus {
         Expired
     };
 
+    // The requests that the mining state decides; a refused one goes in its batch as MiningRejected
+    [[nodiscard]] constexpr bool is_mining_state_operation(IntentOperation operation) noexcept {
+        switch (operation) {
+        case IntentOperation::StorageRegister:
+        case IntentOperation::StorageUnregister:
+        case IntentOperation::StorageProof:
+        case IntentOperation::StakeDeposit:
+        case IntentOperation::StakeExit:
+        case IntentOperation::StakeEvidence:
+        case IntentOperation::StorageUnits:
+        case IntentOperation::StorageAttest:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     [[nodiscard]] constexpr bool is_contract_operation(IntentOperation operation) noexcept {
         return operation == IntentOperation::ContractDeploy || operation == IntentOperation::ContractCall
                || operation == IntentOperation::ContractUpgrade;

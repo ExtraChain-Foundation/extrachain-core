@@ -376,7 +376,9 @@ namespace ExtraChain::Consensus {
                    || (transaction.type() == TransactionType::ContractRejected
                        && is_contract_operation(envelope.value().intent.operation))
                    || (transaction.type() == TransactionType::TransferRejected
-                       && envelope.value().intent.operation == IntentOperation::Transfer))
+                       && envelope.value().intent.operation == IntentOperation::Transfer)
+                   || (transaction.type() == TransactionType::MiningRejected
+                       && is_mining_state_operation(envelope.value().intent.operation)))
                && transaction.sender() == envelope.value().intent.sender
                && transaction.receiver() == envelope.value().intent.receiver
                && transaction.token() == envelope.value().intent.token && transaction.amount() == amount.value()
@@ -390,7 +392,10 @@ namespace ExtraChain::Consensus {
             return transaction.hash();
         }
         const auto hash = hash_intent(envelope.value().intent);
-        return transaction.type() == TransactionType::TransferRejected ? rejected_intent_leaf(hash) : hash;
+        return transaction.type() == TransactionType::TransferRejected
+                       || transaction.type() == TransactionType::MiningRejected
+                   ? rejected_intent_leaf(hash)
+                   : hash;
     }
 
     std::string rejected_intent_leaf(std::string_view intent_hash) {

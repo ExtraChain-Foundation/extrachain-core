@@ -1051,7 +1051,7 @@ void DagCache::apply_transaction(const Transaction& tx, Balances& balances, bool
         return;
     }
     if (tx.type() == TransactionType::IntentCancel || tx.type() == TransactionType::ContractRejected
-        || tx.type() == TransactionType::TransferRejected)
+        || tx.type() == TransactionType::TransferRejected || tx.type() == TransactionType::MiningRejected)
         return;
     if (tx.type() == TransactionType::MiningSettlement) {
         const auto deltas = ExtraChain::Consensus::mining_settlement_deltas(tx);
