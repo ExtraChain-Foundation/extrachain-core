@@ -48,8 +48,9 @@ namespace ExtraChain::Consensus {
                        : configuration.proposal_timeout_ms * multiplier;
         }
 
-        // The longest wait for the proposals of a view; a quarter of the proposal timeout when that is shorter.
-        constexpr std::uint64_t ProposalWindowMs = 250;
+        // The wait for the proposals of a view is this share of the proposal timeout. A quarter second let the
+        // votes of four proposers split in one view of five, and each timeout cost seconds
+        constexpr std::uint64_t ProposalWindowShare = 2;
         // How often a closed window looks again for the batch of a lower rank that is still in validation
         constexpr std::uint64_t ProposalPollMs = 50;
 
@@ -2925,7 +2926,7 @@ namespace ExtraChain::Consensus {
         // An older candidate lost its view: nobody votes for it any more.
         proposal_candidate_ = ProposalCandidate { proposal, std::string(peer_identifier), rank };
         const auto window =
-            std::min<std::uint64_t>(ProposalWindowMs, consensus_->configuration().proposal_timeout_ms / 4);
+            consensus_->configuration().proposal_timeout_ms / ProposalWindowShare;
         proposal_window_task_->schedule_earlier(std::chrono::milliseconds(window));
     }
 
