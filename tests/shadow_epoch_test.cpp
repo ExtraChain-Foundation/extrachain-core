@@ -6,9 +6,24 @@
 #include <string>
 #include <vector>
 
+#include "consensus/consensus_service.h"
 #include "consensus/shadow_consensus.h"
+#include "core/extrachain_node.h"
 #include "open_consensus_support.h"
 #include "utils/exc_utils.h"
+
+namespace ExtraChain::Consensus {
+    class ConsensusStateTestFixture {
+    public:
+        static void attach(ConsensusService& service, std::unique_ptr<ShadowConsensus> shadow) {
+            service.consensus_ = std::move(shadow);
+        }
+        static auto respond(ConsensusService& service, const ShadowSyncRequest& request) {
+            std::lock_guard lock(service.mutex_);
+            return service.make_sync_response(request);
+        }
+    };
+} // namespace ExtraChain::Consensus
 
 // A node changes its epoch when the last block of the epoch is final, and a restart continues the newest
 // epoch from the epoch history it wrote.
@@ -216,6 +231,37 @@ int main() {
         check("a light client follows the epoch history of the node",
               light.has_value() && light.value().apply_history_page(page).has_value()
                   && light.value().active_validators().hash() == shadow.value()->engine().validators().hash());
+
+        // A node that missed the end of an epoch asks for that epoch. Answered only for the current one, a
+        // validator behind at the end of epoch 2 and every phone that mines stayed behind for good
+        {
+            const auto original = std::filesystem::current_path();
+            std::filesystem::create_directories(root / "node");
+            std::filesystem::current_path(root / "node");
+            auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+            node->process();
+            {
+                ConsensusService service(*node, root);
+                ConsensusStateTestFixture::attach(service, std::move(shadow.value()));
+                const auto answer = [&](std::uint64_t epoch, std::uint64_t height) {
+                    return ConsensusStateTestFixture::respond(
+                        service,
+                        ShadowSyncRequest { .network_id = network.id(), .epoch = epoch, .finalized_height = height });
+                };
+                const auto first  = answer(1, 0);
+                const auto second = answer(2, 1);
+                check("a past epoch is answered from the store of that epoch",
+                      first.has_value() && first.value().proofs.size() == 1 && first.value().batches.size() == 1
+                          && first.value().proofs.front().finalized_proposal.header.epoch == 1
+                          && second.has_value() && second.value().proofs.size() == 1
+                          && second.value().proofs.front().finalized_proposal.header.height == 2);
+                check("an epoch the node has not reached is not answered", !answer(4, 2).has_value());
+                service.deactivate();
+            }
+            node->cleanUp();
+            node.reset();
+            std::filesystem::current_path(original);
+        }
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "FAIL: %s\n", exception.what());
         ++failed;
