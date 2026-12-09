@@ -1817,15 +1817,10 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::InvalidNetwork);
             if (loaded.has_value())
                 return loaded;
-            // State saved by another protocol version cannot advance; start again from the installed documents.
-            const auto bytes = FileIo::read_all(directory_ / "light-client.msgpack");
-            if (!bytes.has_value())
-                return loaded;
-            const auto stored = MessagePack::deserialize<LightClientStateV1>(bytes.value());
-            if (!stored.has_value() || stored.value().protocol_version == ProtocolVersion)
-                return loaded;
-            eLog("[Shadow] Light client state uses protocol {}; restarting from the start document",
-                 stored.value().protocol_version);
+            // The state only caches the walk from the start document. A phone updated from protocol 8 kept a state
+            // this build cannot read and never activated: start again from the document
+            eLog("[Shadow] Light client state cannot be loaded ({}); restarting from the start document",
+                 std::to_underlying(loaded.error()));
         }
         if (error) {
             return std::unexpected(ConsensusError::StorageUnavailable);

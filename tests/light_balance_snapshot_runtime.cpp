@@ -231,6 +231,17 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
         TEST_REQUIRE(node->consensus()->accept_balance_snapshot(newer));
         node->cleanUp();
         node.reset();
+        // A phone updated from protocol 8 kept a state of another layout and never activated
+        TEST_REQUIRE(FileIo::write_atomic("consensus/light-client.msgpack",
+                                          MessagePack::serialize(std::vector<std::string> { "protocol 8 state" }))
+                         .has_value());
+        node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
+        node->process();
+        const auto unreadable = node->consensus()->activate(start.network_id);
+        TEST_REQUIRE(unreadable.has_value() && !unreadable.value());
+        TEST_REQUIRE(node->consensus()->accept_balance_snapshot(newer));
+        node->cleanUp();
+        node.reset();
         return true;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "Light snapshot runtime: %s\n", error.what());
