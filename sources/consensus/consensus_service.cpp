@@ -319,6 +319,8 @@ namespace ExtraChain::Consensus {
              node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY)) {
             challenge_peer(identifier, true);
         }
+        // Nor did it ask them for the heights it lacks: a phone that mines sat at height 0 of epoch 1
+        request_sync_from({});
         return true;
     }
 
@@ -747,6 +749,11 @@ namespace ExtraChain::Consensus {
                      peer_identifier.substr(0, 12));
             return;
         }
+        // A certificate of a later epoch cannot be verified here: the node is behind and asks for its own epoch
+        if (certificate.epoch > consensus_->engine().validators().document().epoch) {
+            request_sync_from(peer_identifier);
+            return;
+        }
         if (!apply_certificate(certificate)
             && !consensus_->engine().proposal_for(certificate.header_hash).has_value()
             && consensus_->engine().verify_certificate(certificate)) {
@@ -985,9 +992,10 @@ namespace ExtraChain::Consensus {
 
     std::optional<ShadowSyncResponse> ConsensusService::make_sync_response(
         const ShadowSyncRequest& request) const {
+        const auto current = consensus_ ? consensus_->engine().validators().document().epoch : 0;
         if (!consensus_ || request.protocol_version != ProtocolVersion
-            || request.network_id != consensus_->engine().validators().document().network_id
-            || request.epoch != consensus_->engine().validators().document().epoch) {
+            || request.network_id != consensus_->engine().validators().document().network_id || request.epoch == 0
+            || request.epoch > current) {
             return std::nullopt;
         }
 
@@ -996,15 +1004,34 @@ namespace ExtraChain::Consensus {
             .network_id       = request.network_id,
             .epoch            = request.epoch,
         };
+        // A node that missed the end of an epoch asks for that epoch and starts the next one itself: answered only
+        // for the current epoch, a validator three heights behind at the end of epoch 2 and every phone that mines
+        // stayed behind for good
+        std::unique_ptr<SafetyStore> past;
+        if (request.epoch < current) {
+            std::error_code error;
+            const auto      path = directory_ / fmt::format("safety-epoch-{}.sqlite", request.epoch);
+            if (!std::filesystem::exists(path, error)) {
+                return std::nullopt;
+            }
+            past = std::make_unique<SafetyStore>(path);
+            if (!past->open().has_value()) {
+                return std::nullopt;
+            }
+        }
         const auto proofs =
-            consensus_->engine().finality_proofs_after(request.finalized_height, MaximumShadowSyncProofs);
+            past ? past->load_finality_proofs_after(request.finalized_height, MaximumShadowSyncProofs)
+                 : consensus_->engine().finality_proofs_after(request.finalized_height, MaximumShadowSyncProofs);
         if (!proofs.has_value()) {
             eWarning("[Shadow] Cannot load finality proofs for a sync response");
             return std::nullopt;
         }
         std::uint64_t total_bytes = 0;
         for (const auto& proof : proofs.value()) {
-            const auto batch = finalized_batch(proof.finalized_proposal);
+            if (proof.finalized_proposal.header.epoch != request.epoch) {
+                break;
+            }
+            const auto batch = finalized_batch(proof.finalized_proposal, past.get());
             if (!batch.has_value()
                 || batch.value().manifest.payload_bytes > consensus_->configuration().maximum_batch_bytes
                 || batch.value().manifest.payload_bytes > MaximumShadowSyncBytes
@@ -1021,6 +1048,9 @@ namespace ExtraChain::Consensus {
             total_bytes = std::min<std::uint64_t>(total_bytes + proof_bytes, MaximumShadowSyncBytes);
             response.proofs.push_back(proof);
             response.batches.push_back(batch.value());
+        }
+        if (past) {
+            return response;
         }
         const auto& state = consensus_->engine().safety_state();
         const auto  last  = response.proofs.empty() ? request.finalized_height
@@ -1063,16 +1093,26 @@ namespace ExtraChain::Consensus {
         }
     }
 
-    std::optional<SectionBatchData> ConsensusService::finalized_batch(const Proposal& proposal) const {
+    std::optional<SectionBatchData> ConsensusService::finalized_batch(const Proposal& proposal, SafetyStore* past) const {
         const auto header_hash = hash_header(proposal.header);
-        auto       batch       = consensus_->engine().batch_for(header_hash);
+        std::optional<SectionBatchData> batch;
+        if (past == nullptr) {
+            batch = consensus_->engine().batch_for(header_hash);
+        } else if (auto stored = past->load_batch(header_hash); stored.has_value()) {
+            batch = std::move(stored.value());
+        }
         if (batch.has_value() || node_.dag()->mode() != DagMode::Full)
             return batch;
         // Archived after installation: the DAG holds the sections, the kept manifest holds the
         // previous section root the DAG cannot reproduce (a leader takes it from the parent
         // proposal, the DAG from its control chain). Both roots and the signed batch root must
         // agree before the rebuild is served.
-        auto manifest = consensus_->engine().archived_manifest_for(header_hash);
+        std::optional<SectionBatchManifest> manifest;
+        if (past == nullptr) {
+            manifest = consensus_->engine().archived_manifest_for(header_hash);
+        } else if (auto stored = past->load_batch_manifest(header_hash); stored.has_value()) {
+            manifest = std::move(stored.value());
+        }
         if (!manifest.has_value() || hash_batch_manifest(manifest.value()) != proposal.header.batch_root)
             return std::nullopt;
         auto rebuilt = node_.dag()->build_shadow_batch(SectionId(manifest.value().first_section),

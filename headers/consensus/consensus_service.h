@@ -346,8 +346,9 @@ namespace ExtraChain::Consensus {
         std::expected<std::shared_ptr<const MiningState>, ConsensusError> mining_state_for(
             const QuorumCertificate& parent,
             std::size_t              depth = 0) const;
-        // The finalized proposal's batch: stored, or rebuilt from the installed DAG after pruning.
-        std::optional<SectionBatchData>                  finalized_batch(const Proposal& proposal) const;
+        // The finalized proposal's batch: stored, or rebuilt from the installed DAG after pruning. A proposal of a past
+        // epoch comes from the store of that epoch.
+        std::optional<SectionBatchData> finalized_batch(const Proposal& proposal, SafetyStore* past = nullptr) const;
         std::expected<SharedMiningState, ConsensusError> project_mining_state(const SectionBatchData&  batch,
                                                                               const QuorumCertificate& parent,
                                                                               std::size_t depth = 0) const;
