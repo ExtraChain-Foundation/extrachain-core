@@ -258,23 +258,43 @@ namespace ExtraChain::Consensus {
             TEST_REQUIRE(service.intent_store_->expire({ hash }).has_value());
             service.intent_pool_.erase({ hash });
         }
-        // The batch that this leader builds next holds the request as refused
-        static bool refuses(ConsensusService& service, const std::string& hash) {
+        // A request that the pool took before the state changed
+        static void pool(ConsensusService& service, const IntentEnvelope& envelope, std::string_view public_key) {
             std::lock_guard lock(service.mutex_);
-            if (!service.refused_requests_.contains(hash))
-                return false;
-            service.queue_next_checkpoint();
+            TEST_REQUIRE(service.intent_pool_
+                             .submit(envelope,
+                                     public_key,
+                                     service.committed_nonces_[envelope.intent.sender],
+                                     service.intent_height())
+                             .has_value());
+            TEST_REQUIRE(service.intent_store_->put(envelope).has_value());
+        }
+        // The batch that this leader builds holds the first request as refused, and the second one of the sender
+        // waits for the next block
+        static bool refuses_first_only(ConsensusService&  service,
+                                       const std::string& first,
+                                       const std::string& second) {
+            std::lock_guard   lock(service.mutex_);
             WireFormat::Scope canonical(WireFormat::Mode::Canonical);
-            for (const auto& [_, batch] : service.pending_batches_) {
-                for (const auto& [section, bytes] : batch.sections) {
-                    const auto decoded = Json::deserialize<Section>(bytes);
-                    if (!decoded.has_value())
-                        continue;
-                    for (const auto& transaction : decoded.value().transactions) {
-                        if (transaction.type() == TransactionType::MiningRejected && transaction.request_hash() == hash)
-                            return true;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                service.queue_next_checkpoint();
+                bool held_first  = false;
+                bool held_second = false;
+                for (const auto& [_, batch] : service.pending_batches_) {
+                    for (const auto& [section, bytes] : batch.sections) {
+                        const auto decoded = Json::deserialize<Section>(bytes);
+                        if (!decoded.has_value())
+                            continue;
+                        for (const auto& transaction : decoded.value().transactions) {
+                            held_first |= transaction.type() == TransactionType::MiningRejected
+                                          && transaction.request_hash() == first;
+                            held_second |= transaction.consensus_intent().has_value()
+                                           && transaction.request_hash() == second;
+                        }
                     }
                 }
+                if (held_first)
+                    return !held_second;
             }
             return false;
         }
@@ -777,15 +797,15 @@ int main() {
                     TEST_REQUIRE(accepted.error() == ConsensusError::PoolFull);
             }
             TEST_REQUIRE(!queued_requests.empty());
+            // The account has no coins yet, and the pool takes no transfer beyond the balance
             const TransactionIntentV2 foreground { .network_id           = network.id(),
                                                    .sender               = provider.id(),
-                                                   .receiver             = network.id(),
-                                                   .amount               = "0.00000001",
-                                                   .operation            = IntentOperation::Transfer,
-                                                   .expires_after_height = 1000 };
+                                                   .receiver             = provider.id(),
+                                                   .amount               = "0",
+                                                   .operation            = IntentOperation::Cancel,
+                                                   .expires_after_height = 999 };
             for (std::size_t index = 0; index < 48; ++index) {
-                const auto accepted =
-                    service.submit_local_intent(foreground, "foreground-" + std::to_string(index), provider);
+                const auto accepted = service.submit_local_intent(foreground, "", provider);
                 TEST_REQUIRE(accepted.has_value());
                 queued_requests.push_back(accepted.value());
             }
@@ -996,15 +1016,25 @@ int main() {
         TEST_REQUIRE(MessagePack::serialize(rebuilt.value()) == MessagePack::serialize(stored.value()));
         TEST_REQUIRE(archive.batch_for(hash_header(proofs.value().back().finalized_proposal.header)).has_value());
     }
-    // A repeated registration is signed and structurally valid, but must not poison the leader's queue: the next
-    // batch holds it as refused, so it uses its nonce and the requests after it do not wait for it to expire
-    const auto repeated          = request(IntentOperation::StorageRegister, dataset, 3, 261, 14);
-    const auto repeated_envelope = intent_from_transaction(repeated).value();
-    const auto submitted         = service.submit_intent(repeated_envelope);
-    TEST_REQUIRE(submitted.has_value());
-    TEST_REQUIRE(ConsensusStateTestFixture::refuses(service, submitted.value()));
-    // The rest goes on without it
-    ConsensusStateTestFixture::expire(service, submitted.value());
+    // A repeated registration is signed and structurally valid, but the mining state refuses it: the pool does not
+    // take it, so it costs the chain nothing and its nonce stays free
+    const auto repeated_envelope =
+        intent_from_transaction(request(IntentOperation::StorageRegister, dataset, 3, 261, 14)).value();
+    TEST_REQUIRE(!service.submit_intent(repeated_envelope).has_value());
+    TEST_REQUIRE(service.ready_intents(10, 1024 * 1024).empty());
+    // One that the pool took before the state changed goes in its batch as refused and uses its nonce; the next one
+    // of its sender waits for the next block
+    const auto next_envelope =
+        intent_from_transaction(request(IntentOperation::StorageRegister, dataset, 4, 261, 14)).value();
+    const auto provider_key = Utils::to_base64(provider.key().public_key());
+    ConsensusStateTestFixture::pool(service, repeated_envelope, provider_key);
+    ConsensusStateTestFixture::pool(service, next_envelope, provider_key);
+    TEST_REQUIRE(ConsensusStateTestFixture::refuses_first_only(service,
+                                                               hash_intent(repeated_envelope.intent),
+                                                               hash_intent(next_envelope.intent)));
+    // The rest goes on without them
+    ConsensusStateTestFixture::expire(service, hash_intent(repeated_envelope.intent));
+    ConsensusStateTestFixture::expire(service, hash_intent(next_envelope.intent));
     TEST_REQUIRE(service.ready_intents(10, 1024 * 1024).empty());
     TEST_REQUIRE(std::filesystem::remove(alias_path.native()));
     node->dfs()->notify_local_removed(provider.id(), alias_row.file_id);

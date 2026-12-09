@@ -491,12 +491,12 @@ namespace ExtraChain::Consensus {
         });
     }
 
-    std::vector<TransactionIntentV2> IntentPool::pending_after(const ActorId& sender, std::uint64_t nonce) const {
-        std::vector<TransactionIntentV2> result;
+    std::vector<const IntentEnvelope*> IntentPool::pending_after(const ActorId& sender, std::uint64_t nonce) const {
+        std::vector<const IntentEnvelope*> result;
         for (const auto& [_, entry] : entries_) {
             const auto& intent = entry.envelope.intent;
             if (intent.sender == sender && intent.account_nonce > nonce)
-                result.push_back(intent);
+                result.push_back(&entry.envelope);
         }
         return result;
     }

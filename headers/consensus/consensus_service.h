@@ -106,8 +106,6 @@ namespace ExtraChain::Consensus {
             TransactionIntentV2      intent,
             std::string              metadata,
             const Actor<KeyPrivate>& sender);
-        // What the transfers of a sender that are not final yet take from its balance of the token
-        [[nodiscard]] BigNumberFloat pending_transfers(const ActorId& sender, const ActorId& token);
         [[nodiscard]] std::vector<IntentEnvelope>  ready_intents(std::size_t maximum_count,
                                                                  std::size_t maximum_bytes) const;
         [[nodiscard]] std::expected<std::optional<IntentReceipt>, ConsensusError> intent_receipt(
@@ -305,6 +303,11 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] std::expected<std::uint64_t, ConsensusError> next_local_nonce(const ActorId& sender);
         [[nodiscard]] bool                         has_unfinalized_intents() const;
         std::expected<std::string, ConsensusError> accept_intent(const IntentEnvelope& envelope, bool broadcast);
+        [[nodiscard]] std::expected<void, ConsensusError> admit_request(const IntentEnvelope& envelope) const;
+        // What the transfers of a sender that are not final yet take from its balance of the token
+        [[nodiscard]] BigNumberFloat                      pending_transfer_total(const ActorId&   sender,
+                                                                                 const ActorId&   token,
+                                                                                 std::string_view except_signature) const;
         [[nodiscard]] std::expected<std::vector<std::pair<IntentEnvelope, IntentReceipt>>, ConsensusError>
         finalized_intents(const Proposal& proposal, const SectionBatchData& batch) const;
         [[nodiscard]] std::expected<void, ConsensusError> admit_batch_intents(const Proposal&         proposal,

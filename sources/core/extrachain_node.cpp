@@ -2742,23 +2742,6 @@ namespace ExtraChain::Core {
         // transaction itself. Callers keep this one entry point for both modes.
         if (transaction.type() == TransactionType::Regular && consensus_service_
             && consensus_service_->requires_intent_v2()) {
-            // The committee refuses a transfer beyond the balance; with the transfers still on their way it is
-            // refused here at once
-            if (dag_->state_projection_ready()) {
-                const std::pair sender_key { signer.id(), TokenId(transaction.token()) };
-                const std::pair frozen_key { signer.id(), frozen_mint_token() };
-                auto            balances  = dag_->calculate_actors_balance({ signer.id() });
-                auto            available = balances[sender_key];
-                if (transaction.token() == TokenId(ChainConst::ROCC_TOKEN_ID))
-                    available -= balances[frozen_key];
-                if (available - consensus_service_->pending_transfers(signer.id(), transaction.token())
-                    < transaction.amount()) {
-                    eWarning("[Shadow] Transfer {} to {} exceeds the available balance",
-                             transaction.amount().to_string(),
-                             transaction.receiver());
-                    return std::unexpected(TransactionError::InsufficientFunds);
-                }
-            }
             const auto submitted = consensus_service_->submit_local_intent(
                 Consensus::TransactionIntentV2 {
                     .network_id = network_id(),
@@ -2772,7 +2755,10 @@ namespace ExtraChain::Core {
                 signer);
             if (!submitted.has_value()) {
                 eWarning("[Shadow] Transfer intent was not accepted: {}", std::to_underlying(submitted.error()));
-                // A stale light snapshot is asked anew at once: the caller can try again in a moment
+                // The pool refuses a transfer beyond the balance with the transfers still on their way; a stale
+                // light snapshot is asked anew at once, and the caller can try again in a moment
+                if (submitted.error() == Consensus::ConsensusError::InsufficientFunds)
+                    return std::unexpected(TransactionError::InsufficientFunds);
                 return std::unexpected(submitted.error() == Consensus::ConsensusError::NotReady
                                            ? TransactionError::NotReady
                                            : TransactionError::IntentRequired);

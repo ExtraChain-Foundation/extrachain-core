@@ -2857,6 +2857,7 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
     }
     std::size_t       included = 0;
     std::set<ActorId> blocked_senders;
+    std::set<ActorId> refused_senders;
     auto overlay = contract_overlay_after(parent_hash, ExtraChain::Contracts::execution_order(staged_ancestors));
     if (!overlay.has_value())
         return std::unexpected(overlay.error());
@@ -2881,6 +2882,11 @@ std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::Co
         if (refused_requests != nullptr
             && (operation == IntentOperation::Transfer || is_mining_state_operation(operation))
             && refused_requests->contains(hash_intent(intents[index].intent))) {
+            // One refusal of a sender in a block: its next requests wait for the next block
+            if (!refused_senders.insert(intents[index].intent.sender).second) {
+                blocked_senders.insert(intents[index].intent.sender);
+                continue;
+            }
             materialized.value().set_type(operation == IntentOperation::Transfer ? TransactionType::TransferRejected
                                                                                  : TransactionType::MiningRejected);
             materialized.value().update_hash();

@@ -39,6 +39,20 @@ namespace ExtraChain::Consensus {
         return replay_mining_batch(std::move(state), policy, batch, read_finality, verifier, nullptr);
     }
 
+    std::expected<void, ConsensusError> apply_mining_state_request(MiningState&                               state,
+                                                                   const std::optional<MiningEmissionPolicy>& policy,
+                                                                   const IntentEnvelope& envelope,
+                                                                   std::uint64_t         parent_time) {
+        const auto operation = envelope.intent.operation;
+        if (operation == IntentOperation::StakeDeposit)
+            return apply_stake_deposit(state, envelope);
+        if (is_stake_operation(operation))
+            return apply_stake_request(state, envelope, parent_time);
+        if (!policy.has_value())
+            return std::unexpected(ConsensusError::InvalidPolicy);
+        return apply_mining_request(state, envelope);
+    }
+
     std::expected<MiningState, ConsensusError> replay_mining_batch(
         MiningState                                state,
         const std::optional<MiningEmissionPolicy>& policy,
@@ -105,18 +119,12 @@ namespace ExtraChain::Consensus {
             // Section storage is ordered by transaction hash. Account mutations must follow signed nonces.
             for (const auto& [sender, account_requests] : requests) {
                 for (const auto& [nonce, envelope] : account_requests) {
-                    const auto operation = envelope.intent.operation;
                     // A refused request must fail on this state too, and it changes nothing
                     const bool is_refused = refused.contains({ sender, nonce });
                     auto       scratch    = is_refused ? std::optional<MiningState>(state) : std::nullopt;
                     auto&      target     = is_refused ? scratch.value() : state;
                     const auto applied =
-                        operation == IntentOperation::StakeDeposit ? apply_stake_deposit(target, envelope)
-                        : is_stake_operation(operation)
-                            ? apply_stake_request(target, envelope, batch.manifest.parent_time)
-                        : policy.has_value() ? apply_mining_request(target, envelope)
-                                             : std::expected<void, ConsensusError> { std::unexpected(
-                                                   ConsensusError::InvalidPolicy) };
+                        apply_mining_state_request(target, policy, envelope, batch.manifest.parent_time);
                     if (applied.has_value() == is_refused) {
                         if (invalid_request != nullptr)
                             *invalid_request = hash_intent(envelope.intent);

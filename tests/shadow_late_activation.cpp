@@ -254,6 +254,25 @@ int main() {
     TEST_REQUIRE_EQ(pending_beyond.error(), TransactionError::InsufficientFunds);
     transfer.set_amount(BigNumberFloat("6"));
     TEST_REQUIRE_MESSAGE(node->send_transaction(transfer, actor).has_value(), "the rest of the balance is sent");
+    // From the network the pool takes no transfer beyond the balance either: an empty account sent them for free,
+    // and each one became a refusal in the chain
+    const auto from_empty = make_intent(TransactionIntentV2 { .network_id           = network.id(),
+                                                              .sender               = remote.id(),
+                                                              .receiver             = receiver.id(),
+                                                              .token                = remote.id(),
+                                                              .amount               = "1",
+                                                              .operation            = IntentOperation::Transfer,
+                                                              .account_nonce        = 2,
+                                                              .expires_after_height = 10'000 },
+                                        "",
+                                        remote);
+    TEST_REQUIRE(from_empty.has_value());
+    const auto empty_refused =
+        ConsensusStateTestFixture::accept_remote(*service, IntentEnvelope { from_empty.value(), "" });
+    TEST_REQUIRE(!empty_refused.has_value());
+    TEST_REQUIRE_EQ(empty_refused.error(), ConsensusError::InsufficientFunds);
+    for (const auto& pooled : service->ready_intents(64, 8 * 1024 * 1024))
+        TEST_REQUIRE(hash_intent(pooled.intent) != hash_intent(from_empty.value()));
     const auto after_transfers = peer->intents.load();
 
     // A deactivated service has no pending activation left.

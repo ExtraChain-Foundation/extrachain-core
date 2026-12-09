@@ -14,6 +14,12 @@ namespace ExtraChain::Consensus {
         const StakeParameters&                     stake        = {},
         const std::vector<ValidatorRecord>&        participants = {});
 
+    // One mining or stake request on the state, at the time of its batch.
+    std::expected<void, ConsensusError> apply_mining_state_request(MiningState&                               state,
+                                                                   const std::optional<MiningEmissionPolicy>& policy,
+                                                                   const IntentEnvelope& envelope,
+                                                                   std::uint64_t         parent_time);
+
     // The caller verifies transaction signatures and account nonces before accepting the batch.
     std::expected<MiningState, ConsensusError> replay_mining_batch(
         MiningState                                state,

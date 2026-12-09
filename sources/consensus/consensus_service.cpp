@@ -1528,21 +1528,78 @@ namespace ExtraChain::Consensus {
         }
     }
 
-    BigNumberFloat ConsensusService::pending_transfers(const ActorId& sender, const ActorId& token) {
-        std::lock_guard lock(mutex_);
-        // A light client keeps its requests in the store until they are final
-        static_cast<void>(restore_pending_intents());
+    BigNumberFloat ConsensusService::pending_transfer_total(const ActorId&   sender,
+                                                            const ActorId&   token,
+                                                            std::string_view except_signature) const {
         const auto     committed = committed_nonces_.find(sender);
         BigNumberFloat total(0);
-        for (const auto& intent :
+        for (const auto* envelope :
              intent_pool_.pending_after(sender, committed == committed_nonces_.end() ? 0 : committed->second)) {
-            if (intent.operation != IntentOperation::Transfer || intent.token != token)
+            const auto& intent = envelope->intent;
+            if (intent.operation != IntentOperation::Transfer || intent.token != token
+                || intent.signature == except_signature)
                 continue;
             const auto amount = BigNumberFloat::create(intent.amount);
             if (amount.has_value())
                 total += amount.value();
         }
         return total;
+    }
+
+    // A refusal goes in the chain and costs it, so the pool takes only a request that the state lets through:
+    // a request from an empty account came for free
+    std::expected<void, ConsensusError> ConsensusService::admit_request(const IntentEnvelope& envelope) const {
+        const auto& intent = envelope.intent;
+        if (intent.operation == IntentOperation::Transfer && node_.dag()->state_projection_ready()) {
+            const auto amount = BigNumberFloat::create(intent.amount);
+            if (!amount.has_value())
+                return std::unexpected(ConsensusError::InvalidIntent);
+            const TokenId   token(intent.token);
+            const std::pair sender_key { intent.sender, token };
+            const std::pair frozen_key { intent.sender, frozen_mint_token() };
+            auto            balances  = node_.dag()->calculate_actors_balance({ intent.sender });
+            auto            available = balances[sender_key];
+            if (token == TokenId(ChainConst::ROCC_TOKEN_ID))
+                available -= balances[frozen_key];
+            // Every transfer of the sender on its way counts, whatever its nonce: the pool never holds more than
+            // the balance
+            if (available - pending_transfer_total(intent.sender, intent.token, intent.signature) < amount.value())
+                return std::unexpected(ConsensusError::InsufficientFunds);
+            return {};
+        }
+        if (!consensus_ || !is_mining_state_operation(intent.operation))
+            return {};
+        const auto& highest = consensus_->engine().safety_state().highest_certificate;
+        if (!highest.has_value())
+            return {};
+        // Without the state the leader decides
+        const auto parent = mining_state_for(highest.value());
+        if (!parent.has_value())
+            return {};
+        std::uint64_t parent_time = 0;
+        if (highest.value().phase != Phase::Genesis) {
+            const auto certified = consensus_->engine().proposal_for(highest.value().header_hash);
+            if (!certified.has_value())
+                return {};
+            parent_time = certified.value().header.logical_time;
+        }
+        parent_time = batch_collection_time(parent_time);
+        // The earlier requests of the sender go first: a proof follows its registration, the units their stake
+        auto       state     = *parent.value();
+        const auto committed = committed_nonces_.find(intent.sender);
+        auto       earlier =
+            intent_pool_.pending_after(intent.sender, committed == committed_nonces_.end() ? 0 : committed->second);
+        std::erase_if(earlier, [&](const IntentEnvelope* other) {
+            return other->intent.account_nonce >= intent.account_nonce
+                   || !is_mining_state_operation(other->intent.operation);
+        });
+        std::ranges::sort(earlier, {}, [](const IntentEnvelope* other) { return other->intent.account_nonce; });
+        for (const auto* other : earlier) {
+            auto scratch = state;
+            if (apply_mining_state_request(scratch, consensus_->mining_policy(), *other, parent_time).has_value())
+                state = std::move(scratch);
+        }
+        return apply_mining_state_request(state, consensus_->mining_policy(), envelope, parent_time);
     }
 
     std::vector<IntentEnvelope> ConsensusService::ready_intents(std::size_t maximum_count,
@@ -1658,6 +1715,12 @@ namespace ExtraChain::Consensus {
             return accepted.error() == ConsensusError::DuplicateIntent
                        ? std::expected<std::string, ConsensusError>(hash)
                        : std::unexpected(accepted.error());
+        }
+        // After the signature: a forged request costs no balance or state lookup
+        const auto admitted = admit_request(envelope);
+        if (!admitted.has_value()) {
+            intent_pool_.erase({ hash });
+            return std::unexpected(admitted.error());
         }
         const auto stored = intent_store_->put(envelope);
         if (!stored.has_value()) {

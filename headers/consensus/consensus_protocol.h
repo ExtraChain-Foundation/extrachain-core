@@ -322,7 +322,9 @@ namespace ExtraChain::Consensus {
             const std::map<ActorId, std::uint64_t>& nonces) const;
         void                      discard_committed(const std::map<ActorId, std::uint64_t>& nonces);
         [[nodiscard]] bool        has_pending_after(const ActorId& sender, std::uint64_t nonce) const;
-        [[nodiscard]] std::vector<TransactionIntentV2> pending_after(const ActorId& sender, std::uint64_t nonce) const;
+        // Valid until the pool changes
+        [[nodiscard]] std::vector<const IntentEnvelope*> pending_after(const ActorId& sender,
+                                                                       std::uint64_t  nonce) const;
         [[nodiscard]] std::size_t size() const noexcept;
         [[nodiscard]] std::size_t bytes() const noexcept;
 
