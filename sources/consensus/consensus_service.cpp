@@ -282,6 +282,7 @@ namespace ExtraChain::Consensus {
         while (!missing_batches_after_.has_value()) {
             const auto epoch_started = start_due_epoch();
             if (!epoch_started.has_value()) {
+                request_epoch_repair();
                 consensus_.reset();
                 intent_store_.reset();
                 return std::unexpected(epoch_started.error());
@@ -627,6 +628,7 @@ namespace ExtraChain::Consensus {
                         node_.dag()->request_light(responder);
                     });
                 }
+                repair_epoch_start(value.value().page);
                 bootstrap_event_.publish(value.value(), peer_identifier);
             }
             break;
@@ -2052,6 +2054,7 @@ namespace ExtraChain::Consensus {
         if (!epoch_started.has_value()) {
             return std::unexpected(epoch_started.error());
         }
+        request_epoch_repair();
         // Only a full DAG can rebuild what is pruned here; a light node keeps its batches.
         if (node_.dag()->mode() == DagMode::Full && proposal.header.height > RetainedStoredBatches) {
             const auto pruned =
@@ -2293,6 +2296,87 @@ namespace ExtraChain::Consensus {
             return false;
         }
         return true;
+    }
+
+    void ConsensusService::request_epoch_repair() {
+        const auto now = std::chrono::steady_clock::now();
+        if (!consensus_ || node_.dag()->mode() == DagMode::Light
+            || now - last_epoch_repair_check_ < std::chrono::seconds(5)) {
+            return;
+        }
+        last_epoch_repair_check_ = now;
+        if (!consensus_->disputed_next_validators().has_value()) {
+            epoch_repair_.reset();
+            return;
+        }
+        const auto epoch = consensus_->engine().validators().document().epoch;
+        if (epoch_repair_ != epoch) {
+            eWarning("[Shadow] The final blocks of epoch {} name other participants of the next epoch than this "
+                     "node took from the last block of epoch {}: asking peers for the start of epoch {}",
+                     epoch,
+                     epoch - 1,
+                     epoch);
+        }
+        epoch_repair_    = epoch;
+        const auto peers = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
+        const ShadowBootstrapRequest request {
+            .network_id          = consensus_->start().network_id,
+            .start_document_hash = hash_start_document(consensus_->start()),
+            .after_epoch         = epoch - 1,
+            .maximum_entries     = 1,
+        };
+        // A peer that took the same proposal sends the same start: the next request begins at other peers
+        for (std::size_t sent = 0; sent < peers.size() && sent < 4; ++sent) {
+            send_to_peer(request,
+                         MessageType::ConsensusBootstrapRequest,
+                         peers[(epoch_repair_peer_ + sent) % peers.size()],
+                         MessageStatus::Request);
+        }
+        epoch_repair_peer_ += 4;
+    }
+
+    void ConsensusService::repair_epoch_start(const BootstrapHistoryPageV1& page) {
+        std::lock_guard lock(mutex_);
+        if (!epoch_repair_.has_value() || node_.dag()->mode() == DagMode::Light || page.entries.size() != 1
+            || page.entries.front().validators.epoch != epoch_repair_.value()) {
+            return;
+        }
+        const auto& start = page.entries.front();
+        if (consensus_) {
+            const auto replaced = consensus_->replace_current_start(start);
+            if (!replaced.has_value()) {
+                eLog("[Shadow] A peer sent a start of epoch {} that the final blocks do not confirm: error {}",
+                     start.validators.epoch,
+                     std::to_underlying(replaced.error()));
+                return;
+            }
+            epoch_repair_.reset();
+            eWarning("[Shadow] Epoch {} took its start from a peer: the next participants are the ones the final "
+                     "blocks name",
+                     start.validators.epoch);
+            static_cast<void>(advance_epoch());
+            return;
+        }
+        // The activation stopped at the start of the next epoch: the next attempt loads the history written here
+        const auto network = ShadowConsensus::installed_network(directory_);
+        if (!network.has_value()) {
+            return;
+        }
+        auto loaded = ShadowConsensus::load(directory_, network.value());
+        if (!loaded.has_value()) {
+            return;
+        }
+        const auto replaced = loaded.value()->replace_current_start(start);
+        if (!replaced.has_value()) {
+            eLog("[Shadow] A peer sent a start of epoch {} that the final blocks do not confirm: error {}",
+                 start.validators.epoch,
+                 std::to_underlying(replaced.error()));
+            return;
+        }
+        epoch_repair_.reset();
+        eWarning("[Shadow] Epoch {} took its start from a peer: the next participants are the ones the final "
+                 "blocks name",
+                 start.validators.epoch);
     }
 
     bool ConsensusService::active() const noexcept {
@@ -4262,7 +4346,7 @@ namespace ExtraChain::Consensus {
         return make_validator_set(start.network_id,
                                   next.epoch + 1,
                                   std::move(participants.value()),
-                                  next_seed(next.seed, last.sortition_proof),
+                                  next_seed(next, last),
                                   start.sortition,
                                   start.stake.epoch_duration_ms);
     }
@@ -4299,6 +4383,7 @@ namespace ExtraChain::Consensus {
     std::expected<bool, ConsensusError> ConsensusService::advance_epoch() {
         const auto started = start_due_epoch();
         if (!started.has_value()) {
+            request_epoch_repair();
             halt_voting();
             eCritical("[Shadow] The next epoch could not start: error {}; voting halted",
                       std::to_underlying(started.error()));

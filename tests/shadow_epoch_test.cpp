@@ -8,6 +8,7 @@
 
 #include "consensus/consensus_service.h"
 #include "consensus/shadow_consensus.h"
+#include "consensus/vrf.h"
 #include "core/extrachain_node.h"
 #include "open_consensus_support.h"
 #include "utils/exc_utils.h"
@@ -21,6 +22,13 @@ namespace ExtraChain::Consensus {
         static auto respond(ConsensusService& service, const ShadowSyncRequest& request) {
             std::lock_guard lock(service.mutex_);
             return service.make_sync_response(request);
+        }
+        static void repair(ConsensusService& service, std::uint64_t epoch, const BootstrapHistoryPageV1& page) {
+            {
+                std::lock_guard lock(service.mutex_);
+                service.epoch_repair_ = epoch;
+            }
+            service.repair_epoch_start(page);
         }
     };
 } // namespace ExtraChain::Consensus
@@ -190,8 +198,7 @@ int main() {
             return make_validator_set(network.id(),
                                       current.next_validators.epoch + 1,
                                       OpenConsensus::records_of(participants),
-                                      next_seed(current.next_validators.seed,
-                                                end.value().front().finalized_proposal.sortition_proof),
+                                      next_seed(current.next_validators, end.value().front().finalized_proposal),
                                       start.sortition,
                                       start.stake.epoch_duration_ms);
         };
@@ -219,6 +226,114 @@ int main() {
                       && shadow.value()->epoch_starts().size() == epoch + 1
                       && shadow.value()->next_validators().epoch == epoch + 2
                       && std::filesystem::exists(root / ("safety-epoch-" + std::to_string(epoch + 1) + ".sqlite")));
+        }
+
+        // Two proposers of one last block send one header with two VRF proofs: the seed comes from the header
+        {
+            const auto end   = shadow.value()->epoch_starts().back().previous_end.value().finalized_proposal;
+            auto       one   = end;
+            auto       other = end;
+            one.sortition_proof   = Vrf::prove(Vrf::generate_key(), "view").value();
+            other.sortition_proof = Vrf::prove(Vrf::generate_key(), "view").value();
+            auto later            = other;
+            ++later.header.height;
+            auto set = shadow.value()->next_validators();
+            check("two proposals of one last block give one seed", next_seed(set, one) == next_seed(set, other));
+            check("another last block gives another seed", next_seed(set, one) != next_seed(set, later));
+            set.network_id = ActorId(std::string("e4aaea28702b62c44d06c380d7fe112ea918f117"));
+            set.epoch      = 43;
+            check("the test network keeps the seed of the proof before epoch 45",
+                  next_seed(set, one) != next_seed(set, other));
+            set.epoch = 44;
+            check("the test network takes the seed of the header from epoch 45",
+                  next_seed(set, one) == next_seed(set, other));
+        }
+
+        // The node took other participants of epoch 4 than the final blocks of epoch 3 name: here one participant
+        // less; on the test network another proposal of the last block of epoch 2. It stopped at the epoch for good
+        auto fewer = participants;
+        fewer.pop_back();
+        const auto named = make_validator_set(network.id(),
+                                              4,
+                                              OpenConsensus::records_of(fewer),
+                                              shadow.value()->next_validators().seed,
+                                              start.sortition,
+                                              start.stake.epoch_duration_ms);
+        run_epoch(3, hash_validator_set(named));
+        check("the last block of epoch 3 is final", shadow.value()->engine().safety_state().finalized_height == 3);
+        check("the node sees that the final blocks name other participants",
+              shadow.value()->disputed_next_validators() == hash_validator_set(named));
+        const auto halted = shadow.value()->start_next_epoch(after_next());
+        check("the next epoch does not start with the participants the node took",
+              !halted.has_value() && shadow.value()->engine().validators().document().epoch == 3);
+        const auto disputed  = shadow.value()->epoch_starts().back();
+        auto       confirmed = disputed;
+        confirmed.next_validators = named;
+        auto other_set            = disputed;
+        fewer.pop_back();
+        other_set.next_validators = make_validator_set(network.id(),
+                                                       4,
+                                                       OpenConsensus::records_of(fewer),
+                                                       named.seed,
+                                                       start.sortition,
+                                                       start.stake.epoch_duration_ms);
+        auto other_end         = confirmed;
+        other_end.previous_end = shadow.value()->epoch_starts()[1].previous_end;
+        check("a start with participants the final blocks do not name is refused",
+              !shadow.value()->replace_current_start(other_set).has_value());
+        check("a start after another last block is refused",
+              !shadow.value()->replace_current_start(other_end).has_value());
+
+        // A peer sends the start of epoch 3 while the activation of the node stops at that epoch
+        shadow.value().reset();
+        {
+            const auto original = std::filesystem::current_path();
+            std::filesystem::create_directories(root / "repair-node");
+            std::filesystem::current_path(root / "repair-node");
+            auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+            node->process();
+            {
+                ConsensusService       service(*node, root);
+                BootstrapHistoryPageV1 answer { .network_id          = network.id(),
+                                                .start_document_hash = hash_start_document(start),
+                                                .after_epoch         = 2,
+                                                .entries             = { other_set } };
+                ConsensusStateTestFixture::repair(service, 3, answer);
+                answer.entries = { confirmed };
+                ConsensusStateTestFixture::repair(service, 3, answer);
+                service.deactivate();
+            }
+            node->cleanUp();
+            node.reset();
+            std::filesystem::current_path(original);
+        }
+        shadow = ShadowConsensus::load(root, network.id());
+        check("the node keeps the start the final blocks confirm",
+              shadow.has_value()
+                  && hash_validator_set(shadow.value()->next_validators()) == hash_validator_set(named)
+                  && !shadow.value()->disputed_next_validators().has_value());
+        const auto repaired = shadow.value()->start_next_epoch(after_next());
+        check("then epoch 4 starts with the participants the final blocks name",
+              repaired.has_value() && repaired.value()
+                  && shadow.value()->engine().validators().hash() == hash_validator_set(named));
+
+        // A light client that took the start of epoch 3 before the node took it again
+        {
+            const auto starts = shadow.value()->epoch_starts();
+            auto       early  = LightClientVerifier::bootstrap(start);
+            BootstrapHistoryPageV1 before { .network_id          = network.id(),
+                                            .start_document_hash = hash_start_document(start),
+                                            .after_epoch         = 1,
+                                            .entries             = { starts[1], disputed } };
+            BootstrapHistoryPageV1 after { .network_id          = network.id(),
+                                           .start_document_hash = hash_start_document(start),
+                                           .after_epoch         = 3,
+                                           .entries             = { starts[3] } };
+            check("a light client follows the participants the final block names, not the ones it derived",
+                  early.has_value() && early.value().apply_history_page(before).has_value()
+                      && early.value().apply_history_page(after).has_value()
+                      && early.value().active_validators().hash() == hash_validator_set(named)
+                      && LightClientVerifier::restore(early.value().snapshot()).has_value());
         }
 
         // A light client takes the same epochs from the history of the node.
@@ -255,7 +370,7 @@ int main() {
                           && first.value().proofs.front().finalized_proposal.header.epoch == 1
                           && second.has_value() && second.value().proofs.size() == 1
                           && second.value().proofs.front().finalized_proposal.header.height == 2);
-                check("an epoch the node has not reached is not answered", !answer(4, 2).has_value());
+                check("an epoch the node has not reached is not answered", !answer(5, 3).has_value());
                 service.deactivate();
             }
             node->cleanUp();

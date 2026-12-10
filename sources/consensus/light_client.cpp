@@ -164,16 +164,15 @@ namespace ExtraChain::Consensus {
         const auto& end  = start.previous_end.value();
         const auto& last = end.finalized_proposal;
         const auto  set  = ValidatorSetView::create(start.validators);
+        // The final last block names the participants (make_epoch_bootstrap): the ones this client derived may come
+        // from another proposal of the previous last block
         if (!set.has_value() || last.header.epoch != active_.document().epoch
             || !Consensus::verify_finality_proof(end, active_, bootstrap_for(last.header.epoch))
             || last.header.height < trusted_height_
             || (last.header.height == trusted_height_ && !trusted_header_hash_.empty()
                 && trusted_header_hash_ != hash_header(last.header))
-            || (start_.has_value()
-                && hash_validator_set(start.validators)
-                       != hash_validator_set(epoch_history_.back().next_validators))
             || start.next_validators.epoch != start.validators.epoch + 1
-            || start.next_validators.seed != next_seed(start.validators.seed, last.sortition_proof)) {
+            || start.next_validators.seed != next_seed(start.validators, last)) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
         const auto bootstrap = make_epoch_bootstrap(end, start.validators);

@@ -123,8 +123,7 @@ namespace ExtraChain::Consensus {
                     || !same_parameters(entry.next_validators, start)
                     || entry.next_validators.epoch != entry.validators.epoch + 1
                     || entry.next_validators.seed
-                           != next_seed(entry.validators.seed,
-                                        entry.previous_end.value().finalized_proposal.sortition_proof)
+                           != next_seed(entry.validators, entry.previous_end.value().finalized_proposal)
                     || !verify_finality_proof(entry.previous_end.value(), view.value(), &previous.bootstrap)) {
                     return std::unexpected(ConsensusError::InvalidEpoch);
                 }
@@ -438,7 +437,7 @@ namespace ExtraChain::Consensus {
 
         const auto& current = epoch_history_.back();
         if (!same_parameters(after_next, start_) || after_next.epoch != current.next_validators.epoch + 1
-            || after_next.seed != next_seed(current.next_validators.seed, last.sortition_proof)) {
+            || after_next.seed != next_seed(current.next_validators, last)) {
             return std::unexpected(ConsensusError::InvalidValidatorSet);
         }
         const auto bootstrap = make_epoch_bootstrap(end, current.next_validators);
@@ -479,6 +478,52 @@ namespace ExtraChain::Consensus {
         engine_        = std::move(next_engine);
         epoch_history_ = std::move(history);
         return true;
+    }
+
+    std::optional<std::string> ShadowConsensus::disputed_next_validators() const {
+        const auto& state = engine_->safety_state();
+        if (state.finalized_height == 0 || epoch_history_.size() < 2) {
+            return std::nullopt;
+        }
+        const auto proofs = engine_->finality_proofs_after(state.finalized_height - 1, 1);
+        if (!proofs.has_value() || proofs.value().size() != 1) {
+            return std::nullopt;
+        }
+        const auto& last = proofs.value().front().finalized_proposal;
+        if (last.header.epoch != engine_->validators().document().epoch || last.state.next_validator_set_hash.empty()
+            || last.state.next_validator_set_hash == hash_validator_set(epoch_history_.back().next_validators)) {
+            return std::nullopt;
+        }
+        return last.state.next_validator_set_hash;
+    }
+
+    std::expected<void, ConsensusError> ShadowConsensus::replace_current_start(const EpochStartV1& start) {
+        const auto named = disputed_next_validators();
+        if (!named.has_value()) {
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        }
+        const auto& current = epoch_history_.back();
+        if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()
+            || !current.previous_end.has_value() || start.validators.epoch != current.validators.epoch
+            || hash_validator_set(start.validators) != hash_validator_set(current.validators)
+            || hash_epoch_bootstrap(start.bootstrap) != hash_epoch_bootstrap(current.bootstrap)
+            || hash_header(start.previous_end.value().finalized_proposal.header)
+                   != hash_header(current.previous_end.value().finalized_proposal.header)
+            || hash_validator_set(start.next_validators) != named.value()) {
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        }
+        auto history   = epoch_history_;
+        history.back() = start;
+        const auto verified = verify_history(start_, history);
+        if (!verified.has_value()) {
+            return std::unexpected(verified.error());
+        }
+        const auto written = write_document(directory_ / EpochHistoryFile, history);
+        if (!written.has_value()) {
+            return std::unexpected(written.error());
+        }
+        epoch_history_ = std::move(history);
+        return {};
     }
 
     const ConsensusEngine& ShadowConsensus::engine() const noexcept {

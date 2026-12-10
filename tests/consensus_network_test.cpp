@@ -989,8 +989,7 @@ int main() {
     const auto  third_set = make_validator_set(network.id(),
                                               3,
                                               OpenConsensus::records_of(third_committee.participants),
-                                              next_seed(sets.value().second.seed,
-                                                        first_end.finalized_proposal.sortition_proof),
+                                              next_seed(sets.value().second, first_end.finalized_proposal),
                                               start.sortition,
                                               1ULL << 40);
     const auto  bootstrap = make_epoch_bootstrap(first_end, sets.value().second);
@@ -1172,7 +1171,7 @@ int main() {
     const auto  fourth_set = make_validator_set(network.id(),
                                                4,
                                                OpenConsensus::records_of(third_committee.participants),
-                                               next_seed(third_set.seed, second_end.finalized_proposal.sortition_proof),
+                                               next_seed(third_set, second_end.finalized_proposal),
                                                start.sortition,
                                                1ULL << 40);
     const auto  third_bootstrap = make_epoch_bootstrap(second_end, third_set);

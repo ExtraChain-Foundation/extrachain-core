@@ -337,6 +337,10 @@ namespace ExtraChain::Consensus {
 
         bool accept_light_history(const BootstrapHistoryPageV1& page);
         void request_light_history();
+        // The final blocks of this epoch name other next participants than this node took: peers send the start
+        // of the epoch again. Checked at most every five seconds.
+        void request_epoch_repair();
+        void repair_epoch_start(const BootstrapHistoryPageV1& page);
         std::expected<LightClientVerifier, ConsensusError> load_light_verifier() const;
         std::expected<void, ConsensusError>                activate_light(const ActorId& expected_network = {});
         bool apply_light_snapshot(const BalanceSnapshotV2& snapshot, bool persist);
@@ -478,6 +482,10 @@ namespace ExtraChain::Consensus {
         std::uint64_t                                                 empty_sync_height_      = 0;
         std::size_t                                                   empty_sync_answers_     = 0;
         std::chrono::steady_clock::time_point                         last_light_history_request_ { };
+        std::chrono::steady_clock::time_point                         last_epoch_repair_check_ { };
+        // The epoch whose start this node asks peers for, and the peer it asks first next time
+        std::optional<std::uint64_t>                                  epoch_repair_;
+        std::size_t                                                   epoch_repair_peer_ = 0;
         /// Batches that failed validation or admission, keyed by header hash, with
         /// the finalized height they failed at. Copies are dropped until it moves.
         std::map<std::string, std::uint64_t>                          rejected_batches_;

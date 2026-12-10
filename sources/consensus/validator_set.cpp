@@ -24,8 +24,12 @@
 
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::string_view GenesisDomain = "EXC_CONSENSUS_GENESIS_V1";
-        constexpr std::string_view SeedDomain    = "EXC_SORTITION_SEED_V1";
+        constexpr std::string_view GenesisDomain    = "EXC_CONSENSUS_GENESIS_V1";
+        constexpr std::string_view SeedDomain       = "EXC_SORTITION_SEED_V1";
+        constexpr std::string_view HeaderSeedDomain = "EXC_SORTITION_SEED_V2";
+        // The test network took the seed from the VRF output of the last proposal before this epoch
+        constexpr std::string_view ProofSeedNetwork     = "e4aaea28702b62c44d06c380d7fe112ea918f117";
+        constexpr std::uint64_t    FirstHeaderSeedEpoch = 45;
         // Three times any sum of weights fits into 64 bits.
         constexpr std::uint64_t MaximumTotalWeight = std::numeric_limits<std::uint64_t>::max() / 3;
 
@@ -288,9 +292,13 @@ namespace ExtraChain::Consensus {
         };
     }
 
-    std::string next_seed(std::string_view seed, std::string_view proposal_proof) {
-        const auto output = Vrf::proof_to_hash(proposal_proof);
-        return Utils::calculate_hash(std::string(SeedDomain) + std::string(seed) + output.value_or(std::string {}),
+    std::string next_seed(const ValidatorSet& validators, const Proposal& last) {
+        if (validators.network_id.to_string() == ProofSeedNetwork && validators.epoch + 1 < FirstHeaderSeedEpoch) {
+            const auto output = Vrf::proof_to_hash(last.sortition_proof);
+            return Utils::calculate_hash(std::string(SeedDomain) + validators.seed + output.value_or(std::string {}),
+                                         Utils::HashAlgorithm::Blake3);
+        }
+        return Utils::calculate_hash(std::string(HeaderSeedDomain) + validators.seed + hash_header(last.header),
                                      Utils::HashAlgorithm::Blake3);
     }
 
