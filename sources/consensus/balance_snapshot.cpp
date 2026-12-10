@@ -186,6 +186,7 @@ namespace ExtraChain::Consensus {
     bool verify_balance_snapshot(const BalanceSnapshotV2& snapshot, const LightClientVerifier& verifier) {
         if (snapshot.balances.size() > MaximumSnapshotBalances || snapshot.nonces.size() > MaximumSnapshotBalances
             || snapshot.contracts.size() > MaximumLightContracts || snapshot.receipts.size() > MaximumLightReceipts
+            || snapshot.holders.size() > MaximumLightReceipts
             || std::ranges::any_of(snapshot.balances,
                                    [](const auto& entry) {
                                        return entry.first.first.is_zero() || entry.second < 0;

@@ -36,6 +36,14 @@ namespace ExtraChain::Consensus {
         constexpr std::string_view CreateLocalIntentTable =
             "CREATE TABLE IF NOT EXISTS consensus_local_intents (hash TEXT PRIMARY KEY, generation INTEGER NOT NULL, "
             "displaced INTEGER NOT NULL, replacement TEXT NOT NULL)";
+        // Which request took a nonce: a light client whose request lost it signs it again only with the proof.
+        // A light request lives 10 000 heights
+        constexpr std::uint64_t    FinalNonceHeights = 12'000;
+        constexpr std::string_view CreateFinalNonceTable =
+            "CREATE TABLE IF NOT EXISTS consensus_final_nonces (sender TEXT NOT NULL, nonce INTEGER NOT NULL, "
+            "height INTEGER NOT NULL, intent TEXT NOT NULL, PRIMARY KEY (sender, nonce))";
+        constexpr std::string_view CreateFinalNonceHeightIndex =
+            "CREATE INDEX IF NOT EXISTS consensus_final_nonces_height ON consensus_final_nonces(height)";
         constexpr std::string_view CreateAppliedCheckpointTable =
             "CREATE TABLE IF NOT EXISTS consensus_applied_checkpoint (slot TEXT PRIMARY KEY, "
             "height INTEGER NOT NULL, header_hash TEXT NOT NULL)";
@@ -109,6 +117,8 @@ namespace ExtraChain::Consensus {
                                  "KEY, payload TEXT NOT NULL)")
             || !database_->query(std::string(CreateNonceTable))
             || !database_->query(std::string(CreateLocalIntentTable))
+            || !database_->query(std::string(CreateFinalNonceTable))
+            || !database_->query(std::string(CreateFinalNonceHeightIndex))
             || !database_->query(std::string(CreateAppliedCheckpointTable))) {
             database_.reset();
             return std::unexpected(ConsensusError::StorageUnavailable);
@@ -535,7 +545,12 @@ namespace ExtraChain::Consensus {
                                        { { "sender", envelope.intent.sender.to_string() },
                                          { "nonce", std::to_string(envelope.intent.account_nonce) } })
                 || !database_->delete_row("consensus_intents", { { "hash", hash } })
-                || !forget_local(*database_, hash)) {
+                || !forget_local(*database_, hash)
+                || !database_->replace("consensus_final_nonces",
+                                       { { "sender", envelope.intent.sender.to_string() },
+                                         { "nonce", std::to_string(envelope.intent.account_nonce) },
+                                         { "height", std::to_string(receipt.consensus_height) },
+                                         { "intent", encode(envelope.intent) } })) {
                 database_->query("ROLLBACK");
                 return std::unexpected(ConsensusError::StorageFailure);
             }
@@ -578,6 +593,13 @@ namespace ExtraChain::Consensus {
                 }
             }
             committed_nonces[envelope.intent.sender] = envelope.intent.account_nonce;
+        }
+        if (checkpoint.has_value() && checkpoint.value().height > FinalNonceHeights
+            && !database_->query("DELETE FROM consensus_final_nonces WHERE height < :height",
+                                 "consensus_final_nonces",
+                                 { { "height", std::to_string(checkpoint.value().height - FinalNonceHeights) } })) {
+            database_->query("ROLLBACK");
+            return std::unexpected(ConsensusError::StorageFailure);
         }
         if (checkpoint.has_value()
             && !database_->replace("consensus_applied_checkpoint",
@@ -656,9 +678,30 @@ namespace ExtraChain::Consensus {
         return result;
     }
 
+    std::expected<std::optional<TransactionIntentV2>, ConsensusError> IntentStore::nonce_holder(
+        const ActorId& sender,
+        std::uint64_t  nonce) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open())
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        const auto rows =
+            database_->select("SELECT intent FROM consensus_final_nonces WHERE sender = :sender AND nonce = :nonce",
+                              "consensus_final_nonces",
+                              { { "sender", sender.to_string() }, { "nonce", std::to_string(nonce) } });
+        if (rows.empty())
+            return std::optional<TransactionIntentV2> {};
+        if (rows.size() != 1 || !rows.front().contains("intent"))
+            return std::unexpected(ConsensusError::StorageFailure);
+        auto intent = decode<TransactionIntentV2>(rows.front().at("intent"));
+        if (!intent.has_value())
+            return std::unexpected(intent.error());
+        return std::optional<TransactionIntentV2>(std::move(intent.value()));
+    }
+
     std::expected<void, ConsensusError> IntentStore::apply_verified_light_state(
         const std::map<ActorId, std::uint64_t>&         nonces,
-        const std::vector<TransactionInclusionProofV1>& receipts) {
+        const std::vector<TransactionInclusionProofV1>& receipts,
+        const std::vector<TransactionIntentV2>&         holders) {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open())
             return std::unexpected(ConsensusError::StorageUnavailable);
@@ -733,6 +776,49 @@ namespace ExtraChain::Consensus {
                 || !database_->delete_row("consensus_intents", { { "hash", hash } })
                 || !forget_local(*database_, hash))
                 return fail(ConsensusError::StorageFailure);
+        }
+        // A request of this client lost its nonce only if a proven final request took it
+        std::set<std::string> proven;
+        for (const auto& proof : receipts)
+            proven.insert(proof.transaction_hash);
+        for (const auto& holder : holders) {
+            const auto hash  = hash_intent(holder);
+            const auto nonce = nonces.find(holder.sender);
+            if ((!proven.contains(hash) && !proven.contains(rejected_intent_leaf(hash))) || nonce == nonces.end()
+                || nonce->second < holder.account_nonce)
+                continue;
+            const auto pending =
+                database_->select("SELECT hash, payload FROM consensus_intents WHERE sender = :sender AND nonce = "
+                                  ":nonce",
+                                  "consensus_intents",
+                                  { { "sender", holder.sender.to_string() },
+                                    { "nonce", std::to_string(holder.account_nonce) } });
+            for (const auto& row : pending) {
+                if (!row.contains("hash") || !row.contains("payload"))
+                    return fail(ConsensusError::StorageFailure);
+                if (row.at("hash") == hash)
+                    continue;
+                const auto lost  = decode<IntentEnvelope>(row.at("payload"));
+                const auto local = database_->select("SELECT hash FROM consensus_local_intents WHERE hash = ?",
+                                                     "consensus_local_intents",
+                                                     { { "hash", row.at("hash") } });
+                if (lost.has_value() && lost.value().intent.operation == IntentOperation::Transfer
+                    && local.size() == 1) {
+                    if (!database_->update("consensus_local_intents",
+                                           { { "displaced", "1" } },
+                                           { { "hash", row.at("hash") } }))
+                        return fail(ConsensusError::StorageFailure);
+                    continue;
+                }
+                const IntentReceipt rejected { .intent_hash = row.at("hash"),
+                                               .status      = IntentStatus::Rejected,
+                                               .error       = ConsensusError::InvalidNonce };
+                if (!database_->replace("consensus_intent_receipts",
+                                        { { "hash", row.at("hash") }, { "payload", encode(rejected) } })
+                    || !database_->delete_row("consensus_intents", { { "hash", row.at("hash") } })
+                    || !forget_local(*database_, row.at("hash")))
+                    return fail(ConsensusError::StorageFailure);
+            }
         }
         if (!database_->query("COMMIT"))
             return fail(ConsensusError::StorageFailure);

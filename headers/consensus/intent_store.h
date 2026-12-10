@@ -77,9 +77,14 @@ namespace ExtraChain::Consensus {
         // The transfers of this device that lost their nonce and wait to be signed again
         std::expected<std::vector<DisplacedIntent>, ConsensusError> displaced();
         // The caller must verify the finalized snapshot and every inclusion proof first.
+        // A holder took the nonce of a request of this client; its proof must be among the receipts
         std::expected<void, ConsensusError> apply_verified_light_state(
             const std::map<ActorId, std::uint64_t>&         nonces,
-            const std::vector<TransactionInclusionProofV1>& receipts);
+            const std::vector<TransactionInclusionProofV1>& receipts,
+            const std::vector<TransactionIntentV2>&         holders = {});
+        // The final request with this nonce of the sender, kept for the light clients a while
+        std::expected<std::optional<TransactionIntentV2>, ConsensusError> nonce_holder(const ActorId& sender,
+                                                                                         std::uint64_t  nonce);
         std::expected<std::optional<TransactionInclusionProofV1>, ConsensusError> receipt_proof(
             std::string_view intent_hash);
         // A full state replayed again from the activation: committed nonces and the applied checkpoint go

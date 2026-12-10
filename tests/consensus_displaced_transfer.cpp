@@ -207,6 +207,62 @@ int main() {
     TEST_REQUIRE(status(late.value()).status == IntentStatus::Expired);
     TEST_REQUIRE(ConsensusStateTestFixture::pool(service).empty());
 
+    // A light client learns from a node which request took the nonce: the node keeps the final request of every
+    // nonce a while, and the client signs again only a transfer whose nonce a proven request took
+    {
+        IntentStore node_store(directory / "node-intents.sqlite");
+        TEST_REQUIRE(node_store.open().has_value());
+        const auto          taken = other("7", 1);
+        const IntentReceipt final_receipt { .intent_hash      = hash_intent(taken.intent),
+                                            .status           = IntentStatus::Finalized,
+                                            .consensus_height = 5 };
+        TEST_REQUIRE(node_store
+                         .commit_finalized({ { taken, final_receipt } },
+                                           AppliedCheckpoint { .height = 5, .header_hash = "five" })
+                         .has_value());
+        const auto holder = node_store.nonce_holder(sender.id(), 1);
+        TEST_REQUIRE(holder.has_value() && holder.value().has_value()
+                     && hash_intent(holder.value().value()) == hash_intent(taken.intent));
+        TEST_REQUIRE(!node_store.nonce_holder(sender.id(), 2).value().has_value());
+        // A light request lives 10 000 heights: older nonces are not kept
+        IntentStore pruned(directory / "pruned-intents.sqlite");
+        TEST_REQUIRE(pruned.open().has_value());
+        TEST_REQUIRE(pruned
+                         .commit_finalized({ { taken, final_receipt } },
+                                           AppliedCheckpoint { .height = 12'006, .header_hash = "late" })
+                         .has_value());
+        TEST_REQUIRE(!pruned.nonce_holder(sender.id(), 1).value().has_value());
+
+        IntentStore client(directory / "light-intents.sqlite");
+        TEST_REQUIRE(client.open().has_value());
+        auto first          = transfer("8", 10'000);
+        first.account_nonce = 1;
+        const IntentEnvelope mine { make_intent(std::move(first), "", sender).value(), "" };
+        TEST_REQUIRE(client.put(mine, IntentStore::LocalIntent {}).has_value());
+        const auto foreign = other("9", 2);
+        TEST_REQUIRE(client.put(foreign).has_value());
+        const TransactionInclusionProofV1 proof { .transaction_hash = hash_intent(taken.intent) };
+        // A holder without its proof changes nothing
+        TEST_REQUIRE(client.apply_verified_light_state({ { sender.id(), 1 } }, {}, { taken.intent }).has_value());
+        TEST_REQUIRE(client.displaced().value().empty());
+        TEST_REQUIRE(client.apply_verified_light_state({ { sender.id(), 1 } }, { proof }, { taken.intent }).has_value());
+        const auto lost = client.displaced();
+        TEST_REQUIRE(lost.has_value() && lost.value().size() == 1
+                     && hash_intent(lost.value().front().envelope.intent) == hash_intent(mine.intent));
+        // A request that this client did not sign is refused
+        const auto                        second = other("10", 2);
+        const TransactionInclusionProofV1 second_proof { .transaction_hash = rejected_intent_leaf(
+                                                             hash_intent(second.intent)) };
+        TEST_REQUIRE(client
+                         .apply_verified_light_state(
+                             { { sender.id(), 2 } }, { proof, second_proof }, { taken.intent, second.intent })
+                         .has_value());
+        const auto refused = client.receipt(hash_intent(foreign.intent));
+        TEST_REQUIRE(refused.has_value() && refused.value().has_value()
+                     && refused.value().value().status == IntentStatus::Rejected);
+        TEST_REQUIRE_EQ(client.displaced().value().size(), std::size_t(1));
+    }
+
     node->cleanUp();
     node.reset();
     std::filesystem::current_path(original);

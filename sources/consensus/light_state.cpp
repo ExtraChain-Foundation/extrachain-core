@@ -38,7 +38,7 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || node_.dag()->mode() != DagMode::Full)
             return std::unexpected(ConsensusError::NotReady);
         if (request.owners.size() > MaximumLightContracts || request.contracts.size() > MaximumLightContracts
-            || request.intents.size() > MaximumLightReceipts)
+            || request.intents.size() > MaximumLightReceipts || request.taken_nonces.size() > MaximumLightReceipts)
             return std::unexpected(ConsensusError::DataTooLarge);
         const auto height = consensus_->engine().safety_state().finalized_height;
         if (height == 0)
@@ -127,6 +127,26 @@ namespace ExtraChain::Consensus {
             if (receipt.has_value() && receipt.value().has_value())
                 result.receipts.push_back(receipt.value().value());
         }
+        // Another device of the account took the nonce of a request of the client: the client signs its transfer
+        // again only with this proof, a missing one must not send it twice
+        for (const auto& [sender, nonce] : request.taken_nonces) {
+            if (result.receipts.size() >= MaximumLightReceipts)
+                break;
+            const auto holder = intent_store_ ? intent_store_->nonce_holder(sender, nonce)
+                                              : std::expected<std::optional<TransactionIntentV2>, ConsensusError> {};
+            if (!holder.has_value() || !holder.value().has_value())
+                continue;
+            const auto hash = hash_intent(holder.value().value());
+            if (!included.insert(hash).second)
+                continue;
+            auto receipt = consensus_->engine().transaction_inclusion_proof(hash);
+            if (receipt.has_value() && !receipt.value().has_value())
+                receipt = consensus_->engine().transaction_inclusion_proof(rejected_intent_leaf(hash));
+            if (!receipt.has_value() || !receipt.value().has_value() || receipt.value().value().height > height)
+                continue;
+            result.receipts.push_back(receipt.value().value());
+            result.holders.push_back(holder.value().value());
+        }
         if (MessagePack::serialize(result).size() > MaximumBalanceSnapshotBytes)
             return std::unexpected(ConsensusError::DataTooLarge);
         return result;
@@ -187,7 +207,8 @@ namespace ExtraChain::Consensus {
                 || !verifier.save(directory_ / "light-client.msgpack").has_value())
                 return false;
         }
-        const auto stored = intent_store_->apply_verified_light_state(snapshot.nonces, snapshot.receipts);
+        const auto stored =
+            intent_store_->apply_verified_light_state(snapshot.nonces, snapshot.receipts, snapshot.holders);
         if (!stored.has_value())
             return false;
         const bool advanced = !light_snapshot_.has_value()
@@ -200,6 +221,8 @@ namespace ExtraChain::Consensus {
             light_snapshot_received_ = std::chrono::steady_clock::now();
         pending_intents_restored_ = false;
         intent_pool_.discard_committed(committed_nonces_);
+        if (!snapshot.holders.empty())
+            node_.replace_displaced_intents();
         if (advanced && restore_pending_intents().has_value()) {
             for (const auto& envelope :
                  intent_pool_.ready(committed_nonces_, intent_height(), 64, 4 * 1024 * 1024))
@@ -289,6 +312,12 @@ namespace ExtraChain::Consensus {
                     if (request.intents.size() == MaximumLightReceipts)
                         break;
                     request.intents.push_back(hash_intent(envelope.intent));
+                    // Final without a receipt: it is in a batch the peer could not prove, or another device of
+                    // the account took the nonce
+                    const auto committed = committed_nonces_.find(envelope.intent.sender);
+                    if (committed != committed_nonces_.end()
+                        && envelope.intent.account_nonce <= committed->second)
+                        request.taken_nonces.emplace_back(envelope.intent.sender, envelope.intent.account_nonce);
                 }
             }
         }

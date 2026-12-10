@@ -23,8 +23,10 @@ namespace ExtraChain::Consensus {
         std::vector<ActorId>     owners;
         std::vector<ActorId>     contracts;
         std::vector<std::string> intents;
+        // Requests of the client whose nonce became final without them: which request took each nonce
+        std::vector<std::pair<ActorId, std::uint64_t>> taken_nonces;
 
-        MSGPACK_DEFINE(owners, contracts, intents)
+        MSGPACK_DEFINE(owners, contracts, intents, taken_nonces)
     };
 
     struct LightContractSnapshotV1 {
@@ -65,8 +67,10 @@ namespace ExtraChain::Consensus {
         std::map<ActorId, std::uint64_t>                      nonces;
         std::vector<LightContractSnapshotV1>                  contracts;
         std::vector<TransactionInclusionProofV1>              receipts;
+        // The requests that took the asked nonces; the proof of each is among the receipts
+        std::vector<TransactionIntentV2>                      holders;
 
-        MSGPACK_DEFINE(balances, proof, nonces, contracts, receipts)
+        MSGPACK_DEFINE(balances, proof, nonces, contracts, receipts, holders)
     };
 
     EXTRACHAIN_EXPORT std::string balance_snapshot_root(
