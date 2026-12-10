@@ -2543,7 +2543,8 @@ namespace ExtraChain::Consensus {
                                           SendMode::Focused,
                                           MessageStatus::Request,
                                           responder);
-        } else {
+        } else if (challenge.error() != ConsensusError::InvalidValidator) {
+            // A full client also offers the capability: that it is no validator needs no line
             eWarning("[Consensus] Validator challenge could not be created for peer {}: {}",
                      identifier,
                      std::to_underlying(challenge.error()));
