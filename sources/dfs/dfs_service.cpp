@@ -2392,6 +2392,13 @@ void DfsService::network_request_file_state(const ActorId     &owner_id,
         if (mutable_content) {
             const auto path = Dfs::Path::file_path(owner_id, file_id);
             serviceable     = path.has_value() && path->exists();
+            // Without its .vector companion the copy cannot be opened, so not served: answering Ready sent every
+            // peer back to it at once, ending the cooldown it was waiting out
+            if (serviceable && dir_row->type == Dfs::FileType::Vector) {
+                std::error_code error;
+                const auto      main = std::filesystem::path(Dfs::Path::filePath(owner_id, file_id));
+                serviceable          = std::filesystem::exists(main.string() + ".vector", error);
+            }
         } else {
             serviceable = is_file_already_downloaded(owner_id, file_id, dir_row->hash);
         }
