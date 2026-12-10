@@ -4346,7 +4346,7 @@ namespace ExtraChain::Consensus {
         return make_validator_set(start.network_id,
                                   next.epoch + 1,
                                   std::move(participants.value()),
-                                  next_seed(next, last),
+                                  next_seed(hash_start_document(start), next, last),
                                   start.sortition,
                                   start.stake.epoch_duration_ms);
     }

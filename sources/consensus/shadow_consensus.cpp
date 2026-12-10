@@ -114,6 +114,7 @@ namespace ExtraChain::Consensus {
                        != hash_epoch_bootstrap(make_start_bootstrap(start, sets.value().first))) {
                 return std::unexpected(ConsensusError::InvalidEpoch);
             }
+            const auto start_hash = hash_start_document(start);
             for (std::size_t index = 1; index < history.size(); ++index) {
                 const auto& previous = history[index - 1];
                 const auto& entry    = history[index];
@@ -123,7 +124,9 @@ namespace ExtraChain::Consensus {
                     || !same_parameters(entry.next_validators, start)
                     || entry.next_validators.epoch != entry.validators.epoch + 1
                     || entry.next_validators.seed
-                           != next_seed(entry.validators, entry.previous_end.value().finalized_proposal)
+                           != next_seed(start_hash,
+                                        entry.validators,
+                                        entry.previous_end.value().finalized_proposal)
                     || !verify_finality_proof(entry.previous_end.value(), view.value(), &previous.bootstrap)) {
                     return std::unexpected(ConsensusError::InvalidEpoch);
                 }
@@ -437,7 +440,7 @@ namespace ExtraChain::Consensus {
 
         const auto& current = epoch_history_.back();
         if (!same_parameters(after_next, start_) || after_next.epoch != current.next_validators.epoch + 1
-            || after_next.seed != next_seed(current.next_validators, last)) {
+            || after_next.seed != next_seed(hash_start_document(start_), current.next_validators, last)) {
             return std::unexpected(ConsensusError::InvalidValidatorSet);
         }
         const auto bootstrap = make_epoch_bootstrap(end, current.next_validators);

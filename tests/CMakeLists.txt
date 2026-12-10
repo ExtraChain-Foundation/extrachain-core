@@ -183,6 +183,8 @@ add_core_test_executable(extrachain-consensus-tests consensus_test.cpp)
 add_core_test_executable(extrachain-consensus-protocol-tests consensus_protocol_test.cpp)
 add_core_test_executable(extrachain-consensus-network-tests consensus_network_test.cpp light_balance_snapshot_runtime.cpp)
 add_core_test_executable(extrachain-shadow-epoch-tests shadow_epoch_test.cpp)
+target_compile_definitions(extrachain-shadow-epoch-tests PRIVATE
+    EXTRACHAIN_TEST_START_DOCUMENT="${CMAKE_CURRENT_SOURCE_DIR}/../resources/consensus/test-network/start.msgpack")
 add_core_test_executable(extrachain-shadow-bootstrap-tests shadow_bootstrap_test.cpp)
 add_core_test_executable(extrachain-shadow-bundle shadow_bundle.cpp)
 add_core_test_executable(extrachain-consensus-benchmark consensus_benchmark.cpp)

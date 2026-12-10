@@ -98,7 +98,10 @@ namespace ExtraChain::Consensus {
     // The seed of the epoch after `validators`, R(e + 1) = H(R(e) || h), where h is the hash of the header of
     // the last block of epoch e - 1. Two proposers of that block send one header, each with its own VRF proof:
     // the test network took the VRF output and split on such a block, so it keeps it for its earlier epochs.
-    EXTRACHAIN_EXPORT std::string next_seed(const ValidatorSet& validators, const Proposal& last);
+    // The hash of the start document names that network: the main network has the same network actor
+    EXTRACHAIN_EXPORT std::string next_seed(std::string_view    start_document_hash,
+                                            const ValidatorSet& validators,
+                                            const Proposal&     last);
 
     // The bootstrap of the first epoch: it continues the history at the activation section.
     EXTRACHAIN_EXPORT EpochBootstrapV1 make_start_bootstrap(const StartDocumentV1& start,

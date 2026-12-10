@@ -989,7 +989,9 @@ int main() {
     const auto  third_set = make_validator_set(network.id(),
                                               3,
                                               OpenConsensus::records_of(third_committee.participants),
-                                              next_seed(sets.value().second, first_end.finalized_proposal),
+                                              next_seed(hash_start_document(start),
+                                                        sets.value().second,
+                                                        first_end.finalized_proposal),
                                               start.sortition,
                                               1ULL << 40);
     const auto  bootstrap = make_epoch_bootstrap(first_end, sets.value().second);
@@ -1168,12 +1170,13 @@ int main() {
           second_end_proofs.has_value() && second_end_proofs.value().size() == 1
               && second_end_proofs.value().front().finalized_proposal.header.last_height == 11);
     const auto& second_end = second_end_proofs.value().front();
-    const auto  fourth_set = make_validator_set(network.id(),
-                                               4,
-                                               OpenConsensus::records_of(third_committee.participants),
-                                               next_seed(third_set, second_end.finalized_proposal),
-                                               start.sortition,
-                                               1ULL << 40);
+    const auto  fourth_set =
+        make_validator_set(network.id(),
+                           4,
+                           OpenConsensus::records_of(third_committee.participants),
+                           next_seed(hash_start_document(start), third_set, second_end.finalized_proposal),
+                           start.sortition,
+                           1ULL << 40);
     const auto  third_bootstrap = make_epoch_bootstrap(second_end, third_set);
     const auto  third_view      = ValidatorSetView::create(third_set);
     check("second handover has a valid bootstrap and validator set",

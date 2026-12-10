@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -198,7 +200,9 @@ int main() {
             return make_validator_set(network.id(),
                                       current.next_validators.epoch + 1,
                                       OpenConsensus::records_of(participants),
-                                      next_seed(current.next_validators, end.value().front().finalized_proposal),
+                                      next_seed(hash_start_document(start),
+                                                current.next_validators,
+                                                end.value().front().finalized_proposal),
                                       start.sortition,
                                       start.stake.epoch_duration_ms);
         };
@@ -237,16 +241,30 @@ int main() {
             other.sortition_proof = Vrf::prove(Vrf::generate_key(), "view").value();
             auto later            = other;
             ++later.header.height;
-            auto set = shadow.value()->next_validators();
-            check("two proposals of one last block give one seed", next_seed(set, one) == next_seed(set, other));
-            check("another last block gives another seed", next_seed(set, one) != next_seed(set, later));
-            set.network_id = ActorId(std::string("e4aaea28702b62c44d06c380d7fe112ea918f117"));
+            auto       set = shadow.value()->next_validators();
+            const auto own = hash_start_document(start);
+            check("two proposals of one last block give one seed",
+                  next_seed(own, set, one) == next_seed(own, set, other));
+            check("another last block gives another seed", next_seed(own, set, one) != next_seed(own, set, later));
+            const auto test_network = ActorId(std::string("e4aaea28702b62c44d06c380d7fe112ea918f117"));
+            const auto test_start =
+                std::string("46020412841bf798dce5262ab557f24c645370e0b707e764dd024aa3d3a2e511");
+            {
+                std::ifstream     in(EXTRACHAIN_TEST_START_DOCUMENT, std::ios::binary);
+                const std::string bytes { std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>() };
+                const auto        document = MessagePack::deserialize<StartDocumentV1>(bytes);
+                check("the start document of the test network is the one that keeps the seed of the proof",
+                      document.has_value() && hash_start_document(document.value()) == test_start);
+            }
+            set.network_id = test_network;
             set.epoch      = 43;
             check("the test network keeps the seed of the proof before epoch 45",
-                  next_seed(set, one) != next_seed(set, other));
+                  next_seed(test_start, set, one) != next_seed(test_start, set, other));
+            check("another network of the same actor takes the seed of the header from its first epochs",
+                  next_seed(own, set, one) == next_seed(own, set, other));
             set.epoch = 44;
             check("the test network takes the seed of the header from epoch 45",
-                  next_seed(set, one) == next_seed(set, other));
+                  next_seed(test_start, set, one) == next_seed(test_start, set, other));
         }
 
         // The node took other participants of epoch 4 than the final blocks of epoch 3 name: here one participant
