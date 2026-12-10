@@ -11,6 +11,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <chrono>
 #include <map>
@@ -106,6 +107,11 @@ namespace ExtraChain::Consensus {
             TransactionIntentV2      intent,
             std::string              metadata,
             const Actor<KeyPrivate>& sender);
+        // The key of a sender this device signs for, or nothing while its profile is not open
+        using LocalSigner = std::function<std::optional<Actor<KeyPrivate>>(const ActorId&)>;
+        // A transfer of this device whose nonce another device of the account took is signed again with a free
+        // nonce; it fails for good only when the balance no longer covers it or its last height passes
+        void replace_displaced_intents(const LocalSigner& signer);
         [[nodiscard]] std::vector<IntentEnvelope>  ready_intents(std::size_t maximum_count,
                                                                  std::size_t maximum_bytes) const;
         [[nodiscard]] std::expected<std::optional<IntentReceipt>, ConsensusError> intent_receipt(
@@ -304,7 +310,12 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError> expire_pending_intents(const std::map<ActorId, std::uint64_t>& nonces);
         [[nodiscard]] std::expected<std::uint64_t, ConsensusError> next_local_nonce(const ActorId& sender);
         [[nodiscard]] bool                         has_unfinalized_intents() const;
-        std::expected<std::string, ConsensusError> accept_intent(const IntentEnvelope& envelope, bool broadcast);
+        std::expected<std::string, ConsensusError> accept_intent(
+            const IntentEnvelope&                   envelope,
+            bool                                    broadcast,
+            std::optional<IntentStore::LocalIntent> local = std::nullopt);
+        void replace_displaced(const IntentStore::DisplacedIntent&       displaced,
+                               const std::optional<Actor<KeyPrivate>>& signer);
         [[nodiscard]] std::expected<void, ConsensusError> admit_request(const IntentEnvelope& envelope) const;
         // What the transfers of a sender that are not final yet take from its balance of the token
         [[nodiscard]] BigNumberFloat                      pending_transfer_total(const ActorId&   sender,

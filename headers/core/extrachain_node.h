@@ -269,6 +269,8 @@ namespace ExtraChain::Core {
         [[nodiscard]] bool                                       on_serial_executor() const noexcept;
         // A light client asks its peers for a fresh balance snapshot now, for example before a transfer
         void                                                     refresh_light_state();
+        // Posted: signs again the transfers of this device whose nonce another device took
+        void                                                     replace_displaced_intents();
         [[nodiscard]] ExtraChain::Core::NetworkRuntime&          network_runtime();
         [[nodiscard]] Event<RuntimeActivity>&                    runtime_activity_event();
         [[nodiscard]] Event<>&                                   initialized_event() noexcept;

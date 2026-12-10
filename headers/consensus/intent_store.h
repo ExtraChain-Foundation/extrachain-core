@@ -36,8 +36,21 @@ namespace ExtraChain::Consensus {
         auto operator<=>(const AppliedCheckpoint&) const = default;
     };
 
+    // A transfer of this device whose nonce another request of the sender took is signed again so many times
+    inline constexpr std::uint64_t MaximumIntentReplacements = 8;
+
     class EXTRACHAIN_EXPORT IntentStore {
     public:
+        // A request this device signed; a replacement names the displaced request it signs again
+        struct LocalIntent {
+            std::string replaces;
+        };
+
+        struct DisplacedIntent {
+            IntentEnvelope envelope;
+            std::uint64_t  generation = 0;
+        };
+
         explicit IntentStore(std::filesystem::path database_path);
         ~IntentStore();
 
@@ -45,7 +58,8 @@ namespace ExtraChain::Consensus {
         IntentStore& operator=(const IntentStore&) = delete;
 
         std::expected<void, ConsensusError> open();
-        std::expected<void, ConsensusError> put(const IntentEnvelope& envelope);
+        std::expected<void, ConsensusError> put(const IntentEnvelope&      envelope,
+                                                std::optional<LocalIntent> local = std::nullopt);
         std::expected<void, ConsensusError> erase(const std::vector<std::string>& intent_hashes);
         std::expected<void, ConsensusError> expire(const std::vector<std::string>& intent_hashes);
         std::expected<void, ConsensusError> reject(const std::vector<std::string>& intent_hashes,
@@ -58,6 +72,10 @@ namespace ExtraChain::Consensus {
                                         const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
                                         std::optional<AppliedCheckpoint>                             checkpoint = std::nullopt);
         std::expected<std::optional<IntentReceipt>, ConsensusError> receipt(std::string_view intent_hash);
+        // The request that took over from this one in the end, or the request itself
+        std::expected<std::string, ConsensusError> resolve(std::string_view intent_hash);
+        // The transfers of this device that lost their nonce and wait to be signed again
+        std::expected<std::vector<DisplacedIntent>, ConsensusError> displaced();
         // The caller must verify the finalized snapshot and every inclusion proof first.
         std::expected<void, ConsensusError> apply_verified_light_state(
             const std::map<ActorId, std::uint64_t>&         nonces,

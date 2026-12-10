@@ -1525,12 +1525,81 @@ namespace ExtraChain::Consensus {
         if (!signed_intent.has_value())
             return std::unexpected(signed_intent.error());
         IntentEnvelope envelope { signed_intent.value(), std::move(metadata) };
-        const auto     accepted = accept_intent(envelope, true);
+        const auto     accepted = accept_intent(envelope, true, IntentStore::LocalIntent {});
         if (!accepted.has_value())
             return std::unexpected(accepted.error());
         local_senders_.insert(sender.id());
         local_intent_sent_ = std::chrono::steady_clock::now();
         return envelope;
+    }
+
+    void ConsensusService::replace_displaced_intents(const LocalSigner& signer) {
+        std::vector<IntentStore::DisplacedIntent> displaced;
+        {
+            std::lock_guard lock(mutex_);
+            if (!intent_store_)
+                return;
+            auto found = intent_store_->displaced();
+            if (!found.has_value() || found.value().empty())
+                return;
+            displaced = std::move(found.value());
+        }
+        // The profile has its own lock: the key is taken outside this one
+        for (const auto& request : displaced) {
+            const auto key = signer(request.envelope.intent.sender);
+            std::lock_guard lock(mutex_);
+            replace_displaced(request, key);
+        }
+    }
+
+    void ConsensusService::replace_displaced(const IntentStore::DisplacedIntent&       displaced,
+                                             const std::optional<Actor<KeyPrivate>>& signer) {
+        const auto& lost = displaced.envelope;
+        const auto  hash = hash_intent(lost.intent);
+        const auto  drop = [&](ConsensusError error) {
+            const auto stored = error == ConsensusError::IntentExpired ? intent_store_->expire({ hash })
+                                                                       : intent_store_->reject({ hash }, error);
+            eInfo("[Shadow] Transfer {} lost its nonce {} to another request of the sender and ends with error {}",
+                  hash,
+                  lost.intent.account_nonce,
+                  std::to_underlying(error));
+            if (!stored.has_value())
+                eWarning("[Shadow] Cannot store the end of transfer {}: {}", hash, std::to_underlying(stored.error()));
+        };
+        if (displaced.generation >= MaximumIntentReplacements)
+            return drop(ConsensusError::InvalidNonce);
+        if (lost.intent.expires_after_height < intent_height())
+            return drop(ConsensusError::IntentExpired);
+        if (!signer.has_value())
+            return;
+        const auto nonce = next_local_nonce(lost.intent.sender);
+        if (!nonce.has_value())
+            return;
+        auto intent             = lost.intent;
+        intent.protocol_version = ProtocolVersion;
+        intent.account_nonce    = nonce.value();
+        intent.signature.clear();
+        const auto signed_intent = make_intent(std::move(intent), lost.metadata, signer.value());
+        if (!signed_intent.has_value())
+            return drop(signed_intent.error());
+        const IntentEnvelope replacement { signed_intent.value(), lost.metadata };
+        const auto accepted = accept_intent(replacement, true, IntentStore::LocalIntent { .replaces = hash });
+        if (!accepted.has_value()) {
+            // A busy pool or state that is not ready yet waits for the next tick
+            if (accepted.error() == ConsensusError::NotReady || accepted.error() == ConsensusError::DataUnavailable
+                || accepted.error() == ConsensusError::PoolFull
+                || accepted.error() == ConsensusError::StorageUnavailable)
+                return;
+            return drop(accepted.error());
+        }
+        local_senders_.insert(lost.intent.sender);
+        local_intent_sent_ = std::chrono::steady_clock::now();
+        eInfo("[Shadow] Transfer {} lost its nonce {} to another request of the sender, signed again as {} with "
+              "nonce {}",
+              hash,
+              lost.intent.account_nonce,
+              accepted.value(),
+              nonce.value());
     }
 
     void ConsensusService::resend_local_intents() {
@@ -1640,10 +1709,15 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<std::optional<IntentReceipt>, ConsensusError> ConsensusService::intent_receipt(
-        std::string_view intent_hash) {
+        std::string_view requested_hash) {
         std::lock_guard lock(mutex_);
         if (!intent_store_)
             return std::unexpected(ConsensusError::NotReady);
+        // A transfer signed again after another device took its nonce answers with its replacement
+        const auto resolved = intent_store_->resolve(requested_hash);
+        if (!resolved.has_value())
+            return std::unexpected(resolved.error());
+        const std::string_view intent_hash = resolved.value();
         if (node_.dag()->mode() == DagMode::Light) {
             const auto proof = intent_store_->receipt_proof(intent_hash);
             if (!proof.has_value())
@@ -1715,13 +1789,21 @@ namespace ExtraChain::Consensus {
             applied_checkpoint_ = std::move(checkpoint);
         }
         intent_pool_.discard_committed(committed_nonces_);
-        for (const auto& [envelope, _] : ordered)
+        bool local = false;
+        for (const auto& [envelope, _] : ordered) {
             refused_requests_.erase(hash_intent(envelope.intent));
+            local = local || local_senders_.contains(envelope.intent.sender);
+        }
+        // Another device of the account may have taken the nonce of a local transfer; the tick covers a restart
+        if (local)
+            node_.replace_displaced_intents();
         return {};
     }
 
-    std::expected<std::string, ConsensusError> ConsensusService::accept_intent(const IntentEnvelope& envelope,
-                                                                               bool                  broadcast) {
+    std::expected<std::string, ConsensusError> ConsensusService::accept_intent(
+        const IntentEnvelope&                   envelope,
+        bool                                    broadcast,
+        std::optional<IntentStore::LocalIntent> local) {
         const bool light = node_.dag()->mode() == DagMode::Light && light_snapshot_.has_value();
         if ((!consensus_ && !light) || !intent_store_)
             return std::unexpected(ConsensusError::NotReady);
@@ -1762,7 +1844,7 @@ namespace ExtraChain::Consensus {
                                                  std::pair { admitted.error(), std::chrono::steady_clock::now() });
             return std::unexpected(admitted.error());
         }
-        const auto stored = intent_store_->put(envelope);
+        const auto stored = intent_store_->put(envelope, std::move(local));
         if (!stored.has_value()) {
             intent_pool_.erase({ hash });
             return std::unexpected(stored.error());

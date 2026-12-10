@@ -32,6 +32,10 @@ namespace ExtraChain::Consensus {
             "CREATE TABLE IF NOT EXISTS consensus_intent_receipts (hash TEXT PRIMARY KEY, payload TEXT NOT NULL)";
         constexpr std::string_view CreateNonceTable =
             "CREATE TABLE IF NOT EXISTS consensus_intent_nonces (sender TEXT PRIMARY KEY, nonce INTEGER NOT NULL)";
+        // The requests this device signed. A displaced transfer waits for its replacement, which it names after
+        constexpr std::string_view CreateLocalIntentTable =
+            "CREATE TABLE IF NOT EXISTS consensus_local_intents (hash TEXT PRIMARY KEY, generation INTEGER NOT NULL, "
+            "displaced INTEGER NOT NULL, replacement TEXT NOT NULL)";
         constexpr std::string_view CreateAppliedCheckpointTable =
             "CREATE TABLE IF NOT EXISTS consensus_applied_checkpoint (slot TEXT PRIMARY KEY, "
             "height INTEGER NOT NULL, header_hash TEXT NOT NULL)";
@@ -50,6 +54,13 @@ namespace ExtraChain::Consensus {
                 request.metadata = metadata.value();
             }
             return encode(request);
+        }
+
+        // A request with a final receipt needs no mark, unless an earlier request names it as its replacement
+        bool forget_local(DbConnector& database, const std::string& hash) {
+            return database.query("DELETE FROM consensus_local_intents WHERE hash = :hash AND replacement = ''",
+                                  "consensus_local_intents",
+                                  { { "hash", hash } });
         }
 
         template <typename T>
@@ -97,6 +108,7 @@ namespace ExtraChain::Consensus {
             || !database_->query("CREATE TABLE IF NOT EXISTS consensus_light_receipt_proofs (hash TEXT PRIMARY "
                                  "KEY, payload TEXT NOT NULL)")
             || !database_->query(std::string(CreateNonceTable))
+            || !database_->query(std::string(CreateLocalIntentTable))
             || !database_->query(std::string(CreateAppliedCheckpointTable))) {
             database_.reset();
             return std::unexpected(ConsensusError::StorageUnavailable);
@@ -110,7 +122,8 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
-    std::expected<void, ConsensusError> IntentStore::put(const IntentEnvelope& envelope) {
+    std::expected<void, ConsensusError> IntentStore::put(const IntentEnvelope&      envelope,
+                                                         std::optional<LocalIntent> local) {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {
             return std::unexpected(ConsensusError::StorageUnavailable);
@@ -185,8 +198,42 @@ namespace ExtraChain::Consensus {
                                  { "expires_height", std::to_string(envelope.intent.expires_after_height) },
                                  { "payload", encoded } })
             || !database_->replace("consensus_intent_receipts",
-                                   { { "hash", hash }, { "payload", encode(accepted) } })
-            || !database_->query("COMMIT")) {
+                                   { { "hash", hash }, { "payload", encode(accepted) } })) {
+            return fail(ConsensusError::StorageFailure);
+        }
+        if (local.has_value()) {
+            std::uint64_t generation = 0;
+            // The displaced request leaves with its replacement in one transaction: a crash between them would
+            // sign the transfer once more after the restart
+            if (!local.value().replaces.empty()) {
+                const auto previous = database_->select(
+                    "SELECT generation, displaced, replacement FROM consensus_local_intents WHERE hash = ?",
+                    "consensus_local_intents",
+                    { { "hash", local.value().replaces } });
+                if (previous.size() != 1 || !previous.front().contains("generation")
+                    || !previous.front().contains("displaced") || !previous.front().contains("replacement")
+                    || previous.front().at("displaced") != "1" || !previous.front().at("replacement").empty())
+                    return fail(ConsensusError::InvalidIntent);
+                const auto& text   = previous.front().at("generation");
+                const auto  parsed = std::from_chars(text.data(), text.data() + text.size(), generation);
+                if (parsed.ec != std::errc {} || parsed.ptr != text.data() + text.size()
+                    || generation >= MaximumIntentReplacements)
+                    return fail(ConsensusError::InvalidIntent);
+                ++generation;
+                if (!database_->update("consensus_local_intents",
+                                       { { "replacement", hash } },
+                                       { { "hash", local.value().replaces } })
+                    || !database_->delete_row("consensus_intents", { { "hash", local.value().replaces } }))
+                    return fail(ConsensusError::StorageFailure);
+            }
+            if (!database_->replace("consensus_local_intents",
+                                    { { "hash", hash },
+                                      { "generation", std::to_string(generation) },
+                                      { "displaced", "0" },
+                                      { "replacement", "" } }))
+                return fail(ConsensusError::StorageFailure);
+        }
+        if (!database_->query("COMMIT")) {
             return fail(ConsensusError::StorageFailure);
         }
         return {};
@@ -232,7 +279,8 @@ namespace ExtraChain::Consensus {
             };
             if (!database_->replace("consensus_intent_receipts",
                                     { { "hash", hash }, { "payload", encode(receipt) } })
-                || !database_->delete_row("consensus_intents", { { "hash", hash } })) {
+                || !database_->delete_row("consensus_intents", { { "hash", hash } })
+                || !forget_local(*database_, hash)) {
                 database_->query("ROLLBACK");
                 return std::unexpected(ConsensusError::StorageFailure);
             }
@@ -285,7 +333,8 @@ namespace ExtraChain::Consensus {
             }
             if (!database_->replace("consensus_intent_receipts",
                                     { { "hash", hash }, { "payload", encode(receipt) } })
-                || !database_->delete_row("consensus_intents", { { "hash", hash } })) {
+                || !database_->delete_row("consensus_intents", { { "hash", hash } })
+                || !forget_local(*database_, hash)) {
                 database_->query("ROLLBACK");
                 return std::unexpected(ConsensusError::StorageFailure);
             }
@@ -485,28 +534,45 @@ namespace ExtraChain::Consensus {
                 || !database_->replace("consensus_intent_nonces",
                                        { { "sender", envelope.intent.sender.to_string() },
                                          { "nonce", std::to_string(envelope.intent.account_nonce) } })
-                || !database_->delete_row("consensus_intents", { { "hash", hash } })) {
+                || !database_->delete_row("consensus_intents", { { "hash", hash } })
+                || !forget_local(*database_, hash)) {
                 database_->query("ROLLBACK");
                 return std::unexpected(ConsensusError::StorageFailure);
             }
             // A locally queued cancellation or replacement can lose to a different certified request.
             const auto competitors =
-                database_->select("SELECT hash, nonce FROM consensus_intents WHERE sender = ?",
+                database_->select("SELECT hash, nonce, payload FROM consensus_intents WHERE sender = ?",
                                   "consensus_intents",
                                   { { "sender", envelope.intent.sender.to_string() } });
             for (const auto& candidate : competitors) {
-                if (!candidate.contains("hash") || !candidate.contains("nonce")) {
+                if (!candidate.contains("hash") || !candidate.contains("nonce") || !candidate.contains("payload")) {
                     database_->query("ROLLBACK");
                     return std::unexpected(ConsensusError::StorageFailure);
                 }
                 if (candidate.at("nonce") != std::to_string(envelope.intent.account_nonce))
                     continue;
+                // Another device of the account took the nonce: a transfer of this one is signed again
+                const auto lost  = decode<IntentEnvelope>(candidate.at("payload"));
+                const auto local = database_->select("SELECT hash FROM consensus_local_intents WHERE hash = ?",
+                                                     "consensus_local_intents",
+                                                     { { "hash", candidate.at("hash") } });
+                if (lost.has_value() && lost.value().intent.operation == IntentOperation::Transfer
+                    && local.size() == 1) {
+                    if (!database_->update("consensus_local_intents",
+                                           { { "displaced", "1" } },
+                                           { { "hash", candidate.at("hash") } })) {
+                        database_->query("ROLLBACK");
+                        return std::unexpected(ConsensusError::StorageFailure);
+                    }
+                    continue;
+                }
                 const IntentReceipt rejected { .intent_hash = candidate.at("hash"),
                                                .status      = IntentStatus::Rejected,
                                                .error       = ConsensusError::InvalidNonce };
                 if (!database_->replace("consensus_intent_receipts",
                                         { { "hash", rejected.intent_hash }, { "payload", encode(rejected) } })
-                    || !database_->delete_row("consensus_intents", { { "hash", rejected.intent_hash } })) {
+                    || !database_->delete_row("consensus_intents", { { "hash", rejected.intent_hash } })
+                    || !forget_local(*database_, rejected.intent_hash)) {
                     database_->query("ROLLBACK");
                     return std::unexpected(ConsensusError::StorageFailure);
                 }
@@ -547,6 +613,47 @@ namespace ExtraChain::Consensus {
         return value.has_value()
                    ? std::expected<std::optional<IntentReceipt>, ConsensusError>(std::move(value.value()))
                    : std::unexpected(value.error());
+    }
+
+    std::expected<std::string, ConsensusError> IntentStore::resolve(std::string_view intent_hash) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open())
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        std::string hash(intent_hash);
+        for (std::uint64_t step = 0; step <= MaximumIntentReplacements; ++step) {
+            const auto rows = database_->select("SELECT replacement FROM consensus_local_intents WHERE hash = ?",
+                                                "consensus_local_intents",
+                                                { { "hash", hash } });
+            if (rows.empty() || !rows.front().contains("replacement") || rows.front().at("replacement").empty())
+                return hash;
+            hash = rows.front().at("replacement");
+        }
+        return std::unexpected(ConsensusError::StorageFailure);
+    }
+
+    std::expected<std::vector<IntentStore::DisplacedIntent>, ConsensusError> IntentStore::displaced() {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open())
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        std::vector<DisplacedIntent> result;
+        const auto                   rows = database_->select(
+            "SELECT consensus_intents.payload AS payload, consensus_local_intents.generation AS generation "
+                              "FROM consensus_intents JOIN consensus_local_intents ON consensus_local_intents.hash = "
+                              "consensus_intents.hash WHERE consensus_local_intents.displaced = 1 AND "
+                              "consensus_local_intents.replacement = '' ORDER BY consensus_intents.sender, "
+                              "consensus_intents.nonce");
+        for (const auto& row : rows) {
+            if (!row.contains("payload") || !row.contains("generation"))
+                return std::unexpected(ConsensusError::StorageFailure);
+            auto          envelope   = decode<IntentEnvelope>(row.at("payload"));
+            std::uint64_t generation = 0;
+            const auto&   text       = row.at("generation");
+            const auto    parsed     = std::from_chars(text.data(), text.data() + text.size(), generation);
+            if (!envelope.has_value() || parsed.ec != std::errc {} || parsed.ptr != text.data() + text.size())
+                return std::unexpected(ConsensusError::StorageFailure);
+            result.push_back({ .envelope = std::move(envelope.value()), .generation = generation });
+        }
+        return result;
     }
 
     std::expected<void, ConsensusError> IntentStore::apply_verified_light_state(
@@ -623,7 +730,8 @@ namespace ExtraChain::Consensus {
                                     { { "hash", hash }, { "payload", encode(receipt) } })
                 || !database_->replace("consensus_light_receipt_proofs",
                                        { { "hash", hash }, { "payload", encode(proof) } })
-                || !database_->delete_row("consensus_intents", { { "hash", hash } }))
+                || !database_->delete_row("consensus_intents", { { "hash", hash } })
+                || !forget_local(*database_, hash))
                 return fail(ConsensusError::StorageFailure);
         }
         if (!database_->query("COMMIT"))

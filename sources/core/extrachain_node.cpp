@@ -2880,6 +2880,21 @@ namespace ExtraChain::Core {
         });
     }
 
+    void ExtraChainNode::replace_displaced_intents() {
+        boost::asio::post(serial_executor(), [this] {
+            if (!consensus_service_ || !account_controller_->has_current_profile())
+                return;
+            consensus_service_->replace_displaced_intents(
+                [this](const ActorId& sender) -> std::optional<Actor<KeyPrivate>> {
+                    if (!account_controller_->has_current_profile())
+                        return std::nullopt;
+                    const auto actor = account_controller_->current_profile().get_actor(sender);
+                    return actor.has_value() ? std::optional<Actor<KeyPrivate>>(actor.value().get())
+                                             : std::nullopt;
+                });
+        });
+    }
+
     void ExtraChainNode::timer_light_refresh() {
         // A stalled actor sync goes on from another peer
         if (actor_index_) {
@@ -2889,6 +2904,7 @@ namespace ExtraChain::Core {
             return;
         }
         if (dag_->mode() == DagMode::Light) {
+            replace_displaced_intents();
             if (consensus_service_->light_refresh_due()) {
                 dag_->start_check();
             }
@@ -3290,6 +3306,7 @@ namespace ExtraChain::Core {
             activate_consensus();
         }
         if (consensus_service_) {
+            replace_displaced_intents();
             consensus_service_->resend_local_intents();
             consensus_service_->retry_stalled_sync();
         }
