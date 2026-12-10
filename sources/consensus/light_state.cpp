@@ -270,11 +270,14 @@ namespace ExtraChain::Consensus {
         const auto since    = [&](const std::optional<std::chrono::steady_clock::time_point>& moment) {
             return moment.has_value() ? now - moment.value() : std::chrono::steady_clock::duration::max();
         };
-        const auto pending  = intent_store_->load_pending();
-        const bool waiting  = since(local_intent_sent_) < std::chrono::minutes(5) && pending.has_value()
-                              && !pending.value().empty();
+        // A transfer of this client is final some 5 s after it is sent, and only a snapshot says so
+        bool waiting = false;
+        if (since(local_intent_sent_) < std::chrono::minutes(5)) {
+            const auto pending = intent_store_->load_pending();
+            waiting            = pending.has_value() && !pending.value().empty();
+        }
         const auto interval = !light_snapshot_received_.has_value() ? std::chrono::seconds(30)
-                              : waiting                             ? std::chrono::seconds(15)
+                              : waiting                             ? std::chrono::seconds(3)
                                                                     : std::chrono::seconds(30 * 60);
         if (since(light_snapshot_received_) < interval || since(light_refresh_asked_) < interval)
             return false;
