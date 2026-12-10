@@ -98,6 +98,25 @@ with tempfile.TemporaryDirectory(prefix="extrachain-index-tail-") as temporary:
             connection.execute("DROP TRIGGER IF EXISTS reject_tail")
         check(home, CRASHED + remaining, SEALED)
 
+    # A change from a known section rebuilds only the rows above it: the marker row below it stays
+    partial = root / "partial"
+    shutil.copytree(history, partial)
+    with database(partial) as connection:
+        copy_row(connection, 7, MARKER[0])
+        copy_row(connection, 10020, 10020)
+    run("partial", partial)
+    run("run", partial)
+    check(partial, BASE + [MARKER], SEALED)
+
+    # A change below the marker row removes it with the rest of the tail
+    partial_low = root / "partial-low"
+    shutil.copytree(history, partial_low)
+    with database(partial_low) as connection:
+        copy_row(connection, 7, MARKER[0])
+    run("partial-low", partial_low)
+    run("run", partial_low)
+    check(partial_low, BASE, SEALED)
+
     # A removed position cannot describe the rows that are added after clear().
     cleared = root / "cleared"
     shutil.copytree(history, cleared)

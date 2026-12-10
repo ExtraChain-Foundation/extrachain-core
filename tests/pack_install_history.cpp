@@ -77,7 +77,7 @@ int main() {
     TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(*dag));
     TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_extends(*dag));
-    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("?").empty());
+    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("") == "rewrites 4320");
     TEST_REQUIRE(DagAdmissionTestFixture::history_sync_needs_replay(*dag));
     // Only a cache summed again lets that marker go
     TEST_REQUIRE(dag->cache().write_cached_balances({ }, SectionId(6000)));
@@ -102,7 +102,7 @@ int main() {
     TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(*dag));
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_extends(*dag));
-    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("") == "extends");
+    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("") == "extends 5000");
     TEST_REQUIRE(!DagAdmissionTestFixture::history_sync_needs_replay(*dag));
     TEST_REQUIRE(dag->cache().write_cached_balances({ }, SectionId(9000)));
     DagAdmissionTestFixture::clear_pack_history(*dag);
@@ -119,6 +119,7 @@ int main() {
     }
     TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
     TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_extends(*dag));
+    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("") == "rewrites 4320");
     TEST_REQUIRE(DagAdmissionTestFixture::history_sync_needs_replay(*dag));
 
     node->cleanUp();

@@ -128,6 +128,9 @@ public:
 
     // Persist pending reconstruction before a separate recovery marker is removed.
     bool invalidate_derived_index();
+    // The same for a change that starts at a known section: the rows below it are kept, and the rebuild
+    // appends only the tail above them
+    bool invalidate_derived_index_from(const SectionId &from);
 
     // Rebuild index from pack registry + hot sections. Blocking. An incomplete
     // index with a sealed position gets new rows only for the sections above the

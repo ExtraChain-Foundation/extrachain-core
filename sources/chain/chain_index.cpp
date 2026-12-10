@@ -320,6 +320,26 @@ struct ChainIndex::Impl {
                    "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('derived_index_version', 'rebuilding')");
     }
 
+    // The rows below the first changed section stay: the next rebuild, also after a restart, appends only the
+    // tail above them. Without a position to keep the whole index is rebuilt
+    bool invalidate_derived_index_from(long long from) {
+        const long long sealed = sealed_through;
+        if (sealed == NO_SEALED_POSITION)
+            return derived_index_ready ? invalidate_derived_index() : true;
+        if (from <= 0)
+            return invalidate_derived_index();
+        const long long kept = std::min(sealed, from - 1);
+        if (!derived_index_ready && kept == sealed)
+            return true;
+        derived_index_ready = false;
+        sealed_through      = kept;
+        // The version stays current and the shutdown stays unclean, so a restart recovers the same tail
+        return flush_write_batch()
+               && exec(fmt::format("INSERT OR REPLACE INTO index_meta(key, value) VALUES ('sealed_through', '{}')",
+                                   kept)
+                           .c_str());
+    }
+
     sqlite3_stmt *prepare(const char *sql) {
         sqlite3_stmt *s = nullptr;
         if (sqlite3_prepare_v2(db, sql, -1, &s, nullptr) != SQLITE_OK) {
@@ -921,6 +941,13 @@ bool ChainIndex::invalidate_derived_index() {
         return false;
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
     return impl_->invalidate_derived_index();
+}
+
+bool ChainIndex::invalidate_derived_index_from(const SectionId &from) {
+    if (!impl_->db)
+        return false;
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    return impl_->invalidate_derived_index_from(from < SectionId(0) ? 0 : static_cast<long long>(section_to_u64(from)));
 }
 
 std::vector<ChainIndexEntry> ChainIndex::find_for_actor(const std::string &actor,

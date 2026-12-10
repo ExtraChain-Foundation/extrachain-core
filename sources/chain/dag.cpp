@@ -335,10 +335,16 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     if (pack_history_dirty_) {
         // The stop came before the sync removed the rows of the old history.
         control_index_->clear();
-        // Packs that only added sections past the local tip left every summed balance as it was; an older
-        // binary left the marker empty
-        const auto marker     = FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED);
-        pack_history_extends_ = marker.has_value() && marker.value() == PackHistoryExtends;
+        // "<extends|rewrites> <lowest changed section>": packs that only added sections past the local tip left
+        // every summed balance as it was. An older binary left the marker empty
+        const auto marker     = FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or(std::string { });
+        const auto space      = marker.find(' ');
+        pack_history_extends_ = marker.substr(0, space) == PackHistoryExtends;
+        pack_history_from_    = SectionId(0);
+        if (space != std::string::npos) {
+            if (const auto from = SectionId::create(marker.substr(space + 1)); from.has_value() && *from > SectionId(0))
+                pack_history_from_ = *from;
+        }
         if (!history_sync_needs_replay()) {
             clear_pack_history_dirty();
         } else if (cache_.reset_db()) {
@@ -823,7 +829,9 @@ bool Dag::chain_index_enabled() const {
 
 void Dag::schedule_index_rebuild() {
     node->post_storage([this, index = chain_index_.get(), stop = index_rebuild_stop_.get_token()] {
-        index->rebuild_from_disk(stop);
+        // A complete index stays: rebuilding it would start over from genesis
+        if (!index->derived_index_ready())
+            index->rebuild_from_disk(stop);
         if (index->derived_index_ready())
             transaction_cache_.index_ready();
     });
@@ -1605,8 +1613,8 @@ std::optional<bool> Dag::write_section(const Section &section) {
         if (chain_index_enabled_ && chain_index_) {
             if (status_ != DagStatus::Sync || mode_ == DagMode::Light) {
                 chain_index_->on_section_written(section);
-            } else if (chain_index_->derived_index_ready()) {
-                static_cast<void>(chain_index_->invalidate_derived_index());
+            } else {
+                static_cast<void>(chain_index_->invalidate_derived_index_from(section.id));
             }
         }
         // Keep the control index in step with the section's control field. Only
@@ -4677,7 +4685,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                                                                         ? received_first
                                                                         : std::min(first_saved_section_, received_first);
             const auto                            committed_last  = std::max(current_section_, received_last);
-            if (chain_index_enabled_ && chain_index_ && !chain_index_->invalidate_derived_index()) {
+            if (chain_index_enabled_ && chain_index_ && !chain_index_->invalidate_derived_index_from(received_first)) {
                 eWarning("[Dag] Cannot retain pending index reconstruction before section sync");
                 return;
             }
@@ -5924,25 +5932,27 @@ void Dag::issue_pack_window(const Responder &responder) {
     }
 }
 
-bool Dag::mark_pack_history_dirty(bool extends) {
+bool Dag::mark_pack_history_dirty(const SectionId &from, bool extends) {
     std::lock_guard lock(pack_sync_mutex_);
-    if (chain_index_ && !chain_index_->invalidate_derived_index()) {
+    if (chain_index_ && !chain_index_->invalidate_derived_index_from(from)) {
         eWarning("[Dag] Cannot retain pending index reconstruction");
         return false;
     }
-    const bool keep = extends && (!pack_history_dirty_ || pack_history_extends_);
-    if (pack_history_dirty_ && pack_history_extends_ == keep)
+    const bool keep   = extends && (!pack_history_dirty_ || pack_history_extends_);
+    const auto lowest = pack_history_dirty_ ? std::min(pack_history_from_, from) : from;
+    if (pack_history_dirty_ && pack_history_extends_ == keep && pack_history_from_ == lowest)
         return true;
     // Persist before the pack becomes visible: a stop between installation and
     // cache replay must not make the previous balance snapshot authoritative.
     // Only packs that add sections past the local tip leave that snapshot valid
-    if (!FileIo::write_atomic(ChainConst::PACK_REPLAY_REQUIRED, keep ? PackHistoryExtends : std::string_view { })
-             .has_value()) {
+    const auto marker = fmt::format("{} {}", keep ? PackHistoryExtends : std::string_view("rewrites"), lowest);
+    if (!FileIo::write_atomic(ChainConst::PACK_REPLAY_REQUIRED, marker).has_value()) {
         eWarning("[Dag] Cannot record pending pack history replay");
         return false;
     }
     pack_history_dirty_   = true;
     pack_history_extends_ = keep;
+    pack_history_from_    = lowest;
     return true;
 }
 
@@ -5990,7 +6000,7 @@ bool Dag::accept_received_pack(Pack::PackId id, const Pack::Reader &reader) {
         return true;
     }
     // A pack that only adds sections past the local tip leaves every balance summed so far as it was
-    return mark_pack_history_dirty(current_section_ < changed.value());
+    return mark_pack_history_dirty(changed.value(), current_section_ < changed.value());
 }
 
 namespace {
@@ -6098,7 +6108,7 @@ void Dag::clear_pack_history_dirty() {
     // Only a cache summed again, or packs that only extended the chain, let the marker go
     if (cached != SectionId(-1) && !pack_history_extends_)
         return;
-    if (chain_index_ && !chain_index_->invalidate_derived_index()) {
+    if (chain_index_ && !chain_index_->invalidate_derived_index_from(pack_history_from_)) {
         eWarning("[Dag] Cannot retain pending index reconstruction");
         return;
     }

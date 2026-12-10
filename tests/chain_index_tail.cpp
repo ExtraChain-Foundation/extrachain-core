@@ -133,6 +133,13 @@ int main(int argc, char* argv[]) {
         TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(dag, transfers(PackLast + 51, { 1 })));
         std::_Exit(0);
     }
+    if (phase == "partial" || phase == "partial-low") {
+        // A sync that changes sections from a known one keeps the rows below it, also over a hard stop
+        dag.stop();
+        TEST_REQUIRE(index->invalidate_derived_index_from(SectionId(phase == "partial" ? PackLast + 2 : 8)));
+        TEST_REQUIRE(!index->derived_index_ready());
+        std::_Exit(0);
+    }
     if (phase == "clear-crash") {
         dag.stop();
         index->clear();
