@@ -22,6 +22,8 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <iterator>
+#include <tuple>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -95,6 +97,8 @@ namespace {
     constexpr long long   NO_SEALED_POSITION    = -2;
     constexpr std::size_t LIVE_WRITE_BATCH_SIZE = 128;
     constexpr auto        LIVE_WRITE_BATCH_AGE  = std::chrono::milliseconds(250);
+    // The rows of one wallet at one moment that a history page completes
+    constexpr int MaximumMomentRows = 4096;
 
     std::uint64_t section_to_u64(const SectionId &id) {
         auto i = id.to_int();
@@ -773,29 +777,47 @@ struct ChainIndex::Impl {
                 return out;
         }
 
-        sqlite3_stmt *s = token_hex.empty() ? no_token : with_token;
-        sqlite3_reset(s);
+        sqlite3_stmt *s     = token_hex.empty() ? no_token : with_token;
+        const auto    query = [&](sqlite3_int64 upper, sqlite3_int64 lower, int rows) {
+            sqlite3_reset(s);
+            int idx = 1;
+            sqlite3_bind_int64(s, idx++, actor_id);
+            if (!token_hex.empty()) {
+                sqlite3_bind_int64(s, idx++, token_id);
+            }
+            sqlite3_bind_int64(s, idx++, upper);
+            sqlite3_bind_int64(s, idx++, lower);
+            sqlite3_bind_int(s, idx++, rows);
+            std::vector<ChainIndexEntry> found;
+            while (sqlite3_step(s) == SQLITE_ROW) {
+                found.push_back(row_to_entry(s));
+            }
+            sqlite3_reset(s);
+            return found;
+        };
 
-        int idx = 1;
-        sqlite3_bind_int64(s, idx++, actor_id);
-        if (!token_hex.empty()) {
-            sqlite3_bind_int64(s, idx++, token_id);
-        }
         // 0 means no bound on that side: the largest value above, and below a value under the moment 0
         constexpr auto no_upper = std::numeric_limits<sqlite3_int64>::max();
         const auto     bounded  = [](std::uint64_t moment) {
             return moment > static_cast<std::uint64_t>(no_upper) ? no_upper : static_cast<sqlite3_int64>(moment);
         };
-        const auto upper = before_ts == 0 ? no_upper : bounded(before_ts);
-        const auto lower = after_ts == 0 ? sqlite3_int64 { -1 } : bounded(after_ts);
-        sqlite3_bind_int64(s, idx++, upper);
-        sqlite3_bind_int64(s, idx++, lower);
-        sqlite3_bind_int(s, idx++, limit);
-
-        while (sqlite3_step(s) == SQLITE_ROW) {
-            out.push_back(row_to_entry(s));
+        out = query(before_ts == 0 ? no_upper : bounded(before_ts),
+                    after_ts == 0 ? sqlite3_int64 { -1 } : bounded(after_ts),
+                    limit);
+        // The next page asks for rows older than the last moment of this one: all transactions of a batch share
+        // one moment, and the limit must not leave some of them behind
+        if (limit > 0 && static_cast<int>(out.size()) == limit) {
+            const auto last = bounded(out.back().timestamp);
+            if (last < no_upper) {
+                std::erase_if(out, [&](const ChainIndexEntry &entry) {
+                    return bounded(entry.timestamp) == last;
+                });
+                auto moment = query(last + 1, last - 1, MaximumMomentRows);
+                out.insert(out.end(),
+                           std::make_move_iterator(moment.begin()),
+                           std::make_move_iterator(moment.end()));
+            }
         }
-        sqlite3_reset(s);
         return out;
     }
 };
@@ -933,8 +955,12 @@ std::vector<ChainIndexEntry> ChainIndex::find_for_actor(const std::string &actor
     merged.insert(merged.end(), sent.begin(), sent.end());
     merged.insert(merged.end(), recv.begin(), recv.end());
 
+    // The rows of one transaction end up side by side, also among other rows of the same moment
     std::sort(merged.begin(), merged.end(), [](const ChainIndexEntry &a, const ChainIndexEntry &b) {
-        return a.timestamp > b.timestamp;
+        if (a.timestamp != b.timestamp)
+            return a.timestamp > b.timestamp;
+        return std::tie(a.sender, a.receiver, a.token, a.type, a.amount)
+               < std::tie(b.sender, b.receiver, b.token, b.type, b.amount);
     });
     // Deduplicate self-transfers (sender == receiver of the same tx appears
     // in both sent/recv result sets). Match on the natural identity columns.
@@ -947,9 +973,10 @@ std::vector<ChainIndexEntry> ChainIndex::find_for_actor(const std::string &actor
     for (auto &e : merged) {
         if (!out.empty() && same_tx(out.back(), e))
             continue;
-        out.push_back(std::move(e));
-        if (static_cast<int>(out.size()) >= limit)
+        // A page ends between two moments, so the next one, older than its last, misses nothing
+        if (static_cast<int>(out.size()) >= limit && e.timestamp != out.back().timestamp)
             break;
+        out.push_back(std::move(e));
     }
     return out;
 }

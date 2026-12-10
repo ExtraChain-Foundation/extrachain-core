@@ -360,6 +360,46 @@ int main() {
         index->clear();
     });
 
+    tests.run("a history page ends between two moments, so a batch split by its limit loses no rows", [&] {
+        Actor<KeyPrivate> wallet, payer;
+        wallet.create(ActorType::User);
+        payer.create(ActorType::User);
+        const auto paid = [&](std::uint64_t moment, int amount) {
+            Transaction transaction;
+            transaction.set_type(TransactionType::Regular);
+            transaction.set_token(token);
+            transaction.set_sender(payer.id());
+            transaction.set_receiver(wallet.id());
+            transaction.set_amount(BigNumberFloat(amount));
+            transaction.set_timestamp(moment);
+            return transaction;
+        };
+        // All transfers of one batch carry the moment of the batch
+        Section section;
+        section.id = SectionId(920);
+        section.transactions.insert(paid(1000, 1));
+        for (int amount = 2; amount <= 6; ++amount)
+            section.transactions.insert(paid(3000, amount));
+        section.transactions.insert(paid(4000, 7));
+        index->on_section_written(section);
+        index->flush();
+
+        using Moments    = std::vector<std::uint64_t>;
+        const auto found = [&](std::uint64_t before, int limit) {
+            Moments moments;
+            for (const auto& entry :
+                 index->find_for_actor(wallet.id().to_string(), token.to_string(), before, limit))
+                moments.push_back(entry.timestamp);
+            return moments;
+        };
+        TEST_REQUIRE(found(0, 3) == Moments({ 4000, 3000, 3000, 3000, 3000, 3000 }));
+        TEST_REQUIRE(found(3000, 3) == Moments({ 1000 }));
+        TEST_REQUIRE(found(0, 1) == Moments({ 4000 }));
+        TEST_REQUIRE_EQ(index->find_received_by(wallet.id().to_string(), token.to_string(), 4000, 2).size(),
+                        std::size_t(5));
+        index->clear();
+    });
+
     node->cleanUp();
     node.reset();
     std::filesystem::current_path(original);
