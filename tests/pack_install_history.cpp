@@ -3,10 +3,11 @@
 #include "dag_admission_fixture.h"
 #include "network/network_runtime.h"
 #include "test_support.h"
+#include "utils/file_io.h"
 
 // Installing a received pack replays the whole history into the balance cache. A node that
 // rejoins after its peers sealed a range already holds those sections; the replay is needed
-// only when the pack disagrees with them.
+// only when the pack disagrees with them below the local tip.
 int main() {
     const auto original = std::filesystem::current_path();
     const auto home =
@@ -62,6 +63,7 @@ int main() {
                 TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(*dag, section));
         }
     }
+    DagAdmissionTestFixture::set_tip(*dag, SectionId(static_cast<long long>(Pack::SECTIONS_PER_PACK - 1)));
     TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
     TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_dirty(*dag));
 
@@ -74,6 +76,50 @@ int main() {
     }
     TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(*dag));
+    TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_extends(*dag));
+    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("?").empty());
+    TEST_REQUIRE(DagAdmissionTestFixture::history_sync_needs_replay(*dag));
+    // Only a cache summed again lets that marker go
+    TEST_REQUIRE(dag->cache().write_cached_balances({ }, SectionId(6000)));
+    DagAdmissionTestFixture::clear_pack_history(*dag);
+    TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(*dag));
+    TEST_REQUIRE(dag->cache().reset_db());
+    DagAdmissionTestFixture::clear_pack_history(*dag);
+    TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_dirty(*dag));
+    TEST_REQUIRE(!std::filesystem::exists(ChainConst::PACK_REPLAY_REQUIRED));
+
+    // A node that rejoins behind its peers holds only the start of the pack: the pack adds sections past its tip
+    // and leaves the balances summed so far as they were, however far the cache goes on afterwards
+    {
+        WireFormat::Scope scope(WireFormat::Mode::Canonical);
+        TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(*dag, sections.at(SectionId(4320))));
+        for (const auto& [id, section] : sections) {
+            if (SectionId(5000) <= id && section.control.has_value())
+                TEST_REQUIRE(DagAdmissionTestFixture::erase_hot_section(*dag, id));
+        }
+    }
+    DagAdmissionTestFixture::set_tip(*dag, SectionId(4999));
+    TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
+    TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(*dag));
+    TEST_REQUIRE(DagAdmissionTestFixture::pack_history_extends(*dag));
+    TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("") == "extends");
+    TEST_REQUIRE(!DagAdmissionTestFixture::history_sync_needs_replay(*dag));
+    TEST_REQUIRE(dag->cache().write_cached_balances({ }, SectionId(9000)));
+    DagAdmissionTestFixture::clear_pack_history(*dag);
+    TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_dirty(*dag));
+
+    // A later pack that rewrites a local section takes that back
+    TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
+    TEST_REQUIRE(DagAdmissionTestFixture::pack_history_extends(*dag));
+    {
+        WireFormat::Scope scope(WireFormat::Mode::Canonical);
+        auto              stale = sections.at(SectionId(4320));
+        stale.control           = std::string(64, 'a');
+        TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(*dag, stale));
+    }
+    TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
+    TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_extends(*dag));
+    TEST_REQUIRE(DagAdmissionTestFixture::history_sync_needs_replay(*dag));
 
     node->cleanUp();
     node.reset();

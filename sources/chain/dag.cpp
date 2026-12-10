@@ -335,7 +335,13 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     if (pack_history_dirty_) {
         // The stop came before the sync removed the rows of the old history.
         control_index_->clear();
-        if (cache_.reset_db()) {
+        // Packs that only added sections past the local tip left every summed balance as it was; an older
+        // binary left the marker empty
+        const auto marker     = FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED);
+        pack_history_extends_ = marker.has_value() && marker.value() == PackHistoryExtends;
+        if (!history_sync_needs_replay()) {
+            clear_pack_history_dirty();
+        } else if (cache_.reset_db()) {
             clear_pack_history_dirty();
         }
     }
@@ -4706,6 +4712,11 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
 
         if (!repair_response && invalid_controls_from.has_value()) {
             invalidate_control_chain_from(invalid_controls_from.value());
+            // A sync that rewrote local sections sums the balance cache again at its end
+            std::lock_guard pack_sync_lock(pack_sync_mutex_);
+            if (!file_sync_rewrote_from_.has_value() || invalid_controls_from.value() < *file_sync_rewrote_from_) {
+                file_sync_rewrote_from_ = invalid_controls_from.value();
+            }
         }
 
         if (repair_response) {
@@ -4786,13 +4797,20 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                 set_sync_status(DagSyncStatus::None);
                 sync_finish_event_.publish();
 
-                // The balance cache is derived state. Rebuild it from the
-                // verified local sections instead of trusting a peer snapshot.
-                if (cache_.reset_db())
+                // The balance cache is derived state, summed from the verified local sections only. A sync that
+                // rewrote local sections sums it again from genesis; one that only extended the chain does not
+                if (history_sync_needs_replay()) {
+                    if (cache_.reset_db())
+                        clear_pack_history_dirty();
+                } else {
                     clear_pack_history_dirty();
+                }
                 cache_.init_db();
                 cache_.check_and_update_cache_thread(current_section_);
                 repair_control_chain();
+            } else {
+                std::lock_guard pack_sync_lock(pack_sync_mutex_);
+                file_sync_rewrote_from_.reset();
             }
 
             // Sync is done — now do the deferred bookkeeping once: seal the cold
@@ -5847,10 +5865,13 @@ void Dag::issue_next_pack_request(const Responder &responder) {
             process_cached_transactions();
             sync_finish_event_.publish();
 
-            if (installed_any) {
+            // Packs that only add sections past the local tip leave the cache valid: it goes on from where it is
+            if (installed_any && history_sync_needs_replay()) {
                 if (cache_.reset_db())
                     clear_pack_history_dirty();
                 cache_.init_db();
+            } else {
+                clear_pack_history_dirty();
             }
             cache_.check_and_update_cache_thread(current_section_);
             repair_control_chain();
@@ -5903,22 +5924,54 @@ void Dag::issue_pack_window(const Responder &responder) {
     }
 }
 
-bool Dag::mark_pack_history_dirty() {
+bool Dag::mark_pack_history_dirty(bool extends) {
     std::lock_guard lock(pack_sync_mutex_);
     if (chain_index_ && !chain_index_->invalidate_derived_index()) {
         eWarning("[Dag] Cannot retain pending index reconstruction");
         return false;
     }
-    if (pack_history_dirty_)
+    const bool keep = extends && (!pack_history_dirty_ || pack_history_extends_);
+    if (pack_history_dirty_ && pack_history_extends_ == keep)
         return true;
     // Persist before the pack becomes visible: a stop between installation and
     // cache replay must not make the previous balance snapshot authoritative.
-    if (!FileIo::write_atomic(ChainConst::PACK_REPLAY_REQUIRED, { }).has_value()) {
+    // Only packs that add sections past the local tip leave that snapshot valid
+    if (!FileIo::write_atomic(ChainConst::PACK_REPLAY_REQUIRED, keep ? PackHistoryExtends : std::string_view { })
+             .has_value()) {
         eWarning("[Dag] Cannot record pending pack history replay");
         return false;
     }
-    pack_history_dirty_ = true;
+    pack_history_dirty_   = true;
+    pack_history_extends_ = keep;
     return true;
+}
+
+bool Dag::history_sync_needs_replay() {
+    bool                     dirty   = false;
+    bool                     extends = true;
+    std::optional<SectionId> rewrote;
+    {
+        std::lock_guard lock(pack_sync_mutex_);
+        dirty   = pack_history_dirty_;
+        extends = pack_history_extends_;
+        rewrote = file_sync_rewrote_from_;
+        file_sync_rewrote_from_.reset();
+    }
+    if (!dirty && !rewrote.has_value()) {
+        return false;
+    }
+    const bool replay = (dirty && !extends) || rewrote.has_value();
+    if (rewrote.has_value()) {
+        eLog("[Dag] Synced history rewrote local sections from {}: balance cache at {} is summed again from genesis",
+             rewrote.value(),
+             cache_.section());
+    } else {
+        eLog("[Dag] Synced packs {}: balance cache at {} {}",
+             replay ? "rewrote local sections" : "only extended the chain",
+             cache_.section(),
+             replay ? "is summed again from genesis" : "is kept");
+    }
+    return replay;
 }
 
 std::uint64_t Dag::consensus_epoch() const {
@@ -5931,11 +5984,13 @@ bool Dag::accept_received_pack(Pack::PackId id, const Pack::Reader &reader) {
     // A replay rebuilds the balance cache from genesis: 52 s for 60k sections on the stand,
     // on a network thread, after every rejoin across a pack boundary. A node that already
     // holds the same sections has nothing to replay.
-    if (received_pack_matches_history(reader)) {
+    const auto changed = received_pack_changes_from(reader);
+    if (!changed.has_value()) {
         eLog("[Dag] Pack {} matches the local history; no replay needed", id);
         return true;
     }
-    return mark_pack_history_dirty();
+    // A pack that only adds sections past the local tip leaves every balance summed so far as it was
+    return mark_pack_history_dirty(current_section_ < changed.value());
 }
 
 namespace {
@@ -5995,7 +6050,7 @@ std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
     return dropped;
 }
 
-bool Dag::received_pack_matches_history(const Pack::Reader &reader) const {
+std::optional<SectionId> Dag::received_pack_changes_from(const Pack::Reader &reader) const {
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
     const auto        first = reader.first_section();
     const auto        last  = reader.last_section();
@@ -6003,32 +6058,45 @@ bool Dag::received_pack_matches_history(const Pack::Reader &reader) const {
         const auto frame_last = std::min(last, frame_first + Pack::SECTIONS_PER_FRAME - 1);
         const auto rows       = reader.read_range(frame_first, frame_last);
         if (SectionId(rows.size()) != frame_last - frame_first + 1)
-            return false;
+            return frame_first;
+        std::optional<SectionId> changed;
         for (const auto &[section_id, payload] : rows) {
+            if (changed.has_value() && *changed <= section_id)
+                continue;
             auto received = Json::deserialize<Section>(payload);
-            if (!received.has_value())
-                return false;
+            if (!received.has_value()) {
+                changed = section_id;
+                continue;
+            }
             received.value().id = section_id;
             auto local          = read_section(section_id);
             if (!local.has_value()) {
                 // Sync does not store empty sections.
                 if (!received.value().transactions.empty() || received.value().control.has_value())
-                    return false;
+                    changed = section_id;
                 continue;
             }
             local.value().id = section_id;
             if (Json::serialize(local.value()) != Json::serialize(received.value()))
-                return false;
+                changed = section_id;
         }
+        if (changed.has_value())
+            return changed;
     }
-    return true;
+    return std::nullopt;
+}
+
+bool Dag::received_pack_matches_history(const Pack::Reader &reader) const {
+    return !received_pack_changes_from(reader).has_value();
 }
 
 void Dag::clear_pack_history_dirty() {
-    if (cache_.section() != SectionId(-1))
-        return;
+    const auto      cached = cache_.section();
     std::lock_guard lock(pack_sync_mutex_);
     if (!pack_history_dirty_)
+        return;
+    // Only a cache summed again, or packs that only extended the chain, let the marker go
+    if (cached != SectionId(-1) && !pack_history_extends_)
         return;
     if (chain_index_ && !chain_index_->invalidate_derived_index()) {
         eWarning("[Dag] Cannot retain pending index reconstruction");

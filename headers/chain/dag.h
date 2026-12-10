@@ -1139,6 +1139,11 @@ private:
     std::vector<Pack::PackId>         pack_sync_pending_;
     bool                              pack_sync_in_flight_     = false;
     bool                              pack_history_dirty_      = false;
+    // Whether every installed pack only added sections past the local tip, and the lowest section a file sync
+    // rewrote: either keeps the balance cache valid only in the first case
+    bool                              pack_history_extends_    = false;
+    std::optional<SectionId>          file_sync_rewrote_from_;
+    static constexpr std::string_view PackHistoryExtends       = "extends";
     Pack::PackId                      pack_sync_current_id_    = 0;
     std::uint64_t                     pack_sync_next_offset_   = 0;
     std::uint64_t                     pack_sync_total_size_    = 0;
@@ -1160,14 +1165,19 @@ private:
     // Called after each pack is received (or after PackList arrives).
     void issue_next_pack_request(const Responder &responder);
     void issue_pack_window(const Responder &responder);
-    bool mark_pack_history_dirty();
+    bool mark_pack_history_dirty(bool extends = false);
     void clear_pack_history_dirty();
+    // Whether the synced history rewrote local sections, so the balance cache is summed again; consumes the file
+    // sync mark
+    bool history_sync_needs_replay();
     bool validate_pack_controls(Pack::PackId                                                    id,
                                 const std::function<std::optional<Section>(const SectionId &)> &read) const;
     bool validate_received_pack(Pack::PackId id, const Pack::Reader &reader) const;
     // Validates a received pack and records whether the history must be replayed.
     bool accept_received_pack(Pack::PackId id, const Pack::Reader &reader);
     bool received_pack_matches_history(const Pack::Reader &reader) const;
+    // The lowest section the pack changes in the local history, none when it matches
+    std::optional<SectionId> received_pack_changes_from(const Pack::Reader &reader) const;
     // Drops hot rows that only repeat a pack's transactions; a row with other transactions may be a repair and stays
     std::size_t drop_hot_copies_under_pack(Pack::PackId id);
 

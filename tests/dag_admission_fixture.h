@@ -138,6 +138,23 @@ public:
         return dag.pack_history_dirty_;
     }
 
+    static bool pack_history_extends(Dag& dag) {
+        std::lock_guard lock(dag.pack_sync_mutex_);
+        return dag.pack_history_extends_;
+    }
+
+    static bool history_sync_needs_replay(Dag& dag) {
+        return dag.history_sync_needs_replay();
+    }
+
+    static void set_tip(Dag& dag, const SectionId& section) {
+        dag.current_section_ = section;
+    }
+
+    static void clear_pack_history(Dag& dag) {
+        dag.clear_pack_history_dirty();
+    }
+
     // The pack in flight, if any, and the packs after it
     static std::pair<std::optional<Pack::PackId>, std::vector<Pack::PackId>> pack_queue(Dag& dag) {
         std::lock_guard lock(dag.pack_sync_mutex_);
