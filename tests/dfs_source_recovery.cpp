@@ -1,10 +1,12 @@
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
 #include <thread>
+#include <tuple>
 
 #include <boost/asio/post.hpp>
 
@@ -29,6 +31,7 @@ namespace {
 
         std::atomic_uint          requests { 0 };
         std::atomic_uint          notifications { 0 };
+        std::atomic_uint          probes { 0 };
         std::atomic_bool          available { false };
         std::atomic<std::int64_t> pending { 0 };
         Actor<KeyPrivate>         signer;
@@ -83,6 +86,11 @@ namespace {
                     && state.value().state == Dfs::FileState::Ready) {
                     notifications.fetch_add(1);
                 }
+                return;
+            }
+            if (message.value().message_type == MessageType::DfsFileState
+                && message.value().status == MessageStatus::Request) {
+                probes.fetch_add(1);
                 return;
             }
             if (message.value().message_type != MessageType::DfsFileRequest) {
@@ -163,6 +171,50 @@ public:
         auto item   = locked->find(link);
         TEST_REQUIRE(item != locked->end());
         item->second.cooldown_until = std::chrono::system_clock::now() - 1s;
+    }
+
+    // Runs `use` on the transfer under its pool's lock; false when the link is in neither pool
+    template <typename Use>
+    static bool with_info(LoadManager& manager, const Dfs::FileLink& link, Use use) {
+        for (auto* pool : { &manager.m_active_downloads_priority, &manager.m_active_downloads }) {
+            auto locked = **pool;
+            auto item   = locked->find(link);
+            if (item != locked->end()) {
+                use(item->second);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool waiting(LoadManager& manager, const Dfs::FileLink& link) {
+        bool result = false;
+        with_info(manager, link, [&](LoadInfo& info) {
+            result = info.cooldown_until > std::chrono::system_clock::now();
+        });
+        return result;
+    }
+
+    static std::chrono::seconds wait_left(LoadManager& manager, const Dfs::FileLink& link) {
+        auto result = 0s;
+        with_info(manager, link, [&](LoadInfo& info) {
+            result = std::chrono::duration_cast<std::chrono::seconds>(info.cooldown_until
+                                                                      - std::chrono::system_clock::now());
+        });
+        return result;
+    }
+
+    // The state after a round in which every source refused, with `rounds` waits behind it: the next exhausted
+    // round starts the next wait. Urgent, so that the vector gate of a busy test node does not hold the pass
+    static void exhaust(LoadManager& manager, const Dfs::FileLink& link, const std::string& source, int rounds) {
+        TEST_REQUIRE(with_info(manager, link, [&](LoadInfo& info) {
+            info.identifier_list            = { { source, LoadInfo::Attempts { .counter = 3, .refused = true } } };
+            info.identifier_storage_checker = { source };
+            info.source_refresh_cycles      = 1;
+            info.cooldown_rounds            = rounds;
+            info.cooldown_until             = {};
+            info.forced                     = true;
+        }));
     }
 
     static bool forced(LoadManager& manager, const Dfs::FileLink& link) {
@@ -337,6 +389,49 @@ int main(int argc, char** argv) {
         TEST_REQUIRE_EQ(Utils::calculate_hash_file(path.value()).value(), row.hash);
         source->close_connection();
         node->network()->connections()->erase(source);
+    } else if (std::string_view(argv[1]) == "hopeless") {
+        // Content that no peer has: the second round in which every source refused starts a wait, and each wait
+        // is twice the one before, past the old minute up to 32 minutes. A peer that has the content ends it
+        std::filesystem::remove(Dfs::Path::filePath(owner.id(), row.file_id));
+        auto&               manager = node->dfs()->download_manager();
+        const Dfs::FileLink link { .owner_id = owner.id(), .file_id = row.file_id };
+        auto                source = std::make_shared<Source>(*node);
+        node->network()->connections()->insert(source);
+        manager.add_to_queue(owner.id(), row, source->identifier());
+        const auto wait_long = [&](auto predicate) {
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            while (!predicate() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(10ms);
+            }
+            return predicate();
+        };
+        for (const auto [rounds, at_least, at_most] : { std::tuple { 0, 25s, 30s },
+                                                        std::tuple { 3, 200s, 240s },
+                                                        std::tuple { 6, 1800s, 1920s },
+                                                        std::tuple { 7, 1800s, 1920s } }) {
+            LoadManagerTestAccess::exhaust(manager, link, source->identifier(), rounds);
+            LoadManagerTestAccess::kick(manager);
+            TEST_REQUIRE(wait_long([&] {
+                return LoadManagerTestAccess::waiting(manager, link);
+            }));
+            const auto left = LoadManagerTestAccess::wait_left(manager, link);
+            std::printf("DFS wait after %d waits: %llds\n", rounds, static_cast<long long>(left.count()));
+            std::fflush(stdout);
+            TEST_REQUIRE(left >= at_least && left <= at_most);
+        }
+        source->available = true;
+        Responder responder;
+        responder.add_identifier(source->identifier());
+        node->dfs()->network_response_file_state({ .owner_id = owner.id(),
+                                                   .file_id  = row.file_id,
+                                                   .state    = Dfs::FileState::Ready,
+                                                   .hash     = row.hash },
+                                                 responder);
+        TEST_REQUIRE(wait_long([&] {
+            return state() == Dfs::FileState::Ready;
+        }));
+        source->close_connection();
+        node->network()->connections()->erase(source);
     } else if (std::string_view(argv[1]) == "reprobe") {
         // A storage write holds the file's write lock and then reads the download pool.
         // The scheduler must not wait for that write lock while it holds the pool, which
@@ -362,10 +457,18 @@ int main(int argc, char** argv) {
                 std::_Exit(1);
             }
         }
-        // The probe itself still happens once the write lock is free.
+        // The probe itself still happens once the write lock is free, and a probe leaves the file as urgent as
+        // it was.
+        auto source = std::make_shared<Source>(*node);
+        node->network()->connections()->insert(source);
+        LoadManagerTestAccess::expire_cooldown(manager, link);
+        LoadManagerTestAccess::kick(manager);
         TEST_REQUIRE(wait_for([&] {
-            return LoadManagerTestAccess::forced(manager, link);
+            return source->probes.load() > 0;
         }));
+        TEST_REQUIRE(!LoadManagerTestAccess::forced(manager, link));
+        source->close_connection();
+        node->network()->connections()->erase(source);
     } else {
         const bool plain_completion = std::string_view(argv[1]) == "completion";
         TEST_REQUIRE(plain_completion || notice_before_catalog || std::string_view(argv[1]) == "backoff");

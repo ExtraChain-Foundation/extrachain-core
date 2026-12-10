@@ -720,8 +720,13 @@ public:
     void add_to_waiting_file(const ActorId &owner_id, const std::string &file_id);
     void download_waiting_files();
     void request_file(const ActorId &owner_id, const std::string &file_id);
+    // Asks the neighbours for the state of a queued file without making it urgent: a forced file takes extra
+    // request slots and skips the vector gate
+    void probe_file(const ActorId &owner_id, const std::string &file_id);
 
 private:
+    void send_file_request(const ActorId &owner_id, const std::string &file_id, bool forced);
+
     DirsManager dirs_manager_;
     LoadManager load_manager_;
 

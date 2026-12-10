@@ -68,7 +68,7 @@ struct LoadInfo {
 
     bool notify_neighbours = false;
     bool forced { false };
-    // Count of full source-exhaustion restarts: after 3 cycles the download goes
+    // Count of full source-exhaustion restarts: after two the download goes
     // into an exponential cooldown instead of being dropped — the only reachable
     // peer may simply not have the content yet (leaf asks hub before hub fetched it).
     int source_refresh_cycles { 0 };

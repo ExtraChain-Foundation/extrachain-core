@@ -1691,6 +1691,14 @@ void DfsService::request_vector_content(const ActorId &owner_id, const std::stri
 }
 
 void DfsService::request_file(const ActorId &owner_id, const std::string &file_id) {
+    send_file_request(owner_id, file_id, true);
+}
+
+void DfsService::probe_file(const ActorId &owner_id, const std::string &file_id) {
+    send_file_request(owner_id, file_id, false);
+}
+
+void DfsService::send_file_request(const ActorId &owner_id, const std::string &file_id, bool forced) {
     auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = file_id };
 
     // First request goes out immediately, retries at most every 30s per file.
@@ -1702,11 +1710,16 @@ void DfsService::request_file(const ActorId &owner_id, const std::string &file_i
         if (it != request_file_times_.end() && now - it->second < std::chrono::seconds(30)) {
             return;
         }
-        request_file_times_[file_link] = now;
+        // A probe leaves the window to a request: a tap right after it still makes the file urgent
+        if (forced) {
+            request_file_times_[file_link] = now;
+        }
     }
 
-    eLog("[Dfs] Request file: {} / {}", owner_id, file_id);
-    mark_forced_file(file_link);
+    eLog("[Dfs] {} file: {} / {}", forced ? "Request" : "Probe", owner_id, file_id);
+    if (forced) {
+        mark_forced_file(file_link);
+    }
 
     this->node->network()->send_message(file_link,
                                         MessageType::DfsFileState,

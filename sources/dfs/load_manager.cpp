@@ -39,6 +39,11 @@
 
 static constexpr std::size_t DFS_QUEUE_HIGH_WATER = 4 * 1024 * 1024;
 static constexpr std::size_t DFS_QUEUE_LOW_WATER  = 2 * 1024 * 1024;
+// A file whose sources all failed twice waits 30 s, then twice as long each time up to 32 min: content that no
+// peer has kept every node asking its neighbours every few seconds. A peer that gets it says so and ends the wait
+static constexpr int EXHAUSTED_REFRESH_CYCLES      = 1;
+static constexpr int EXHAUSTED_COOLDOWN_ROUNDS     = 7;
+static constexpr int NO_CONNECTION_COOLDOWN_ROUNDS = 2;
 
 LoadManager::LoadManager(ExtraChain::Core::ExtraChainNode* node)
     : node(node) {
@@ -373,7 +378,8 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                     // Still no identifiers: cool down and retry instead of dropping the
                     // download forever (connections may be seconds away from returning).
                     if (load_info.identifier_list.empty()) {
-                        load_info.cooldown_rounds = std::min(load_info.cooldown_rounds + 1, 2);
+                        load_info.cooldown_rounds =
+                            std::min(load_info.cooldown_rounds + 1, NO_CONNECTION_COOLDOWN_ROUNDS);
                         load_info.cooldown_until  = std::chrono::system_clock::now()
                                                    + std::chrono::seconds(30LL << (load_info.cooldown_rounds - 1));
                         eLog("[Load] COOLDOWN {}/{} for {}s: no connections",
@@ -511,11 +517,12 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                 // A pass cut short by the request budget says nothing about the
                 // sources — do not let it climb the refresh/cooldown counters.
                 if (!is_requested && !budget_hit && identifier_list_size > 0) {
-                    if (++load_info.source_refresh_cycles > 3) {
+                    if (++load_info.source_refresh_cycles > EXHAUSTED_REFRESH_CYCLES) {
                         // Sources exhausted, but this is rarely terminal (the hub may not
                         // have fetched the content yet): back off exponentially and retry.
                         load_info.source_refresh_cycles = 0;
-                        load_info.cooldown_rounds       = std::min(load_info.cooldown_rounds + 1, 2);
+                        load_info.cooldown_rounds =
+                            std::min(load_info.cooldown_rounds + 1, EXHAUSTED_COOLDOWN_ROUNDS);
                         load_info.cooldown_until        = std::chrono::system_clock::now()
                                                    + std::chrono::seconds(30LL << (load_info.cooldown_rounds - 1));
                         eLog("[Load] COOLDOWN {}/{} for {}s after exhausted sources",
@@ -537,7 +544,7 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
     if (process_func(m_active_downloads_priority))
         process_func(m_active_downloads);
     for (const auto& file_link : reprobe) {
-        node->dfs()->request_file(file_link.owner_id, file_link.file_id);
+        node->dfs()->probe_file(file_link.owner_id, file_link.file_id);
     }
 
     // Idle: nothing queued in either pool — stop the periodic tick so an idle

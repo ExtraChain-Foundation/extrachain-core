@@ -62,6 +62,8 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
     std::map<std::string, Server>                     servers;
     std::uint64_t                                     source_cursor = 0;
     std::map<FileLink, std::string>                   last_sources;
+    // Failed attempts in a row: a vector that no peer serves is retried once per peer, then waits for the loader
+    std::map<FileLink, std::size_t>                   failures;
     std::mutex                                        gate;
     std::map<std::string, Pending>                    pending;
     std::map<std::string, unsigned>                   serving;
@@ -182,8 +184,14 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                                           target.with_new_message_id());
         }
         if (complete) {
+            failures.erase(link);
             node->dfs()->network_response_content_vector(client.metadata);
+        } else if (++failures[link]
+                   >= std::max<std::size_t>(node->network()->active_connection_identifiers().size(), 1)) {
+            failures.erase(link);
         } else {
+            if (failures.size() > 4096)
+                failures.erase(failures.begin());
             const auto weak = weak_from_this();
             node->dfs()->schedule_delayed(std::chrono::seconds(5), [weak, link] {
                 if (const auto self = weak.lock(); self && !self->stopped) {
