@@ -133,6 +133,8 @@ public:
     void finish_him(const ActorId& owner_id, const Dfs::DirRow& dir_row);
 
     bool is_downloading(const Dfs::FileLink& file_link) const;
+    // Queued and waiting out a cooldown: no peer had it the last rounds
+    bool is_cooling_down(const Dfs::FileLink& file_link) const;
 
     size_t active_downloads_size() {
         const auto regular  = m_active_downloads->size();

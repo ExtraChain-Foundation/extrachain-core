@@ -1478,6 +1478,16 @@ void LoadManager::finish_him(const ActorId& owner_id, const Dfs::DirRow& dir_row
     kick();
 }
 
+bool LoadManager::is_cooling_down(const Dfs::FileLink& file_link) const {
+    const auto now     = std::chrono::system_clock::now();
+    const auto waiting = [&](const SafePtr<std::unordered_map<Dfs::FileLink, LoadInfo>>& downloads) {
+        auto locked = *downloads;
+        auto it     = locked->find(file_link);
+        return it != locked->end() && it->second.cooldown_until > now;
+    };
+    return waiting(m_active_downloads_priority) || waiting(m_active_downloads);
+}
+
 bool LoadManager::is_downloading(const Dfs::FileLink& file_link) const {
     constexpr auto ACTIVITY_TIMEOUT = std::chrono::seconds(60);
     auto           now              = std::chrono::system_clock::now();

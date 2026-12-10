@@ -1701,13 +1701,18 @@ void DfsService::probe_file(const ActorId &owner_id, const std::string &file_id)
 void DfsService::send_file_request(const ActorId &owner_id, const std::string &file_id, bool forced) {
     auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = file_id };
 
-    // First request goes out immediately, retries at most every 30s per file.
-    const auto now = std::chrono::steady_clock::now();
+    // First request goes out immediately, retries at most every 30s per file. Opening a vector without its
+    // template asks for it each time, and every ask goes to all neighbours: for a file that no peer had the last
+    // rounds once in 5 minutes is enough, a peer that gets it says so
+    const auto now    = std::chrono::steady_clock::now();
+    const auto window = load_manager_.is_cooling_down(file_link)
+                            ? std::chrono::steady_clock::duration(std::chrono::minutes(5))
+                            : std::chrono::steady_clock::duration(std::chrono::seconds(30));
     {
         std::lock_guard lock(request_times_mutex_);
         prune_request_history(request_file_times_, now);
         auto it = request_file_times_.find(file_link);
-        if (it != request_file_times_.end() && now - it->second < std::chrono::seconds(30)) {
+        if (it != request_file_times_.end() && now - it->second < window) {
             return;
         }
         // A probe leaves the window to a request: a tap right after it still makes the file urgent
