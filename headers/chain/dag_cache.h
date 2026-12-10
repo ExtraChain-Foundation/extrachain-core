@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <source_location>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -213,7 +214,8 @@ public:
     /**
      * @brief Reset the database connection
      */
-    bool reset_db();
+    // The caller's line goes to the log: a validator that lost its cache froze on the sum that followed
+    bool reset_db(std::source_location caller = std::source_location::current());
 
     // NOTE: per-actor transaction index (write_index/read_index/has_section/...) used
     // to live here on top of its own Index.db. It was slow on first pass and is being

@@ -1184,7 +1184,9 @@ bool DagCache::init_db() {
     return true;
 }
 
-bool DagCache::reset_db() {
+bool DagCache::reset_db(std::source_location caller) {
+    const std::string_view file = caller.file_name();
+    eLog("[DagCache] Balance cache reset from {}:{}", file.substr(file.find_last_of('/') + 1), caller.line());
     invalidate_live_balances();
     std::unique_lock<std::recursive_mutex> lock(mutex_);
     pass_balances_.reset();
@@ -1220,17 +1222,23 @@ bool DagCache::ensure_balance_cache_schema() {
     if (!cache_db_->query(Config::DataStorage::DagCacheMetadataCreate)) {
         return false;
     }
+    // Each of these sends the next balance sum through the whole chain: the line says why
     if (!had_metadata) {
+        eLog("[DagCache] Balance cache cleared: no metadata table");
         return clear_balance_snapshot();
     }
 
     const auto rows = cache_db_->select("SELECT section FROM balance_cache_meta WHERE id = 1");
     if (rows.size() != 1 || !rows.front().contains("section")) {
+        eLog("[DagCache] Balance cache cleared: no section row");
         return clear_balance_snapshot();
     }
     const auto section = SectionId::create(rows.front().at("section"));
     if (!section.has_value() || section.value() < SectionId(-1)
         || (dag != nullptr && section.value() > dag->current_section())) {
+        eLog("[DagCache] Balance cache cleared: its section {} is past the chain at {}",
+             rows.front().at("section"),
+             dag != nullptr ? dag->current_section() : SectionId(-1));
         return clear_balance_snapshot();
     }
     if (section.value() == SectionId(-1)) {

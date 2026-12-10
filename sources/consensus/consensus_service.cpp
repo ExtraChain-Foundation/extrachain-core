@@ -3708,6 +3708,14 @@ namespace ExtraChain::Consensus {
 
         Balances balances;
         if (batch.manifest.first_section != 0) {
+            // Without a balance cache the sum walks the whole chain on the thread that handles every message: a
+            // restarted validator answered nothing for minutes. The cache rebuilds in the background meanwhile
+            constexpr long long LongestUncachedWalk = 20'000;
+            if (node_.dag()->cache().section() == BigNumber(-1)
+                && SectionId(batch.manifest.first_section)
+                       > node_.dag()->first_saved_section() + LongestUncachedWalk) {
+                return std::unexpected(ConsensusError::DataUnavailable);
+            }
             balances = node_.dag()->calculate_actors_balance(actors, SectionId(batch.manifest.first_section - 1));
         }
         // Replay the certified-but-unfinalized ancestors first: their spends are not
