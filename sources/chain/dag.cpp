@@ -4176,7 +4176,8 @@ void Dag::network_status_sync_response(const DagLastInfo &last_info, const Respo
     }
 
     if (sync_status_ != DagSyncStatus::LastInfo && check_status_ != DagSyncStatus::LastInfo) {
-        eWarning("[Dag] Sync response arrived outside the LastInfo phase");
+        // A late answer of a peer that a phase already counted out: routine, hundreds an hour on a busy node
+        eDebug("[Dag] Sync response arrived outside the LastInfo phase");
         return;
     }
 
@@ -4192,7 +4193,8 @@ void Dag::network_status_sync_response(const DagLastInfo &last_info, const Respo
     // min(connections size, 5)
 
     if (last_info.status != DagStatus::Ready) {
-        eWarning("[Dag] Sync response reports a peer that is not ready");
+        // Light clients and peers still syncing answer so
+        eDebug("[Dag] Sync response reports a peer that is not ready");
         return;
     }
 
@@ -4960,13 +4962,20 @@ void Dag::network_response_light(const std::string &serialized, const Responder 
         return;
     }
     {
+        // While the storage checks one answer it holds the lock: the others of the same request wait behind it
+        // instead of being dropped, so one refused proof does not cost the whole request
         std::unique_lock lock(light_response_mutex_, std::try_to_lock);
-        if (!lock.owns_lock() || !matches_light_response(responder)) {
+        if (lock.owns_lock() && !matches_light_response(responder)) {
+            return;
+        }
+        if (responder.identifiers().size() != 1) {
             return;
         }
     }
     auto reservation = file_sync_budget_.reserve(*responder.identifiers().begin(), serialized.size());
     if (!reservation) {
+        eLog("[Dag] Light snapshot from {} dropped: no sync budget",
+             responder.identifiers().begin()->substr(0, 8));
         return;
     }
     node->post_storage([this, payload = serialized, responder, reservation = std::move(reservation)]() mutable {
@@ -4974,8 +4983,16 @@ void Dag::network_response_light(const std::string &serialized, const Responder 
             return;
         }
         std::unique_lock lock(light_response_mutex_);
-        if (mode_ != DagMode::Light || !matches_light_response(responder)
-            || !MessagePack::has_bounded_structure(payload, 1'000'000, MaximumSnapshotBalances, 16)) {
+        // Another node answered this request first
+        if (mode_ != DagMode::Light || !matches_light_response(responder)) {
+            return;
+        }
+        const auto peer   = responder.identifiers().begin()->substr(0, 8);
+        const auto refuse = [&](std::string_view reason) {
+            eLog("[Dag] Light snapshot from {} refused: {}", peer, reason);
+        };
+        if (!MessagePack::has_bounded_structure(payload, 1'000'000, MaximumSnapshotBalances, 16)) {
+            refuse("malformed");
             return;
         }
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
@@ -4983,12 +5000,20 @@ void Dag::network_response_light(const std::string &serialized, const Responder 
         {
             const auto snapshot = decode_balance_snapshot(payload);
             if (!snapshot.has_value()) {
+                refuse("undecodable");
                 return;
             }
             section = SectionId(snapshot.value().proof.finalized_proposal.header.dag_section);
-            if (section < cache_.section() || node->consensus() == nullptr
-                || !node->consensus()->accept_balance_snapshot(snapshot.value())
-                || !cache_.write_cached_balances(snapshot.value().balances, section)) {
+            if (section < cache_.section()) {
+                refuse(fmt::format("section {} is older than {}", section, cache_.section()));
+                return;
+            }
+            if (node->consensus() == nullptr || !node->consensus()->accept_balance_snapshot(snapshot.value())) {
+                refuse("its finality proof does not verify");
+                return;
+            }
+            if (!cache_.write_cached_balances(snapshot.value().balances, section)) {
+                refuse("the balances could not be stored");
                 return;
             }
         }
