@@ -42,6 +42,11 @@ namespace ExtraChain::Consensus {
         constexpr std::size_t MaximumPendingChecks = 4096;
         constexpr std::size_t MaximumResults       = 4096;
 
+        long long elapsed_ms(std::chrono::steady_clock::time_point from) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from)
+                .count();
+        }
+
         std::uint64_t now_ms() {
             return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                   std::chrono::system_clock::now().time_since_epoch())
@@ -102,6 +107,7 @@ namespace ExtraChain::Consensus {
         std::chrono::steady_clock::time_point                next_state;
         std::map<std::string, PendingCheck>                  pending;
         std::optional<std::chrono::steady_clock::time_point> declared;
+        bool                                                 unowned_logged = false;
 
         // Shared with the worker, under `mutex`.
         std::mutex                        mutex;
@@ -173,12 +179,16 @@ namespace ExtraChain::Consensus {
         Packing::Engine* prepare_engine() {
             if (!engine) {
                 const auto cores   = std::thread::hardware_concurrency();
+                const auto started = std::chrono::steady_clock::now();
                 auto       created = Packing::Engine::create(mode, cores > 1 ? cores - 1 : 1);
                 if (!created.has_value()) {
                     eWarning("[Storage] Packing is not available: {}", created.error());
                     return nullptr;
                 }
                 engine = std::move(created.value());
+                eLog("[Storage] RandomX is ready in the {} mode in {} ms",
+                     mode == Packing::Mode::Fast ? "fast" : "light",
+                     elapsed_ms(started));
             }
             return engine.get();
         }
@@ -218,7 +228,8 @@ namespace ExtraChain::Consensus {
                 auto* engine_ptr = prepare_engine();
                 if (engine_ptr == nullptr)
                     break;
-                const auto unit = engine_ptr->unit(key.lanes, key.programs, key.network, key.participant, count);
+                const auto started = std::chrono::steady_clock::now();
+                const auto unit    = engine_ptr->unit(key.lanes, key.programs, key.network, key.participant, count);
                 if (!unit.has_value()) {
                     eWarning("[Storage] Unit {} was not packed: {}", count, unit.error());
                     break;
@@ -234,6 +245,7 @@ namespace ExtraChain::Consensus {
                 std::filesystem::rename(temporary, unit_path(count), error);
                 if (error)
                     break;
+                eLog("[Storage] Unit {} of {} is packed in {} ms", count + 1, target, elapsed_ms(started));
                 set_packed(++count);
             }
             std::lock_guard lock(mutex);
@@ -247,7 +259,8 @@ namespace ExtraChain::Consensus {
 
         // Worker only: makes the unit again and compares the blocks of the answer.
         void verify(const PendingCheck& check, std::vector<std::string> blocks) {
-            bool passed = false;
+            bool       passed  = false;
+            const auto started = std::chrono::steady_clock::now();
             if (auto* engine_ptr = prepare_engine(); engine_ptr != nullptr) {
                 const auto unit = engine_ptr->unit(check.key.lanes,
                                                    check.key.programs,
@@ -259,6 +272,12 @@ namespace ExtraChain::Consensus {
                     passed              = expected.has_value() && expected.value() == blocks;
                 }
             }
+            eLog("[Storage] The check of {} unit {} in round {} {} in {} ms",
+                 check.participant.to_string(),
+                 check.target.unit,
+                 check.round,
+                 passed ? "passed" : "failed",
+                 elapsed_ms(started));
             add_result(check, passed);
         }
 
@@ -436,8 +455,12 @@ namespace ExtraChain::Consensus {
                 ++check;
                 continue;
             }
-            if (!check->second.answered)
+            if (!check->second.answered) {
+                eLog("[Storage] The check of {} in round {} failed: no answer in time",
+                     check->second.participant.to_string(),
+                     check->second.round);
                 work.add_result(check->second, false);
+            }
             check = work.pending.erase(check);
         }
 
@@ -466,8 +489,20 @@ namespace ExtraChain::Consensus {
         if (!state.has_value())
             return;
         const auto own = own_stake(state.value());
-        if (!own.has_value())
+        if (!own.has_value()) {
+            if (storage_->configured != 0 && !storage_->unowned_logged) {
+                storage_->unowned_logged = true;
+                const auto& account      = node_.account_controller()->system_actor();
+                const auto  entry        = account.empty() ? state.value().stakes.end()
+                                                           : state.value().stakes.find(account.id().to_string());
+                eWarning("[Storage] {} units are configured, but nothing is packed: the system account {} {}",
+                         storage_->configured,
+                         account.empty() ? std::string("is not loaded") : account.id().to_string(),
+                         entry == state.value().stakes.end() ? "has no stake"
+                                                             : "has the stake of another validator identifier");
+            }
             return;
+        }
         auto&       work           = *storage_;
         const auto& stake          = state.value().stake;
         const auto& [actor, entry] = own.value();
@@ -502,6 +537,8 @@ namespace ExtraChain::Consensus {
                 eWarning("[Storage] The declaration of {} units was not sent: {}",
                          work.configured,
                          std::to_underlying(sent.error()));
+            else
+                eLog("[Storage] {} packed units are declared", work.configured);
         }
 
         // Checks of the other participants in a new round.
