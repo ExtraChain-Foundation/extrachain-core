@@ -4350,6 +4350,12 @@ namespace ExtraChain::Consensus {
         auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(
             stake_participants(finalized_mining_.value().state, next.epoch + 1));
         if (participants.value().empty()) {
+            eWarning("[Shadow] The stake state gives no participant for epoch {} (bootstrap epochs {}, no proven "
+                     "storage): the {} participants of epoch {} stay, and stake entries and exits do not change them",
+                     next.epoch + 1,
+                     finalized_mining_.value().state.stake.bootstrap_epochs,
+                     next.validators.size(),
+                     next.epoch);
             participants = next.validators;
         }
         return make_validator_set(start.network_id,
