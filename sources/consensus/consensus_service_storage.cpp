@@ -19,6 +19,11 @@
 #include <functional>
 #include <thread>
 
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 #include "consensus/consensus_service.h"
 #include "consensus/storage_checks.h"
 #include "consensus/storage_packing.h"
@@ -144,6 +149,10 @@ namespace ExtraChain::Consensus {
         }
 
         void run() {
+#if defined(__linux__)
+            // A unit takes seconds of one core: votes and proposals go first
+            setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+#endif
             while (true) {
                 std::function<void()> job;
                 {
@@ -163,7 +172,8 @@ namespace ExtraChain::Consensus {
         // Worker only.
         Packing::Engine* prepare_engine() {
             if (!engine) {
-                auto created = Packing::Engine::create(mode, std::max(1U, std::thread::hardware_concurrency()));
+                const auto cores   = std::thread::hardware_concurrency();
+                auto       created = Packing::Engine::create(mode, cores > 1 ? cores - 1 : 1);
                 if (!created.has_value()) {
                     eWarning("[Storage] Packing is not available: {}", created.error());
                     return nullptr;

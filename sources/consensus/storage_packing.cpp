@@ -27,6 +27,9 @@
 namespace ExtraChain::Consensus::Packing {
     namespace {
         static_assert(LaneBytes == RANDOMX_SCRATCHPAD_L3);
+        // The units of all nodes must match: extrachain-3rdparty keeps the compact sizes of the network
+        static_assert(RANDOMX_ARGON_MEMORY == 32768 && RANDOMX_DATASET_BASE_SIZE == 268435456,
+                      "extrachain-3rdparty RandomX must have the 32 MiB cache and the 256 MiB dataset");
         static_assert(LaneBytes % BlockBytes == 0);
 
         // One key for all networks; the network and the participant go into the program seeds.

@@ -88,6 +88,10 @@ int main() {
         TEST_REQUIRE(first != packer.unit(2, 3, "other", "participant", 0).value());
         TEST_REQUIRE(first != packer.unit(2, 4, "network", "participant", 0).value());
         TEST_REQUIRE(!packer.unit(0, 3, "network", "participant", 0).has_value());
+        // A checker in the fast mode (the 288 MiB dataset) makes the same bytes as a packer in the light mode
+        auto fast = Packing::Engine::create(Packing::Mode::Fast, 2);
+        TEST_REQUIRE_MESSAGE(fast.has_value(), fast.has_value() ? "" : fast.error());
+        TEST_REQUIRE(first == fast.value()->unit(2, 3, "network", "participant", 0).value());
 
         // A target asks blocks inside the unit; the blocks are the bytes at their offsets.
         StakeParameters stake;

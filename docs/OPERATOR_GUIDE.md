@@ -10,7 +10,7 @@ permission: each node checks the requests by the stake rules.
 - ExC on the system account of the node. The system account signs the deposit, the storage requests,
   and the exit.
 - For the weight after the bootstrap epochs: disk space for the packed units (64 MiB for each unit)
-  and memory for the RandomX dataset (2,080 MiB in fast mode).
+  and memory for the RandomX dataset (288 MiB in fast mode).
 
 ## Enter
 
@@ -40,7 +40,7 @@ In the bootstrap epochs the weight is the stake in whole ExC. After them it is
 | Setting | Use |
 | --- | --- |
 | `EXC_STORAGE_UNITS` | The count of units to pack and declare (0 by default) |
-| `EXC_STORAGE_PACKING_MODE=light` | Only the 256 MiB RandomX cache: less memory, much slower |
+| `EXC_STORAGE_PACKING_MODE=light` | Only the 32 MiB RandomX cache: less memory, much slower |
 
 The node packs the units into `consensus/storage/unit-<index>.bin` and declares them. Each 30-minute
 round, checkers that the sortition selects ask for blocks of one unit. The node must answer within

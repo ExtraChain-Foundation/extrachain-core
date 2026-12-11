@@ -83,18 +83,20 @@ Owner decisions of 2026-12-08 for the first version:
 - The answer time is enforced by checkers that the sortition selects. The risk that a participant
   downloads a unit during a check is accepted for the test network.
 - RandomX 1.2.1 comes from `extrachain-3rdparty/RandomX`. Core uses VM methods outside its C API.
+  Its cache is 32 MiB and its dataset 256 MiB instead of 256 MiB and 2 GiB, so that a checker fits
+  a node with 4 GB: a unit then takes about 6 s on a fast desktop and 14 s on a 2-core server.
 
 | Step | Rule |
 | --- | --- |
 | Declaration | A `StorageUnits` request of the stake account declares the count of units. A new count removes the earlier checks |
 | Checker seats | In each round of `check_round_ms` (30 minutes), each other active participant calculates its VRF of the network, the participant, and the round. `Sortition::seats(output, coins, all coins, checker_seats)` gives its seats (64 expected) |
 | Challenge | The VRF output selects one unit and `check_blocks` blocks of 1 KiB. The checker sends message 136 and expects message 137 within `check_answer_ms + check_network_ms` (1 s + 1 s) |
-| Result | The checker makes the unit again (fast mode with the 2080 MiB dataset by default) and compares the blocks. A `StorageAttest` request carries the round, the VRF proof, and the result |
+| Result | The checker makes the unit again (fast mode with the 288 MiB dataset by default) and compares the blocks. A `StorageAttest` request carries the round, the VRF proof, and the result |
 | State | Each stake entry keeps the declared units and, for the last 4 rounds, the checked and the accepted seats. A result counts in its round and in the next round, one time for each checker |
 | Weight | The units count when the accepted seats are at least `check_pass_basis_points` (66.67%) of the checked seats. After `bootstrap_epochs`, the weight is `min(proven units, storage_factor × coins)` |
 
 Node settings: `EXC_STORAGE_UNITS` is the count of units to pack and declare (0 by default).
-`EXC_STORAGE_PACKING_MODE=light` uses only the 256 MiB RandomX cache, which is much slower. The units
+`EXC_STORAGE_PACKING_MODE=light` uses only the 32 MiB RandomX cache, which is much slower. The units
 are in `consensus/storage/unit-<index>.bin`. The participant that answers and checks is the system
 account of the node, and its stake record must have the validator identifier of the node.
 
