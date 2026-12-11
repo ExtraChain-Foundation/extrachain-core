@@ -244,6 +244,8 @@ namespace ExtraChain::Consensus {
         void catch_up_deferred_finalization();
         /// Request a missing ancestor from one validator, rotating peers on retry.
         void request_ancestor_batch(const std::string& header_hash, std::string_view peer_identifier);
+        // An observer pulls each batch and certificate it misses: for it this is the normal path, not a fault
+        [[nodiscard]] bool active_validator() const;
         // A kept batch can be tried again only here. Its sender was checked when the batch came, and a
         // relayed message proves its sender only then.
         void accept_batch_data(const SectionBatchData& batch, std::string_view peer_identifier);

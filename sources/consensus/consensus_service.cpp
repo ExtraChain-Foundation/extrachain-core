@@ -3071,7 +3071,10 @@ namespace ExtraChain::Consensus {
         last_sync_peer_    = selected;
         const auto height  = after_height.value_or(
             missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
-        eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
+        if (active_validator())
+            eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
+        else
+            eLog("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
         const ShadowSyncRequest request {
             .protocol_version = ProtocolVersion,
             .network_id       = consensus_->engine().validators().document().network_id,
@@ -3089,6 +3092,12 @@ namespace ExtraChain::Consensus {
             return;
         }
         send_to_peer(request, MessageType::ConsensusSyncRequest, selected, MessageStatus::Request);
+    }
+
+    bool ConsensusService::active_validator() const {
+        if (!consensus_ || !consensus_->engine().identity().has_value())
+            return false;
+        return consensus_->engine().validators().find(consensus_->engine().identity().value().validator_id) != nullptr;
     }
 
     void ConsensusService::request_ancestor_batch(const std::string& header_hash,
@@ -3145,9 +3154,12 @@ namespace ExtraChain::Consensus {
             return;
         }
         pending_proposals_.insert_or_assign(header_hash, proposal.value());
-        eWarning("[Shadow] Ancestor batch {} is missing; requesting it from {}",
-                 header_hash.substr(0, 12),
-                 selected);
+        if (active_validator())
+            eWarning("[Shadow] Ancestor batch {} is missing; requesting it from {}",
+                     header_hash.substr(0, 12),
+                     selected);
+        else
+            eLog("[Shadow] Ancestor batch {} is missing; requesting it from {}", header_hash.substr(0, 12), selected);
         send_to_peer(
             SectionBatchRequest {
                 .protocol_version = ProtocolVersion,
