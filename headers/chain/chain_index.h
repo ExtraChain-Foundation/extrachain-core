@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <source_location>
 #include <string>
 #include <stop_token>
 #include <vector>
@@ -127,7 +128,7 @@ public:
     bool derived_index_ready() const;
 
     // Persist pending reconstruction before a separate recovery marker is removed.
-    bool invalidate_derived_index();
+    bool invalidate_derived_index(std::source_location where = std::source_location::current());
     // The same for a change that starts at a known section: the rows below it are kept, and the rebuild
     // appends only the tail above them
     bool invalidate_derived_index_from(const SectionId &from);

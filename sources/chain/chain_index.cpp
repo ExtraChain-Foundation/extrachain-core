@@ -324,10 +324,15 @@ struct ChainIndex::Impl {
     // tail above them. Without a position to keep the whole index is rebuilt
     bool invalidate_derived_index_from(long long from) {
         const long long sealed = sealed_through;
-        if (sealed == NO_SEALED_POSITION)
+        if (sealed == NO_SEALED_POSITION) {
+            if (derived_index_ready)
+                eLog("[ChainIndex] The whole index is invalidated from section {}: no sealed position", from);
             return derived_index_ready ? invalidate_derived_index() : true;
-        if (from <= 0)
+        }
+        if (from <= 0) {
+            eLog("[ChainIndex] The whole index is invalidated: the change starts at section {}", from);
             return invalidate_derived_index();
+        }
         const long long kept = std::min(sealed, from - 1);
         if (!derived_index_ready && kept == sealed)
             return true;
@@ -936,9 +941,12 @@ bool ChainIndex::derived_index_ready() const {
     return impl_->derived_index_ready;
 }
 
-bool ChainIndex::invalidate_derived_index() {
+bool ChainIndex::invalidate_derived_index(std::source_location where) {
     if (!impl_->db)
         return false;
+    eLog("[ChainIndex] The whole index is invalidated by {}:{}",
+         std::filesystem::path(where.file_name()).filename().string(),
+         where.line());
     std::lock_guard<std::mutex> lock(impl_->write_mutex);
     return impl_->invalidate_derived_index();
 }
@@ -1058,11 +1066,16 @@ void ChainIndex::rebuild_from_disk(std::stop_token stop) {
     // Queued sections are already stored, so the rebuild reads them.
     impl_->drop_queued_sections();
 
-    if (!impl_->derived_index_ready && impl_->sealed_through != NO_SEALED_POSITION
+    const long long kept = impl_->sealed_through;
+    if (!impl_->derived_index_ready && kept != NO_SEALED_POSITION
         && (impl_->recover_tail(*dag, stop) || stop.stop_requested()))
         return;
 
-    eLog("[ChainIndex] Rebuild started");
+    eLog("[ChainIndex] Rebuild started: {}",
+         impl_->derived_index_ready ? std::string("the index was ready")
+         : kept == NO_SEALED_POSITION
+             ? std::string("no sealed position")
+             : fmt::format("the tail above section {} was not recovered", kept));
 
     if (!impl_->invalidate_derived_index() || stop.stop_requested())
         return;
