@@ -99,7 +99,11 @@ int main() {
         }
     }
     DagAdmissionTestFixture::set_tip(*dag, SectionId(4999));
-    TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
+    {
+        // A pack handler runs in the hex wire format; the marker stays decimal for the start
+        WireFormat::Scope scope(WireFormat::Mode::Legacy);
+        TEST_REQUIRE(DagAdmissionTestFixture::accept_received_pack(*dag, 0, received.value()));
+    }
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(*dag));
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_extends(*dag));
     TEST_REQUIRE(FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or("") == "extends 5000");

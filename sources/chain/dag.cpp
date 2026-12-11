@@ -340,7 +340,8 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
         pack_history_extends_ = marker.substr(0, space) == PackHistoryExtends;
         pack_history_from_    = SectionId(0);
         if (space != std::string::npos) {
-            if (const auto from = SectionId::create(marker.substr(space + 1)); from.has_value() && *from > SectionId(0))
+            if (const auto from = SectionId::create(marker.substr(space + 1), NumeralBase::Dec);
+                from.has_value() && *from > SectionId(0))
                 pack_history_from_ = *from;
         }
         // The stop came before the sync removed the rows of the old history: only rows from its first change
@@ -5945,7 +5946,10 @@ bool Dag::mark_pack_history_dirty(const SectionId &from, bool extends) {
     // Persist before the pack becomes visible: a stop between installation and
     // cache replay must not make the previous balance snapshot authoritative.
     // Only packs that add sections past the local tip leave that snapshot valid
-    const auto marker = fmt::format("{} {}", keep ? PackHistoryExtends : std::string_view("rewrites"), lowest);
+    // Decimal on every thread: a pack handler runs in the hex wire format, and the start reads decimal only.
+    // "extends 21fb24" became section 0 and a rebuild of the whole index
+    const auto marker =
+        fmt::format("{} {}", keep ? PackHistoryExtends : std::string_view("rewrites"), lowest.to_string());
     if (!FileIo::write_atomic(ChainConst::PACK_REPLAY_REQUIRED, marker).has_value()) {
         eWarning("[Dag] Cannot record pending pack history replay");
         return false;
