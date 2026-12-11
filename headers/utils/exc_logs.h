@@ -44,6 +44,10 @@
     #include <android/log.h>
 #endif
 
+#ifdef __APPLE__
+    #include <TargetConditionals.h>
+#endif
+
 #include "utils/exc_logs_filter.h"
 #include "utils/fs_path.h"
 
@@ -80,8 +84,14 @@ class Logger {
     std::thread::id   main_thread_id;
     std::string       file_name;
     // A node can run for months; one endless file grows into gigabytes nobody can read back
-    std::uintmax_t    max_file_bytes     = 128ull * 1024 * 1024;
-    std::uintmax_t    max_total_bytes    = 2ull * 1024 * 1024 * 1024;
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    // A phone keeps about a day of logs: two gigabytes are a large part of its storage
+    std::uintmax_t max_file_bytes  = 32ull * 1024 * 1024;
+    std::uintmax_t max_total_bytes = 256ull * 1024 * 1024;
+#else
+    std::uintmax_t max_file_bytes  = 128ull * 1024 * 1024;
+    std::uintmax_t max_total_bytes = 2ull * 1024 * 1024 * 1024;
+#endif
     std::uintmax_t    current_file_bytes = 0;
     // The run is the file a start opened; its pieces are named after their own time and numbered
     std::string       run_log_filename;
