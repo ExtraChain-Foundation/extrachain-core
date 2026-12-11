@@ -333,8 +333,6 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     std::error_code replay_error;
     pack_history_dirty_ = std::filesystem::exists(ChainConst::PACK_REPLAY_REQUIRED, replay_error);
     if (pack_history_dirty_) {
-        // The stop came before the sync removed the rows of the old history.
-        control_index_->clear();
         // "<extends|rewrites> <lowest changed section>": packs that only added sections past the local tip left
         // every summed balance as it was. An older binary left the marker empty
         const auto marker     = FileIo::read_all(ChainConst::PACK_REPLAY_REQUIRED).value_or(std::string { });
@@ -345,6 +343,8 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
             if (const auto from = SectionId::create(marker.substr(space + 1)); from.has_value() && *from > SectionId(0))
                 pack_history_from_ = *from;
         }
+        // The stop came before the sync removed the rows of the old history: only rows from its first change
+        control_index_->clear_from(pack_history_from_);
         if (!history_sync_needs_replay()) {
             clear_pack_history_dirty();
         } else if (cache_.reset_db()) {

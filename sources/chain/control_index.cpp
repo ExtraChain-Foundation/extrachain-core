@@ -365,6 +365,18 @@ void ControlIndex::clear() {
     impl_->exec("DELETE FROM control_meta WHERE key='sealed_through';DELETE FROM control_index");
 }
 
+void ControlIndex::clear_from(const SectionId &section_id) {
+    if (section_id <= SectionId(0)) {
+        clear();
+        return;
+    }
+    if (!impl_->db)
+        return;
+    std::lock_guard lock(impl_->mutex);
+    impl_->unseal(section_id);
+    impl_->rebuild_required = true;
+}
+
 std::uint64_t ControlIndex::row_count() const {
     if (!impl_->db || !impl_->stmt_count)
         return 0;
