@@ -2255,7 +2255,7 @@ namespace ExtraChain::Consensus {
         if (!start.has_value()) {
             return std::unexpected(ConsensusError::InvalidNetwork);
         }
-        return LightClientVerifier::bootstrap(std::move(start.value()));
+        return LightClientVerifier::bootstrap(std::move(start.value()), LightHistory::Recent);
     }
 
     void ConsensusService::request_light_history() {

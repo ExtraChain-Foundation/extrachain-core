@@ -13,6 +13,7 @@
 #include <expected>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,7 +34,30 @@ namespace ExtraChain::Consensus {
         std::string   header_hash;
     };
 
-    struct LightClientStateV1 {
+    // A light client keeps the participants of the active epoch and of this count of earlier epochs, so that
+    // it checks proofs of the last blocks of an epoch that a peer sends late. The whole history grew by two
+    // participant sets and a finality proof each epoch, and each start checked all of it again: with 64
+    // participants, about 0.9 GB and an hour of a phone CPU after one year.
+    inline constexpr std::size_t LightKeptEpochs = 2;
+
+    enum class LightHistory : std::uint8_t {
+        // A phone: the active epoch and LightKeptEpochs earlier epochs.
+        Recent,
+        // A node that replays the mining state from the start: all epochs.
+        All
+    };
+
+    struct LightEpochV1 {
+        ValidatorSet                    validators;
+        std::optional<EpochBootstrapV1> bootstrap;
+        std::uint64_t                   finalized_height = 0;
+
+        MSGPACK_DEFINE(validators, bootstrap, finalized_height)
+    };
+
+    // The state that a light client saves after its checks. It does not check the epochs before the saved
+    // ones again: a program that can change this file can also change the client.
+    struct LightClientStateV2 {
         std::uint16_t                   protocol_version = ProtocolVersion;
         ActorId                         network_id;
         ValidatorSet                    active_validators;
@@ -42,8 +66,7 @@ namespace ExtraChain::Consensus {
         std::uint64_t                   trusted_height = 0;
         std::string                     trusted_header_hash;
         std::optional<StartDocumentV1>  start;
-        std::vector<EpochStartV1>       epoch_history;
-        BootstrapFreshness              freshness = BootstrapFreshness::Unknown;
+        std::vector<LightEpochV1>       recent_epochs;
 
         MSGPACK_DEFINE(protocol_version,
                        network_id,
@@ -53,8 +76,7 @@ namespace ExtraChain::Consensus {
                        trusted_height,
                        trusted_header_hash,
                        start,
-                       epoch_history,
-                       freshness)
+                       recent_epochs)
     };
 
     class EXTRACHAIN_EXPORT LightClientVerifier {
@@ -63,8 +85,11 @@ namespace ExtraChain::Consensus {
             ValidatorSet                    trusted_set,
             std::optional<EpochBootstrapV1> bootstrap = std::nullopt);
         // A client that trusts only the start document of the network.
-        static std::expected<LightClientVerifier, ConsensusError> bootstrap(StartDocumentV1 start);
-        static std::expected<LightClientVerifier, ConsensusError> restore(LightClientStateV1 state);
+        static std::expected<LightClientVerifier, ConsensusError> bootstrap(
+            StartDocumentV1 start,
+            LightHistory    history = LightHistory::All);
+        // A phone client from its saved state, with LightHistory::Recent.
+        static std::expected<LightClientVerifier, ConsensusError> restore(LightClientStateV2 state);
         static std::expected<LightClientVerifier, ConsensusError> load(const std::filesystem::path& path);
 
         [[nodiscard]] bool                  verify_finality_proof(const FinalityProof& proof) const;
@@ -73,7 +98,7 @@ namespace ExtraChain::Consensus {
         // The next epoch: the final last block of the active epoch names the hash of its participants.
         std::expected<void, ConsensusError>   start_epoch(const EpochStartV1& start);
         [[nodiscard]] const ValidatorSetView& active_validators() const noexcept;
-        [[nodiscard]] LightClientStateV1      snapshot() const;
+        [[nodiscard]] LightClientStateV2      snapshot() const;
         std::expected<void, ConsensusError>   save(const std::filesystem::path& path) const;
         [[nodiscard]] std::uint64_t           trusted_height() const noexcept;
         std::expected<void, ConsensusError>   apply_history_page(const BootstrapHistoryPageV1& page);
@@ -86,6 +111,11 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] const ValidatorSetView* validators_for(std::uint64_t epoch,
                                                              std::uint64_t height) const noexcept;
         [[nodiscard]] const EpochBootstrapV1* bootstrap_for(std::uint64_t epoch) const noexcept;
+        // A proof that this client checked with the same participants is not checked again: a balance snapshot
+        // and its receipts often carry one proof, and advance follows the check of the snapshot.
+        [[nodiscard]] bool checked_finality(const FinalityProof&    proof,
+                                            const ValidatorSetView& validators,
+                                            const EpochBootstrapV1* bootstrap) const;
 
         struct HistoricalValidators {
             ValidatorSetView                validators;
@@ -93,6 +123,10 @@ namespace ExtraChain::Consensus {
             std::uint64_t                   finalized_height;
         };
         std::map<std::uint64_t, HistoricalValidators> historical_validators_;
+        LightHistory                                  history_ = LightHistory::All;
+
+        struct ProofCache;
+        std::shared_ptr<ProofCache> proof_cache_;
 
         ValidatorSetView                active_;
         std::optional<EpochBootstrapV1> active_bootstrap_;
@@ -100,7 +134,6 @@ namespace ExtraChain::Consensus {
         std::uint64_t                   trusted_height_ = 0;
         std::string                     trusted_header_hash_;
         std::optional<StartDocumentV1>  start_;
-        std::vector<EpochStartV1>       epoch_history_;
         BootstrapFreshness              freshness_ = BootstrapFreshness::Unknown;
     };
 

@@ -217,7 +217,7 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
         // A light client upgraded across a protocol change restarts from the installed documents.
         {
             WireFormat::Scope stored_format(WireFormat::Mode::Canonical);
-            auto              state = MessagePack::deserialize<LightClientStateV1>(
+            auto              state = MessagePack::deserialize<LightClientStateV2>(
                              FileIo::read_all("consensus/light-client.msgpack").value())
                              .value();
             state.protocol_version = ProtocolVersion - 1;

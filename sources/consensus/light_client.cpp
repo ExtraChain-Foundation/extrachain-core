@@ -12,17 +12,26 @@
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <set>
 
 #include "consensus/voting_rules.h"
+#include "utils/exc_utils.h"
 #include "utils/file_io.h"
 #include "utils/serialization.h"
 
 namespace ExtraChain::Consensus {
 
+    struct LightClientVerifier::ProofCache {
+        static constexpr std::size_t MaximumEntries = 64;
+        std::mutex                   mutex;
+        std::set<std::string>        proofs;
+    };
+
     LightClientVerifier::LightClientVerifier(ValidatorSetView                trusted_set,
                                              std::optional<EpochBootstrapV1> bootstrap)
-        : active_(std::move(trusted_set))
+        : proof_cache_(std::make_shared<ProofCache>())
+        , active_(std::move(trusted_set))
         , active_bootstrap_(std::move(bootstrap))
         , trusted_epoch_(active_.document().epoch) {
     }
@@ -40,7 +49,8 @@ namespace ExtraChain::Consensus {
         return LightClientVerifier(std::move(validators.value()), std::move(bootstrap));
     }
 
-    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::bootstrap(StartDocumentV1 start) {
+    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::bootstrap(StartDocumentV1 start,
+                                                                                      LightHistory    history) {
         const auto sets = start_validator_sets(start);
         if (!sets.has_value()) {
             return std::unexpected(sets.error());
@@ -49,56 +59,43 @@ namespace ExtraChain::Consensus {
         if (!verifier.has_value()) {
             return std::unexpected(verifier.error());
         }
-        verifier.value().epoch_history_.push_back(EpochStartV1 {
-            .validators      = sets.value().first,
-            .next_validators = sets.value().second,
-            .bootstrap       = make_start_bootstrap(start, sets.value().first),
-        });
-        verifier.value().start_ = std::move(start);
+        verifier.value().history_ = history;
+        verifier.value().start_   = std::move(start);
         return verifier;
     }
 
-    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::restore(LightClientStateV1 state) {
+    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::restore(LightClientStateV2 state) {
         if (state.protocol_version != ProtocolVersion || state.network_id != state.active_validators.network_id
             || state.trusted_epoch != state.active_validators.epoch
-            || (state.trusted_height == 0) != state.trusted_header_hash.empty()) {
+            || (state.trusted_height == 0) != state.trusted_header_hash.empty()
+            || state.recent_epochs.size() > LightKeptEpochs
+            || (state.start.has_value() && state.start.value().network_id != state.network_id)) {
             return std::unexpected(ConsensusError::InvalidProof);
         }
-        if (!state.start.has_value()) {
-            if (!state.epoch_history.empty() || state.freshness == BootstrapFreshness::Confirmed) {
-                return std::unexpected(ConsensusError::InvalidProof);
-            }
-            auto verifier = create(state.active_validators, state.active_bootstrap);
-            if (!verifier.has_value()) {
-                return std::unexpected(verifier.error());
-            }
-            verifier.value().trusted_epoch_       = state.trusted_epoch;
-            verifier.value().trusted_height_      = state.trusted_height;
-            verifier.value().trusted_header_hash_ = std::move(state.trusted_header_hash);
-            return verifier;
-        }
-        // An anchored client checks its whole history again from the start document.
-        auto verifier = bootstrap(state.start.value());
+        auto verifier = create(std::move(state.active_validators), std::move(state.active_bootstrap));
         if (!verifier.has_value()) {
             return std::unexpected(verifier.error());
         }
-        for (std::size_t index = 1; index < state.epoch_history.size(); ++index) {
-            const auto started = verifier.value().start_epoch(state.epoch_history[index]);
-            if (!started.has_value()) {
-                return std::unexpected(started.error());
+        auto& value = verifier.value();
+        for (auto& recent : state.recent_epochs) {
+            auto view = ValidatorSetView::create(std::move(recent.validators));
+            if (!view.has_value() || view.value().document().network_id != state.network_id
+                || view.value().document().epoch >= state.trusted_epoch
+                || recent.finalized_height > state.trusted_height
+                || (recent.bootstrap.has_value()
+                    && !verify_epoch_bootstrap(recent.bootstrap.value(), view.value().document()))) {
+                return std::unexpected(ConsensusError::InvalidProof);
             }
+            const auto epoch = view.value().document().epoch;
+            value.historical_validators_.insert_or_assign(epoch,
+                                                          HistoricalValidators { std::move(view.value()),
+                                                                                 std::move(recent.bootstrap),
+                                                                                 recent.finalized_height });
         }
-        const bool same_bootstrap =
-            state.active_bootstrap.has_value() && verifier.value().active_bootstrap_.has_value()
-            && hash_epoch_bootstrap(state.active_bootstrap.value())
-                   == hash_epoch_bootstrap(verifier.value().active_bootstrap_.value());
-        if (hash_validator_set(state.active_validators) != verifier.value().active_.hash() || !same_bootstrap
-            || state.trusted_height < verifier.value().trusted_height_) {
-            return std::unexpected(ConsensusError::InvalidProof);
-        }
-        verifier.value().trusted_epoch_       = state.trusted_epoch;
-        verifier.value().trusted_height_      = state.trusted_height;
-        verifier.value().trusted_header_hash_ = std::move(state.trusted_header_hash);
+        value.history_             = LightHistory::Recent;
+        value.trusted_height_      = state.trusted_height;
+        value.trusted_header_hash_ = std::move(state.trusted_header_hash);
+        value.start_               = std::move(state.start);
         return verifier;
     }
 
@@ -108,7 +105,7 @@ namespace ExtraChain::Consensus {
         if (!bytes.has_value()) {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
-        auto state = MessagePack::deserialize<LightClientStateV1>(bytes.value());
+        auto state = MessagePack::deserialize<LightClientStateV2>(bytes.value());
         if (!state.has_value()) {
             return std::unexpected(ConsensusError::StorageFailure);
         }
@@ -119,9 +116,28 @@ namespace ExtraChain::Consensus {
         const auto* validators =
             validators_for(proof.finalized_proposal.header.epoch, proof.finalized_proposal.header.height);
         return validators != nullptr
-               && Consensus::verify_finality_proof(proof,
-                                                   *validators,
-                                                   bootstrap_for(proof.finalized_proposal.header.epoch));
+               && checked_finality(proof, *validators, bootstrap_for(proof.finalized_proposal.header.epoch));
+    }
+
+    bool LightClientVerifier::checked_finality(const FinalityProof&    proof,
+                                               const ValidatorSetView& validators,
+                                               const EpochBootstrapV1* bootstrap) const {
+        auto key = Utils::calculate_hash(MessagePack::serialize(proof), Utils::HashAlgorithm::Blake3);
+        key.append(1, ':').append(validators.hash()).append(1, ':');
+        if (bootstrap != nullptr)
+            key.append(hash_epoch_bootstrap(*bootstrap));
+        {
+            std::lock_guard lock(proof_cache_->mutex);
+            if (proof_cache_->proofs.contains(key))
+                return true;
+        }
+        if (!Consensus::verify_finality_proof(proof, validators, bootstrap))
+            return false;
+        std::lock_guard lock(proof_cache_->mutex);
+        if (proof_cache_->proofs.size() >= ProofCache::MaximumEntries)
+            proof_cache_->proofs.clear();
+        proof_cache_->proofs.insert(std::move(key));
+        return true;
     }
 
     std::expected<void, ConsensusError> LightClientVerifier::advance(const FinalityProof& proof) {
@@ -151,14 +167,13 @@ namespace ExtraChain::Consensus {
                && proof.network_id == validators->document().network_id
                && proof.epoch == validators->document().epoch && proof.height == proposal.header.height
                && !proof.transaction_hash.empty()
-               && Consensus::verify_finality_proof(proof.finality_proof, *validators, bootstrap_for(proof.epoch))
+               && checked_finality(proof.finality_proof, *validators, bootstrap_for(proof.epoch))
                && proposal.header.transaction_root == proposal.batch.transaction_root
                && verify_merkle_proof(proof.transaction_hash, proof.merkle_proof, proposal.batch.transaction_root);
     }
 
     std::expected<void, ConsensusError> LightClientVerifier::start_epoch(const EpochStartV1& start) {
-        if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()
-            || epoch_history_.empty() == start_.has_value()) {
+        if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
         const auto& end  = start.previous_end.value();
@@ -168,7 +183,7 @@ namespace ExtraChain::Consensus {
         // The final last block names the participants (make_epoch_bootstrap): the ones this client derived may come
         // from another proposal of the previous last block
         if (!set.has_value() || last.header.epoch != active_.document().epoch
-            || !Consensus::verify_finality_proof(end, active_, bootstrap_for(last.header.epoch))
+            || !checked_finality(end, active_, bootstrap_for(last.header.epoch))
             || last.header.height < trusted_height_
             || (last.header.height == trusted_height_ && !trusted_header_hash_.empty()
                 && trusted_header_hash_ != hash_header(last.header))
@@ -185,15 +200,14 @@ namespace ExtraChain::Consensus {
                                                 HistoricalValidators { active_,
                                                                        active_bootstrap_,
                                                                        last.header.height });
+        if (history_ == LightHistory::Recent && historical_validators_.size() > LightKeptEpochs)
+            historical_validators_.erase(historical_validators_.begin());
         active_              = set.value();
         active_bootstrap_    = bootstrap.value();
         trusted_epoch_       = active_.document().epoch;
         trusted_height_      = last.header.height;
         trusted_header_hash_ = hash_header(last.header);
-        if (start_.has_value()) {
-            epoch_history_.push_back(start);
-        }
-        freshness_ = BootstrapFreshness::Unknown;
+        freshness_           = BootstrapFreshness::Unknown;
         return {};
     }
 
@@ -201,8 +215,8 @@ namespace ExtraChain::Consensus {
         return active_;
     }
 
-    LightClientStateV1 LightClientVerifier::snapshot() const {
-        return LightClientStateV1 {
+    LightClientStateV2 LightClientVerifier::snapshot() const {
+        LightClientStateV2 state {
             .network_id          = active_.document().network_id,
             .active_validators   = active_.document(),
             .active_bootstrap    = active_bootstrap_,
@@ -210,9 +224,16 @@ namespace ExtraChain::Consensus {
             .trusted_height      = trusted_height_,
             .trusted_header_hash = trusted_header_hash_,
             .start               = start_,
-            .epoch_history       = epoch_history_,
-            .freshness           = freshness_,
         };
+        // The last epochs only: a node with the whole history does not save it.
+        for (auto entry = historical_validators_.rbegin();
+             entry != historical_validators_.rend() && state.recent_epochs.size() < LightKeptEpochs;
+             ++entry)
+            state.recent_epochs.insert(state.recent_epochs.begin(),
+                                       LightEpochV1 { entry->second.validators.document(),
+                                                      entry->second.bootstrap,
+                                                      entry->second.finalized_height });
+        return state;
     }
 
     std::expected<void, ConsensusError> LightClientVerifier::save(const std::filesystem::path& path) const {

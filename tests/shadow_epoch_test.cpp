@@ -365,6 +365,27 @@ int main() {
               light.has_value() && light.value().apply_history_page(page).has_value()
                   && light.value().active_validators().hash() == shadow.value()->engine().validators().hash());
 
+        // A phone keeps the last two epochs before the active one, and its saved state starts without the
+        // history before them.
+        auto phone = LightClientVerifier::bootstrap(start, LightHistory::Recent);
+        check("a phone follows the epoch history of the node",
+              phone.has_value() && phone.value().apply_history_page(page).has_value());
+        const auto kept   = phone.value().snapshot();
+        const auto active = kept.active_validators.epoch;
+        check("the history has more epochs than a phone keeps", active > LightKeptEpochs + 1);
+        check("a phone keeps only the two epochs before the active one",
+              kept.recent_epochs.size() == LightKeptEpochs
+                  && kept.recent_epochs.front().validators.epoch == active - 2
+                  && kept.recent_epochs.back().validators.epoch == active - 1);
+        check("a phone no longer checks proofs of the epochs before the kept ones",
+              light.value().verify_finality_proof(starts[1].previous_end.value())
+                  && !phone.value().verify_finality_proof(starts[1].previous_end.value()));
+        const auto restored = LightClientVerifier::restore(kept);
+        check("a phone starts from its saved state",
+              restored.has_value()
+                  && restored.value().active_validators().hash() == light.value().active_validators().hash()
+                  && restored.value().trusted_height() == light.value().trusted_height());
+
         // A node that missed the end of an epoch asks for that epoch. Answered only for the current one, a
         // validator behind at the end of epoch 2 and every phone that mines stayed behind for good
         {
