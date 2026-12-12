@@ -31,7 +31,8 @@ bootstrap epochs end (`OPERATOR_GUIDE.md`).
 
 ## Start
 
-1. Plan at least 4 first participants on different servers. Give each one its own data directory, port,
+1. Plan at least 4 first participants on different servers (a set of fewer than 4 equal participants
+   tolerates no fault). Give each one its own data directory, port,
    node identifier, and system account.
 2. Do steps 1 to 4 of `SHADOW_ACTIVATION.md`: reach a boundary section, seal the legacy DAG with
    `--prepare`, make the start document with `extrachain-shadow-bundle`, and copy the `consensus/`

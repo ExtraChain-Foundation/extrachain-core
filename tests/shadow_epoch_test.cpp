@@ -100,7 +100,7 @@ int main() {
     try {
         Actor<KeyPrivate> network;
         network.create(ActorType::Service);
-        for (const std::size_t size : std::initializer_list<std::size_t> { 3, 4, 15, 64, 65 }) {
+        for (const std::size_t size : std::initializer_list<std::size_t> { 1, 2, 3, 4, 15, 64 }) {
             std::vector<OpenConsensus::Participant> sized;
             for (std::size_t index = 0; index < size; ++index)
                 sized.push_back(OpenConsensus::random_participant(network.id(), "sized-" + std::to_string(index)));
@@ -112,8 +112,8 @@ int main() {
                       + (valid_committee_size(size) ? "accepted" : "rejected"),
                   accepted == valid_committee_size(size) && quorum);
         }
-        check("a set has from four participants up to the maximum",
-              !valid_committee_size(3) && valid_committee_size(4) && valid_committee_size(MaximumCommitteeSize)
+        check("a set has from one participant up to the maximum",
+              !valid_committee_size(0) && valid_committee_size(1) && valid_committee_size(MaximumCommitteeSize)
                   && !valid_committee_size(MaximumCommitteeSize + 1));
 
         // The node is the first participant. An epoch of one millisecond ends at its first block.
