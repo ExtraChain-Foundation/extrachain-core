@@ -30,6 +30,9 @@ earlier tool gave the stakes to new accounts that no node can sign for: those pa
 `StakeActive`, and the activity rule removes them after 3 epochs. Such a network needs a new start
 document.
 
+The stake, activity, and storage rules do not need a mining schedule: a node sends `StakeActive` and its
+storage requests also when the start document has no `mining_policy`.
+
 In the bootstrap epochs the weight of a participant is its stake in whole ExC. After them it is
 `min(proven packed units, k × stake)`. Each participant must pack and prove storage before the
 bootstrap epochs end (`OPERATOR_GUIDE.md`).

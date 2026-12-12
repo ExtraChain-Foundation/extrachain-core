@@ -77,9 +77,11 @@ namespace ExtraChain::Consensus {
                && consensus_->mining_policy().has_value();
     }
 
+    // The stake state is part of the mining state. It also exists without a mining emission policy: the
+    // stake, activity, and storage rules do not depend on the emission.
     std::expected<MiningState, ConsensusError> ConsensusService::finalized_mining_state() const {
         std::lock_guard lock(mutex_);
-        if (!native_mining_enabled())
+        if (!consensus_ || consensus_->configuration().mode != ShadowMode::Finality)
             return std::unexpected(ConsensusError::NotReady);
         const auto initialized = initialize_mining_state();
         if (!initialized.has_value())
@@ -90,7 +92,6 @@ namespace ExtraChain::Consensus {
     std::expected<MiningState, ConsensusError> ConsensusService::mining_work_state() const {
         std::lock_guard lock(mutex_);
         if (!consensus_ || consensus_->configuration().mode != ShadowMode::Finality
-            || !consensus_->mining_policy().has_value()
             || !consensus_->engine().safety_state().highest_certificate.has_value()
             || consensus_->engine().safety_state().highest_certificate.value().phase == Phase::Genesis)
             return std::unexpected(ConsensusError::NotReady);
@@ -125,7 +126,9 @@ namespace ExtraChain::Consensus {
         std::string              metadata,
         const Actor<KeyPrivate>& provider) {
         std::lock_guard lock(mutex_);
-        const auto      work = mining_work_state();
+        if (!native_mining_enabled())
+            return std::unexpected(ConsensusError::NotReady);
+        const auto work = mining_work_state();
         if (!work.has_value())
             return std::unexpected(work.error());
         return submit_mining_request(operation, std::move(metadata), provider, work.value());
