@@ -9,7 +9,8 @@ namespace ExtraChain::Consensus {
         std::uint64_t                              boundary,
         const std::optional<MiningEmissionPolicy>& policy,
         const StakeParameters&                     stake,
-        const std::vector<ValidatorRecord>&        participants) {
+        const std::vector<ValidatorRecord>&        participants,
+        std::uint64_t                              start_time) {
         auto state = create_mining_state(network, boundary);
         if (!state.has_value())
             return std::unexpected(state.error());
@@ -22,6 +23,7 @@ namespace ExtraChain::Consensus {
             entry.record.epoch  = 0;
             entry.record.weight = 1;
             entry.units         = participant.weight;
+            entry.active_time   = start_time;
         }
         // Policy epochs are periods of block time, so one before activation is simply never started.
         if (policy.has_value() && !mining_policy_total(policy.value()).has_value())
@@ -45,7 +47,7 @@ namespace ExtraChain::Consensus {
                                                                    std::uint64_t         parent_time) {
         const auto operation = envelope.intent.operation;
         if (operation == IntentOperation::StakeDeposit)
-            return apply_stake_deposit(state, envelope);
+            return apply_stake_deposit(state, envelope, parent_time);
         if (is_stake_operation(operation))
             return apply_stake_request(state, envelope, parent_time);
         if (!policy.has_value())

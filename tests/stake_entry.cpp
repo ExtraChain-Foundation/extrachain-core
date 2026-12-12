@@ -56,18 +56,25 @@ namespace {
         return IntentEnvelope { intent.value(), metadata.value() };
     }
 
-    IntentEnvelope exit_request(const ActorId& network, const Applicant& value, std::uint64_t nonce) {
+    IntentEnvelope stake_request(const ActorId&   network,
+                                 const Applicant& value,
+                                 std::uint64_t    nonce,
+                                 IntentOperation  operation) {
         return { make_intent(TransactionIntentV2 { .network_id           = network,
                                                    .sender               = value.account.id(),
                                                    .receiver             = network,
                                                    .amount               = "0",
-                                                   .operation            = IntentOperation::StakeExit,
+                                                   .operation            = operation,
                                                    .account_nonce        = nonce,
                                                    .expires_after_height = 100 },
                              "",
                              value.account)
                      .value(),
                  "" };
+    }
+
+    IntentEnvelope exit_request(const ActorId& network, const Applicant& value, std::uint64_t nonce) {
+        return stake_request(network, value, nonce, IntentOperation::StakeExit);
     }
 } // namespace
 
@@ -101,32 +108,32 @@ int main() {
         TEST_REQUIRE(signed_deposit.has_value());
         TEST_REQUIRE(signed_deposit.value().intent.receiver.is_zero());
         TEST_REQUIRE(verify_intent(signed_deposit.value(), Utils::to_base64(alice.account.key().public_key())));
-        TEST_REQUIRE(apply_stake_deposit(state, signed_deposit.value()).has_value());
+        TEST_REQUIRE(apply_stake_deposit(state, signed_deposit.value(), 0).has_value());
         const auto& entry = state.stakes.at(alice.account.id().to_string());
         TEST_REQUIRE_EQ(entry.units, 25 * NativeCoinUnits);
         TEST_REQUIRE_EQ(entry.record.validator_id, alice.identity.validator_id);
 
         // In the bootstrap epochs the weight is the stake: the next sets contain the new participant.
-        const auto participants = stake_participants(state, 3);
+        const auto participants = stake_participants(state, 3, 0);
         TEST_REQUIRE_EQ(participants.size(), std::size_t(1));
         TEST_REQUIRE_EQ(participants.front().validator_id, alice.identity.validator_id);
         TEST_REQUIRE_EQ(participants.front().weight, std::uint64_t(25));
 
         // After the bootstrap epochs the weight needs proven storage: no declared unit, no weight.
         const auto& entered = state.stakes.at(alice.account.id().to_string());
-        TEST_REQUIRE_EQ(stake_weight(state, entered, 10), std::uint64_t(25));
-        TEST_REQUIRE_EQ(stake_weight(state, entered, 11), std::uint64_t(0));
-        TEST_REQUIRE(stake_participants(state, 11).empty());
+        TEST_REQUIRE_EQ(stake_weight(state, entered, 10, 0), std::uint64_t(25));
+        TEST_REQUIRE_EQ(stake_weight(state, entered, 11, 0), std::uint64_t(0));
+        TEST_REQUIRE(stake_participants(state, 11, 0).empty());
 
         // The exit keeps the stake for the evidence period, and the account cannot add to it then.
         const std::uint64_t exit_time = 1'000;
         TEST_REQUIRE(apply_stake_request(state, exit_request(network, alice, 2), exit_time).has_value());
         const auto release = state.stakes.at(alice.account.id().to_string()).release_time;
         TEST_REQUIRE(release > exit_time);
-        TEST_REQUIRE(stake_participants(state, 3).empty());
+        TEST_REQUIRE(stake_participants(state, 3, 0).empty());
         TEST_REQUIRE(!apply_stake_request(state, exit_request(network, alice, 3), exit_time).has_value());
         TEST_REQUIRE(
-            !apply_stake_deposit(state, deposit(network, alice, "node-alice", "1", 3).value()).has_value());
+            !apply_stake_deposit(state, deposit(network, alice, "node-alice", "1", 3).value(), 0).has_value());
         TEST_REQUIRE(release_stakes(state, release - 1).empty());
         const auto released = release_stakes(state, release);
         TEST_REQUIRE_EQ(released.at(alice.account.id().to_string()), 25 * NativeCoinUnits);
@@ -134,7 +141,7 @@ int main() {
 
         // After the release the account can enter again with the same keys.
         TEST_REQUIRE(
-            apply_stake_deposit(state, deposit(network, alice, "node-alice", "5", 4).value()).has_value());
+            apply_stake_deposit(state, deposit(network, alice, "node-alice", "5", 4).value(), 0).has_value());
     });
 
     tests.run("A deposit cannot use the keys or the record of another participant", [&] {
@@ -142,21 +149,23 @@ int main() {
         state.stake.minimum_stake_units = 1;
         const auto alice                = applicant();
         const auto bob                  = applicant();
-        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, alice, "node-alice", "10").value()).has_value());
+        TEST_REQUIRE(
+            apply_stake_deposit(state, deposit(network, alice, "node-alice", "10").value(), 0).has_value());
 
         // The same vote and VRF keys, or the same node, under another account.
         auto copy           = bob;
         copy.identity       = alice.identity;
         copy.vrf_public_key = alice.vrf_public_key;
-        TEST_REQUIRE(!apply_stake_deposit(state, deposit(network, copy, "node-bob", "10").value()).has_value());
-        TEST_REQUIRE(!apply_stake_deposit(state, deposit(network, bob, "node-alice", "10").value()).has_value());
+        TEST_REQUIRE(!apply_stake_deposit(state, deposit(network, copy, "node-bob", "10").value(), 0).has_value());
+        TEST_REQUIRE(
+            !apply_stake_deposit(state, deposit(network, bob, "node-alice", "10").value(), 0).has_value());
 
         // A record that another account signed, and a record of another network.
         auto forged = deposit(network, bob, "node-bob", "10").value();
         forged.metadata =
             stake_deposit_metadata(network, alice.account, bob.identity.key, bob.vrf_public_key, "node-bob")
                 .value();
-        TEST_REQUIRE(!apply_stake_deposit(state, forged).has_value());
+        TEST_REQUIRE(!apply_stake_deposit(state, forged, 0).has_value());
         Actor<KeyPrivate> other_network;
         other_network.create(ActorType::Service);
         auto foreign     = deposit(network, bob, "node-bob", "10").value();
@@ -166,13 +175,56 @@ int main() {
                                                   bob.vrf_public_key,
                                                   "node-bob")
                                .value();
-        TEST_REQUIRE(!apply_stake_deposit(state, foreign).has_value());
+        TEST_REQUIRE(!apply_stake_deposit(state, foreign, 0).has_value());
 
         // A deposit needs coins; an exit needs a stake.
         TEST_REQUIRE(!deposit(network, bob, "node-bob", "0").has_value());
         TEST_REQUIRE(!apply_stake_request(state, exit_request(network, bob, 1), 0).has_value());
-        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, bob, "node-bob", "10").value()).has_value());
-        TEST_REQUIRE_EQ(stake_participants(state, 0).size(), std::size_t(2));
+        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, bob, "node-bob", "10").value(), 0).has_value());
+        TEST_REQUIRE_EQ(stake_participants(state, 0, 0).size(), std::size_t(2));
+    });
+
+    tests.run("A stake without a request for three epochs has no weight until its node is online again", [&] {
+        auto state                      = create_mining_state(network, 0).value();
+        state.stake.minimum_stake_units = 1;
+        state.stake.bootstrap_epochs    = 100;
+        const auto          epoch       = state.stake.epoch_duration_ms;
+        const std::uint64_t entered     = 5 * epoch;
+        const auto          alice       = applicant();
+        const auto          bob         = applicant();
+        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, alice, "node-alice", "10").value(), entered));
+        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, bob, "node-bob", "10").value(), entered));
+        const auto window_end = entered + InactiveEpochs * epoch;
+        TEST_REQUIRE_EQ(stake_participants(state, 3, window_end).size(), std::size_t(2));
+
+        // Alice goes offline; Bob says that his node is online. The set keeps only Bob, also in the
+        // bootstrap epochs.
+        TEST_REQUIRE(
+            apply_stake_request(state, stake_request(network, bob, 2, IntentOperation::StakeActive), window_end)
+                .has_value());
+        const auto later = stake_participants(state, 3, window_end + 1);
+        TEST_REQUIRE_EQ(later.size(), std::size_t(1));
+        TEST_REQUIRE(later.front().actor_id == bob.account.id());
+        TEST_REQUIRE_EQ(stake_weight(state, state.stakes.at(alice.account.id().to_string()), 3, window_end + 1),
+                        std::uint64_t(0));
+
+        // Alice comes back: her weight comes back.
+        TEST_REQUIRE(apply_stake_request(state,
+                                         stake_request(network, alice, 2, IntentOperation::StakeActive),
+                                         window_end + 2)
+                         .has_value());
+        TEST_REQUIRE_EQ(stake_participants(state, 3, window_end + 3).size(), std::size_t(2));
+
+        // A request with metadata, from an account without stake, or after the exit is refused.
+        auto with_metadata     = stake_request(network, bob, 3, IntentOperation::StakeActive);
+        with_metadata.metadata = "1";
+        TEST_REQUIRE(!apply_stake_request(state, with_metadata, window_end).has_value());
+        TEST_REQUIRE(
+            !apply_stake_request(state, stake_request(network, applicant(), 1, IntentOperation::StakeActive), 0)
+                 .has_value());
+        TEST_REQUIRE(apply_stake_request(state, exit_request(network, alice, 3), window_end + 4).has_value());
+        TEST_REQUIRE(!apply_stake_request(state, stake_request(network, alice, 4, IntentOperation::StakeActive), 0)
+                          .has_value());
     });
 
     tests.run("The first participants have their declared stake from the start", [&] {
@@ -192,14 +244,16 @@ int main() {
         StakeParameters stake;
         stake.minimum_stake_units = NativeCoinUnits;
         stake.bootstrap_epochs    = 24;
-        auto state                = configure_mining_state(network, 0, std::nullopt, stake, records).value();
+        auto state = configure_mining_state(network, 0, std::nullopt, stake, records, 7'000).value();
+        TEST_REQUIRE_EQ(state.stakes.at(first.front().account.id().to_string()).active_time, std::uint64_t(7'000));
         TEST_REQUIRE_EQ(state.stakes.size(), std::size_t(3));
         TEST_REQUIRE_EQ(state.stakes.at(first.front().account.id().to_string()).units, 100 * NativeCoinUnits);
 
         // A small deposit adds a small weight: it does not replace the first participants.
         const auto newcomer = applicant();
-        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, newcomer, "node-new", "1").value()).has_value());
-        const auto participants = stake_participants(state, 3);
+        TEST_REQUIRE(
+            apply_stake_deposit(state, deposit(network, newcomer, "node-new", "1").value(), 0).has_value());
+        const auto participants = stake_participants(state, 3, 0);
         TEST_REQUIRE_EQ(participants.size(), std::size_t(4));
         std::uint64_t total = 0;
         for (const auto& participant : participants)
@@ -208,7 +262,7 @@ int main() {
 
         // The stake of a first participant leaves like a deposit.
         TEST_REQUIRE(apply_stake_request(state, exit_request(network, first.front(), 1), 0).has_value());
-        TEST_REQUIRE_EQ(stake_participants(state, 3).size(), std::size_t(3));
+        TEST_REQUIRE_EQ(stake_participants(state, 3, 0).size(), std::size_t(3));
 
         // One account cannot be two first participants.
         records.push_back(records.front());

@@ -110,6 +110,8 @@ namespace ExtraChain::Consensus {
         std::map<std::string, PendingCheck>                  pending;
         std::optional<std::chrono::steady_clock::time_point> declared;
         bool                                                 unowned_logged = false;
+        // When this node last sent StakeActive.
+        std::optional<std::chrono::steady_clock::time_point> active_sent;
 
         // Shared with the worker, under `mutex`.
         std::mutex                        mutex;
@@ -435,7 +437,7 @@ namespace ExtraChain::Consensus {
                                            .operation  = IntentOperation::StakeDeposit };
         // The rules of the state refuse a second record or a stake that is leaving before it is signed.
         auto       scratch = work.value();
-        const auto valid   = apply_stake_deposit(scratch, IntentEnvelope { intent, metadata.value() });
+        const auto valid   = apply_stake_deposit(scratch, IntentEnvelope { intent, metadata.value() }, now_ms());
         if (!valid.has_value())
             return std::unexpected(valid.error());
         return submit_local_intent(intent, std::move(metadata.value()), account);
@@ -480,7 +482,7 @@ namespace ExtraChain::Consensus {
         return StakeStatus { .entry        = entry->second,
                              .coins        = active_stake_coins(state.value(), entry->second),
                              .proven_units = proven_storage_units(entry->second, state.value().stake),
-                             .weight       = stake_weight(state.value(), entry->second, epoch),
+                             .weight       = stake_weight(state.value(), entry->second, epoch, now_ms()),
                              .epoch        = epoch };
     }
 
@@ -511,7 +513,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(intent.error());
         envelope.intent       = intent.value();
         auto       scratch    = work.value();
-        const auto applicable = apply_storage_request(scratch, envelope, now_ms());
+        const auto applicable = apply_stake_request(scratch, envelope, now_ms());
         if (!applicable.has_value())
             return std::unexpected(applicable.error());
         return accept_intent(envelope, true);
@@ -586,6 +588,16 @@ namespace ExtraChain::Consensus {
         auto&       work           = *storage_;
         const auto& stake          = state.value().stake;
         const auto& [actor, entry] = own.value();
+
+        // A stake without a request for InactiveEpochs epochs has no weight: the node says each half epoch
+        // that it is online. A node without RandomX sends it too.
+        const auto half = std::chrono::milliseconds(std::max<std::uint64_t>(stake.epoch_duration_ms / 2, 1));
+        if (entry.release_time == 0 && now_ms() >= entry.active_time + static_cast<std::uint64_t>(half.count())
+            && (!work.active_sent.has_value() || steady - work.active_sent.value() >= half / 2)) {
+            work.active_sent = steady;
+            if (const auto sent = submit_storage_request(IntentOperation::StakeActive, ""); !sent.has_value())
+                eWarning("[Stake] StakeActive was not sent: {}", std::to_underlying(sent.error()));
+        }
 
         // Packing and the declaration of the own units.
         const PackingKey key { state.value().network.to_string(),

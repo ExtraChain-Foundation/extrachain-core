@@ -168,19 +168,19 @@ int main() {
 
     // The weight: min(proven units, storage_factor * coins); without proven units there is no weight.
     state.stakes.at(a.actor.to_string()).storage_checks.erase(round - 1);
-    const auto participants = stake_participants(state, 1);
+    const auto participants = stake_participants(state, 1, 0);
     TEST_REQUIRE_EQ(participants.size(), std::size_t(1));
     TEST_REQUIRE(participants.front().actor_id == a.actor);
     TEST_REQUIRE_EQ(participants.front().weight, std::uint64_t(3));
     // During the bootstrap epochs the weight is the coins.
     state.stake.bootstrap_epochs = 1;
-    TEST_REQUIRE_EQ(stake_participants(state, 1).size(), std::size_t(3));
+    TEST_REQUIRE_EQ(stake_participants(state, 1, 0).size(), std::size_t(3));
     state.stake.bootstrap_epochs = 0;
 
     // A new declaration needs new checks.
     TEST_REQUIRE(apply(request(a.actor, IntentOperation::StorageUnits, "5")));
     TEST_REQUIRE(state.stakes.at(a.actor.to_string()).storage_checks.empty());
-    TEST_REQUIRE(stake_participants(state, 1).empty());
+    TEST_REQUIRE(stake_participants(state, 1, 0).empty());
 
     // Old rounds go: the units stop to count when nobody checks them.
     TEST_REQUIRE(apply(attestation(b, a, round, true)));
