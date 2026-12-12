@@ -8,12 +8,9 @@
  * or (at your option) any later version.
  */
 
-// The start document of a stand or a test network, one node home per first participant. The
-// generated participant keys live only in this process unless EXC_SHADOW_KEYS_DIR names a new
-// directory to keep them in. The start document of a production network is part of Core, and each
-// participant makes its own keys.
-
-#include <boost/json.hpp>
+// The start document of a stand or a test network. Each first participant signs its own record with
+// the system account of its node (--participant), so that the node can send its stake requests; this
+// tool only collects the records. The start document of a production network is part of Core.
 
 #include <algorithm>
 #include <charconv>
@@ -48,23 +45,6 @@
 namespace {
     using namespace ExtraChain::Consensus;
 
-    std::expected<std::string, std::string> read_node_identifier(const std::filesystem::path& home) {
-        const auto content = FileIo::read_all(home / ".settings");
-        if (!content.has_value()) {
-            return std::unexpected("settings file is unavailable: " + (home / ".settings").string());
-        }
-        boost::system::error_code error;
-        const auto                parsed = boost::json::parse(content.value(), error);
-        if (error || !parsed.is_object()) {
-            return std::unexpected("settings file is invalid: " + (home / ".settings").string());
-        }
-        const auto* value = parsed.as_object().if_contains("node_identifier");
-        if (value == nullptr || !value->is_string() || value->as_string().empty()) {
-            return std::unexpected("node identifier is absent: " + (home / ".settings").string());
-        }
-        return std::string(value->as_string());
-    }
-
     std::expected<std::uint64_t, std::string> section_number(const SectionId& section) {
         const auto    text   = section.to_string();
         std::uint64_t value  = 0;
@@ -87,62 +67,14 @@ namespace {
                                      "gen-password");
     }
 
-    bool write_private(const std::filesystem::path& path, const std::string& bytes) {
-        if (!FileIo::write_atomic(path, bytes).has_value()) {
-            return false;
-        }
-        std::error_code error;
-        std::filesystem::permissions(path,
-                                     std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-                                     std::filesystem::perm_options::replace,
-                                     error);
-        return !error;
+    // The login of a stand node: the seed profile, a joiner profile of this home, or a login hash.
+    std::string stand_login_hash(std::string_view role) {
+        return role == "seed"     ? stand_seed_login_hash()
+               : role == "joiner" ? Utils::calculate_hash(std::filesystem::current_path().string() + ":joiner")
+                                  : std::string(role);
     }
 
-    // The keys of the participants, for a stand that must sign as one of them later.
-    bool save_participant_keys(const std::filesystem::path&          directory,
-                               const StartDocumentV1&                start,
-                               const std::vector<Actor<KeyPrivate>>& actors,
-                               const std::vector<KeyPrivate>&        consensus_keys,
-                               const std::vector<Vrf::KeyPair>&      vrf_keys) {
-        std::error_code error;
-        if (std::filesystem::exists(directory, error) || !std::filesystem::create_directories(directory, error)) {
-            std::fprintf(stderr, "[shadow-bundle] keys directory must be new: %s\n", directory.string().c_str());
-            return false;
-        }
-        std::filesystem::permissions(directory,
-                                     std::filesystem::perms::owner_all,
-                                     std::filesystem::perm_options::replace,
-                                     error);
-        if (error) {
-            return false;
-        }
-        boost::json::array participants;
-        for (std::size_t index = 0; index < start.participants.size(); ++index) {
-            const auto  name   = "participant-" + std::to_string(index);
-            const auto& record = start.participants[index];
-            if (!write_private(directory / (name + "-actor.msgpack"), MessagePack::serialize(actors[index]))
-                || !write_private(directory / (name + "-consensus.msgpack"),
-                                  MessagePack::serialize(consensus_keys[index]))
-                || !write_private(directory / (name + "-vrf.msgpack"), MessagePack::serialize(vrf_keys[index].seed))) {
-                return false;
-            }
-            participants.push_back(boost::json::object {
-                { "index", index },
-                { "node_identifier", record.node_identifier },
-                { "validator_id", record.validator_id },
-                { "actor_id", record.actor_id.to_string() },
-                { "weight", record.weight },
-            });
-        }
-        const boost::json::object description {
-            { "network_id", start.network_id.to_string() },
-            { "activation_dag_section", start.activation_dag_section },
-            { "start_document_hash", hash_start_document(start) },
-            { "participants", participants },
-        };
-        return write_private(directory / "participants.json", boost::json::serialize(description) + "\n");
-    }
+    constexpr std::string_view ParticipantFile = "participant.msgpack";
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -175,11 +107,7 @@ int main(int argc, char* argv[]) {
         }
         auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
         node->process();
-        const auto login_hash = role == "seed"     ? stand_seed_login_hash()
-                                : role == "joiner" ? Utils::calculate_hash(std::filesystem::current_path().string()
-                                                                           + ":joiner")
-                                                   : std::string(role);
-        const auto login      = node->login(login_hash);
+        const auto login = node->login(stand_login_hash(role));
         if (!login.has_value()) {
             std::fprintf(stderr, "[shadow-bundle] node login failed: %d\n", static_cast<int>(login.error()));
             return 2;
@@ -209,6 +137,67 @@ int main(int argc, char* argv[]) {
                     node->network_id().to_string().c_str(),
                     prepared.value().to_string().c_str());
         node->cleanUp();
+        return 0;
+    }
+
+    // The record of a first participant, signed by the system account of its node and by its vote key.
+    // The node keeps its keys in consensus/identity.msgpack (an existing identity stays); only the record
+    // goes to the operator that makes the start document.
+    if (argc == 4 && std::string_view(argv[1]) == "--participant") {
+        const auto             home = std::filesystem::absolute(argv[2]).lexically_normal();
+        const std::string_view role = argv[3];
+        if (role != "seed" && role != "joiner" && !valid_login_hash(role)) {
+            std::fprintf(stderr, "usage: %s --participant <node-home> <seed|joiner|login-hash>\n", argv[0]);
+            return 64;
+        }
+        std::error_code directory_error;
+        std::filesystem::current_path(home, directory_error);
+        if (directory_error) {
+            std::fprintf(stderr, "[shadow-bundle] cannot use node home: %s\n", directory_error.message().c_str());
+            return 73;
+        }
+        auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+        node->process();
+        if (!node->login(stand_login_hash(role)).has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] node login failed\n");
+            return 2;
+        }
+        const auto directory  = home / "consensus";
+        const auto network_id = node->network_id();
+        const auto account    = node->account_controller()->system_actor();
+        const auto identifier = node->node_identifier();
+        node->cleanUp();
+        node.reset();
+        IdentityDocument identity;
+        if (const auto bytes = FileIo::read_all(directory / "identity.msgpack"); bytes.has_value()) {
+            const auto existing = MessagePack::deserialize<IdentityDocument>(bytes.value());
+            if (!existing.has_value()) {
+                std::fprintf(stderr, "[shadow-bundle] consensus/identity.msgpack is invalid\n");
+                return 65;
+            }
+            identity = existing.value();
+        } else {
+            identity = ShadowConsensus::make_identity();
+            if (!ShadowConsensus::write_identity(directory, identity).has_value()) {
+                std::fprintf(stderr, "[shadow-bundle] cannot write consensus/identity.msgpack\n");
+                return 73;
+            }
+        }
+        const auto vrf = Vrf::key_from_seed(identity.vrf_seed);
+        auto       record =
+            vrf.has_value() && !network_id.is_zero() && !account.empty() && !identifier.empty()
+                      ? make_validator_record(network_id, account, identity.key, vrf.value().public_key, identifier)
+                      : std::unexpected(ConsensusError::InvalidValidator);
+        if (!record.has_value() || record.value().validator_id != identity.validator_id
+            || !FileIo::write_atomic(directory / ParticipantFile, MessagePack::serialize(record.value()))
+                    .has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] cannot make the participant record\n");
+            return 3;
+        }
+        std::printf("[shadow-bundle] participant network=%s actor=%s validator=%s\n",
+                    network_id.to_string().c_str(),
+                    account.id().to_string().c_str(),
+                    identity.validator_id.c_str());
         return 0;
     }
 
@@ -306,8 +295,10 @@ int main(int argc, char* argv[]) {
     if (!valid_committee_size(node_count)) {
         std::printf(
             "usage: %s --login-hash | %s --prepare <node-home> <seed|joiner|login-hash> | "
-            "%s --continue <node-home> <previous-start.msgpack> <final-state.msgpack> <output.msgpack> "
+            "%s --participant <node-home> <seed|joiner|login-hash> | %s --continue <node-home> "
+            "<previous-start.msgpack> <final-state.msgpack> <output.msgpack> "
             "<actor-id>... | %s <seed-home> <node-home-0> ... <node-home-n> (%zu to %zu validators)\n",
+            argv[0],
             argv[0],
             argv[0],
             argv[0],
@@ -317,31 +308,31 @@ int main(int argc, char* argv[]) {
         return 64;
     }
 
+    // Each home has the record of its participant (--participant) and no start document yet.
     std::vector<std::filesystem::path> homes;
     homes.reserve(node_count);
-    std::vector<std::string> node_identifiers;
-    node_identifiers.reserve(node_count);
-    std::set<std::string> unique_identifiers;
+    std::vector<ValidatorRecord> records;
+    records.reserve(node_count);
     for (std::size_t index = 0; index < node_count; ++index) {
-        const auto home       = std::filesystem::absolute(argv[index + 2]).lexically_normal();
-        const auto identifier = read_node_identifier(home);
-        if (!identifier.has_value()) {
-            std::fprintf(stderr, "[shadow-bundle] %s\n", identifier.error().c_str());
-            return 65;
-        }
-        if (!unique_identifiers.insert(identifier.value()).second) {
-            std::fprintf(stderr, "[shadow-bundle] duplicate node identifier\n");
-            return 65;
-        }
-        const auto consensus_directory = home / "consensus";
-        if (std::filesystem::exists(consensus_directory) && !std::filesystem::is_empty(consensus_directory)) {
-            std::fprintf(stderr,
-                         "[shadow-bundle] consensus directory is not empty: %s\n",
-                         consensus_directory.string().c_str());
+        const auto home      = std::filesystem::absolute(argv[index + 2]).lexically_normal();
+        const auto directory = home / "consensus";
+        if (std::filesystem::exists(directory / "start.msgpack")) {
+            std::fprintf(stderr, "[shadow-bundle] %s already has a start document\n", directory.string().c_str());
             return 73;
         }
+        const auto                     bytes = FileIo::read_all(directory / ParticipantFile);
+        std::optional<ValidatorRecord> record;
+        if (bytes.has_value())
+            if (auto parsed = MessagePack::deserialize<ValidatorRecord>(bytes.value()); parsed.has_value())
+                record = std::move(parsed.value());
+        if (!record.has_value()) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] %s has no participant record: run --participant on that node\n",
+                         directory.string().c_str());
+            return 65;
+        }
         homes.push_back(home);
-        node_identifiers.push_back(identifier.value());
+        records.push_back(record.value());
     }
 
     const auto      seed_home = std::filesystem::absolute(argv[1]).lexically_normal();
@@ -448,53 +439,31 @@ int main(int argc, char* argv[]) {
         start.mining_policy = MiningEmissionPolicy { now_ms / DefaultMiningEpochMs, { segment } };
     }
 
-    std::vector<Actor<KeyPrivate>> actors(node_count);
-    std::vector<KeyPrivate>        consensus_keys(node_count);
-    std::vector<Vrf::KeyPair>      vrf_keys(node_count);
+    // The records must be of this network, signed by their keys, and of different accounts, keys, and nodes.
+    std::set<std::string> accounts;
+    std::set<std::string> validators;
+    std::set<std::string> nodes;
     for (std::size_t index = 0; index < node_count; ++index) {
-        actors[index].create(ActorType::Service);
-        consensus_keys[index].generate_random();
-        vrf_keys[index] = Vrf::generate_key();
-        auto record     = make_validator_record(network_id,
-                                            actors[index],
-                                            consensus_keys[index],
-                                            vrf_keys[index].public_key,
-                                            node_identifiers[index]);
-        if (!record.has_value()) {
-            std::fprintf(stderr, "[shadow-bundle] participant record creation failed\n");
+        auto record = records[index];
+        if (!verify_validator_record(record, network_id) || !accounts.insert(record.actor_id.to_string()).second
+            || !validators.insert(record.validator_id).second || !nodes.insert(record.node_identifier).second) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] the participant record of %s is invalid or repeats another one\n",
+                         homes[index].string().c_str());
             return 3;
         }
-        record.value().weight = weights[index] * StandWeightUnits;
-        start.participants.push_back(std::move(record.value()));
+        record.weight = weights[index] * StandWeightUnits;
+        start.participants.push_back(std::move(record));
     }
     if (!start_validator_sets(start).has_value()) {
         std::fprintf(stderr, "[shadow-bundle] the start document is invalid\n");
         return 3;
     }
 
-    if (const char* keys_directory = std::getenv("EXC_SHADOW_KEYS_DIR");
-        keys_directory != nullptr
-        && !save_participant_keys(std::filesystem::absolute(keys_directory).lexically_normal(),
-                                  start,
-                                  actors,
-                                  consensus_keys,
-                                  vrf_keys)) {
-        std::fprintf(stderr, "[shadow-bundle] participant keys were not saved\n");
-        return 3;
-    }
-
     bool written = true;
     for (std::size_t index = 0; index < node_count; ++index) {
         const auto directory = homes[index] / "consensus";
-        written              = ShadowConsensus::write_start_document(directory, start).has_value()
-                  && ShadowConsensus::write_identity(directory,
-                                                     IdentityDocument {
-                                                         .validator_id = start.participants[index].validator_id,
-                                                         .key          = consensus_keys[index],
-                                                         .vrf_seed     = vrf_keys[index].seed,
-                                                     })
-                         .has_value()
-                  && written;
+        written              = ShadowConsensus::write_start_document(directory, start).has_value() && written;
     }
     if (!written) {
         std::fprintf(stderr, "[shadow-bundle] bundle write failed\n");

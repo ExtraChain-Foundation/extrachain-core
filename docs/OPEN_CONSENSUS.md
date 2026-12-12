@@ -19,6 +19,8 @@ vault: `ExtraChain/stake-storage-consensus.md`.
   values of the main network and the ExC distribution before the launch.
 - The first participants have the stake that the start document declares, in the stake state from the
   start. It is part of the ExC distribution. Without it, the first deposit would replace all of them.
+  The stake belongs to the system account of the node of the participant, which signs its record
+  (`extrachain-shadow-bundle --participant`), so the node sends its own activity and storage requests.
 - Each account enters and leaves by its own signed requests. No permission is necessary.
 - The ROCC mint right moves into the ROCC contract with the same formula for now. ROCC is never
   stake.

@@ -25,6 +25,11 @@ The stake of the first participants is in the stake state from the start, as a d
 of the ExC distribution: an exit gives it back as coins after the evidence period. Without this stake,
 the first deposit after the start would replace all first participants.
 
+The stake of a first participant belongs to the system account of its node. A start document of an
+earlier tool gave the stakes to new accounts that no node can sign for: those participants cannot send
+`StakeActive`, and the activity rule removes them after 3 epochs. Such a network needs a new start
+document.
+
 In the bootstrap epochs the weight of a participant is its stake in whole ExC. After them it is
 `min(proven packed units, k × stake)`. Each participant must pack and prove storage before the
 bootstrap epochs end (`OPERATOR_GUIDE.md`).
@@ -35,8 +40,8 @@ bootstrap epochs end (`OPERATOR_GUIDE.md`).
    tolerates no fault). Give each one its own data directory, port,
    node identifier, and system account.
 2. Do steps 1 to 4 of `SHADOW_ACTIVATION.md`: reach a boundary section, seal the legacy DAG with
-   `--prepare`, make the start document with `extrachain-shadow-bundle`, and copy the `consensus/`
-   folders.
+   `--prepare`, sign the record of each participant with `--participant`, make the start document with
+   `extrachain-shadow-bundle`, and copy `start.msgpack` to each node.
 3. Put `start.msgpack` into `resources/consensus/test-network/start.msgpack` of the Core build. Build the
    clients with `EXTRACHAIN_TEST_NETWORK` or as a debug build.
 4. On each node, check the document:
