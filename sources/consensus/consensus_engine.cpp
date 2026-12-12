@@ -767,6 +767,24 @@ namespace ExtraChain::Consensus {
         std::vector<FinalizedCheckpoint> finalized;
         for (const auto& proof : proofs) {
             finalized.push_back(checkpoint_for(proof));
+            // A batch staged without a vote of this node is only in memory. One certificate can finalize many
+            // heights, and prune_memory then drops the lower batches before the node applies them: the node
+            // stopped for good, because a final height cannot be staged again.
+            const auto header_hash = hash_header(proof.finalized_proposal.header);
+            const auto batch       = batches_.find(header_hash);
+            if (batch == batches_.end()) {
+                continue;
+            }
+            const auto on_disk = store_->has_batch(header_hash);
+            if (!on_disk.has_value()) {
+                return std::unexpected(on_disk.error());
+            }
+            if (!on_disk.value()) {
+                const auto persisted = store_->persist_proposal_batch(proof.finalized_proposal, batch->second);
+                if (!persisted.has_value()) {
+                    return std::unexpected(persisted.error());
+                }
+            }
         }
         if (!finalized.empty()) {
             state.finalized_height = finalized.back().height;
