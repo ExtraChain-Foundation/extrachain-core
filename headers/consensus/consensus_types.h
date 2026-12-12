@@ -218,7 +218,10 @@ namespace ExtraChain::Consensus {
         std::uint32_t packing_programs = 16'384;
         // Each check round, checkers that the sortition selects for a participant ask it for blocks of
         // one unit. A checker accepts an answer that comes within the answer time and the network
-        // allowance; a unit takes longer to make again.
+        // allowance; a unit takes longer to make again. Each check makes a whole unit again, so fewer
+        // seats make the checks cheaper; the pass rule then counts more rounds (storage_check_rounds).
+        // The default 64 is also the value of snapshots without stake rules, so it stays; new start
+        // documents use RecommendedCheckerSeats (consensus/storage_checks.h).
         std::uint64_t check_round_ms   = 30ULL * 60ULL * 1'000ULL;
         std::uint64_t check_answer_ms  = 1'000;
         std::uint64_t check_network_ms = 1'000;

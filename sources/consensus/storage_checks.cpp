@@ -212,11 +212,17 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
+    std::uint64_t storage_check_rounds(const StakeParameters& stake) {
+        const auto seats = std::max<std::uint64_t>(stake.checker_seats, 1);
+        return std::max(MinimumStorageCheckRounds, (StorageCheckSeats + seats - 1) / seats);
+    }
+
     void expire_storage_checks(MiningState& state, std::uint64_t parent_time) {
         const auto current = storage_round(state.stake, parent_time);
-        if (current < StorageCheckRounds)
+        const auto rounds  = storage_check_rounds(state.stake);
+        if (current < rounds)
             return;
-        const auto first = current - StorageCheckRounds + 1;
+        const auto first = current - rounds + 1;
         for (auto& [_, entry] : state.stakes)
             std::erase_if(entry.storage_checks, [&](const auto& item) {
                 return item.first < first;

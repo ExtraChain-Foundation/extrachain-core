@@ -185,9 +185,10 @@ int main() {
     // Old rounds go: the units stop to count when nobody checks them.
     TEST_REQUIRE(apply(attestation(b, a, round, true)));
     TEST_REQUIRE_EQ(proven(state, a), std::uint64_t(5));
-    expire_storage_checks(state, (round + StorageCheckRounds - 1) * state.stake.check_round_ms);
+    const auto rounds = storage_check_rounds(state.stake);
+    expire_storage_checks(state, (round + rounds - 1) * state.stake.check_round_ms);
     TEST_REQUIRE_EQ(proven(state, a), std::uint64_t(5));
-    expire_storage_checks(state, (round + StorageCheckRounds) * state.stake.check_round_ms);
+    expire_storage_checks(state, (round + rounds) * state.stake.check_round_ms);
     TEST_REQUIRE_EQ(proven(state, a), std::uint64_t(0));
 
     // A stake that exits does not check.
@@ -198,6 +199,17 @@ int main() {
     // a checker with much stake is not selected for more work than it can do.
     const StakeParameters values;
     TEST_REQUIRE_EQ(storage_check_budget(values, 6'000), std::size_t(75));
+
+    // Fewer checker seats keep more rounds, so that the pass rule counts the same seats. The default
+    // and the test network document have 64 seats and keep 4 rounds as before.
+    TEST_REQUIRE_EQ(storage_check_rounds(values), std::uint64_t(4));
+    StakeParameters wide;
+    wide.checker_seats = RecommendedCheckerSeats;
+    TEST_REQUIRE_EQ(storage_check_rounds(wide), std::uint64_t(16));
+    wide.checker_seats = 24;
+    TEST_REQUIRE_EQ(storage_check_rounds(wide), std::uint64_t(11));
+    wide.checker_seats = 0;
+    TEST_REQUIRE_EQ(storage_check_rounds(wide), std::uint64_t(256));
     TEST_REQUIRE_EQ(storage_check_budget(values, 33'000), std::size_t(13));
     TEST_REQUIRE_EQ(storage_check_budget(values, 3'600'000), std::size_t(1));
     TEST_REQUIRE_EQ(storage_check_budget(values, 0), std::size_t(values.check_round_ms / 4));
