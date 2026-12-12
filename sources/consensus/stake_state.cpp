@@ -70,9 +70,13 @@ namespace ExtraChain::Consensus {
             return first.network_id == network && second.network_id == network && first.epoch == second.epoch
                    && first.view == second.view && first.phase == second.phase
                    && first.header_hash != second.header_hash && first.validator_id == record.validator_id
-                   && second.validator_id == record.validator_id
-                   && verify_payload(record.consensus_public_key, vote_signing_payload(first), first.signature)
-                   && verify_payload(record.consensus_public_key, vote_signing_payload(second), second.signature);
+                   && second.validator_id == record.validator_id && !evidence.validator_set_hash.empty()
+                   && verify_payload(record.consensus_public_key,
+                                     vote_signing_payload(first, evidence.validator_set_hash),
+                                     first.signature)
+                   && verify_payload(record.consensus_public_key,
+                                     vote_signing_payload(second, evidence.validator_set_hash),
+                                     second.signature);
         }
 
     } // namespace

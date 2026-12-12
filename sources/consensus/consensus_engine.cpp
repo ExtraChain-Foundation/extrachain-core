@@ -353,7 +353,7 @@ namespace ExtraChain::Consensus {
             .sortition_proof  = ticket.value().proof,
             .seats            = ticket.value().seats,
         };
-        auto signature = sign_payload(identity_.value().key, vote_signing_payload(vote));
+        auto signature = sign_payload(identity_.value().key, vote_signing_payload(vote, validators_.hash()));
         if (!signature.has_value()) {
             return std::unexpected(signature.error());
         }

@@ -609,7 +609,7 @@ int main() {
         .validator_id     = fixture.participants.front().validator_id(),
     };
     wrong_network_vote.signature =
-        sign_payload(fixture.key(0), vote_signing_payload(wrong_network_vote)).value();
+        sign_payload(fixture.key(0), vote_signing_payload(wrong_network_vote, fixture.view.hash())).value();
     check("vote for another network is rejected",
           !engines[leader_index]->accept_vote(wrong_network_vote).has_value());
 
