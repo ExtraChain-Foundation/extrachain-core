@@ -234,10 +234,13 @@ int main() {
         TEST_REQUIRE_EQ(stake_weight(state, state.stakes.at(alice.account.id().to_string()), 3, window_end + 1),
                         std::uint64_t(0));
 
-        // Alice comes back: her weight comes back.
-        TEST_REQUIRE(apply_stake_request(state,
-                                         stake_request(network, alice, 2, IntentOperation::StakeActive),
-                                         window_end + 2)
+        // Alice comes back: her weight comes back. A block applies the request through the mining state, also
+        // in a network without a mining emission policy.
+        TEST_REQUIRE(is_stake_operation(IntentOperation::StakeActive));
+        TEST_REQUIRE(apply_mining_state_request(state,
+                                                std::nullopt,
+                                                stake_request(network, alice, 2, IntentOperation::StakeActive),
+                                                window_end + 2)
                          .has_value());
         TEST_REQUIRE_EQ(stake_participants(state, 3, window_end + 3).size(), std::size_t(2));
 
