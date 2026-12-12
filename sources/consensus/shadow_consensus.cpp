@@ -94,6 +94,46 @@ namespace ExtraChain::Consensus {
             };
         }
 
+        constexpr std::string_view StartHashFile = "start-document.hash";
+
+        // A new start document of the same network (a continuation after a stop) starts a new chain: the
+        // files of the old chain have the same names, and the start stops on them. They go into a folder
+        // beside them; the keys of the participant stay, because its stake record names them. A folder
+        // without the hash file is of the current document.
+        void set_aside_old_chain(const std::filesystem::path& directory, const std::string& start_hash) {
+            std::error_code error;
+            const auto      marker = directory / StartHashFile;
+            const auto      known  = FileIo::read_all(marker);
+            if (known.has_value() && known.value() == start_hash)
+                return;
+            if (known.has_value() && !known.value().empty()) {
+                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+                const auto aside =
+                    directory / fmt::format("set-aside-start-{}-{}", known.value().substr(0, 16), now);
+                std::filesystem::create_directories(aside, error);
+                if (error) {
+                    eWarning("[Shadow] The files of the old chain cannot be set aside: {}", error.message());
+                    return;
+                }
+                for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+                    const auto name = entry.path().filename().string();
+                    if (!entry.is_regular_file(error) || name == IdentityFile || name == StartDocumentFile)
+                        continue;
+                    std::filesystem::rename(entry.path(), aside / entry.path().filename(), error);
+                    if (error) {
+                        eWarning("[Shadow] {} was not set aside: {}", name, error.message());
+                        error.clear();
+                    }
+                }
+                eWarning("[Shadow] A new start document of this network: the files of the old chain are in {}",
+                         aside.string());
+            }
+            if (!FileIo::write_atomic(marker, start_hash).has_value())
+                eWarning("[Shadow] {} was not written", marker.string());
+        }
+
         // An update in place leaves the files of protocol 8 in the folder. They have the same names as the
         // files of this protocol, and the start stops on them (InvalidValidatorSet, InvalidValidator). Files
         // of another protocol or network go into a folder beside them; nothing is deleted. Files of this
@@ -292,6 +332,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
         set_aside_foreign_files(directory, start.value().network_id);
+        set_aside_old_chain(directory, hash_start_document(start.value()));
         std::vector<EpochStartV1> history;
         if (std::filesystem::exists(directory / EpochHistoryFile)) {
             auto loaded = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);

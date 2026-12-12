@@ -281,6 +281,111 @@ int main() {
         TEST_REQUIRE(punished.release_time != 0);
     });
 
+    tests.run("A continuation start carries the final state of a stopped chain", [&] {
+        std::vector<Applicant>       first;
+        std::vector<ValidatorRecord> records;
+        for (std::size_t index = 0; index < 4; ++index) {
+            first.push_back(applicant());
+            auto record = make_validator_record(network,
+                                                first.back().account,
+                                                first.back().identity.key,
+                                                first.back().vrf_public_key,
+                                                "node-" + std::to_string(index))
+                              .value();
+            record.weight = 10 * NativeCoinUnits;
+            records.push_back(std::move(record));
+        }
+        StartDocumentV1 previous {
+            .network_id             = network,
+            .activation_dag_section = 5 * ShadowSectionInterval,
+            .boundary_section_root  = std::string(64, 'b'),
+            .start_time_ms          = 1'000,
+            .sortition              = { .expected_seats = 7'500, .quorum_seats = 5'049, .proposal_seats = 26 },
+            .seed                   = std::string(64, 'a'),
+            .participants           = records
+        };
+        previous.stake.minimum_stake_units = NativeCoinUnits;
+        previous.stake.bootstrap_epochs    = 100;
+        TEST_REQUIRE(verify_start_document(previous));
+        auto state = start_mining_state(previous).value();
+
+        // A deposit after the start: the continuation keeps it, so the burned coins are not lost.
+        const auto newcomer = applicant();
+        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, newcomer, "node-new", "3").value(), 9'000));
+        const ContinuationV1 final_state { .previous_start_document_hash = hash_start_document(previous),
+                                           .previous_final_header_hash   = std::string(64, 'f'),
+                                           .state                        = MessagePack::serialize(state) };
+
+        // Two of the four first participants are online.
+        const std::vector<ActorId> online { first[0].account.id(), first[1].account.id() };
+        const auto                 next = make_continuation_start(previous,
+                                                  final_state,
+                                                  online,
+                                                  20 * ShadowSectionInterval,
+                                                  std::string(64, 'd'),
+                                                  50'000,
+                                                  std::string(64, 'e'));
+        TEST_REQUIRE(next.has_value());
+        TEST_REQUIRE(verify_start_document(next.value()));
+        TEST_REQUIRE(hash_start_document(next.value()) != hash_start_document(previous));
+        TEST_REQUIRE_EQ(next.value().participants.size(), std::size_t(2));
+        TEST_REQUIRE_EQ(next.value().participants.front().weight, 10 * NativeCoinUnits);
+
+        // The document goes through its bytes; a document without a continuation keeps its old bytes.
+        const auto bytes   = MessagePack::serialize(next.value());
+        const auto decoded = MessagePack::deserialize<StartDocumentV1>(bytes);
+        TEST_REQUIRE(decoded.has_value() && decoded.value().continuation.has_value());
+        TEST_REQUIRE_EQ(hash_start_document(decoded.value()), hash_start_document(next.value()));
+        const auto plain = MessagePack::serialize(previous);
+        TEST_REQUIRE_EQ(static_cast<unsigned char>(plain.front()), static_cast<unsigned char>(0x9e));
+        TEST_REQUIRE(!MessagePack::deserialize<StartDocumentV1>(plain).value().continuation.has_value());
+
+        // The state goes on: all stakes, the online participants active from the new start, the others not.
+        const auto continued = start_mining_state(next.value());
+        TEST_REQUIRE(continued.has_value());
+        TEST_REQUIRE_EQ(continued.value().stakes.size(), std::size_t(5));
+        TEST_REQUIRE_EQ(continued.value().section, 20 * ShadowSectionInterval);
+        TEST_REQUIRE_EQ(continued.value().stakes.at(first[0].account.id().to_string()).active_time,
+                        std::uint64_t(50'000));
+        TEST_REQUIRE_EQ(continued.value().stakes.at(first[3].account.id().to_string()).active_time,
+                        std::uint64_t(1'000));
+        const auto later = 50'000 + InactiveEpochs * previous.stake.epoch_duration_ms;
+        const auto sets  = stake_participants(continued.value(), 3, later);
+        TEST_REQUIRE_EQ(sets.size(), std::size_t(2));
+
+        // A record that is not the one of the state, another previous document, or an unknown account is refused.
+        auto forged                        = next.value();
+        forged.participants.front().weight = 20 * NativeCoinUnits;
+        TEST_REQUIRE(!verify_start_document(forged));
+        auto other = previous;
+        other.seed = std::string(64, '9');
+        TEST_REQUIRE(!make_continuation_start(other,
+                                              final_state,
+                                              online,
+                                              20 * ShadowSectionInterval,
+                                              std::string(64, 'd'),
+                                              50'000,
+                                              std::string(64, 'e'))
+                          .has_value());
+        TEST_REQUIRE(!make_continuation_start(previous,
+                                              final_state,
+                                              { applicant().account.id() },
+                                              20 * ShadowSectionInterval,
+                                              std::string(64, 'd'),
+                                              50'000,
+                                              std::string(64, 'e'))
+                          .has_value());
+        // The new chain must start after the stopped one.
+        TEST_REQUIRE(!make_continuation_start(previous,
+                                              final_state,
+                                              online,
+                                              5 * ShadowSectionInterval,
+                                              std::string(64, 'd'),
+                                              50'000,
+                                              std::string(64, 'e'))
+                          .has_value());
+    });
+
     tests.run("The first participants have their declared stake from the start", [&] {
         std::vector<Applicant>       first;
         std::vector<ValidatorRecord> records;

@@ -16,6 +16,28 @@ namespace ExtraChain::Consensus {
         const std::vector<ValidatorRecord>&        participants = {},
         std::uint64_t                              start_time   = 0);
 
+    // The state at a continuation start: the final state of the stopped chain at the activation section.
+    // Its participants must have an active stake there with the same keys and node, and the weight of
+    // each is that stake; they are active from the start time. The other stakes keep their last activity,
+    // so that offline participants leave the sets after InactiveEpochs epochs.
+    EXTRACHAIN_EXPORT std::expected<MiningState, ConsensusError> continued_mining_state(
+        const StartDocumentV1& start);
+
+    // A continuation start document after a stop of the chain of `previous`: the same rules, the final
+    // state of a stopped node, and the participants that are online, each with its stake as weight. The
+    // new chain starts at `activation_dag_section`; the root of the section before it is `boundary_root`.
+    EXTRACHAIN_EXPORT std::expected<StartDocumentV1, ConsensusError> make_continuation_start(
+        const StartDocumentV1&      previous,
+        const ContinuationV1&       final_state,
+        const std::vector<ActorId>& participants,
+        std::uint64_t               activation_dag_section,
+        std::string                 boundary_root,
+        std::uint64_t               start_time_ms,
+        std::string                 seed);
+
+    // The state at the start of a document, with or without a continuation.
+    std::expected<MiningState, ConsensusError> start_mining_state(const StartDocumentV1& start);
+
     // One mining or stake request on the state, at the time of its batch.
     std::expected<void, ConsensusError> apply_mining_state_request(MiningState&                               state,
                                                                    const std::optional<MiningEmissionPolicy>& policy,

@@ -34,6 +34,7 @@
 #include "chain/actor_index.h"
 #include "consensus/consensus_protocol.h"
 #include "consensus/mining_epoch.h"
+#include "consensus/mining_replay.h"
 #include "consensus/shadow_consensus.h"
 #include "consensus/storage_checks.h"
 #include "consensus/validator_set.h"
@@ -211,11 +212,103 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    // A continuation start after a stop of the chain: the final state that a stopped participant wrote,
+    // and the participants that are online. The DAG of the node home gives the new boundary.
+    if (argc >= 7 && std::string_view(argv[1]) == "--continue") {
+        const auto home        = std::filesystem::absolute(argv[2]).lexically_normal();
+        const auto previous    = FileIo::read_all(argv[3]);
+        const auto final_bytes = FileIo::read_all(argv[4]);
+        const auto output      = std::filesystem::absolute(argv[5]).lexically_normal();
+        if (!previous.has_value() || !final_bytes.has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] cannot read the start document or the final state\n");
+            return 65;
+        }
+        const auto           start       = MessagePack::deserialize<StartDocumentV1>(previous.value());
+        const auto           final_state = MessagePack::deserialize<ContinuationV1>(final_bytes.value());
+        std::vector<ActorId> participants;
+        for (int index = 6; index < argc; ++index) {
+            const auto actor = ActorId::create(argv[index]);
+            if (!actor.has_value()) {
+                std::fprintf(stderr, "[shadow-bundle] invalid actor id: %s\n", argv[index]);
+                return 64;
+            }
+            participants.push_back(actor.value());
+        }
+        if (!start.has_value() || !final_state.has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] the start document or the final state is invalid\n");
+            return 65;
+        }
+        const char* login = std::getenv("EXC_SHADOW_SEED_LOGIN_HASH");
+        if (login == nullptr || !valid_login_hash(login)) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] EXC_SHADOW_SEED_LOGIN_HASH must be the login hash of the home\n");
+            return 64;
+        }
+        std::error_code error;
+        std::filesystem::current_path(home, error);
+        if (error) {
+            std::fprintf(stderr, "[shadow-bundle] cannot use the home: %s\n", error.message().c_str());
+            return 73;
+        }
+        auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+        node->process();
+        if (!node->login(std::string(login)).has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] login failed\n");
+            return 2;
+        }
+        const auto current = section_number(node->dag()->current_section());
+        if (!current.has_value() || current.value() < ShadowSectionInterval) {
+            std::fprintf(stderr, "[shadow-bundle] the DAG of the home has no section\n");
+            node->cleanUp();
+            return 2;
+        }
+        const auto boundary = current.value() - current.value() % ShadowSectionInterval;
+        const auto control  = node->dag()->read_control(SectionId(boundary));
+        node->cleanUp();
+        node.reset();
+        if (!control.has_value() || control.value().control.empty()) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] the DAG has no root of section %llu\n",
+                         static_cast<unsigned long long>(boundary));
+            return 2;
+        }
+        const auto now_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::system_clock::now().time_since_epoch())
+                                                           .count());
+        const auto next   = make_continuation_start(start.value(),
+                                                  final_state.value(),
+                                                  participants,
+                                                  boundary + ShadowSectionInterval,
+                                                  control.value().control,
+                                                  now_ms,
+                                                  Utils::calculate_hash(start.value().network_id.to_string()
+                                                                        + Utils::generate_random_hex(32)));
+        if (!next.has_value()) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] the continuation is invalid: %d (an online participant without an "
+                         "active stake, another previous document, or a boundary before the final state)\n",
+                         static_cast<int>(next.error()));
+            return 3;
+        }
+        if (!FileIo::write_atomic(output, MessagePack::serialize(next.value())).has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] cannot write %s\n", output.string().c_str());
+            return 3;
+        }
+        std::printf("[shadow-bundle] continuation network=%s participants=%zu activation_section=%llu start=%s\n",
+                    next.value().network_id.to_string().c_str(),
+                    next.value().participants.size(),
+                    static_cast<unsigned long long>(next.value().activation_dag_section),
+                    hash_start_document(next.value()).c_str());
+        return 0;
+    }
+
     const auto node_count = static_cast<std::size_t>(argc > 2 ? argc - 2 : 0);
     if (!valid_committee_size(node_count)) {
         std::printf(
             "usage: %s --login-hash | %s --prepare <node-home> <seed|joiner|login-hash> | "
-            "%s <seed-home> <node-home-0> ... <node-home-n> (%zu to %zu validators)\n",
+            "%s --continue <node-home> <previous-start.msgpack> <final-state.msgpack> <output.msgpack> "
+            "<actor-id>... | %s <seed-home> <node-home-0> ... <node-home-n> (%zu to %zu validators)\n",
+            argv[0],
             argv[0],
             argv[0],
             argv[0],

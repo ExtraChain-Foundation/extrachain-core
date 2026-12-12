@@ -200,6 +200,21 @@ namespace ExtraChain::Consensus {
                        start_time_ms)
     };
 
+    // The last final state of a chain that stopped: more than one third of the weight stayed offline. A
+    // node writes it into `consensus/final-state.msgpack` when it stops. A continuation start document
+    // carries it, so that the stakes, the proven units, and the mining state go on.
+    inline constexpr std::string_view FinalStateFile = "final-state.msgpack";
+
+    struct ContinuationV1 {
+        std::string previous_start_document_hash;
+        // The header hash of the last final block of the stopped chain.
+        std::string previous_final_header_hash;
+        // The MessagePack bytes of the MiningState after that block.
+        std::string state;
+
+        MSGPACK_DEFINE(previous_start_document_hash, previous_final_header_hash, state)
+    };
+
     // The start of the open consensus of a network. Core contains it, so a node needs no documents.
     // The chain continues: the sections before the activation section stay as they are, and the root
     // of the last of them is the control hash of that history.
@@ -222,21 +237,56 @@ namespace ExtraChain::Consensus {
         // stake state.
         std::vector<ValidatorRecord>        participants;
         std::optional<MiningEmissionPolicy> mining_policy;
+        // A continuation start: its participants already have their stake in the continued state, and
+        // the weight of each record is that stake. A document without it keeps its old bytes and hash.
+        std::optional<ContinuationV1> continuation;
 
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       activation_height,
-                       activation_dag_section,
-                       boundary_section_root,
-                       start_time_ms,
-                       proposal_timeout_ms,
-                       maximum_timeout_ms,
-                       maximum_batch_bytes,
-                       sortition,
-                       stake,
-                       seed,
-                       participants,
-                       mining_policy)
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (continuation.has_value())
+                fields(continuation).msgpack_pack(packer);
+            else
+                fields().msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            msgpack::type::make_define_array(protocol_version,
+                                             network_id,
+                                             activation_height,
+                                             activation_dag_section,
+                                             boundary_section_root,
+                                             start_time_ms,
+                                             proposal_timeout_ms,
+                                             maximum_timeout_ms,
+                                             maximum_batch_bytes,
+                                             sortition,
+                                             stake,
+                                             seed,
+                                             participants,
+                                             mining_policy,
+                                             continuation)
+                .msgpack_unpack(object);
+        }
+
+    private:
+        template <typename... Extra>
+        auto fields(const Extra&... extra) const {
+            return msgpack::type::make_define_array(protocol_version,
+                                                    network_id,
+                                                    activation_height,
+                                                    activation_dag_section,
+                                                    boundary_section_root,
+                                                    start_time_ms,
+                                                    proposal_timeout_ms,
+                                                    maximum_timeout_ms,
+                                                    maximum_batch_bytes,
+                                                    sortition,
+                                                    stake,
+                                                    seed,
+                                                    participants,
+                                                    mining_policy,
+                                                    extra...);
+        }
     };
 
     struct TransactionInclusionProofV1 {

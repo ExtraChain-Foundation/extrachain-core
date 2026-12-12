@@ -2,6 +2,7 @@
 
 #include "chain/dag.h"
 #include "utils/exc_utils.h"
+#include "utils/serialization.h"
 
 namespace ExtraChain::Consensus {
     std::expected<MiningState, ConsensusError> configure_mining_state(
@@ -39,6 +40,85 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier) {
         return replay_mining_batch(std::move(state), policy, batch, read_finality, verifier, nullptr);
+    }
+
+    std::expected<MiningState, ConsensusError> continued_mining_state(const StartDocumentV1& start) {
+        if (!start.continuation.has_value())
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        const auto&           continuation      = start.continuation.value();
+        constexpr std::size_t MaximumStateBytes = 16 * 1024 * 1024;
+        if (continuation.previous_start_document_hash.empty() || continuation.previous_final_header_hash.empty()
+            || continuation.state.size() > MaximumStateBytes)
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        auto state = MessagePack::deserialize<MiningState>(continuation.state);
+        if (!state.has_value() || MessagePack::serialize(state.value()) != continuation.state)
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        auto& value = state.value();
+        if (value.network != start.network_id || value.section >= start.activation_dag_section
+            || MessagePack::serialize(value.stake) != MessagePack::serialize(start.stake)
+            || value.emission_policy_hash != mining_policy_hash(start.mining_policy))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        for (const auto& participant : start.participants) {
+            const auto entry = value.stakes.find(participant.actor_id.to_string());
+            if (entry == value.stakes.end())
+                return std::unexpected(ConsensusError::InvalidValidator);
+            const auto& record = entry->second.record;
+            if (entry->second.release_time != 0 || entry->second.units != participant.weight
+                || record.validator_id != participant.validator_id
+                || record.consensus_public_key != participant.consensus_public_key
+                || record.vrf_public_key != participant.vrf_public_key
+                || record.node_identifier != participant.node_identifier)
+                return std::unexpected(ConsensusError::InvalidValidator);
+            entry->second.active_time = std::max(entry->second.active_time, start.start_time_ms);
+        }
+        value.section = start.activation_dag_section;
+        return value;
+    }
+
+    std::expected<StartDocumentV1, ConsensusError> make_continuation_start(
+        const StartDocumentV1&      previous,
+        const ContinuationV1&       final_state,
+        const std::vector<ActorId>& participants,
+        std::uint64_t               activation_dag_section,
+        std::string                 boundary_root,
+        std::uint64_t               start_time_ms,
+        std::string                 seed) {
+        if (hash_start_document(previous) != final_state.previous_start_document_hash)
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        const auto state = MessagePack::deserialize<MiningState>(final_state.state);
+        if (!state.has_value())
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        auto start                   = previous;
+        start.activation_height      = 1;
+        start.activation_dag_section = activation_dag_section;
+        start.boundary_section_root  = std::move(boundary_root);
+        start.start_time_ms          = start_time_ms;
+        start.seed                   = std::move(seed);
+        start.participants.clear();
+        for (const auto& actor : participants) {
+            const auto entry = state.value().stakes.find(actor.to_string());
+            if (entry == state.value().stakes.end())
+                return std::unexpected(ConsensusError::InvalidValidator);
+            auto record   = entry->second.record;
+            record.epoch  = 0;
+            record.weight = entry->second.units;
+            start.participants.push_back(std::move(record));
+        }
+        start.continuation = final_state;
+        if (!verify_start_document(start))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        return start;
+    }
+
+    std::expected<MiningState, ConsensusError> start_mining_state(const StartDocumentV1& start) {
+        if (start.continuation.has_value())
+            return continued_mining_state(start);
+        return configure_mining_state(start.network_id,
+                                      start.activation_dag_section,
+                                      start.mining_policy,
+                                      start.stake,
+                                      start.participants,
+                                      start.start_time_ms);
     }
 
     std::expected<void, ConsensusError> apply_mining_state_request(MiningState&                               state,

@@ -20,6 +20,7 @@
 
 #include "chain/transaction.h"
 #include "contracts/contract_transaction.h"
+#include "consensus/mining_replay.h"
 #include "consensus/validator_set.h"
 #include "core/byte_array.h"
 #include "utils/exc_utils.h"
@@ -885,10 +886,11 @@ namespace ExtraChain::Consensus {
             return false;
         }
         std::set<ActorId> actors;
-        return std::ranges::all_of(start.participants, [&](const ValidatorRecord& record) {
+        const bool        records = std::ranges::all_of(start.participants, [&](const ValidatorRecord& record) {
             return record.weight >= std::max<std::uint64_t>(stake.minimum_stake_units, 1)
                    && actors.insert(record.actor_id).second && verify_validator_record(record, start.network_id);
         });
+        return records && (!start.continuation.has_value() || continued_mining_state(start).has_value());
     }
 
     std::string hash_state_commitment(const StateCommitmentV2& commitment) {

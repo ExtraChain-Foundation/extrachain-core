@@ -12,8 +12,10 @@ two epochs before it.
 
 ## Plan the first participants
 
-- A participant set has 4 to 4,096 participants. Each vote step selects seats by VRF sortition from
-  the weights; the test values expect 7,500 seats and need 5,049 seats for a quorum.
+- A participant set has 1 to 4,096 participants. Each vote step selects seats by VRF sortition from
+  the weights; the test values expect 7,500 seats and need 5,049 seats for a quorum. Plan at least 4
+  participants: a set of fewer than 4 equal participants tolerates no fault. The smaller sets are
+  allowed because the sets of the stake state keep only the active participants.
 - Each participant is a separate node process with its own data directory, port, and node
   identifier. Two participants can share a server; that server then stops both.
 - Participants run the DAG in full mode (`--dag-mode full` in the console client).
@@ -148,6 +150,41 @@ signing twice.
   call, also when the previous batch is certified but not applied. A request that fails
   uses its nonce and gets the final status `Rejected`. See `CONTRACT_QUEUE.md`.
   `ctest -R 'contract-(storage|queue)'` checks the rules.
+
+## Continue after a stop
+
+The chain stops when the participants that are online have less than the quorum, for example when more
+than 1/3 of the weight goes offline at the same time. The activity rule removes offline participants
+only from the sets after the next final blocks, so it cannot help when no block is final. Then the
+operators start a new chain of the same network from the last final state:
+
+1. Stop each participant normally. At the stop, the node writes `consensus/final-state.msgpack`: the
+   hash of its start document, the hash of the last final block, and the stake and mining state of
+   that block.
+2. Compare the files of the participants. Use the file with the highest final height; all participants
+   that have this height have the same file.
+3. On one node with a full DAG, make the continuation document:
+
+   ```bash
+   EXC_SHADOW_SEED_LOGIN_HASH=<login hash of the node> extrachain-shadow-bundle --continue \
+       <node-home> <old start.msgpack> <final-state.msgpack> <new start.msgpack> <actor id>...
+   ```
+
+   Give the actor IDs of the participants that are online. Each must have an active stake in the final
+   state; its weight is its stake. The document keeps the rules of the old document, starts at the next
+   section boundary of the DAG, has a new seed, and carries the final state.
+4. Each operator checks the document with the final state of its own node:
+   `extrachain-shadowctl verify-continuation <new start.msgpack> consensus/final-state.msgpack`.
+5. Release Core with the new document in `resources/consensus/<network>/start.msgpack` and start the
+   nodes. A node that finds another start document in its `consensus/` folder moves the files of the old
+   chain into `set-aside-start-<old hash>-<time>`. It keeps `identity.msgpack`, because the stake
+   records name its keys.
+
+The new chain keeps all stakes, also the deposits of accounts that are not participants. The
+participants of the document are active from its start time; the other stakes keep their last activity
+and leave the sets after 3 epochs if their nodes stay offline. Requests that were not final in the old
+chain are not in the state: send them again. Votes sign the hash of their validator set, so a vote of
+the old chain is not evidence against a vote of the new chain with the same epoch and view.
 
 ## Users who upgrade later
 
