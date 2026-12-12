@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <boost/describe.hpp>
 
@@ -52,6 +53,9 @@ struct ExtraChainSettings {
     std::optional<std::string>    dag_audit_cursor;
     // A client application mines by its user's choice, and keeps the full chain only while it does
     std::optional<bool>           mining;
+    // Replaces the built-in seed addresses. A node of a private or test network sets an empty list: else an
+    // empty address book dialed the hosts of the main network and showed them its network and node identifier
+    std::optional<std::vector<std::string>> seeds;
 };
 
 BOOST_DESCRIBE_STRUCT(ExtraChainSettings,
@@ -65,7 +69,8 @@ BOOST_DESCRIBE_STRUCT(ExtraChainSettings,
                        dfs_version,
                        chain_index_mode,
                        dag_audit_cursor,
-                       mining))
+                       mining,
+                       seeds))
 
 namespace Network {
 

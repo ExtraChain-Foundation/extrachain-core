@@ -424,6 +424,17 @@ int main() {
     TEST_REQUIRE(node->node_nonce() != nonce);
     TEST_REQUIRE_EQ(Utils::read_settings().node_identifier.value(), renewed);
     node.reset();
+    // A node of a private or test network replaces the built-in seeds by its own list, also by an empty one
+    for (const auto& seeds : { std::vector<std::string> {}, std::vector<std::string> { "203.0.113.7" } }) {
+        auto settings  = Utils::read_settings();
+        settings.seeds = seeds;
+        TEST_REQUIRE(Utils::write_settings(settings));
+        TEST_REQUIRE(Utils::read_settings().seeds == seeds);
+        node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
+        node->process();
+        TEST_REQUIRE(node->network()->seed_addresses() == seeds);
+        node.reset();
+    }
     std::filesystem::current_path(original);
     std::filesystem::remove_all(directory);
     return 0;

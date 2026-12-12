@@ -170,6 +170,15 @@ int main(int argc, char* argv[]) {
         std::printf("[node-run] cannot use node home %s: %s\n", home.c_str(), directory_error.message().c_str());
         return 73;
     }
+    // A test node finds its peers from the test: it must not dial the seed hosts of the main network
+    {
+        auto settings  = Utils::read_settings();
+        settings.seeds = std::vector<std::string> {};
+        if (!Utils::write_settings(settings)) {
+            std::printf("[node-run] cannot write the settings of %s\n", home.c_str());
+            return 73;
+        }
+    }
 
     // For a joining node, the peer is its gateway, and the node id is fresh before the node starts
     if (mode == "join" || mode == "light") {
