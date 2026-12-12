@@ -591,6 +591,18 @@ namespace ExtraChain::Consensus {
         return std::optional<Proposal>(std::move(value.value()));
     }
 
+    std::expected<bool, ConsensusError> SafetyStore::has_batch(std::string_view header_hash) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open()) {
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        }
+        return !database_
+                    ->select("SELECT hash FROM consensus_batches WHERE hash = ?",
+                             "consensus_batches",
+                             { { "hash", std::string(header_hash) } })
+                    .empty();
+    }
+
     std::expected<std::optional<SectionBatchData>, ConsensusError> SafetyStore::load_batch(
         std::string_view header_hash) {
         std::lock_guard lock(mutex_);

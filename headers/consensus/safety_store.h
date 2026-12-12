@@ -55,6 +55,8 @@ namespace ExtraChain::Consensus {
         std::expected<std::vector<Proposal>, ConsensusError> load_proposals(std::uint64_t minimum_height);
         std::expected<std::optional<Proposal>, ConsensusError>         load_proposal(std::string_view header_hash);
         std::expected<std::optional<SectionBatchData>, ConsensusError> load_batch(std::string_view header_hash);
+        // Only whether a batch row exists: the payload is not read.
+        std::expected<bool, ConsensusError> has_batch(std::string_view header_hash);
         // Replaces stored batches below the height by their manifests, a bounded number per
         // call. The sections stay in the DAG; the manifest keeps what the DAG cannot give back
         // (previous_section_root), so the batch can be rebuilt exactly.
