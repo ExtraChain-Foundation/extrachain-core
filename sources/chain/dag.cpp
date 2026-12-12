@@ -308,7 +308,7 @@ std::expected<void, TransactionProveError> Dag::network_transaction(const Transa
         if (status_ != DagStatus::Ready) {
             // Update sync target if transaction section is ahead but within reasonable range
             if (transaction.section() > sync_last_index_
-                && transaction.section() <= sync_last_index_ + 15) {
+                && transaction.section() <= sync_last_index_ + DAG_SECTION_WINDOW) {
                 sync_last_index_ = transaction.section();
                 emit node->dagSyncStart(current_section_, sync_last_index_);
             }
@@ -359,6 +359,25 @@ std::expected<void, TransactionProveError> Dag::network_transaction(const Transa
             if (tx.section() < this->current_section()) {
                 // need sync?
             }
+
+#ifndef IS_APP_CLIENT
+            // start_check returns at once for a Ready server node, so a full node that
+            // fell more than the window behind (after a stop or a long block of the event
+            // loop) never synced again. It wrote its own sections from the transactions of
+            // the clients that follow it, and the network split in two (2026-12-08).
+            // The transaction is not verified yet, so it only starts a check: the node
+            // stays Ready, and only the answer of a full node can start a sync.
+            const auto now = Utils::current_date_ms();
+            if (status_ == DagStatus::Ready && mode_ == DagMode::Full
+                && tx.section() > this->current_section() + SectionId(DAG_SECTION_WINDOW)
+                && now >= behind_check_next_ms_) {
+                behind_check_next_ms_ = now + BEHIND_CHECK_INTERVAL_MS;
+                eLog("[Dag] Traffic beyond the window: {} -> {}, ask the full nodes",
+                     this->current_section().to_string(NumeralBase::Dec),
+                     tx.section().to_string(NumeralBase::Dec));
+                this->start_behind_check();
+            }
+#endif
         }
     } else {
         eLog("[Dag] Transaction from network approved: {}", transaction);
@@ -967,7 +986,7 @@ TransactionProveError Dag::prove_transaction(const Transaction &tx, const std::s
         // TODO: Additional section validation could be added here
     }
 
-    if ((current_section_ - tx.section()).abs() > 15) {
+    if ((current_section_ - tx.section()).abs() > DAG_SECTION_WINDOW) {
         return TransactionProveError::TooSectionDiff;
     }
 
@@ -1340,6 +1359,12 @@ void Dag::start_sync() {
         this->set_status(DagStatus::Sync);
     }
 
+    // a late answer to a behind check must not run the check branch after this sync
+    if (behind_check_start_ms_ != 0) {
+        behind_check_start_ms_ = 0;
+        check_status_          = DagSyncStatus::None;
+    }
+
     last_info_.clear();
     set_sync_status(DagSyncStatus::LastInfo);
     requests_count_ = 1; // std::max(1, node->network()->active_connections_count() - 1);
@@ -1375,6 +1400,23 @@ void Dag::start_check() {
                                   MessageStatus::Request);
 
     eLog("BC 9 start_check");
+}
+
+void Dag::start_behind_check() {
+    // a check without an answer keeps check_status_ at LastInfo, so it is not a guard here:
+    // the caller limits the rate, and each check starts with an empty answer set
+    if (status_ != DagStatus::Ready) {
+        return;
+    }
+
+    last_info_.clear();
+    behind_check_start_ms_ = Utils::current_date_ms();
+    check_status_          = DagSyncStatus::LastInfo;
+    requests_count_ = 1;
+    node->network()->send_message(true,
+                                  MessageType::DagSyncLastInfo,
+                                  SendMode::Neighbours,
+                                  MessageStatus::Request);
 }
 
 void Dag::network_status_sync_request(const Responder &responder) {
@@ -1440,6 +1482,28 @@ void Dag::network_status_sync_response(const DagLastInfo &last_info, const Respo
         && zero_section->middle() < last_info.zero_date) {
         // TODO: clear dag?
         // this->clear_dag();
+    }
+
+    // Answer to a behind check of a Ready node: only a full node beyond the acceptance
+    // window starts a sync. handle_sync_request is not used here, because it also starts
+    // a sync for a peer one section ahead or with a newer control, which is normal skew.
+    // A regular sync clears the behind check in start_sync, so its answers do not come here.
+    if (behind_check_start_ms_ != 0 && check_status_ == DagSyncStatus::LastInfo) {
+        const bool expired = status_ != DagStatus::Ready
+                             || Utils::current_date_ms() - behind_check_start_ms_ > BEHIND_CHECK_INTERVAL_MS;
+        if (!expired && last_info.last_section_id > current_section_ + SectionId(DAG_SECTION_WINDOW)) {
+            eLog("[Dag] A full node is at {}, this node at {}: start sync",
+                 last_info.last_section_id.to_string(NumeralBase::Dec),
+                 current_section_.to_string(NumeralBase::Dec));
+            this->start_sync(); // ends the behind check
+            return;
+        }
+
+        if (expired) {
+            behind_check_start_ms_ = 0;
+            check_status_          = DagSyncStatus::None;
+        }
+        return;
     }
 
     int count = 1; // std::min(requests_count_, min_req_count_);
@@ -2021,9 +2085,9 @@ void Dag::handle_sync_request() {
                 // (measured: 65 → 137 in two minutes, while it rejected every incoming
                 // transaction as TooSectionDiff — 467 rejections against ~120 on healthy
                 // peers). See docs/TODO.md 0.75.
-                // 15 = the acceptance window enforced in prove_transaction (dag.cpp:987).
+                // DAG_SECTION_WINDOW = the acceptance window enforced in prove_transaction.
                 // Beyond it we are not merely lagging, we are rejecting live traffic.
-                if (info.last_section_id > my_index + SectionId(15)) {
+                if (info.last_section_id > my_index + SectionId(DAG_SECTION_WINDOW)) {
                     need_sync = true;
                 } else {
                     need_recontrol = true;
@@ -2741,6 +2805,23 @@ std::optional<DagControl> Dag::find_last_control(const SectionId from, bool disa
                 return std::nullopt;
             }
         }
+
+        // The full search reads only the sections that can hold a control and has no
+        // distance limit. With the old limit of 1000 sections, a node that lost more
+        // controls than that generated the whole chain again from section 0.
+        const SectionId start = from < 0 ? current_section_ : from;
+        for (SectionId i = start - start % CONTROL_INTERVAL_MOD; i >= SectionId(0); i -= CONTROL_INTERVAL_MOD) {
+            if (i < first_saved_section_) {
+                break;
+            }
+
+            auto control = this->read_control(i);
+            if (control.has_value()) {
+                return control;
+            }
+        }
+
+        return std::nullopt;
     }
 
     for (SectionId i = from < 0 /*|| from > current_section_*/ ? current_section_ : from; i >= SectionId(0); i--) {
@@ -2898,7 +2979,10 @@ std::optional<std::string> Dag::generate_hash_from_section(const SectionId &star
 
     generating = true;
 
+    // One line per interval filled the log during a generation from section 0 (765,000
+    // lines) and removed the lines that showed its cause. Log the progress instead.
     SectionId current_start = start == SectionId(0) ? SectionId(1) : start;
+    SectionId last_end      = SectionId(-1);
     for (; current_start <= current_section_ && current_start < current_section_;
          current_start += CONTROL_INTERVAL) {
         if (current_start + CONTROL_INTERVAL > current_section_) {
@@ -2910,6 +2994,13 @@ std::optional<std::string> Dag::generate_hash_from_section(const SectionId &star
         }
 
         this->generate_hash_for_interval(current_start, last_hash);
+        last_end = current_start + CONTROL_INTERVAL_DIFF;
+
+        if (current_start % 1000000 == 1) {
+            eLog("[Dag] Generating controls from {}: at {}",
+                 start.to_string(NumeralBase::Dec),
+                 current_start.to_string(NumeralBase::Dec));
+        }
 
         if (current_start % 600 == 1) {
             if (!node_enabled.load()) {
@@ -2920,6 +3011,11 @@ std::optional<std::string> Dag::generate_hash_from_section(const SectionId &star
                 emit node->dagControlProgress(current_start);
             }
         }
+    }
+
+    // A cache step makes one interval and logs it itself ("Cache from").
+    if (last_end != SectionId(-1) && last_end - start >= CONTROL_INTERVAL) {
+        eLog("[Dag] Controls from {} to {}", start.to_string(NumeralBase::Dec), last_end.to_string(NumeralBase::Dec));
     }
 
     generating = false;
@@ -2959,14 +3055,6 @@ std::optional<std::string> Dag::hash_interval(const SectionId &from, const Secti
     std::string section_hashs;
 
     // TODO: if first < from or to
-
-    if (status_ != DagStatus::Sync) {
-        eLog("[Dag] Hash interval from {} to {}, from 0x{} to 0x{}",
-             from.to_string(NumeralBase::Dec),
-             to.to_string(NumeralBase::Dec),
-             from,
-             to);
-    }
 
     // current or to?
     if (to > current_section_) {
@@ -3160,29 +3248,58 @@ void Dag::network_request_control_section(const DagControlRangeRequest &control_
         return;
     }
 
-    DagControlRangeResponse control_response { .from = control_request.from, .to = control_request.to };
-    SectionId               from = SectionId(-1);
+    // A control is missing when a section changed after its control was written. Only the
+    // chain from the control before the first missing one is generated again, up to the
+    // cache section. Do not clear the controls above it: with more than 1000 sections
+    // without a control, start_control generated the whole chain from section 0 on the
+    // event loop (2026-12-08: 59 minutes, and the node fell out of the network).
+    SectionId first_missing = SectionId(-1);
+    for (SectionId s = control_request.from; s <= control_request.to && s <= cache_.section();
+         s += CONTROL_INTERVAL_MOD) {
+        if (!this->read_control(s).has_value()) {
+            first_missing = s;
+            break;
+        }
+    }
 
-    for (SectionId s = control_request.from; s <= control_request.to; s += CONTROL_INTERVAL_MOD) {
+    if (first_missing != SectionId(-1)) {
+        auto base = first_missing > SectionId(0) ? this->find_last_control(first_missing - SectionId(1), true)
+                                                 : std::nullopt;
+        // The generation runs on the event loop up to the cache section; a peer must not
+        // be able to start a long one.
+        if (base.has_value() && cache_.section() - base->section_id <= SectionId(CONTROL_REGEN_MAX_SECTIONS)) {
+            eLog("[Dag] Control {} is missing, generate controls from {}",
+                 first_missing.to_string(NumeralBase::Dec),
+                 base->section_id.to_string(NumeralBase::Dec));
+            this->generate_hash(base->section_id + SectionId(1), Force::None);
+        } else {
+            eWarning("[Dag] Control {} is missing, the controls are not generated again for a peer",
+                     first_missing.to_string(NumeralBase::Dec));
+        }
+    }
+
+    // The receiver reads the first control as the start of the range and an empty answer
+    // as the end of its search. The answer is cut at the own cache section (controls above
+    // it do not exist yet) and is otherwise complete; else there is no answer, and the
+    // search of the receiver times out and asks again.
+    const SectionId cache_top = cache_.section() - cache_.section() % CONTROL_INTERVAL_MOD;
+    const SectionId answer_to = control_request.to < cache_top ? control_request.to : cache_top;
+    if (cache_.section() < SectionId(0) || answer_to < control_request.from) {
+        return;
+    }
+
+    DagControlRangeResponse control_response { .from = control_request.from, .to = answer_to };
+    for (SectionId s = control_request.from; s <= answer_to; s += CONTROL_INTERVAL_MOD) {
         auto dag_control = this->read_control(s);
         if (!dag_control.has_value()) {
-            eLog("[Dag] network_request_control_section Can't send control {}, try to regen...", s);
-
-            if (s % 20 == 0) {
-                from = s;
-            }
-
-            continue;
+            eLog("[Dag] No control {} for the range {} to {}, no answer",
+                 s.to_string(NumeralBase::Dec),
+                 control_request.from.to_string(NumeralBase::Dec),
+                 control_request.to.to_string(NumeralBase::Dec));
+            return;
         }
 
         control_response.controls.emplace_back(dag_control.value());
-    }
-
-    if (from != -1) {
-        this->clear_controls(from);
-        this->start_control(Force::Active);
-        this->network_request_control_section(control_request, responder);
-        return;
     }
 
     // eTemp("[Dag] Sended control response: {}, {}", control_response.from, control_response.to);
