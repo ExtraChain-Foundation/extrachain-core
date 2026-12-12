@@ -17,6 +17,8 @@ set(EXTRACHAIN_STATIC_BUILD true)
 option(EXTRACHAIN_BUILD_QT_COMPAT_TESTS "Build tests for the optional Qt compatibility library" OFF)
 set(EXTRACHAIN_BUILD_QT_COMPAT ${EXTRACHAIN_BUILD_QT_COMPAT_TESTS} CACHE BOOL "" FORCE)
 include(../CMakeLists.txt)
+# A test node finds its peers from its test: it must not dial the seed hosts of the main or the test network
+target_compile_definitions(extrachain-core PUBLIC EXTRACHAIN_NO_SEEDS)
 
 function(add_core_test_executable target)
     add_executable(${target} ${ARGN})

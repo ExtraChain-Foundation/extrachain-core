@@ -146,10 +146,12 @@ for i in 2 3 4 5 6 7; do sudo ifconfig lo0 alias 127.0.0.$i up; done
 - **Start:** `Popen([BIN, "--current-dir", ".", "--login", L, "--password", P,
   "--debug-logs"], cwd=nodedir, env=..., stdin=fd, stdout=logf)`. First node of a network:
   `--core --dag-genesis`; the rest: `--join` plus a `.settings` with `first_node`.
-- **No main network seeds:** a node with an empty address book dials the seed hosts built into
-  the release (the main network). A test node writes `"seeds": []` in its `.settings`: it then
-  dials only the peers of the test. `extrachain-node-run` writes it at each start. A list of
-  addresses in `seeds` replaces the built-in seeds, for example for a private network.
+- **No seed hosts:** a node with an empty address book dials the seed hosts built into the
+  library (the main network in Release, the test network in Debug). The test build
+  (`tests/CMakeLists.txt`) defines `EXTRACHAIN_NO_SEEDS`, so a test node has no built-in seeds and
+  dials only the peers of its test. `extrachain-node-run` also writes `"seeds": []` in its
+  `.settings`. A list of addresses in `seeds` replaces the built-in seeds of any build, for
+  example for a private network.
 - **Commands:** through a named FIFO opened with `os.open(fifo, os.O_RDWR)` — `O_RDWR`
   specifically, so the writer never blocks and the node reads line by line.
 - **Failure injection:** `kill -9` for a hard drop, `SIGSTOP`/`SIGCONT` to freeze a node
