@@ -408,6 +408,11 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<std::string, ConsensusError> ConsensusService::submit_stake_deposit(std::string amount) {
+        // A node that cannot pack has weight only in the bootstrap epochs, and the ExC stay locked after them.
+        // In those epochs a phone is a participant that sleeps: phones with more than 1/3 of the weight that
+        // sleep at the same time stop the finality, and without final blocks no later set can leave them out.
+        if (!Packing::available())
+            return std::unexpected(ConsensusError::StoragePackingUnavailable);
         std::lock_guard lock(mutex_);
         const auto&     account = node_.account_controller()->system_actor();
         if (!consensus_ || account.empty())

@@ -40,7 +40,7 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | Storage weight | Packed filler units, checks by checkers that the sortition selects, weight for each epoch | Done in the first version (see "Storage weight"). Client data with Reed-Solomon parts, slots, repair, and the 10% limit are open |
 | Registries | Token allocations from the history, ROCC mint in its contract, toolchains by package hash, Thoth in the account namespace, owner-only vectors | Done (see "Network actor") |
 | Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network carries its document since its restart on protocol 9; the main network document waits for the owner values |
-| Entry and exit | `ConsensusService::submit_stake_deposit`, `submit_stake_exit`, `stake_status`; the node makes its own keys at the first deposit | Done in Core (`stake-entry`). The console calls it (`stake` commands and `/stake/*` API). The applications do not call it yet. See `OPERATOR_GUIDE.md` |
+| Entry and exit | `ConsensusService::submit_stake_deposit`, `submit_stake_exit`, `stake_status`; the node makes its own keys at the first deposit. A build without RandomX (the mobile applications) refuses a deposit with `StoragePackingUnavailable` | Done in Core (`stake-entry`). The console calls it (`stake` commands and `/stake/*` API). The applications do not call it yet. See `OPERATOR_GUIDE.md` |
 | Test network | Attacks: 1/3 faulty weight, isolation, censorship, mass failure, entry, exit; start values and checks | Short tests done (`consensus-simulation`, `stake-entry`, `TEST_NETWORK.md`). Long runs and real partitions are open |
 
 The test values: epochs of 1 hour, an evidence period of 21 epochs, a penalty of 5%, and a minimum
@@ -138,7 +138,10 @@ Limits of the first version:
   in 0.7 % of the rounds; with 256 seats this is about 4e-7. A participant that loses its units loses
   its weight after about 6 failed rounds (3 hours) instead of 2 (1 hour).
 - A node that cannot start RandomX (a build without it, as the mobile applications are, or no
-  memory) neither packs nor checks: a check without the unit would fail an honest participant. A
+  memory) neither packs nor checks: a check without the unit would fail an honest participant.
+  A build without RandomX also refuses a stake deposit: its stake would have weight only in the
+  bootstrap epochs, and phones that sleep at the same time with more than 1/3 of the weight stop the
+  finality. A phone takes part in mining with its datasets. A
   node without the memory of the fast mode uses the light mode.
 - Checks go before the packing on the worker thread, so that a long packing does not delay the
   results past the next round.

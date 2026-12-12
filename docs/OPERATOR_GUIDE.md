@@ -14,6 +14,11 @@ permission: each node checks the requests by the stake rules.
 
 ## Enter
 
+A node of a build without RandomX (the mobile applications) cannot enter: `submit_stake_deposit` returns
+`StoragePackingUnavailable`. Such a node cannot pack storage units, so its stake would have weight only in
+the bootstrap epochs, and a phone that sleeps as a participant puts the finality at risk. A phone takes part
+in mining with its datasets.
+
 The application calls `ConsensusService::submit_stake_deposit(amount)`. In the console, use the command
 `stake deposit <amount>` or `POST /stake/deposit` of the console API. The amount is in ExC with at most
 8 decimals. The node then:
