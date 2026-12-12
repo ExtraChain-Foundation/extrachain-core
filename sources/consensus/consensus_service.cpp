@@ -4360,7 +4360,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::DataUnavailable);
         }
         auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(
-            stake_participants(finalized_mining_.value().state, next.epoch + 1));
+            stake_participants(finalized_mining_.value().state, next.epoch + 1, last.header.logical_time));
         if (participants.value().empty()) {
             eWarning("[Shadow] The stake state gives no participant for epoch {} (bootstrap epochs {}, no proven "
                      "storage): the {} participants of epoch {} stay, and stake entries and exits do not change them",

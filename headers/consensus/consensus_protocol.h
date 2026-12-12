@@ -65,7 +65,10 @@ namespace ExtraChain::Consensus {
         // The packed units that the stake of the sender keeps. The metadata is the decimal count.
         StorageUnits,
         // The result of one storage check of a checker. The metadata is a StorageAttestation.
-        StorageAttest
+        StorageAttest,
+        // The node of the stake is online. No metadata. A stake without a request for InactiveEpochs
+        // epochs has no weight (stake_state.h).
+        StakeActive
     };
 
     enum class IntentStatus : std::uint8_t {
@@ -87,6 +90,7 @@ namespace ExtraChain::Consensus {
         case IntentOperation::StakeEvidence:
         case IntentOperation::StorageUnits:
         case IntentOperation::StorageAttest:
+        case IntentOperation::StakeActive:
             return true;
         default:
             return false;

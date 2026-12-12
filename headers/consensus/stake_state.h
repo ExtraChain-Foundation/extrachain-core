@@ -25,9 +25,16 @@ namespace ExtraChain::Consensus {
         // The packed units that the participant declared, and the checks of the last rounds by round.
         std::uint64_t                             storage_units = 0;
         std::map<std::uint64_t, PackedCheckRound> storage_checks;
+        // The block time of the last request of the account: a deposit, StakeActive, or a storage request.
+        std::uint64_t active_time = 0;
 
-        MSGPACK_DEFINE(record, units, release_time, penalized, storage_units, storage_checks)
+        MSGPACK_DEFINE(record, units, release_time, penalized, storage_units, storage_checks, active_time)
     };
+
+    // A stake without a request in this many epochs has no weight, also in the bootstrap epochs: when its
+    // node is offline, the participants that are online keep the quorum. The node sends StakeActive each
+    // half epoch.
+    inline constexpr std::uint64_t InactiveEpochs = 3;
 
     // Two votes of one participant for different blocks in the same view and step.
     struct DoubleVoteEvidence {
@@ -51,8 +58,10 @@ namespace ExtraChain::Consensus {
                                                                       std::string_view         vrf_public_key,
                                                                       std::string              node_identifier);
 
-    // A deposit: the Burn transaction of a StakeDeposit intent.
-    std::expected<void, ConsensusError> apply_stake_deposit(MiningState& state, const IntentEnvelope& envelope);
+    // A deposit: the Burn transaction of a StakeDeposit intent; `parent_time` is the block time.
+    std::expected<void, ConsensusError> apply_stake_deposit(MiningState&          state,
+                                                            const IntentEnvelope& envelope,
+                                                            std::uint64_t         parent_time);
     // An exit or evidence of a fault; `parent_time` is the block time that the batch carries.
     std::expected<void, ConsensusError> apply_stake_request(MiningState&          state,
                                                             const IntentEnvelope& envelope,
@@ -60,12 +69,21 @@ namespace ExtraChain::Consensus {
     // Removes the stakes whose release time came, and gives the units that go back to each account.
     StakeReleases release_stakes(MiningState& state, std::uint64_t parent_time);
 
-    // The weight of a stake in an epoch: min(proven packed units, storage_factor * stake coins) after
-    // the bootstrap epochs, the stake coins alone before them. Zero for a stake that does not take part.
-    std::uint64_t stake_weight(const MiningState& state, const StakeEntry& entry, std::uint64_t epoch);
+    // True when the account sent a request in the last InactiveEpochs epochs before `time`.
+    [[nodiscard]] bool stake_active(const MiningState& state, const StakeEntry& entry, std::uint64_t time);
+
+    // The weight of a stake in an epoch that the state at block time `time` gives: min(proven packed
+    // units, storage_factor * stake coins) after the bootstrap epochs, the stake coins alone before them.
+    // Zero for a stake that does not take part or is not active.
+    std::uint64_t stake_weight(const MiningState& state,
+                               const StakeEntry&  entry,
+                               std::uint64_t      epoch,
+                               std::uint64_t      time);
 
     // The participants of an epoch from the stake state, by stake_weight. Empty when nobody qualifies.
-    std::vector<ValidatorRecord> stake_participants(const MiningState& state, std::uint64_t epoch);
+    std::vector<ValidatorRecord> stake_participants(const MiningState& state,
+                                                    std::uint64_t      epoch,
+                                                    std::uint64_t      time);
 
     // The stake of one account as an operator sees it.
     struct StakeStatus {

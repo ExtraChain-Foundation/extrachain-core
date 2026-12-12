@@ -263,7 +263,8 @@ namespace ExtraChain::Consensus {
                                                     boundary,
                                                     consensus_->mining_policy(),
                                                     consensus_->start().stake,
-                                                    consensus_->start().participants);
+                                                    consensus_->start().participants,
+                                                    consensus_->start().start_time_ms);
         if (!initial.has_value())
             return std::unexpected(initial.error());
         MiningSnapshot  snapshot { { }, initial.value() };

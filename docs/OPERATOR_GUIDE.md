@@ -74,6 +74,8 @@ Logs to monitor:
 - `Shadow certification enabled for epoch <e> with <n> validators` at each start and epoch.
 - `Finalized height <h> at Dag section <s>` while blocks become final.
 - `[Storage] ...` warnings: packing, declarations, and checks that failed.
+- `[Stake] StakeActive was not sent`: the node could not say that it is online. A stake without a
+  request for 3 epochs has no weight until the node sends one again.
 
 ## Leave
 
@@ -92,6 +94,8 @@ it, and the account cannot add to it.
 - Keep a protected copy of `identity.msgpack`. If it is lost, the node makes new keys at the next
   deposit, and that deposit replaces the record.
 - To upgrade, stop the node, replace the binary, and start it. Keep the `consensus/` folder.
+- Keep the node online. The node sends `StakeActive` each half epoch. After 3 epochs without a request
+  the stake has no weight in the next sets; it gets the weight again after the next request.
 
 ## Other node settings
 

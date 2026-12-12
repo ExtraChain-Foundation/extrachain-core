@@ -40,6 +40,17 @@ namespace ExtraChain::Consensus {
                                                                             : left + right;
         }
 
+        std::uint64_t activity_window(const StakeParameters& stake) {
+            const auto limit = std::numeric_limits<std::uint64_t>::max();
+            return stake.epoch_duration_ms > limit / InactiveEpochs ? limit
+                                                                    : InactiveEpochs * stake.epoch_duration_ms;
+        }
+
+        void mark_active(MiningState& state, const ActorId& account, std::uint64_t time) {
+            if (const auto entry = state.stakes.find(account.to_string()); entry != state.stakes.end())
+                entry->second.active_time = std::max(entry->second.active_time, time);
+        }
+
         // The other entries must not use the keys or the node of the new record: one participant has one
         // record in a set.
         bool unique_record(const MiningState& state, const std::string& actor, const ValidatorRecord& record) {
@@ -103,7 +114,9 @@ namespace ExtraChain::Consensus {
         return Utils::to_base64(MessagePack::serialize(record.value()));
     }
 
-    std::expected<void, ConsensusError> apply_stake_deposit(MiningState& state, const IntentEnvelope& envelope) {
+    std::expected<void, ConsensusError> apply_stake_deposit(MiningState&          state,
+                                                            const IntentEnvelope& envelope,
+                                                            std::uint64_t         parent_time) {
         const auto& intent = envelope.intent;
         if (intent.operation != IntentOperation::StakeDeposit || intent.network_id != state.network
             || !intent.receiver.is_zero() || !intent.token.is_zero())
@@ -123,6 +136,7 @@ namespace ExtraChain::Consensus {
         record.value().weight = 1;
         entry.record          = std::move(record.value());
         entry.units += units.value();
+        entry.active_time = std::max(entry.active_time, parent_time);
         return { };
     }
 
@@ -130,8 +144,21 @@ namespace ExtraChain::Consensus {
                                                             const IntentEnvelope& envelope,
                                                             std::uint64_t         parent_time) {
         const auto& intent = envelope.intent;
-        if (is_storage_operation(intent.operation))
-            return apply_storage_request(state, envelope, parent_time);
+        if (is_storage_operation(intent.operation)) {
+            const auto applied = apply_storage_request(state, envelope, parent_time);
+            if (applied.has_value())
+                mark_active(state, intent.sender, parent_time);
+            return applied;
+        }
+        if (intent.operation == IntentOperation::StakeActive) {
+            const auto entry = state.stakes.find(intent.sender.to_string());
+            if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
+                || intent.amount != "0" || !envelope.metadata.empty() || entry == state.stakes.end()
+                || entry->second.release_time != 0)
+                return std::unexpected(ConsensusError::InvalidIntent);
+            mark_active(state, intent.sender, parent_time);
+            return {};
+        }
         if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
             || intent.amount != "0")
             return std::unexpected(ConsensusError::InvalidIntent);
@@ -178,9 +205,16 @@ namespace ExtraChain::Consensus {
         return released;
     }
 
-    std::uint64_t stake_weight(const MiningState& state, const StakeEntry& entry, std::uint64_t epoch) {
+    bool stake_active(const MiningState& state, const StakeEntry& entry, std::uint64_t time) {
+        return saturating_add(entry.active_time, activity_window(state.stake)) >= time;
+    }
+
+    std::uint64_t stake_weight(const MiningState& state,
+                               const StakeEntry&  entry,
+                               std::uint64_t      epoch,
+                               std::uint64_t      time) {
         const auto& stake = state.stake;
-        const auto  coins = active_stake_coins(state, entry);
+        const auto  coins = stake_active(state, entry, time) ? active_stake_coins(state, entry) : 0;
         if (coins == 0 || epoch <= stake.bootstrap_epochs)
             return coins;
         const auto bound =
@@ -190,10 +224,12 @@ namespace ExtraChain::Consensus {
         return std::min(proven_storage_units(entry, stake), bound);
     }
 
-    std::vector<ValidatorRecord> stake_participants(const MiningState& state, std::uint64_t epoch) {
+    std::vector<ValidatorRecord> stake_participants(const MiningState& state,
+                                                    std::uint64_t      epoch,
+                                                    std::uint64_t      time) {
         std::vector<ValidatorRecord> records;
         for (const auto& [actor, entry] : state.stakes) {
-            const auto weight = stake_weight(state, entry, epoch);
+            const auto weight = stake_weight(state, entry, epoch, time);
             if (weight == 0)
                 continue;
             auto record   = entry.record;

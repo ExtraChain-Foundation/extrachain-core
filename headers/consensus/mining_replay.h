@@ -6,13 +6,15 @@
 
 namespace ExtraChain::Consensus {
     // The state at the start. The first participants of the start document have the stake that they
-    // declare: without it, the first deposit after the start would replace all of them.
+    // declare: without it, the first deposit after the start would replace all of them. They are active
+    // from `start_time`.
     std::expected<MiningState, ConsensusError> configure_mining_state(
         const ActorId&                             network,
         std::uint64_t                              boundary,
         const std::optional<MiningEmissionPolicy>& policy,
         const StakeParameters&                     stake        = {},
-        const std::vector<ValidatorRecord>&        participants = {});
+        const std::vector<ValidatorRecord>&        participants = {},
+        std::uint64_t                              start_time   = 0);
 
     // One mining or stake request on the state, at the time of its batch.
     std::expected<void, ConsensusError> apply_mining_state_request(MiningState&                               state,
