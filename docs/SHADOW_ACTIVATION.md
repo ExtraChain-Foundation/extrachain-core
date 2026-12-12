@@ -184,6 +184,8 @@ operators start a new chain of the same network from the last final state:
    `extrachain-shadow-bundle --prepare <data> <login-hash>`. It must print the boundary
    `activation_dag_section - 20` of the new document. Without the seal, a participant does not start
    and logs error 31 (`BootstrapIncomplete`).
+   After the start, send one transfer: the new chain makes its first height only for a request, and the
+   nodes send `StakeActive` only after it.
 5. Release Core with the new document in `resources/consensus/<network>/start.msgpack` and start the
    nodes. A node that finds another start document in its `consensus/` folder moves the files of the old
    chain into `set-aside-start-<old hash>-<time>`. It keeps `identity.msgpack`, because the stake
