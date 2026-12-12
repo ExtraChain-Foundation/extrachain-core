@@ -89,10 +89,10 @@ Owner decisions of 2026-12-08 for the first version:
 | Step | Rule |
 | --- | --- |
 | Declaration | A `StorageUnits` request of the stake account declares the count of units. A new count removes the earlier checks |
-| Checker seats | In each round of `check_round_ms` (30 minutes), each other active participant calculates its VRF of the network, the participant, and the round. `Sortition::seats(output, coins, all coins, checker_seats)` gives its seats (64 expected) |
+| Checker seats | In each round of `check_round_ms` (30 minutes), each other active participant calculates its VRF of the network, the participant, and the round. `Sortition::seats(output, coins, all coins, checker_seats)` gives its seats (`extrachain-shadow-bundle` writes 16 expected seats into new start documents; the test network document and older snapshots have 64) |
 | Challenge | The VRF output selects one unit and `check_blocks` blocks of 1 KiB. The checker sends message 136 and expects message 137 within `check_answer_ms + check_network_ms` (1 s + 1 s) |
 | Result | The checker makes the unit again (fast mode with the 288 MiB dataset by default) and compares the blocks. A `StorageAttest` request carries the round, the VRF proof, and the result |
-| State | Each stake entry keeps the declared units and, for the last 4 rounds, the checked and the accepted seats. A result counts in its round and in the next round, one time for each checker |
+| State | Each stake entry keeps the declared units and, for the last `storage_check_rounds()` rounds, the checked and the accepted seats: enough rounds for 256 expected seats, at least 4 (16 rounds with 16 seats, 4 rounds with 64 seats). A result counts in its round and in the next round, one time for each checker |
 | Weight | The units count when the accepted seats are at least `check_pass_basis_points` (66.67%) of the checked seats. After `bootstrap_epochs`, the weight is `min(proven units, storage_factor × coins)` |
 
 Node settings: `EXC_STORAGE_UNITS` is the count of units to pack and declare (0 by default).
@@ -109,6 +109,12 @@ Limits of the first version:
   much stake is selected for almost each participant. Thus each checker does in a round only the
   checks that fit a quarter of one core (`storage_check_budget`, from its measured unit time), the
   checks with the most seats first. The other seats of the round are not checked.
+- New start documents have 16 checker seats instead of 64, so a checker does four times fewer checks: a
+  checker with 5 % of the stake is selected for 55 % of the participants instead of 96 %. The pass
+  rule then counts 16 rounds instead of 4, so that it counts the same 256 expected seats. With 16
+  seats and 4 rounds, 20 % of lying checker weight would remove the weight of an honest participant
+  in 0.7 % of the rounds; with 256 seats this is about 4e-7. A participant that loses its units loses
+  its weight after about 6 failed rounds (3 hours) instead of 2 (1 hour).
 - A node that cannot start RandomX (a build without it, as the mobile applications are, or no
   memory) neither packs nor checks: a check without the unit would fail an honest participant. A
   node without the memory of the fast mode uses the light mode.

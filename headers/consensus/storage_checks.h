@@ -34,8 +34,14 @@ namespace ExtraChain::Consensus {
     struct MiningState;
     struct StakeEntry;
 
-    // The check rounds that the state keeps for each participant.
-    inline constexpr std::uint64_t StorageCheckRounds = 4;
+    // The checker seats that the pass rule of a participant counts: with fewer seats a few lying checkers
+    // remove the weight of an honest participant too often. With 20 % lying weight and 256 seats an
+    // honest participant fails a round with a probability of about 4e-7.
+    inline constexpr std::uint64_t StorageCheckSeats = 256;
+    // The rounds of the shortest check window.
+    inline constexpr std::uint64_t MinimumStorageCheckRounds = 4;
+    // The checker seats of new start documents: four times fewer checks than 64 seats, with 16 rounds.
+    inline constexpr std::uint64_t RecommendedCheckerSeats = 16;
     // The units that one participant can declare: 64 PiB with units of 64 MiB.
     inline constexpr std::uint64_t MaximumStorageUnits = 1ULL << 30;
 
@@ -131,6 +137,10 @@ namespace ExtraChain::Consensus {
                                                                                 const IntentEnvelope& envelope,
                                                                                 std::uint64_t         parent_time);
 
-    // Removes the check rounds that are older than StorageCheckRounds.
+    // The check rounds that the state keeps for each participant: enough rounds for StorageCheckSeats
+    // expected seats, at least MinimumStorageCheckRounds (4 rounds with 64 seats, 16 with 16 seats).
+    [[nodiscard]] EXTRACHAIN_EXPORT std::uint64_t storage_check_rounds(const StakeParameters& stake);
+
+    // Removes the check rounds that are older than storage_check_rounds().
     EXTRACHAIN_EXPORT void expire_storage_checks(MiningState& state, std::uint64_t parent_time);
 } // namespace ExtraChain::Consensus

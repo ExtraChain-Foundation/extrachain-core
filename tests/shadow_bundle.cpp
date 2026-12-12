@@ -35,6 +35,7 @@
 #include "consensus/consensus_protocol.h"
 #include "consensus/mining_epoch.h"
 #include "consensus/shadow_consensus.h"
+#include "consensus/storage_checks.h"
 #include "consensus/validator_set.h"
 #include "consensus/vrf.h"
 #include "core/extrachain_node.h"
@@ -334,6 +335,7 @@ int main(int argc, char* argv[]) {
         .seed                   = Utils::calculate_hash(network_id.to_string() + Utils::generate_random_hex(32)),
     };
     start.stake.minimum_stake_units = StandWeightUnits;
+    start.stake.checker_seats       = RecommendedCheckerSeats;
     // The first participants need time to pack and prove storage: until then the weight is the stake.
     start.stake.bootstrap_epochs = 24;
     if (const char* text = std::getenv("EXC_SHADOW_BOOTSTRAP_EPOCHS"); text != nullptr) {
