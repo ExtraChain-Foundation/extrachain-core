@@ -68,7 +68,9 @@ extrachain-shadow-bundle --participant /path/to/data <login-hash>
 The command makes the vote key and the VRF key in `consensus/identity.msgpack` (an existing identity
 stays), and signs `consensus/participant.msgpack` with the system account of the node. The stake of the
 participant belongs to this account, so the node itself sends its `StakeActive`, storage, and exit
-requests. It prints `participant network=<id> actor=<account> validator=<id>`. Only
+requests. The account of the node that created the network is the network actor, so its stake belongs to
+the network actor. An existing `identity.msgpack` stays, because the stake records name its keys: the
+command fails when that file is unreadable or does not match its validator identifier. It prints `participant network=<id> actor=<account> validator=<id>`. Only
 `participant.msgpack` leaves the node: the keys stay in `identity.msgpack`.
 
 Then, on one machine, collect the records. The tool needs:
@@ -83,7 +85,8 @@ extrachain-shadow-bundle /path/to/seed-copy homes/v0 homes/v1 ... homes/v7
 ```
 
 The tool checks the signatures of each record and that no account, vote key, or node identifier
-repeats. Then it writes `consensus/start.msgpack` into each participant directory.
+repeats. It refuses a directory that already has `start.msgpack`; other files in `consensus/` stay.
+Then it writes `consensus/start.msgpack` into each participant directory.
 
 ## 4. Distribute and start
 
