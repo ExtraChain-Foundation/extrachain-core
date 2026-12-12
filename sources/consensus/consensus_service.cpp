@@ -2728,9 +2728,8 @@ namespace ExtraChain::Consensus {
                                          20 * 256 - static_cast<std::size_t>(settlement.value().has_value()),
                                          consensus_->configuration().maximum_batch_bytes / 2,
                                          deferred_requests);
-            // The first height leaves the genesis certificate also without requests: the stake work of the
-            // nodes (StakeActive) starts only after it.
-            if (intents.empty() && !flush_pipeline && !mining_pending && highest.phase != Phase::Genesis) {
+            if (intents.empty() && !flush_pipeline && !mining_pending
+                && !(highest.phase == Phase::Genesis && consensus_->mining_policy().has_value())) {
                 return;
             }
             // An idle network proposed an empty height every second for mining alone. Requests and the
@@ -2839,7 +2838,8 @@ namespace ExtraChain::Consensus {
                 return;
             }
             if (batch.value().manifest.transaction_hashes.empty() && !intents.empty() && !flush_pipeline
-                && !mining_pending && highest.phase != Phase::Genesis)
+                && !mining_pending
+                && !(highest.phase == Phase::Genesis && consensus_->mining_policy().has_value()))
                 return;
             if (batch.value().manifest.payload_bytes > consensus_->configuration().maximum_batch_bytes) {
                 eWarning("[Shadow] Leader intent batch exceeds the configured byte limit");
