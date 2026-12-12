@@ -70,6 +70,10 @@ namespace ExtraChain::Consensus::Packing {
         };
     } // namespace
 
+    bool available() noexcept {
+        return true;
+    }
+
     struct Engine::State {
         randomx_flags    flags   = RANDOMX_FLAG_DEFAULT;
         randomx_cache*   cache   = nullptr;
@@ -183,6 +187,10 @@ namespace ExtraChain::Consensus::Packing {
 
 // A build without RandomX, as the mobile applications are, neither packs nor checks units
 namespace ExtraChain::Consensus::Packing {
+    bool available() noexcept {
+        return false;
+    }
+
     struct Engine::State { };
 
     Engine::Engine()

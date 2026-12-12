@@ -135,6 +135,11 @@ namespace ExtraChain::Consensus {
         return blocks;
     }
 
+    std::size_t storage_check_budget(const StakeParameters& stake, std::uint64_t unit_ms) {
+        return static_cast<std::size_t>(
+            std::max<std::uint64_t>(1, stake.check_round_ms / 4 / std::max<std::uint64_t>(unit_ms, 1)));
+    }
+
     std::uint64_t proven_storage_units(const StakeEntry& entry, const StakeParameters& stake) {
         if (entry.storage_units == 0)
             return 0;

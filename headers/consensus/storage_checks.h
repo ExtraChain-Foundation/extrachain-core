@@ -116,6 +116,12 @@ namespace ExtraChain::Consensus {
         std::string_view    unit,
         const PackedTarget& target);
 
+    // The checks that a checker does in one round when one unit takes `unit_ms` to make: a check makes the
+    // whole unit again, and a checker with much stake is selected for almost each participant. The checks
+    // take at most a quarter of one core; at least one check.
+    [[nodiscard]] EXTRACHAIN_EXPORT std::size_t storage_check_budget(const StakeParameters& stake,
+                                                                     std::uint64_t          unit_ms);
+
     // The units of a participant that count for its weight.
     [[nodiscard]] EXTRACHAIN_EXPORT std::uint64_t proven_storage_units(const StakeEntry&      entry,
                                                                        const StakeParameters& stake);

@@ -28,11 +28,14 @@ namespace ExtraChain::Consensus::Packing {
     inline constexpr std::size_t BlockBytes = 1024;
 
     enum class Mode {
-        // The 2080 MiB dataset: the speed of a participant that packs and checks.
+        // The 256 MiB dataset and the 32 MiB cache: the speed of a participant that packs and checks.
         Fast,
-        // The 256 MiB cache only: slower, for tests and small nodes.
+        // The 32 MiB cache only: about five times slower, for tests and small nodes.
         Light
     };
+
+    // False in a build without RandomX (the mobile applications): such a node neither packs nor checks.
+    [[nodiscard]] EXTRACHAIN_EXPORT bool available() noexcept;
 
     // Owns the RandomX cache and, in the fast mode, the dataset. The key is fixed for all networks, so a
     // node prepares it one time. unit() can run on many threads at the same time.

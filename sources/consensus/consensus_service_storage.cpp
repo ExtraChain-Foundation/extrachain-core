@@ -41,6 +41,9 @@ namespace ExtraChain::Consensus {
         constexpr auto        DeclarationInterval  = std::chrono::minutes(5);
         constexpr std::size_t MaximumPendingChecks = 4096;
         constexpr std::size_t MaximumResults       = 4096;
+        // The time of one unit until the node measured it (i9-13900KF: 6 s fast, 33 s light).
+        constexpr std::uint64_t AssumedFastUnitMs  = 15'000;
+        constexpr std::uint64_t AssumedLightUnitMs = 90'000;
 
         long long elapsed_ms(std::chrono::steady_clock::time_point from) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from)
@@ -91,7 +94,6 @@ namespace ExtraChain::Consensus {
     struct ConsensusService::StorageWork {
         std::filesystem::path directory;
         std::uint64_t         configured = configured_units();
-        Packing::Mode         mode       = configured_mode();
 
         // Service side, under the service mutex.
         struct PendingCheck {
@@ -114,6 +116,11 @@ namespace ExtraChain::Consensus {
         std::condition_variable           wake;
         std::deque<std::function<void()>> jobs;
         std::vector<CheckResult>          results;
+        Packing::Mode                     mode = configured_mode();
+        // The measured time of one unit; zero until the first one.
+        std::uint64_t unit_ms = 0;
+        // RandomX could not start (not in this build, or no memory): the node neither packs nor checks.
+        bool                              unavailable = !Packing::available();
         std::optional<PackingKey>         packing_key;
         std::uint64_t                     packing_target = 0;
         std::uint64_t                     packed         = 0;
@@ -136,11 +143,15 @@ namespace ExtraChain::Consensus {
                 thread.join();
         }
 
-        // The thread starts with the first job: a node without stake has none.
-        void post(std::function<void()> job) {
+        // The thread starts with the first job: a node without stake has none. A check goes before the
+        // packing: its result counts only in its round and the next one.
+        void post(std::function<void()> job, bool first = false) {
             {
                 std::lock_guard lock(mutex);
-                jobs.push_back(std::move(job));
+                if (first)
+                    jobs.push_front(std::move(job));
+                else
+                    jobs.push_back(std::move(job));
                 if (!thread.joinable())
                     thread = std::thread([this] {
                         run();
@@ -152,6 +163,31 @@ namespace ExtraChain::Consensus {
         bool stopped() {
             std::lock_guard lock(mutex);
             return stopping;
+        }
+
+        bool waiting_jobs() {
+            std::lock_guard lock(mutex);
+            return !jobs.empty();
+        }
+
+        bool can_pack() {
+            std::lock_guard lock(mutex);
+            return !unavailable;
+        }
+
+        void record_unit_time(long long elapsed) {
+            const auto      value = static_cast<std::uint64_t>(std::max<long long>(elapsed, 1));
+            std::lock_guard lock(mutex);
+            unit_ms = unit_ms == 0 ? value : (3 * unit_ms + value) / 4;
+        }
+
+        // The checks that fit into the budget of one round.
+        std::size_t check_budget(const StakeParameters& stake) {
+            std::lock_guard lock(mutex);
+            const auto      unit = unit_ms != 0                  ? unit_ms
+                                   : mode == Packing::Mode::Fast ? AssumedFastUnitMs
+                                                                 : AssumedLightUnitMs;
+            return storage_check_budget(stake, unit);
         }
 
         void run() {
@@ -175,21 +211,37 @@ namespace ExtraChain::Consensus {
             }
         }
 
-        // Worker only.
+        // Worker only. A node without the memory of the fast mode packs and checks in the light mode.
         Packing::Engine* prepare_engine() {
-            if (!engine) {
-                const auto cores   = std::thread::hardware_concurrency();
-                const auto started = std::chrono::steady_clock::now();
-                auto       created = Packing::Engine::create(mode, cores > 1 ? cores - 1 : 1);
-                if (!created.has_value()) {
-                    eWarning("[Storage] Packing is not available: {}", created.error());
+            if (engine)
+                return engine.get();
+            Packing::Mode selected;
+            {
+                std::lock_guard lock(mutex);
+                if (unavailable)
                     return nullptr;
-                }
-                engine = std::move(created.value());
-                eLog("[Storage] RandomX is ready in the {} mode in {} ms",
-                     mode == Packing::Mode::Fast ? "fast" : "light",
-                     elapsed_ms(started));
+                selected = mode;
             }
+            const auto cores   = std::thread::hardware_concurrency();
+            const auto started = std::chrono::steady_clock::now();
+            auto       created = Packing::Engine::create(selected, cores > 1 ? cores - 1 : 1);
+            if (!created.has_value() && selected == Packing::Mode::Fast) {
+                eWarning("[Storage] The fast mode is not available ({}): the light mode is used", created.error());
+                selected = Packing::Mode::Light;
+                created  = Packing::Engine::create(selected);
+            }
+            std::lock_guard lock(mutex);
+            if (!created.has_value()) {
+                // A check without the unit would fail an honest participant: the node does not check.
+                unavailable = true;
+                eWarning("[Storage] Packing and checks are not available: {}", created.error());
+                return nullptr;
+            }
+            mode   = selected;
+            engine = std::move(created.value());
+            eLog("[Storage] RandomX is ready in the {} mode in {} ms",
+                 mode == Packing::Mode::Fast ? "fast" : "light",
+                 elapsed_ms(started));
             return engine.get();
         }
 
@@ -245,8 +297,17 @@ namespace ExtraChain::Consensus {
                 std::filesystem::rename(temporary, unit_path(count), error);
                 if (error)
                     break;
-                eLog("[Storage] Unit {} of {} is packed in {} ms", count + 1, target, elapsed_ms(started));
+                const auto elapsed = elapsed_ms(started);
+                record_unit_time(elapsed);
+                eLog("[Storage] Unit {} of {} is packed in {} ms", count + 1, target, elapsed);
                 set_packed(++count);
+                // Checks that came meanwhile go first; the packing goes on after them.
+                if (count < target && waiting_jobs()) {
+                    post([this, key, target] {
+                        pack(key, target);
+                    });
+                    return;
+                }
             }
             std::lock_guard lock(mutex);
             packing = false;
@@ -257,21 +318,28 @@ namespace ExtraChain::Consensus {
             packed = count;
         }
 
-        // Worker only: makes the unit again and compares the blocks of the answer.
+        // Worker only: makes the unit again and compares the blocks of the answer. Without the unit there
+        // is no result: a failure would count against an honest participant.
         void verify(const PendingCheck& check, std::vector<std::string> blocks) {
-            bool       passed  = false;
-            const auto started = std::chrono::steady_clock::now();
-            if (auto* engine_ptr = prepare_engine(); engine_ptr != nullptr) {
-                const auto unit = engine_ptr->unit(check.key.lanes,
-                                                   check.key.programs,
-                                                   check.key.network,
-                                                   check.key.participant,
-                                                   check.target.unit);
-                if (unit.has_value()) {
-                    const auto expected = packed_blocks(unit.value(), check.target);
-                    passed              = expected.has_value() && expected.value() == blocks;
-                }
+            const auto started    = std::chrono::steady_clock::now();
+            auto*      engine_ptr = prepare_engine();
+            if (engine_ptr == nullptr)
+                return;
+            const auto unit = engine_ptr->unit(check.key.lanes,
+                                               check.key.programs,
+                                               check.key.network,
+                                               check.key.participant,
+                                               check.target.unit);
+            if (!unit.has_value()) {
+                eWarning("[Storage] The check of {} in round {} has no result: {}",
+                         check.participant.to_string(),
+                         check.round,
+                         unit.error());
+                return;
             }
+            record_unit_time(elapsed_ms(started));
+            const auto expected = packed_blocks(unit.value(), check.target);
+            const bool passed   = expected.has_value() && expected.value() == blocks;
             eLog("[Storage] The check of {} unit {} in round {} {} in {} ms",
                  check.participant.to_string(),
                  check.target.unit,
@@ -529,7 +597,8 @@ namespace ExtraChain::Consensus {
         {
             std::lock_guard worker(work.mutex);
             packed = work.packed;
-            if (!work.packing && (work.packing_key != key || work.packing_target != work.configured)) {
+            if (!work.packing && !work.unavailable
+                && (work.packing_key != key || work.packing_target != work.configured)) {
                 work.packing        = true;
                 work.packing_key    = key;
                 work.packing_target = work.configured;
@@ -558,10 +627,20 @@ namespace ExtraChain::Consensus {
         if (round == work.checked_round || active_stake_coins(state.value(), entry) == 0)
             return;
         work.checked_round = round;
-        const auto vrf     = Vrf::key_from_seed(consensus_->identity().value().vrf_seed);
+        if (!work.can_pack())
+            return;
+        const auto vrf = Vrf::key_from_seed(consensus_->identity().value().vrf_seed);
         if (!vrf.has_value())
             return;
-        const auto  limit  = std::chrono::milliseconds(stake.check_answer_ms + stake.check_network_ms);
+        const auto limit = std::chrono::milliseconds(stake.check_answer_ms + stake.check_network_ms);
+        struct Candidate {
+            std::uint64_t     seats = 0;
+            std::string       output;
+            ActorId           participant;
+            const StakeEntry* entry = nullptr;
+            std::string       proof;
+        };
+        std::vector<Candidate> candidates;
         for (const auto& [other, participant] : state.value().stakes) {
             if (other == actor.to_string() || participant.storage_units == 0
                 || participant.record.node_identifier.empty()
@@ -576,23 +655,46 @@ namespace ExtraChain::Consensus {
             if (!proof.has_value())
                 continue;
             const auto output = Vrf::proof_to_hash(proof.value());
-            if (!output.has_value() || storage_checker_seats(state.value(), entry, output.value()) == 0)
+            if (!output.has_value())
                 continue;
-            PackedChallenge challenge { .request_id  = Utils::generate_random_hex(32),
-                                        .participant = participant_id.value(),
-                                        .target =
-                                            packed_target(stake, output.value(), participant.storage_units) };
+            const auto seats = storage_checker_seats(state.value(), entry, output.value());
+            if (seats == 0)
+                continue;
+            candidates.push_back(Candidate { .seats       = seats,
+                                             .output      = output.value(),
+                                             .participant = participant_id.value(),
+                                             .entry       = &participant,
+                                             .proof       = proof.value() });
+        }
+        // Within the budget the checks with the most seats go first: they decide the most weight.
+        const auto budget = work.check_budget(stake);
+        if (candidates.size() > budget) {
+            std::ranges::sort(candidates, [](const Candidate& left, const Candidate& right) {
+                return left.seats != right.seats ? left.seats > right.seats : left.output < right.output;
+            });
+            eLog("[Storage] Round {}: {} of {} checks fit the budget", round, budget, candidates.size());
+            candidates.resize(budget);
+        }
+        for (const auto& candidate : candidates) {
+            PackedChallenge challenge {
+                .request_id  = Utils::generate_random_hex(32),
+                .participant = candidate.participant,
+                .target      = packed_target(stake, candidate.output, candidate.entry->storage_units)
+            };
             work.pending.emplace(challenge.request_id,
-                                 StorageWork::PendingCheck {
-                                     .participant = participant_id.value(),
-                                     .round       = round,
-                                     .vrf_proof   = proof.value(),
-                                     .target      = challenge.target,
-                                     .key         = PackingKey { key.network, other, key.lanes, key.programs },
-                                     .deadline    = std::chrono::steady_clock::now() + limit });
+                                 StorageWork::PendingCheck { .participant = candidate.participant,
+                                                             .round       = round,
+                                                             .vrf_proof   = candidate.proof,
+                                                             .target      = challenge.target,
+                                                             .key         = PackingKey { key.network,
+                                                                                 candidate.participant.to_string(),
+                                                                                 key.lanes,
+                                                                                 key.programs },
+                                                             .deadline =
+                                                                 std::chrono::steady_clock::now() + limit });
             send_to_peer(challenge,
                          MessageType::ConsensusStorageChallenge,
-                         participant.record.node_identifier,
+                         candidate.entry->record.node_identifier,
                          MessageStatus::Request);
         }
     }
@@ -633,8 +735,10 @@ namespace ExtraChain::Consensus {
             storage_->add_result(check->second, false);
             return;
         }
-        storage_->post([work = storage_.get(), pending = check->second, blocks = answer.blocks] {
-            work->verify(pending, blocks);
-        });
+        storage_->post(
+            [work = storage_.get(), pending = check->second, blocks = answer.blocks] {
+                work->verify(pending, blocks);
+            },
+            true);
     }
 } // namespace ExtraChain::Consensus
