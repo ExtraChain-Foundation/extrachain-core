@@ -34,8 +34,13 @@ class Dag;
 class Section;
 class DbConnector;
 
-// Cache configuration constants
-constexpr int CACHE_LAG_SECTIONS = 15; // Safe lag between current section and persistent cache
+// A node accepts a transaction only when its section is at most this far from the current section.
+constexpr int DAG_SECTION_WINDOW = 15;
+
+// The cache and the control hash of a section are final, so the cache stays one section
+// outside the acceptance window: a late transaction can no longer change a cached section.
+constexpr int CACHE_LAG_SECTIONS = DAG_SECTION_WINDOW + 1;
+static_assert(CACHE_LAG_SECTIONS > DAG_SECTION_WINDOW, "a cached section must be outside the acceptance window");
 
 using Balances = std::map<std::pair<ActorId, TokenId>, BigNumberFloat>;
 

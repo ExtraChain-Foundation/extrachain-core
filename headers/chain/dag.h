@@ -42,6 +42,13 @@ static const SectionId CONTROL_INTERVAL_DIFF = CONTROL_INTERVAL - 1; // 19
 // legitimately take a minute, so the watchdog has to sit well above that
 static const std::uint64_t CONTROL_SEARCH_TIMEOUT_MS = 120000;
 
+// a Ready full node that gets live traffic beyond the acceptance window asks the full
+// nodes for their last section, at most once in this time; only their answer starts a sync
+static const std::uint64_t BEHIND_CHECK_INTERVAL_MS = 60000;
+
+// a peer request can make a node generate missing controls again, at most this many sections
+static const int CONTROL_REGEN_MAX_SECTIONS = 20000;
+
 // helpers
 static inline bool is_aligned20(const SectionId &s) {
     return (s % CONTROL_INTERVAL) == 0;
@@ -475,6 +482,16 @@ public:
     void start_check();
 
     /**
+     * @brief Ask the full nodes for their last section without leaving Ready
+     *
+     * A node in Ready status does not run start_check. Live traffic far ahead calls this:
+     * the node keeps its status, and network_status_sync_response starts a sync only when a
+     * full node with luminance 2 or more answers with a section beyond the acceptance window.
+     * The answers do not go to handle_sync_request: a peer one section ahead is normal.
+     */
+    void start_behind_check();
+
+    /**
      * @brief Handle a sync status request from the network
      *
      * @param responder The responder to send the status to
@@ -587,6 +604,8 @@ private:
     std::unordered_map<std::string, DagLastInfo> last_info_;  // Last chain info from peers
     QTimer                                      *timer_sync_; // Timer for sync operations
     std::uint64_t                                timestamp_bigger_sync_start_ = 0;
+    std::uint64_t                                behind_check_next_ms_        = 0; // Earliest next behind check
+    std::uint64_t                                behind_check_start_ms_       = 0; // Running behind check, 0 = none
     bool                                         search_control_              = false;
     std::uint64_t                                timestamp_control_search_start_ = 0;
     bool                                         light_requested_             = false;
