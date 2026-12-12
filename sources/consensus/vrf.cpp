@@ -82,7 +82,13 @@ namespace ExtraChain::Consensus::Vrf {
         // calculation reveals nothing. libsodium maps a hash to a point too, but it selects the sign of the
         // point by its own rule, not by the rule of RFC 9380, and the outputs of the two differ.
         namespace Field {
-            using Integer = boost::multiprecision::cpp_int;
+            // A fixed width allocates no memory. The largest product has four factors below p (1,020 bits).
+            using Integer = boost::multiprecision::number<
+                boost::multiprecision::cpp_int_backend<1088,
+                                                       1088,
+                                                       boost::multiprecision::signed_magnitude,
+                                                       boost::multiprecision::unchecked,
+                                                       void>>;
 
             const Integer& p() {
                 static const Integer value = (Integer(1) << 255) - 19;
@@ -189,7 +195,11 @@ namespace ExtraChain::Consensus::Vrf {
             message.reserve(public_key.size() + alpha.size());
             message.append(public_key).append(alpha);
             point = map_to_curve(Field::from_big_endian(encode_to_curve_bytes(message)));
-            return crypto_core_ed25519_is_valid_point(point.data()) == 1;
+            // The cofactor is cleared, so the point is in the prime-order subgroup: only the identity, or the zero
+            // bytes of a failed addition, are not valid. A full check of the subgroup is a scalar multiplication.
+            Point identity {};
+            identity[0] = 1;
+            return point != identity && point != Point {};
         }
 
         Scalar challenge(const Point& y, const Point& h, const Point& gamma, const Point& u, const Point& v) {
@@ -215,12 +225,15 @@ namespace ExtraChain::Consensus::Vrf {
         }
 
         std::string hash_of_gamma(const Point& gamma) {
-            Scalar cofactor {};
-            cofactor[0] = 8;
-            Point cleared {};
-            // Gamma is in the prime-order subgroup, so the product is never the identity.
-            if (!multiply(cofactor, gamma, cleared))
-                return {};
+            // Gamma is in the prime-order subgroup, so 8 Gamma is never the identity. Three additions cost less
+            // than a scalar multiplication.
+            Point cleared = gamma;
+            for (int doubling = 0; doubling < 3; ++doubling) {
+                Point doubled {};
+                if (crypto_core_ed25519_add(doubled.data(), cleared.data(), cleared.data()) != 0)
+                    return {};
+                cleared = doubled;
+            }
             constexpr char front[] = { static_cast<char>(SuiteString), 0x03 };
             constexpr char back[]  = { 0x00 };
             const auto digest = sha512({ std::string_view(front, 2), view(cleared), std::string_view(back, 1) });
