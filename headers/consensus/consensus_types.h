@@ -95,7 +95,10 @@ namespace ExtraChain::Consensus {
         // The sortition gave this participant no seat in the step.
         NotSelected,
         // The balance of the sender does not cover the transfer.
-        InsufficientFunds
+        InsufficientFunds,
+        // A build without RandomX (the mobile applications) cannot pack storage units, so a stake of its
+        // node has no weight after the bootstrap epochs.
+        StoragePackingUnavailable
     };
 
     struct SectionBatchManifest {
