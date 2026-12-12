@@ -188,6 +188,7 @@ target_compile_definitions(extrachain-shadow-epoch-tests PRIVATE
 add_core_test_executable(extrachain-shadow-bootstrap-tests shadow_bootstrap_test.cpp)
 add_core_test_executable(extrachain-shadow-bundle shadow_bundle.cpp)
 add_core_test_executable(extrachain-consensus-benchmark consensus_benchmark.cpp)
+add_core_test_executable(extrachain-light-client-cost light_client_cost.cpp)
 add_core_test_executable(extrachain-envelope-tests envelope_test.cpp)
 add_core_test_executable(extrachain-signature-tests signature_test.cpp)
 add_core_test_executable(extrachain-crypto-tests encryption_test.cpp)
