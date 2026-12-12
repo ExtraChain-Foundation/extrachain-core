@@ -112,6 +112,12 @@ int main() {
         TEST_REQUIRE_EQ(participants.front().validator_id, alice.identity.validator_id);
         TEST_REQUIRE_EQ(participants.front().weight, std::uint64_t(25));
 
+        // After the bootstrap epochs the weight needs proven storage: no declared unit, no weight.
+        const auto& entered = state.stakes.at(alice.account.id().to_string());
+        TEST_REQUIRE_EQ(stake_weight(state, entered, 10), std::uint64_t(25));
+        TEST_REQUIRE_EQ(stake_weight(state, entered, 11), std::uint64_t(0));
+        TEST_REQUIRE(stake_participants(state, 11).empty());
+
         // The exit keeps the stake for the evidence period, and the account cannot add to it then.
         const std::uint64_t exit_time = 1'000;
         TEST_REQUIRE(apply_stake_request(state, exit_request(network, alice, 2), exit_time).has_value());

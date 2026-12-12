@@ -55,7 +55,7 @@ bootstrap epochs end (`OPERATOR_GUIDE.md`).
 | --- | --- |
 | First minutes | Each participant logs `Shadow certification enabled for epoch 1 with <n> validators`, then `Finalized height <h>` while a transfer arrives |
 | Epoch 3 | The set has the first participants and each later deposit. `stake_status()` of each first participant shows its stake |
-| Before the bootstrap epochs end | Each first participant has `storage_units` and accepted checks in `stake_status()`. A participant without them loses its weight after the bootstrap epochs |
+| Before the bootstrap epochs end | Each first participant has `proven_units` in `stake_status()` (console: `stake status`). A participant without them loses its weight after the bootstrap epochs |
 | Each day | The finalized height grows on all nodes, and no node logs evidence of a double vote |
 
 If the stake state gives no participant, the participants of the previous set stay, so that the

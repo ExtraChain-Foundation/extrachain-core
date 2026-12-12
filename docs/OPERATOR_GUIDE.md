@@ -14,8 +14,9 @@ permission: each node checks the requests by the stake rules.
 
 ## Enter
 
-The application calls `ConsensusService::submit_stake_deposit(amount)`. The amount is in ExC with at
-most 8 decimals. The node then:
+The application calls `ConsensusService::submit_stake_deposit(amount)`. In the console, use the command
+`stake deposit <amount>` or `POST /stake/deposit` of the console API. The amount is in ExC with at most
+8 decimals. The node then:
 
 1. makes its vote key and VRF key in `consensus/identity.msgpack` (owner-only permissions), if the
    file does not exist;
@@ -49,14 +50,18 @@ also checks other participants when the sortition selects it.
 
 ## Status
 
-`ConsensusService::stake_status()` gives the stake of the system account in the final state:
+`ConsensusService::stake_status()` gives the stake of the system account in the final state. In the
+console, use `stake status` or `GET /stake/status`.
 
 | Field | Meaning |
 | --- | --- |
-| `units` | The stake in base units (10^-8 ExC) |
-| `release_time` | Zero while the stake is active. After an exit or a penalty, the block time when the stake goes back |
-| `penalized` | A penalty for a double vote removed a part of the stake |
-| `storage_units`, `storage_checks` | The declared units and the checks of the last rounds |
+| `entry.units` | The stake in base units (10^-8 ExC) |
+| `entry.release_time` | Zero while the stake is active. After an exit or a penalty, the block time when the stake goes back |
+| `entry.penalized` | A penalty for a double vote removed a part of the stake |
+| `entry.storage_units`, `entry.storage_checks` | The declared units and the checks of the last rounds |
+| `coins` | The whole ExC that take part. Zero after an exit or a penalty, or below the minimum stake |
+| `proven_units` | The declared units that the checks accept |
+| `weight`, `epoch` | The weight in the next set that the final state gives. Zero means that the node does not vote in that epoch |
 
 Logs to monitor:
 
@@ -66,7 +71,8 @@ Logs to monitor:
 
 ## Leave
 
-The application calls `ConsensusService::submit_stake_exit()`. The stake has no weight in the sets
+The application calls `ConsensusService::submit_stake_exit()`. In the console, use `stake exit` or
+`POST /stake/exit`. The stake has no weight in the sets
 that the state computes after the exit. It goes back to the account after the evidence period
 (21 epochs on the test network). In that time evidence of a double vote can still remove a part of
 it, and the account cannot add to it.

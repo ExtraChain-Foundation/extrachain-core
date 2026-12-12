@@ -393,7 +393,7 @@ namespace ExtraChain::Consensus {
         return submit_local_intent(intent, "", account);
     }
 
-    std::optional<StakeEntry> ConsensusService::stake_status() const {
+    std::optional<StakeStatus> ConsensusService::stake_status() const {
         const auto& account = node_.account_controller()->system_actor();
         const auto  state   = finalized_mining_state();
         if (account.empty() || !state.has_value())
@@ -401,7 +401,19 @@ namespace ExtraChain::Consensus {
         const auto entry = state.value().stakes.find(account.id().to_string());
         if (entry == state.value().stakes.end())
             return std::nullopt;
-        return entry->second;
+        std::uint64_t epoch = 0;
+        {
+            std::lock_guard lock(mutex_);
+            if (!consensus_)
+                return std::nullopt;
+            // The final state gives the set after the next one (after_next_validators).
+            epoch = consensus_->next_validators().epoch + 1;
+        }
+        return StakeStatus { .entry        = entry->second,
+                             .coins        = active_stake_coins(state.value(), entry->second),
+                             .proven_units = proven_storage_units(entry->second, state.value().stake),
+                             .weight       = stake_weight(state.value(), entry->second, epoch),
+                             .epoch        = epoch };
     }
 
     std::expected<std::string, ConsensusError> ConsensusService::submit_storage_request(IntentOperation operation,
