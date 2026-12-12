@@ -7,6 +7,7 @@
 #include "consensus/consensus_engine.h"
 #include "consensus/peer_authenticator.h"
 #include "consensus/shadow_consensus.h"
+#include "consensus/voting_rules.h"
 #include "utils/db_connector.h"
 #include "utils/exc_utils.h"
 #include "utils/exc_utils_base64.h"
@@ -635,6 +636,17 @@ int main() {
         sign_payload(fixture.key(leader_index), proposal_signing_payload(conflicting_proposal)).value();
     check("conflicting proposal from the same proposer is rejected",
           !engines.front()->accept_proposal(conflicting_proposal).has_value());
+
+    // A finality proof does not check the certificate of the parent of the final block; a proposal does.
+    auto  forged_parent                          = last_proposal;
+    auto& signature                              = forged_parent.parent_certificate.signatures.front();
+    signature[0]                                 = signature[0] == 'A' ? 'B' : 'A';
+    forged_parent.header.parent_certificate_hash = hash_certificate(forged_parent.parent_certificate);
+    forged_parent.signature =
+        sign_payload(fixture.key(leader_index), proposal_signing_payload(forged_parent)).value();
+    check("a proposal with a changed signature in its parent certificate is rejected",
+          last_proposal.parent_certificate.phase == Phase::Prepare && verify_proposal(last_proposal, fixture.view)
+              && !verify_proposal(forged_parent, fixture.view));
 
     const auto voter_index = (leader_index + 1) % engines.size();
     const auto first_vote  = OpenConsensus::signed_vote(fixture.view,
