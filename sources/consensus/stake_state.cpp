@@ -83,7 +83,8 @@ namespace ExtraChain::Consensus {
 
     bool is_stake_operation(IntentOperation operation) {
         return operation == IntentOperation::StakeDeposit || operation == IntentOperation::StakeExit
-               || operation == IntentOperation::StakeEvidence || is_storage_operation(operation);
+               || operation == IntentOperation::StakeEvidence || operation == IntentOperation::StakeActive
+               || is_storage_operation(operation);
     }
 
     std::optional<std::uint64_t> native_units(std::string_view amount) {
