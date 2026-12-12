@@ -178,19 +178,22 @@ namespace ExtraChain::Consensus {
         return released;
     }
 
+    std::uint64_t stake_weight(const MiningState& state, const StakeEntry& entry, std::uint64_t epoch) {
+        const auto& stake = state.stake;
+        const auto  coins = active_stake_coins(state, entry);
+        if (coins == 0 || epoch <= stake.bootstrap_epochs)
+            return coins;
+        const auto bound =
+            stake.storage_factor != 0 && coins > std::numeric_limits<std::uint64_t>::max() / stake.storage_factor
+                ? std::numeric_limits<std::uint64_t>::max()
+                : coins * stake.storage_factor;
+        return std::min(proven_storage_units(entry, stake), bound);
+    }
+
     std::vector<ValidatorRecord> stake_participants(const MiningState& state, std::uint64_t epoch) {
-        const auto&                  stake = state.stake;
         std::vector<ValidatorRecord> records;
         for (const auto& [actor, entry] : state.stakes) {
-            const auto coins = active_stake_coins(state, entry);
-            if (coins == 0)
-                continue;
-            const auto bound = stake.storage_factor != 0 && coins > std::numeric_limits<std::uint64_t>::max()
-                                                                         / stake.storage_factor
-                                   ? std::numeric_limits<std::uint64_t>::max()
-                                   : coins * stake.storage_factor;
-            const auto weight =
-                epoch <= stake.bootstrap_epochs ? coins : std::min(proven_storage_units(entry, stake), bound);
+            const auto weight = stake_weight(state, entry, epoch);
             if (weight == 0)
                 continue;
             auto record   = entry.record;

@@ -193,8 +193,9 @@ namespace ExtraChain::Consensus {
         std::expected<std::string, ConsensusError> submit_stake_deposit(std::string amount);
         // The stake goes back to the account after the evidence period.
         std::expected<std::string, ConsensusError> submit_stake_exit();
-        // The stake of the system account of this node in the final state.
-        [[nodiscard]] std::optional<StakeEntry> stake_status() const;
+        // The stake of the system account of this node in the final state, with its weight in the next
+        // set. Nothing without a stake or before the consensus starts.
+        [[nodiscard]] std::optional<StakeStatus> stake_status() const;
 
     private:
         struct RelayContext {

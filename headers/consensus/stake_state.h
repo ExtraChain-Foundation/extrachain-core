@@ -60,10 +60,25 @@ namespace ExtraChain::Consensus {
     // Removes the stakes whose release time came, and gives the units that go back to each account.
     StakeReleases release_stakes(MiningState& state, std::uint64_t parent_time);
 
-    // The participants of an epoch from the stake state: weight = min(proven packed units,
-    // storage_factor * stake coins) after the bootstrap epochs, the stake coins alone before them. Empty
-    // when nobody qualifies.
+    // The weight of a stake in an epoch: min(proven packed units, storage_factor * stake coins) after
+    // the bootstrap epochs, the stake coins alone before them. Zero for a stake that does not take part.
+    std::uint64_t stake_weight(const MiningState& state, const StakeEntry& entry, std::uint64_t epoch);
+
+    // The participants of an epoch from the stake state, by stake_weight. Empty when nobody qualifies.
     std::vector<ValidatorRecord> stake_participants(const MiningState& state, std::uint64_t epoch);
+
+    // The stake of one account as an operator sees it.
+    struct StakeStatus {
+        StakeEntry entry;
+        // The whole ExC that take part: zero after an exit or a penalty, or below the minimum stake.
+        std::uint64_t coins = 0;
+        // The declared units that the checks accept.
+        std::uint64_t proven_units = 0;
+        // The weight in the set of `epoch`, the next set that the final state gives. The set keeps
+        // only the MaximumCommitteeSize largest weights.
+        std::uint64_t weight = 0;
+        std::uint64_t epoch  = 0;
+    };
 
     std::string stake_release_identity(const ActorId& network, const SectionId& section);
     std::expected<Transaction, ConsensusError>   make_stake_release_transaction(const ActorId&       network,
