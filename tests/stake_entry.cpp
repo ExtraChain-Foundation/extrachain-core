@@ -7,6 +7,7 @@
 #include "consensus/vrf.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
+#include "utils/serialization.h"
 
 #include <filesystem>
 
@@ -75,6 +76,31 @@ namespace {
 
     IntentEnvelope exit_request(const ActorId& network, const Applicant& value, std::uint64_t nonce) {
         return stake_request(network, value, nonce, IntentOperation::StakeExit);
+    }
+
+    Vote signed_vote(const ActorId&   network,
+                     const Applicant& value,
+                     std::string      header,
+                     std::string_view set_hash) {
+        Vote vote { .network_id   = network,
+                    .epoch        = 3,
+                    .height       = 10,
+                    .view         = 7,
+                    .header_hash  = Utils::calculate_hash(header, Utils::HashAlgorithm::Blake3),
+                    .validator_id = value.identity.validator_id,
+                    .seats        = 1 };
+        vote.signature = sign_payload(value.identity.key, vote_signing_payload(vote, set_hash)).value();
+        return vote;
+    }
+
+    IntentEnvelope evidence_request(const ActorId&            network,
+                                    const Applicant&          reporter,
+                                    std::uint64_t             nonce,
+                                    const DoubleVoteEvidence& evidence) {
+        auto request     = stake_request(network, reporter, nonce, IntentOperation::StakeEvidence);
+        request.metadata = Utils::to_base64(MessagePack::serialize(evidence));
+        request.intent   = make_intent(request.intent, request.metadata, reporter.account).value();
+        return request;
     }
 } // namespace
 
@@ -225,6 +251,34 @@ int main() {
         TEST_REQUIRE(apply_stake_request(state, exit_request(network, alice, 3), window_end + 4).has_value());
         TEST_REQUIRE(!apply_stake_request(state, stake_request(network, alice, 4, IntentOperation::StakeActive), 0)
                           .has_value());
+    });
+
+    tests.run("Evidence of a double vote counts only for two votes of one validator set", [&] {
+        auto state                      = create_mining_state(network, 0).value();
+        state.stake.minimum_stake_units = 1;
+        const auto alice                = applicant();
+        const auto bob                  = applicant();
+        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, alice, "node-alice", "100").value(), 0));
+        TEST_REQUIRE(apply_stake_deposit(state, deposit(network, bob, "node-bob", "10").value(), 0));
+        const std::string set = "set-of-the-chain";
+
+        // Votes of the chain before a continuation start and of the chain after it have the same network,
+        // epoch, and view, but other sets: they do not prove a fault.
+        const DoubleVoteEvidence chains { signed_vote(network, alice, "old", "set-before-the-stop"),
+                                          signed_vote(network, alice, "new", set),
+                                          set };
+        TEST_REQUIRE(!apply_stake_request(state, evidence_request(network, bob, 2, chains), 0).has_value());
+        TEST_REQUIRE(!state.stakes.at(alice.account.id().to_string()).penalized);
+
+        // Two votes for two blocks in one set remove 5 % and start the exit.
+        const DoubleVoteEvidence fault { signed_vote(network, alice, "first", set),
+                                         signed_vote(network, alice, "second", set),
+                                         set };
+        TEST_REQUIRE(apply_stake_request(state, evidence_request(network, bob, 2, fault), 0).has_value());
+        const auto& punished = state.stakes.at(alice.account.id().to_string());
+        TEST_REQUIRE(punished.penalized);
+        TEST_REQUIRE_EQ(punished.units, 95 * NativeCoinUnits);
+        TEST_REQUIRE(punished.release_time != 0);
     });
 
     tests.run("The first participants have their declared stake from the start", [&] {

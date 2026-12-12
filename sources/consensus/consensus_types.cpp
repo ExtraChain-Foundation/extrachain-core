@@ -167,9 +167,10 @@ namespace ExtraChain::Consensus {
                                            proposal.sortition_proof });
     }
 
-    std::string vote_signing_payload(const Vote& vote) {
+    std::string vote_signing_payload(const Vote& vote, std::string_view validator_set_hash) {
         return domain_payload(VoteDomain,
                               std::tuple { vote.protocol_version,
+                                           std::string(validator_set_hash),
                                            vote.network_id,
                                            vote.epoch,
                                            vote.height,

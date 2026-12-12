@@ -622,7 +622,9 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT std::string hash_certificate(const QuorumCertificate& certificate);
     EXTRACHAIN_EXPORT std::string hash_timeout_certificate(const TimeoutCertificate& certificate);
     EXTRACHAIN_EXPORT std::string proposal_signing_payload(const Proposal& proposal);
-    EXTRACHAIN_EXPORT std::string vote_signing_payload(const Vote& vote);
+    // The signature also covers the hash of the validator set of the vote: a vote of one chain cannot
+    // count as a vote of another chain of the same network and epoch, as after a continuation start.
+    EXTRACHAIN_EXPORT std::string vote_signing_payload(const Vote& vote, std::string_view validator_set_hash);
     EXTRACHAIN_EXPORT std::string timeout_vote_signing_payload(const TimeoutVote& vote);
     EXTRACHAIN_EXPORT std::string hash_authentication_challenge(const AuthenticationChallenge& challenge);
     EXTRACHAIN_EXPORT std::string authentication_response_signing_payload(const AuthenticationResponse& response);

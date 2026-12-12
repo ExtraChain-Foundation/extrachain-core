@@ -36,12 +36,14 @@ namespace ExtraChain::Consensus {
     // half epoch.
     inline constexpr std::uint64_t InactiveEpochs = 3;
 
-    // Two votes of one participant for different blocks in the same view and step.
+    // Two votes of one participant for different blocks in the same view and step, both signed for the
+    // validator set with this hash.
     struct DoubleVoteEvidence {
-        Vote first;
-        Vote second;
+        Vote        first;
+        Vote        second;
+        std::string validator_set_hash;
 
-        MSGPACK_DEFINE(first, second)
+        MSGPACK_DEFINE(first, second, validator_set_hash)
     };
 
     using StakeReleases = std::map<std::string, std::uint64_t>;

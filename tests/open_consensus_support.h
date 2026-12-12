@@ -146,7 +146,7 @@ namespace OpenConsensus {
         vote.validator_id    = participant.validator_id();
         vote.sortition_proof = ticket.value().proof;
         vote.seats           = ticket.value().seats;
-        vote.signature       = sign_payload(participant.key, vote_signing_payload(vote)).value();
+        vote.signature = sign_payload(participant.key, vote_signing_payload(vote, validators.hash())).value();
         return vote;
     }
 

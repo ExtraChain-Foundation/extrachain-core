@@ -92,9 +92,12 @@ namespace ExtraChain::Consensus {
 
         bool verify_vote_signature(const Vote& vote, const ValidatorSetView& validators) {
             const auto* validator = validators.find(vote.validator_id);
-            return same_epoch(vote, validators) && vote.height != 0 && vote.view != 0 && vote.phase == Phase::Prepare
-                   && !vote.header_hash.empty() && validator != nullptr && vote.seats != 0
-                   && verify_payload(validator->consensus_public_key, vote_signing_payload(vote), vote.signature);
+            return same_epoch(vote, validators) && vote.height != 0 && vote.view != 0
+                   && vote.phase == Phase::Prepare && !vote.header_hash.empty() && validator != nullptr
+                   && vote.seats != 0
+                   && verify_payload(validator->consensus_public_key,
+                                     vote_signing_payload(vote, validators.hash()),
+                                     vote.signature);
         }
     } // namespace
 
