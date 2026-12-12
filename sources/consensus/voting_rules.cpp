@@ -185,9 +185,22 @@ namespace ExtraChain::Consensus {
         return true;
     }
 
+    // Without parent_signatures, only the hash and the place of the parent certificate are checked.
+    static bool check_proposal(const Proposal&         proposal,
+                               const ValidatorSetView& validators,
+                               const EpochBootstrapV1* bootstrap,
+                               bool                    parent_signatures);
+
     bool verify_proposal(const Proposal&         proposal,
                          const ValidatorSetView& validators,
                          const EpochBootstrapV1* bootstrap) {
+        return check_proposal(proposal, validators, bootstrap, true);
+    }
+
+    static bool check_proposal(const Proposal&         proposal,
+                               const ValidatorSetView& validators,
+                               const EpochBootstrapV1* bootstrap,
+                               bool                    parent_signatures) {
         const auto& header = proposal.header;
         const auto& parent = proposal.parent_certificate;
         const auto& batch  = proposal.batch;
@@ -204,7 +217,8 @@ namespace ExtraChain::Consensus {
             || state.section_root != header.section_root || state.validator_set_hash != validators.hash()
             || state.account_state_root.empty() || state.contract_state_root.empty()
             || state.token_registry_root.empty() || header.state_commitment != hash_state_commitment(state)
-            || !verify_certificate(parent, validators, bootstrap)) {
+            || ((parent_signatures || parent.phase == Phase::Genesis)
+                && !verify_certificate(parent, validators, bootstrap))) {
             return false;
         }
 
@@ -289,7 +303,9 @@ namespace ExtraChain::Consensus {
         const auto& descendants = proof.descendants;
         if (descendants.size() < 2 || descendants.size() > MaximumStagedAncestors
             || !belongs_to_ledger(proof.finalized_proposal)
-            || !verify_proposal(proof.finalized_proposal, validators, bootstrap)) {
+            // The final block needs the certificates of its descendants only. The certificate of its parent
+            // was a fourth quorum of signatures and VRF proofs to check, the most costly part on a phone.
+            || !check_proposal(proof.finalized_proposal, validators, bootstrap, false)) {
             return false;
         }
         const auto* parent = &proof.finalized_proposal;
