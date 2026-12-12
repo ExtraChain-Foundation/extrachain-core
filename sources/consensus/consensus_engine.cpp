@@ -279,6 +279,10 @@ namespace ExtraChain::Consensus {
         }
         proposal.signature = signature.value();
         proposals_.insert_or_assign(hash_header(proposal.header), proposal);
+        // The proposer checks its own block time when its vote is ready, as each voter does. The vote can wait
+        // in the proposal window longer than the clock drift, and without this record the proposer refused its
+        // own block (InvalidProposalTime): the view lost one vote.
+        proposal_arrivals_.insert_or_assign(hash_header(proposal.header), wall_clock_ms());
         proposals_created_.fetch_add(1, std::memory_order_relaxed);
         return proposal;
     }
