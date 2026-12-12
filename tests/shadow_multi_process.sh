@@ -80,6 +80,9 @@ for index in $(seq 0 6); do
     elif [ "$PREPARED" != "$marker" ]; then
         fail "node $index has a different transition boundary"
     fi
+    # Each participant signs its record with the system account of its node.
+    "$BUNDLE" --participant "${NODE_HOMES[$index]}" "$role" >/dev/null 2>&1 \
+        || fail "the participant record of node $index was not made"
 done
 "$BUNDLE" "${NODE_HOMES[0]}" "${NODE_HOMES[@]}" \
     >"$WORK/bundle.log" 2>&1 || {

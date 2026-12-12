@@ -432,6 +432,11 @@ for index in $(seq 0 $((NODE_COUNT - 1))); do
     [ -n "$marker" ] || fail "node $index did not report its transition boundary"
     if [ -z "$PREPARED" ]; then PREPARED="$marker"
     elif [ "$PREPARED" != "$marker" ]; then fail "node $index has a different transition boundary"; fi
+    # Each participant signs its record with the system account of its node; an observer has none.
+    if [ "$index" -lt "$COMMITTEE_SIZE" ]; then
+        "$BUNDLE" --participant "${NODE_HOMES[$index]}" "$role" >"$WORK/participant-$index.log" 2>&1 \
+            || fail "the participant record of node $index was not made"
+    fi
 done
 "$BUNDLE" "${NODE_HOMES[0]}" "${NODE_HOMES[@]:0:$COMMITTEE_SIZE}" >"$WORK/bundle.log" 2>&1 \
     || { tail -40 "$WORK/bundle.log" >&2; fail "Shadow bundle creation failed"; }

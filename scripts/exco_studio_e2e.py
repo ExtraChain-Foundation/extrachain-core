@@ -127,9 +127,12 @@ class Stand:
         self.homes = [self.work / 'bootstrap' / ('server' if i == 0 else f'client{i}') / 'data'
                       for i in range(8)]
         for index, home in enumerate(self.homes):
-            self.checked([self.args.build / 'extrachain-shadow-bundle', '--prepare', home,
-                          'seed' if index == 0 else 'joiner'],
-                         'prepare.log')
+            role = 'seed' if index == 0 else 'joiner'
+            self.checked([self.args.build / 'extrachain-shadow-bundle', '--prepare', home, role], 'prepare.log')
+            # Each participant signs its record with the system account of its node; the observer has none.
+            if index < 7:
+                self.checked([self.args.build / 'extrachain-shadow-bundle', '--participant', home, role],
+                             'participant.log')
         self.checked([self.args.build / 'extrachain-shadow-bundle', self.homes[0], *self.homes[:7]],
                      'bundle.log')
         (self.homes[7] / 'consensus').mkdir(exist_ok=True)

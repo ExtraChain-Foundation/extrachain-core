@@ -58,35 +58,36 @@ checks; a transfer check does not replace the seal checks below.
 
 ## 3. Make the start document
 
-Run the tool on one machine. It needs:
+Each first participant signs its own record. On every validator, with the node stopped and after
+`--prepare`:
+
+```sh
+extrachain-shadow-bundle --participant /path/to/data <login-hash>
+```
+
+The command makes the vote key and the VRF key in `consensus/identity.msgpack` (an existing identity
+stays), and signs `consensus/participant.msgpack` with the system account of the node. The stake of the
+participant belongs to this account, so the node itself sends its `StakeActive`, storage, and exit
+requests. It prints `participant network=<id> actor=<account> validator=<id>`. Only
+`participant.msgpack` leaves the node: the keys stay in `identity.msgpack`.
+
+Then, on one machine, collect the records. The tool needs:
 
 - a copy of the stopped data directory of the node whose profile created the network: its DAG
   gives the boundary section and the root of that section;
-- one directory per first participant that contains only that participant's `.settings` file.
+- one directory per first participant with that participant's `consensus/participant.msgpack`.
 
 ```sh
 export EXC_SHADOW_SEED_LOGIN_HASH=<login hash of the network creator profile>
-export EXC_SHADOW_KEYS_DIR=/secure/new-directory
 extrachain-shadow-bundle /path/to/seed-copy homes/v0 homes/v1 ... homes/v7
 ```
 
-The tool writes `consensus/start.msgpack` and `consensus/identity.msgpack` into each participant
-directory. When `EXC_SHADOW_KEYS_DIR` names a new directory, it also keeps the generated keys
-there with owner-only permissions:
-
-| File | Use |
-| --- | --- |
-| `participant-<i>-actor.msgpack` | Account of the participant. |
-| `participant-<i>-consensus.msgpack` | Vote key. |
-| `participant-<i>-vrf.msgpack` | VRF key of the sortition. |
-| `participants.json` | Network, start document hash, and the participant list. |
-
-A lost keys directory stops only the participants of that directory. The other participants and
-the later stake deposits continue the network.
+The tool checks the signatures of each record and that no account, vote key, or node identifier
+repeats. Then it writes `consensus/start.msgpack` into each participant directory.
 
 ## 4. Distribute and start
 
-Copy `homes/v<i>/consensus/` to `consensus/` inside participant `i`'s data directory.
+Copy `homes/v<i>/consensus/start.msgpack` to `consensus/` inside participant `i`'s data directory.
 Each observer receives only `start.msgpack`. To make clients that need no document, put the same
 file into `resources/consensus/test-network/start.msgpack` of the Core build. Check each copy:
 
@@ -173,8 +174,13 @@ operators start a new chain of the same network from the last final state:
    Give the actor IDs of the participants that are online. Each must have an active stake in the final
    state; its weight is its stake. The document keeps the rules of the old document, starts at the next
    section boundary of the DAG, has a new seed, and carries the final state.
+   Give the system accounts of the nodes (field `actor` of `--participant`).
 4. Each operator checks the document with the final state of its own node:
    `extrachain-shadowctl verify-continuation <new start.msgpack> consensus/final-state.msgpack`.
+   Then, with the node stopped, the operator seals the DAG of the node at the new boundary:
+   `extrachain-shadow-bundle --prepare <data> <login-hash>`. It must print the boundary
+   `activation_dag_section - 20` of the new document. Without the seal, a participant does not start
+   and logs error 31 (`BootstrapIncomplete`).
 5. Release Core with the new document in `resources/consensus/<network>/start.msgpack` and start the
    nodes. A node that finds another start document in its `consensus/` folder moves the files of the old
    chain into `set-aside-start-<old hash>-<time>`. It keeps `identity.msgpack`, because the stake
