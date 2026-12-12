@@ -158,8 +158,8 @@ int main(int argc, char* argv[]) {
         }
         auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
         node->process();
-        if (!node->login(stand_login_hash(role)).has_value()) {
-            std::fprintf(stderr, "[shadow-bundle] node login failed\n");
+        if (const auto login = node->login(stand_login_hash(role)); !login.has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] node login failed: %d\n", static_cast<int>(login.error()));
             return 2;
         }
         const auto directory  = home / "consensus";
@@ -168,31 +168,57 @@ int main(int argc, char* argv[]) {
         const auto identifier = node->node_identifier();
         node->cleanUp();
         node.reset();
+        if (network_id.is_zero() || account.empty() || identifier.empty()) {
+            std::fprintf(stderr, "[shadow-bundle] the node has no network, system account, or node identifier\n");
+            return 2;
+        }
+        // An existing identity stays: the stake records name its keys. Only an absent file gives new keys.
+        const auto      identity_path = directory / "identity.msgpack";
+        std::error_code file_error;
+        const bool      exists = std::filesystem::exists(identity_path, file_error);
+        if (file_error) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] cannot check %s: %s\n",
+                         identity_path.string().c_str(),
+                         file_error.message().c_str());
+            return 73;
+        }
         IdentityDocument identity;
-        if (const auto bytes = FileIo::read_all(directory / "identity.msgpack"); bytes.has_value()) {
-            const auto existing = MessagePack::deserialize<IdentityDocument>(bytes.value());
-            if (!existing.has_value()) {
-                std::fprintf(stderr, "[shadow-bundle] consensus/identity.msgpack is invalid\n");
+        if (exists) {
+            const auto                      bytes = FileIo::read_all(identity_path);
+            std::optional<IdentityDocument> existing;
+            if (bytes.has_value())
+                if (auto parsed = MessagePack::deserialize<IdentityDocument>(bytes.value()); parsed.has_value())
+                    existing = std::move(parsed.value());
+            if (!existing.has_value() || existing.value().protocol_version != ProtocolVersion) {
+                std::fprintf(stderr,
+                             "[shadow-bundle] %s is unreadable, invalid, or of another protocol\n",
+                             identity_path.string().c_str());
                 return 65;
             }
             identity = existing.value();
         } else {
             identity = ShadowConsensus::make_identity();
             if (!ShadowConsensus::write_identity(directory, identity).has_value()) {
-                std::fprintf(stderr, "[shadow-bundle] cannot write consensus/identity.msgpack\n");
+                std::fprintf(stderr, "[shadow-bundle] cannot write %s\n", identity_path.string().c_str());
                 return 73;
             }
         }
         const auto vrf = Vrf::key_from_seed(identity.vrf_seed);
-        auto       record =
-            vrf.has_value() && !network_id.is_zero() && !account.empty() && !identifier.empty()
-                      ? make_validator_record(network_id, account, identity.key, vrf.value().public_key, identifier)
-                      : std::unexpected(ConsensusError::InvalidValidator);
-        if (!record.has_value() || record.value().validator_id != identity.validator_id
-            || !FileIo::write_atomic(directory / ParticipantFile, MessagePack::serialize(record.value()))
-                    .has_value()) {
-            std::fprintf(stderr, "[shadow-bundle] cannot make the participant record\n");
-            return 3;
+        const auto record =
+            vrf.has_value()
+                ? make_validator_record(network_id, account, identity.key, vrf.value().public_key, identifier)
+                : std::unexpected(vrf.error());
+        if (!record.has_value() || record.value().validator_id != identity.validator_id) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] the keys of %s do not give its validator identifier\n",
+                         identity_path.string().c_str());
+            return 65;
+        }
+        if (!FileIo::write_atomic(directory / ParticipantFile, MessagePack::serialize(record.value()))
+                 .has_value()) {
+            std::fprintf(stderr, "[shadow-bundle] cannot write consensus/%s\n", ParticipantFile.data());
+            return 73;
         }
         std::printf("[shadow-bundle] participant network=%s actor=%s validator=%s\n",
                     network_id.to_string().c_str(),
@@ -444,12 +470,24 @@ int main(int argc, char* argv[]) {
     std::set<std::string> validators;
     std::set<std::string> nodes;
     for (std::size_t index = 0; index < node_count; ++index) {
-        auto record = records[index];
-        if (!verify_validator_record(record, network_id) || !accounts.insert(record.actor_id.to_string()).second
-            || !validators.insert(record.validator_id).second || !nodes.insert(record.node_identifier).second) {
+        auto        record = records[index];
+        const auto* home   = homes[index].string().c_str();
+        if (!verify_validator_record(record, network_id)) {
             std::fprintf(stderr,
-                         "[shadow-bundle] the participant record of %s is invalid or repeats another one\n",
-                         homes[index].string().c_str());
+                         "[shadow-bundle] the participant record of %s is of another network or has a bad "
+                         "signature\n",
+                         home);
+            return 3;
+        }
+        const char* repeated = !accounts.insert(record.actor_id.to_string()).second ? "system account"
+                               : !validators.insert(record.validator_id).second     ? "validator identifier"
+                               : !nodes.insert(record.node_identifier).second       ? "node identifier"
+                                                                                    : nullptr;
+        if (repeated != nullptr) {
+            std::fprintf(stderr,
+                         "[shadow-bundle] the participant record of %s repeats the %s of another one\n",
+                         home,
+                         repeated);
             return 3;
         }
         record.weight = weights[index] * StandWeightUnits;
