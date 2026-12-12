@@ -36,7 +36,7 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 | Activity | Each stake entry keeps the block time of the last request of its account (`active_time`): a deposit, `StakeActive`, or a storage request. A stake without a request for `InactiveEpochs` (3) epochs before the last block of epoch `e` has no weight in the set of `e + 2`, also in the bootstrap epochs. The node sends `StakeActive` each half epoch. Thus offline participants leave the set while the online ones still have a quorum, and the network does not stop when they leave one by one. A set that nobody qualifies for keeps its participants | Done |
 | Continuation | When the online weight is less than the quorum, no block is final and the chain stops. A continuation start document (`StartDocumentV1::continuation`) names the previous start document, the last final block, and the final stake and mining state; its participants must have an active stake there, with their stake as weight. The new chain keeps all stakes. The node writes the final state at its stop (`final-state.msgpack`), `extrachain-shadow-bundle --continue` makes the document, and `extrachain-shadowctl verify-continuation` checks it with the file of a node. Votes sign the hash of their validator set, so votes of two chains are not evidence of a double vote | Done in Core. Not used on the test network yet |
 | Removal | Governance, Recovery, `EpochChange`, trust anchor, activation manifest, committee documents, committee ceremony | Done. `extrachain-shadow-bundle` makes only the start document of a stand |
-| Light client | Starts from the start document, follows the epoch history by pages, keeps the full history | Done |
+| Light client | Starts from the start document and follows the epoch history by pages. A phone (`LightHistory::Recent`) keeps the active epoch and the 2 epochs before it (`LightKeptEpochs`), and at a start it reads its saved state without a new check of the history. A node that replays the mining state keeps all epochs. A finality proof needs the certificates of the descendants of the final block only (3 certificates), and the client does not check one proof two times (a snapshot, its receipts, `advance`) | Done. See "Light client cost" |
 | Storage weight | Packed filler units, checks by checkers that the sortition selects, weight for each epoch | Done in the first version (see "Storage weight"). Client data with Reed-Solomon parts, slots, repair, and the 10% limit are open |
 | Registries | Token allocations from the history, ROCC mint in its contract, toolchains by package hash, Thoth in the account namespace, owner-only vectors | Done (see "Network actor") |
 | Clients | Console and RaccoonLine install no documents: Core carries the start document of its network (`resources/consensus`) | Done in Core. The test network carries its document since its restart on protocol 9; the main network document waits for the owner values |
@@ -46,6 +46,26 @@ vault: `ExtraChain/stake-storage-consensus.md`.
 The test values: epochs of 1 hour, an evidence period of 21 epochs, a penalty of 5%, and a minimum
 stake and `k` for stands. Protocol 9 needs `shadow_consensus_v9` in the handshake. It does not read
 the consensus documents, the safety stores, or the mining state of protocol 8.
+
+## Light client cost
+
+Measured on 2026-12-12 with `extrachain-light-client-cost` and a separate build of `vrf.cpp` for Android.
+Each signer of a certificate costs one signature check and one VRF check. With the test sortition, all
+participants with seats vote: up to about 1,000 participants each one is a signer, and 3,436 of 4,096.
+
+| Device | Signature check | VRF check |
+| --- | --- | --- |
+| i9-13900KF | 44 µs | 815 µs before, 683 µs after |
+| Galaxy Tab A9+ (Snapdragon 695) | 72 µs | 1,587 µs before, 1,287 µs after |
+
+The VRF check gives the same outputs as before (RFC 9381 vectors). It uses integers of a fixed width for the field
+arithmetic, checks only that the hashed point is not the identity (the cofactor is already cleared), and clears
+the cofactor of Gamma with three additions.
+
+On the tablet, one epoch costs `3 × signers × 1.36 ms` for the finality proof of its last block, plus about
+0.15 ms for each participant of the new set: about 0.27 s with 64 participants. Before, a proof had 4
+certificates, a snapshot was checked two times, and each start of the application checked all epochs again
+(about 1 hour after a year with 64 participants), and the saved state grew by about 0.9 GB each year.
 
 ## Network actor
 

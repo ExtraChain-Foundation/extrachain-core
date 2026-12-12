@@ -798,7 +798,7 @@ int main() {
     auto light = LightClientVerifier::bootstrap(start);
     check("light client starts from the start document",
           light.has_value() && light.value().active_validators().document().epoch == 1
-              && light.value().snapshot().epoch_history.size() == 1);
+              && light.value().snapshot().recent_epochs.empty());
     auto without_boundary                  = start;
     without_boundary.boundary_section_root = {};
     check("light client refuses an invalid start document",
@@ -818,7 +818,7 @@ int main() {
     check("a history page refuses an epoch without the final end of the previous one",
           !light.value().apply_history_page(without_end).has_value()
               && light.value().active_validators().document().epoch == 1
-              && light.value().snapshot().epoch_history.size() == 1);
+              && light.value().snapshot().recent_epochs.empty());
     auto incomplete             = page;
     incomplete.next_after_epoch = 2;
     const auto incomplete_apply = light.value().apply_history_page(incomplete);

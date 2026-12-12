@@ -1157,7 +1157,7 @@ int main() {
               && promoted_light_client.value().active_validators().document().epoch == 2
               && promoted_light_client.value().trusted_height() == 11);
     check("light client restores the old mining proof authority from the epoch history",
-          promoted_light_client.has_value() && promoted_light_client.value().snapshot().epoch_history.size() == 2
+          promoted_light_client.has_value() && promoted_light_client.value().snapshot().recent_epochs.size() == 1
               && verify_mining_settlement_transaction(settlement_transaction,
                                                       network.id(),
                                                       promoted_light_client.value())
@@ -1221,9 +1221,13 @@ int main() {
               && light_client.value().trusted_height() == 12);
     const auto saved_epoch_three  = light_client.value().save(light_client_state_path);
     const auto loaded_epoch_three = LightClientVerifier::load(light_client_state_path);
-    auto skipped = light_client.value().snapshot();
-    skipped.epoch_history.resize(1);
-    check("light state cannot skip the epoch history", !LightClientVerifier::restore(std::move(skipped)).has_value());
+    auto       later              = light_client.value().snapshot();
+    later.recent_epochs.back() =
+        LightEpochV1 { later.active_validators, later.active_bootstrap, later.trusted_height };
+    check("light state refuses a kept epoch that is not before the active one",
+          !LightClientVerifier::restore(std::move(later)).has_value());
+    check("light state keeps the two epochs before the active one",
+          loaded_epoch_three.has_value() && loaded_epoch_three.value().snapshot().recent_epochs.size() == 2);
     check("light client restores trust after two epoch changes",
           saved_epoch_three.has_value() && loaded_epoch_three.has_value()
               && loaded_epoch_three.value().active_validators().document().epoch == 3);
