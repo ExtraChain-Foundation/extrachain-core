@@ -27,8 +27,11 @@ class Transaction;
 
 namespace ExtraChain::Consensus {
 
-    // A committee of n validators tolerates (n - 1) / 3 faults; four is the smallest that tolerates one.
-    inline constexpr std::size_t   MinimumCommitteeSize       = 4;
+    // The quorum is a share of the weight, so a set of any size has one. A set of fewer than four equal
+    // participants tolerates no fault, but a set from the stake state keeps only the active participants:
+    // with a minimum of four, one offline participant of four made the next set invalid and stopped the
+    // chain.
+    inline constexpr std::size_t MinimumCommitteeSize = 1;
     // The participants of one epoch. Sortition selects the members of each step from them.
     inline constexpr std::size_t   MaximumCommitteeSize       = 4'096;
     inline constexpr std::size_t   DefaultCommitteeSize       = 7;
