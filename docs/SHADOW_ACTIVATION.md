@@ -118,7 +118,11 @@ network only logs timeout certificates; heights advance when requests arrive.
   `scripts/check_shadow_model.sh` after each change.
 
 Protocol 9 does not read the consensus documents, the `safety.sqlite` files, or the mining state of
-protocol 8. A network of protocol 8 needs a new start document and empty consensus directories.
+protocol 8. A network of protocol 8 needs a new start document. When a node starts and finds a safety
+state or an identity of another protocol or network in `consensus/`, it moves the files of the
+folder into `consensus/set-aside-protocol-<version>-<time>/` and starts with an empty state. It
+deletes nothing. The files of this network stay, because the safety state keeps a validator from
+signing twice.
 
 ## After activation
 
