@@ -1,0 +1,80 @@
+#include "consensus/safety_store.h"
+#include "consensus/shadow_consensus.h"
+#include "consensus_cluster.h"
+#include "utils/file_io.h"
+#include "utils/serialization.h"
+
+#include <sodium.h>
+
+using namespace ConsensusCluster;
+
+namespace {
+    std::size_t set_aside_folders(const std::filesystem::path& directory) {
+        std::size_t count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            if (entry.is_directory() && entry.path().filename().string().starts_with("set-aside-protocol-8-"))
+                ++count;
+        return count;
+    }
+
+    std::expected<std::unique_ptr<ShadowConsensus>, ConsensusError> load(const std::filesystem::path& directory,
+                                                                         const ActorId&               network) {
+        return ShadowConsensus::load(directory, network, [](const Proposal&) -> std::expected<void, ConsensusError> {
+            return {};
+        });
+    }
+} // namespace
+
+// A node updated in place keeps the consensus folder of protocol 8. Its files have the same names as the
+// files of protocol 9, and the start stopped on them until an operator emptied the folder.
+int main() {
+    TEST_REQUIRE(sodium_init() >= 0);
+    TestSupport::Runner tests;
+
+    tests.run("The files of protocol 8 are set aside and the start goes on", [] {
+        Committee  committee(std::vector<std::uint64_t>(4, 1));
+        Directory  stores("foreign-files");
+        const auto directory = stores.file("consensus");
+        const auto network   = committee.document().network_id;
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, committee.start()).has_value());
+        {
+            SafetyStore old(directory / "safety-epoch-1.sqlite");
+            TEST_REQUIRE(old.open().has_value());
+            TEST_REQUIRE(old.persist_state(SafetyState { .protocol_version = 8, .network_id = network, .epoch = 1 })
+                             .has_value());
+        }
+        auto identity             = ShadowConsensus::make_identity();
+        identity.protocol_version = 8;
+        TEST_REQUIRE(FileIo::write_atomic(directory / "identity.msgpack", MessagePack::serialize(identity)).has_value());
+        std::filesystem::permissions(directory / "identity.msgpack", std::filesystem::perms::owner_read
+                                                                         | std::filesystem::perms::owner_write);
+
+        const auto loaded = load(directory, network);
+        TEST_REQUIRE(loaded.has_value());
+        TEST_REQUIRE_EQ(set_aside_folders(directory), std::size_t(1));
+        TEST_REQUIRE(!std::filesystem::exists(directory / "identity.msgpack"));
+        TEST_REQUIRE(std::filesystem::exists(directory / "start.msgpack"));
+        TEST_REQUIRE(!loaded.value()->identity().has_value());
+    });
+
+    tests.run("The files of this network stay", [] {
+        Committee  committee(std::vector<std::uint64_t>(4, 1));
+        Directory  stores("own-files");
+        const auto directory = stores.file("consensus");
+        const auto network   = committee.document().network_id;
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, committee.start()).has_value());
+        TEST_REQUIRE(ShadowConsensus::write_identity(directory, ShadowConsensus::make_identity()).has_value());
+        {
+            const auto first = load(directory, network);
+            TEST_REQUIRE(first.has_value());
+            TEST_REQUIRE(first.value()->identity().has_value());
+        }
+        const auto again = load(directory, network);
+        TEST_REQUIRE(again.has_value());
+        TEST_REQUIRE_EQ(set_aside_folders(directory), std::size_t(0));
+        TEST_REQUIRE(std::filesystem::exists(directory / "identity.msgpack"));
+        TEST_REQUIRE(std::filesystem::exists(directory / "safety-epoch-1.sqlite"));
+    });
+
+    return tests.result();
+}

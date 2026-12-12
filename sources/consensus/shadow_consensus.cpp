@@ -10,10 +10,14 @@
 
 #include "consensus/shadow_consensus.h"
 
+#include <chrono>
+
 #include <fmt/format.h>
 
 #include "consensus/builtin_start_documents.h"
+#include "consensus/safety_store.h"
 #include "consensus/voting_rules.h"
+#include "utils/exc_logs.h"
 #include "utils/file_io.h"
 #include "utils/serialization.h"
 
@@ -88,6 +92,67 @@ namespace ExtraChain::Consensus {
                 .key          = identity.value().key,
                 .vrf          = Vrf::key_from_seed(identity.value().vrf_seed).value(),
             };
+        }
+
+        // An update in place leaves the files of protocol 8 in the folder. They have the same names as the
+        // files of this protocol, and the start stops on them (InvalidValidatorSet, InvalidValidator). Files
+        // of another protocol or network go into a folder beside them; nothing is deleted. Files of this
+        // network stay: the safety state keeps a validator from signing twice.
+        void set_aside_foreign_files(const std::filesystem::path& directory, const ActorId& network_id) {
+            std::error_code                    error;
+            std::optional<std::uint16_t>       foreign;
+            std::vector<std::filesystem::path> files;
+            for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
+                if (!entry.is_regular_file(error))
+                    continue;
+                files.push_back(entry.path());
+                const auto name = entry.path().filename().string();
+                if (name.starts_with("safety-epoch-") && name.ends_with(".sqlite")) {
+                    SafetyStore store(entry.path());
+                    if (!store.open().has_value())
+                        continue;
+                    const auto state = store.load_state();
+                    if (state.has_value() && state.value().has_value()
+                        && (state.value()->protocol_version != ProtocolVersion
+                            || state.value()->network_id != network_id))
+                        foreign = state.value()->protocol_version;
+                } else if (name == IdentityFile) {
+                    const auto identity = read_document<IdentityDocument>(entry.path());
+                    if (identity.has_value() && identity.value().protocol_version != ProtocolVersion)
+                        foreign = identity.value().protocol_version;
+                }
+            }
+            if (error || !foreign.has_value())
+                return;
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+            const auto aside = directory / fmt::format("set-aside-protocol-{}-{}", foreign.value(), now);
+            std::filesystem::create_directories(aside, error);
+            if (error) {
+                eWarning("[Shadow] The files of protocol {} cannot be set aside: {}",
+                         foreign.value(),
+                         error.message());
+                return;
+            }
+            for (const auto& path : files) {
+                // The built-in start document decides the network: an installed one of this network stays.
+                if (path.filename() == StartDocumentFile) {
+                    const auto installed = read_document<StartDocumentV1>(path);
+                    if (installed.has_value() && installed.value().network_id == network_id)
+                        continue;
+                }
+                std::filesystem::rename(path, aside / path.filename(), error);
+                if (error) {
+                    eWarning("[Shadow] {} was not set aside: {}", path.filename().string(), error.message());
+                    error.clear();
+                }
+            }
+            eWarning(
+                "[Shadow] The consensus folder had the files of protocol {} or of another network: they are "
+                "in {}",
+                foreign.value(),
+                aside.string());
         }
 
         bool same_parameters(const ValidatorSet& validators, const StartDocumentV1& start) {
@@ -226,6 +291,7 @@ namespace ExtraChain::Consensus {
         if (!start.has_value()) {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
+        set_aside_foreign_files(directory, start.value().network_id);
         std::vector<EpochStartV1> history;
         if (std::filesystem::exists(directory / EpochHistoryFile)) {
             auto loaded = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
