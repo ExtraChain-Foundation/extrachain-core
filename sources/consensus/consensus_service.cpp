@@ -389,6 +389,17 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::deactivate() {
         std::lock_guard lock(mutex_);
+        // The last final state: when the chain stopped, a continuation start document carries it.
+        if (consensus_ && finalized_mining_.has_value() && !finalized_mining_.value().header_hash.empty()) {
+            const ContinuationV1 final_state {
+                .previous_start_document_hash = hash_start_document(consensus_->start()),
+                .previous_final_header_hash   = finalized_mining_.value().header_hash,
+                .state                        = MessagePack::serialize(finalized_mining_.value().state),
+            };
+            if (!FileIo::write_atomic(directory_ / FinalStateFile, MessagePack::serialize(final_state))
+                     .has_value())
+                eWarning("[Shadow] {} was not written", std::string(FinalStateFile));
+        }
         connections_.clear();
         missing_batches_after_.reset();
         authenticator_.reset();

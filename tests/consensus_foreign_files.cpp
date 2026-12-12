@@ -76,5 +76,39 @@ int main() {
         TEST_REQUIRE(std::filesystem::exists(directory / "safety-epoch-1.sqlite"));
     });
 
+    tests.run("A new start document of the network sets aside the old chain and keeps the keys", [] {
+        Committee  committee(std::vector<std::uint64_t>(4, 1));
+        Directory  stores("old-chain");
+        const auto directory = stores.file("consensus");
+        const auto network   = committee.document().network_id;
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, committee.start()).has_value());
+        TEST_REQUIRE(ShadowConsensus::write_identity(directory, ShadowConsensus::make_identity()).has_value());
+        TEST_REQUIRE(load(directory, network).has_value());
+        TEST_REQUIRE(std::filesystem::exists(directory / "safety-epoch-1.sqlite"));
+
+        // A continuation after a stop: the same network, another start document.
+        auto next = committee.start();
+        next.seed = std::string(64, 'c');
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, next).has_value());
+        const auto loaded = load(directory, network);
+        TEST_REQUIRE(loaded.has_value());
+        std::size_t old_chains = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            if (entry.is_directory() && entry.path().filename().string().starts_with("set-aside-start-")) {
+                ++old_chains;
+                TEST_REQUIRE(std::filesystem::exists(entry.path() / "safety-epoch-1.sqlite"));
+            }
+        TEST_REQUIRE_EQ(old_chains, std::size_t(1));
+        TEST_REQUIRE(std::filesystem::exists(directory / "identity.msgpack"));
+        TEST_REQUIRE_EQ(FileIo::read_all(directory / "start-document.hash").value(), hash_start_document(next));
+
+        // The next start of the same document changes nothing.
+        TEST_REQUIRE(load(directory, network).has_value());
+        old_chains = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            old_chains += entry.is_directory() && entry.path().filename().string().starts_with("set-aside-start-");
+        TEST_REQUIRE_EQ(old_chains, std::size_t(1));
+    });
+
     return tests.result();
 }

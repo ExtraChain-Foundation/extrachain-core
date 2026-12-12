@@ -30,11 +30,14 @@ namespace {
     }
 
     void usage(const char* executable) {
-        std::printf("usage:\n"
-                    "  %s verify-start <start.msgpack>\n"
-                    "  %s verify-config <consensus-directory> <network-id>\n",
-                    executable,
-                    executable);
+        std::printf(
+            "usage:\n"
+            "  %s verify-start <start.msgpack>\n"
+            "  %s verify-config <consensus-directory> <network-id>\n"
+            "  %s verify-continuation <start.msgpack> <consensus-directory>/final-state.msgpack\n",
+            executable,
+            executable,
+            executable);
     }
 
     void print_start(const StartDocumentV1& start) {
@@ -49,6 +52,11 @@ namespace {
                     static_cast<unsigned long long>(start.sortition.expected_seats),
                     static_cast<unsigned long long>(start.sortition.quorum_seats),
                     start.mining_policy.has_value() ? "yes" : "no");
+        if (start.continuation.has_value())
+            std::printf("continuation previous_start=%s previous_final_header=%s state_bytes=%zu\n",
+                        start.continuation.value().previous_start_document_hash.c_str(),
+                        start.continuation.value().previous_final_header_hash.c_str(),
+                        start.continuation.value().state.size());
     }
 } // namespace
 
@@ -70,6 +78,33 @@ int main(int argc, char* argv[]) {
             return fail("the start document is invalid");
         }
         print_start(start.value());
+        return 0;
+    }
+
+    // Each operator compares a continuation start document with the final state that its own node wrote
+    // when it stopped.
+    if (command == "verify-continuation" && argc == 4) {
+        const auto start_bytes = FileIo::read_all(argv[2]);
+        const auto final_bytes = FileIo::read_all(argv[3]);
+        if (!start_bytes.has_value() || !final_bytes.has_value()) {
+            return fail("cannot read the files");
+        }
+        const auto start       = MessagePack::deserialize<StartDocumentV1>(start_bytes.value());
+        const auto final_state = MessagePack::deserialize<ContinuationV1>(final_bytes.value());
+        if (!start.has_value() || !final_state.has_value() || !verify_start_document(start.value())
+            || !start.value().continuation.has_value()) {
+            return fail("the continuation start document is invalid");
+        }
+        const auto& carried = start.value().continuation.value();
+        if (carried.previous_start_document_hash != final_state.value().previous_start_document_hash) {
+            return fail("the node ran another start document");
+        }
+        if (carried.previous_final_header_hash != final_state.value().previous_final_header_hash
+            || carried.state != final_state.value().state) {
+            return fail("the final state of the node is another one: compare the last final heights");
+        }
+        print_start(start.value());
+        std::printf("the continuation matches the final state of this node\n");
         return 0;
     }
 

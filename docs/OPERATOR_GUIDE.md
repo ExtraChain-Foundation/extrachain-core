@@ -96,6 +96,9 @@ it, and the account cannot add to it.
 - To upgrade, stop the node, replace the binary, and start it. Keep the `consensus/` folder.
 - Keep the node online. The node sends `StakeActive` each half epoch. After 3 epochs without a request
   the stake has no weight in the next sets; it gets the weight again after the next request.
+- Stop the node normally (not with `kill -9`). At the stop it writes `consensus/final-state.msgpack`.
+  If the network stops, the operators need this file to continue the chain (`SHADOW_ACTIVATION.md`,
+  "Continue after a stop").
 
 ## Other node settings
 
