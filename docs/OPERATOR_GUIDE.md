@@ -48,6 +48,12 @@ round, checkers that the sortition selects ask for blocks of one unit. The node 
 2 seconds. The units count while at least 66.67 % of the checker seats accept the answers. The node
 also checks other participants when the sortition selects it.
 
+A check makes the whole unit again, so it costs as much as the packing of one unit. The log line
+`[Storage] Unit <n> of <m> is packed in <t> ms` gives this time. In a round, the node does only the
+checks that fit a quarter of one core, for example 75 checks with 6 s for each unit. When the fast
+mode has no memory, the node uses the light mode. A build without RandomX, as the mobile applications
+are, neither packs nor checks: after the bootstrap epochs its stake has no weight.
+
 ## Status
 
 `ConsensusService::stake_status()` gives the stake of the system account in the final state. In the

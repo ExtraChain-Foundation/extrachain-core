@@ -104,8 +104,16 @@ Limits of the first version:
 
 - After the bootstrap epochs, a participant needs a checker: a network with only one participant
   with stake has no weight.
-- A checker makes one unit again for each check. With 32 lanes and 16,384 programs this takes
-  seconds in fast mode and much longer in light mode.
+- A checker makes one unit again for each check, so a check costs as much as the packing of a unit:
+  6 s in fast mode and 33 s in light mode on an i9-13900KF, more on a small server. A checker with
+  much stake is selected for almost each participant. Thus each checker does in a round only the
+  checks that fit a quarter of one core (`storage_check_budget`, from its measured unit time), the
+  checks with the most seats first. The other seats of the round are not checked.
+- A node that cannot start RandomX (a build without it, as the mobile applications are, or no
+  memory) neither packs nor checks: a check without the unit would fail an honest participant. A
+  node without the memory of the fast mode uses the light mode.
+- Checks go before the packing on the worker thread, so that a long packing does not delay the
+  results past the next round.
 - The seats use the coins of the state when the request goes into a block. A request that the
   state does not accept is not included.
 - The datasets of the mining state no longer give weight. They still give the mining rewards.

@@ -193,5 +193,13 @@ int main() {
     // A stake that exits does not check.
     state.stakes.at(c.actor.to_string()).release_time = 1;
     TEST_REQUIRE(!apply(attestation(c, a, round, true)));
+
+    // Each check makes a whole unit again: a checker does what fits a quarter of one core in a round, so
+    // a checker with much stake is not selected for more work than it can do.
+    const StakeParameters values;
+    TEST_REQUIRE_EQ(storage_check_budget(values, 6'000), std::size_t(75));
+    TEST_REQUIRE_EQ(storage_check_budget(values, 33'000), std::size_t(13));
+    TEST_REQUIRE_EQ(storage_check_budget(values, 3'600'000), std::size_t(1));
+    TEST_REQUIRE_EQ(storage_check_budget(values, 0), std::size_t(values.check_round_ms / 4));
     return 0;
 }
