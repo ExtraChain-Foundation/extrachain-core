@@ -318,8 +318,12 @@ NetworkService::NetworkService(ExtraChain::Core::ExtraChainNode *node,
     , ws_port_(port) {
     local_inizialization();
     address_book_.load();
-    if (const auto gateway = Utils::read_settings().gateway; gateway.has_value()) {
-        learn_address(gateway.value(), gateway.value());
+    const auto settings = Utils::read_settings();
+    if (settings.gateway.has_value()) {
+        learn_address(settings.gateway.value(), settings.gateway.value());
+    }
+    if (settings.seeds.has_value()) {
+        seed_addresses_ = settings.seeds.value();
     }
 
     reconnect_timer_             = ExtraChain::Core::DeadlineTask::create(serial_executor_, [this] {

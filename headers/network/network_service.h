@@ -180,7 +180,7 @@ private:
 
     std::string public_ip_;
     // Only an empty address book uses these addresses; they get no other right
-    const std::vector<std::string> seed_addresses_ =
+    std::vector<std::string> seed_addresses_ =
 #if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
         { "57.128.191.73", "57.128.191.74", "57.128.200.221" };
 #else
