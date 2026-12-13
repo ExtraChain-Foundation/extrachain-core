@@ -456,6 +456,15 @@ int main(int argc, char* argv[]) {
         }
         start.stake.bootstrap_epochs = epochs;
     }
+    // Shorter epochs let one stand run pass many epoch changes
+    if (const char* text = std::getenv("EXC_SHADOW_EPOCH_MS"); text != nullptr) {
+        const auto epoch_ms = std::strtoull(text, nullptr, 10);
+        if (epoch_ms < 60'000 || epoch_ms > 24ULL * 60ULL * 60ULL * 1'000ULL) {
+            std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_EPOCH_MS must be from 60000 to 86400000\n");
+            return 64;
+        }
+        start.stake.epoch_duration_ms = epoch_ms;
+    }
     if (mining_test) {
         // Explicit fixtures: 32 ExC, or 1,000 ExC across the long test. Neither is a production schedule.
         const MiningEmissionSegment segment = long_test_flag == nullptr
@@ -518,10 +527,13 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    std::printf("[shadow-bundle] verified %zu-node bundle network=%s activation_section=%llu start=%s\n",
+    std::printf("[shadow-bundle] verified %zu-node bundle network=%s activation_section=%llu start=%s "
+                "start_time_ms=%llu epoch_ms=%llu\n",
                 node_count,
                 network_id.to_string().c_str(),
                 static_cast<unsigned long long>(start.activation_dag_section),
-                hash_start_document(start).c_str());
+                hash_start_document(start).c_str(),
+                static_cast<unsigned long long>(start.start_time_ms),
+                static_cast<unsigned long long>(start.stake.epoch_duration_ms));
     return 0;
 }
