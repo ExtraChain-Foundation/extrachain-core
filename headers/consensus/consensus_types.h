@@ -619,6 +619,9 @@ namespace ExtraChain::Consensus {
     // The time a batch collected now carries: the wall clock, never before its parent block. With the parent's
     // time a request after a quiet day was dated by the block before it
     EXTRACHAIN_EXPORT std::uint64_t batch_collection_time(std::uint64_t parent_time);
+    // The first block of a chain without a mining policy waits for a request. The first block of a later epoch
+    // does not: a node sends StakeActive only after it, so an idle network stopped for good at the epoch start
+    EXTRACHAIN_EXPORT bool opens_without_requests(Phase highest_phase, bool mining_policy, std::uint64_t epoch);
     EXTRACHAIN_EXPORT std::string calculate_transaction_root(const std::vector<std::string>& hashes);
     EXTRACHAIN_EXPORT std::string calculate_data_root(
         const std::vector<std::pair<std::uint64_t, std::string>>& sections);

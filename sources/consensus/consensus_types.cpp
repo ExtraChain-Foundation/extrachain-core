@@ -115,6 +115,10 @@ namespace ExtraChain::Consensus {
         return std::max(static_cast<std::uint64_t>(now.count()), parent_time);
     }
 
+    bool opens_without_requests(Phase highest_phase, bool mining_policy, std::uint64_t epoch) {
+        return highest_phase == Phase::Genesis && (mining_policy || epoch > 1);
+    }
+
     std::string calculate_transaction_root(const std::vector<std::string>& hashes) {
         if (hashes.empty()) {
             return Utils::calculate_hash(std::string(TransactionEmptyDomain), Utils::HashAlgorithm::Blake3);
