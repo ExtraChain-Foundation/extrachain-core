@@ -119,6 +119,10 @@ namespace ExtraChain::Consensus {
         return highest_phase == Phase::Genesis && (mining_policy || epoch > 1);
     }
 
+    bool last_block_pending(std::uint64_t last_height, std::uint64_t finalized_height) {
+        return last_height != 0 && finalized_height < last_height;
+    }
+
     std::string calculate_transaction_root(const std::vector<std::string>& hashes) {
         if (hashes.empty()) {
             return Utils::calculate_hash(std::string(TransactionEmptyDomain), Utils::HashAlgorithm::Blake3);

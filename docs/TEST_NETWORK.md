@@ -33,7 +33,8 @@ document.
 The stake, activity, and storage rules do not need a mining schedule: a node sends `StakeActive` and its
 storage requests also when the start document has no `mining_policy`. A node sends them only after the first height of the
 epoch. A new chain makes its first height only for a request: after the start, send one transfer. Each later epoch
-makes its first height also without requests.
+makes its first height also without requests. The last block of an epoch becomes final also when it has no request:
+the leader makes the empty heights after it until it is final.
 
 In the bootstrap epochs the weight of a participant is its stake in whole ExC. After them it is
 `min(proven packed units, k × stake)`. Each participant must pack and prove storage before the
