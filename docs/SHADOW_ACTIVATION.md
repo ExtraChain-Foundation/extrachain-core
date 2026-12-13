@@ -102,7 +102,8 @@ extrachain-shadowctl verify-config /path/to/data/consensus <network-id>
 Every node must print the same `start_document_hash`. Start every participant, then the observers.
 Each logs `Shadow certification enabled for epoch 1 with <n> validators` and then
 `Finalized height <h> at Dag section <s>` while the participants have a quorum. An idle
-network only logs timeout certificates; heights advance when requests arrive.
+network only logs timeout certificates; heights advance when requests arrive. The first height of each later
+epoch comes also without requests: the nodes send `StakeActive` only after it.
 
 ## Voting
 
