@@ -16,6 +16,8 @@
 #        EXC_SHADOW_RUN_SECONDS  per-node run window                (default 240)
 #        EXC_SHADOW_DEADLINE_S   harness deadline for the committee (default 300)
 #        EXC_SHADOW_HOLD_S       keep a passed committee alive this long (default 0)
+#        EXC_SHADOW_MAX_FINALITY_GAP_S at the end of the hold, the last finality of each
+#                                live node must be at most this old (default 0: no check)
 #        EXC_SHADOW_ALLOWED_DEAD this many committee nodes may die (chaos kills) and the
 #                                run still passes on the survivors (default 0)
 #        EXC_SHADOW_VECTOR_ROWS  every node also publishes an ExDFS vector with this many
@@ -97,6 +99,10 @@ export EXC_DFS_REMOVE_AFTER_S="$REMOVE_AFTER"
 # default keeps the ExDFS Light mode the core hard-codes.
 export EXC_DFS_MODE="${EXC_SHADOW_DFS_MODE:-light}"
 ALLOWED_DEAD="${EXC_SHADOW_ALLOWED_DEAD:-0}"
+MAX_FINALITY_GAP_S="${EXC_SHADOW_MAX_FINALITY_GAP_S:-0}"
+case "$MAX_FINALITY_GAP_S" in
+    ""|*[!0-9]*) printf 'Invalid EXC_SHADOW_MAX_FINALITY_GAP_S: expected seconds\n' >&2; exit 2 ;;
+esac
 # Nodes found dead when the watch loop ends (chaos kills); set once, before cleanup.
 DEAD_NODES=""
 is_dead() { case " $DEAD_NODES " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -679,6 +685,24 @@ if [ "$verdict" = "pass" ] && [ "${EXC_SHADOW_HOLD_S:-0}" -gt 0 ]; then
     # Lets a chaos agent leave a quiet tail before the final audits.
     echo $(( $(date +%s) + EXC_SHADOW_HOLD_S )) > "$BARRIER/hold-until"
     sleep "$EXC_SHADOW_HOLD_S"
+    # The transfers can all be final before a stop: an idle network still makes heights for the StakeActive
+    # requests, and a stand once passed with no height in the last two hours of its hold
+    if [ "$MAX_FINALITY_GAP_S" -gt 0 ]; then
+        now=$(date +%s)
+        for index in $(seq 0 $((NODE_COUNT - 1))); do
+            is_dead "$index" && continue
+            last="$(grep -a '\[Shadow\] Finalized height' "$WORK/node-$index.log" 2>/dev/null | tail -1 \
+                | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-8)"
+            at=0
+            [[ "$last" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] && at=$(date -d "$last" +%s)
+            # The node logs only the time of day
+            [ "$at" -le "$now" ] || at=$((at - 86400))
+            if [ $((now - at)) -gt "$MAX_FINALITY_GAP_S" ]; then
+                log "node $index: the last finality is ${last:-missing}, $((now - at))s before the end of the hold"
+                verdict="finality-gap"
+            fi
+        done
+    fi
 fi
 
 # A stack from a live node is worth more than the same node killed — this is how
@@ -799,6 +823,7 @@ case "$verdict" in
         fail "nodes finished their ${RUN_SECONDS}s window with $done_nodes/$SENDERS senders finalized" ;;
     deadline) fail "harness deadline reached with $done_nodes/$SENDERS senders finalized" ;;
     load-incomplete) fail "load phases did not finish before the deadline" ;;
+    finality-gap) fail "finality stopped during the hold" ;;
     convergence)
         if [ -n "${EXC_SHADOW_CHECKPOINT:-}" ]; then
             fail "committee did not retain the recorded checkpoint before the recovery deadline"
