@@ -103,7 +103,8 @@ Every node must print the same `start_document_hash`. Start every participant, t
 Each logs `Shadow certification enabled for epoch 1 with <n> validators` and then
 `Finalized height <h> at Dag section <s>` while the participants have a quorum. An idle
 network only logs timeout certificates; heights advance when requests arrive. The first height of each later
-epoch comes also without requests: the nodes send `StakeActive` only after it.
+epoch comes also without requests: the nodes send `StakeActive` only after it. The heights after the last block of an
+epoch also come without requests, until the last block is final.
 
 ## Voting
 

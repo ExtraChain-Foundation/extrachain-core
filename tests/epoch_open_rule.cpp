@@ -22,5 +22,18 @@ int main() {
         TEST_REQUIRE(!opens_without_requests(Phase::Prepare, false, 2));
         TEST_REQUIRE(!opens_without_requests(Phase::Timeout, true, 2));
     });
+    // Measured on the stand: the last request of epoch 3 came 0.7 s before the end, so the last block was empty
+    // and six idle nodes stopped for two hours after its parent became final
+    tests.run("the heights after an empty last block go out until it is final", [&] {
+        TEST_REQUIRE(last_block_pending(80, 79));
+        TEST_REQUIRE(last_block_pending(80, 0));
+    });
+    tests.run("a final last block needs no more heights", [&] {
+        TEST_REQUIRE(!last_block_pending(80, 80));
+        TEST_REQUIRE(!last_block_pending(80, 81));
+    });
+    tests.run("an epoch before its end needs no heights", [&] {
+        TEST_REQUIRE(!last_block_pending(0, 79));
+    });
     return tests.result();
 }

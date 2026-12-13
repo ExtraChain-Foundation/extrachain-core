@@ -622,6 +622,10 @@ namespace ExtraChain::Consensus {
     // The first block of a chain without a mining policy waits for a request. The first block of a later epoch
     // does not: a node sends StakeActive only after it, so an idle network stopped for good at the epoch start
     EXTRACHAIN_EXPORT bool opens_without_requests(Phase highest_phase, bool mining_policy, std::uint64_t epoch);
+    // The last block of an epoch becomes final only with the heights after it, and they carry no requests. The
+    // leader makes them until it is final: an idle network stopped for good when the last block itself had no
+    // request
+    EXTRACHAIN_EXPORT bool last_block_pending(std::uint64_t last_height, std::uint64_t finalized_height);
     EXTRACHAIN_EXPORT std::string calculate_transaction_root(const std::vector<std::string>& hashes);
     EXTRACHAIN_EXPORT std::string calculate_data_root(
         const std::vector<std::pair<std::uint64_t, std::string>>& sections);

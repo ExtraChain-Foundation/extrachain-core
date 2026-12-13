@@ -2702,10 +2702,13 @@ namespace ExtraChain::Consensus {
                          std::to_underlying(projected_nonces.error()));
                 return;
             }
-            const auto flush_pipeline = has_unfinalized_intents();
-            // The blocks after the last block of an epoch are never final, so they carry no requests.
-            const bool epoch_ended =
-                highest_proposal.has_value() && highest_proposal.value().header.last_height != 0;
+            // The blocks after the last block of an epoch are never final, so they carry no requests. The leader
+            // still makes them until the last block is final, also when no request waits.
+            const auto last_height =
+                highest_proposal.has_value() ? highest_proposal.value().header.last_height : 0;
+            const bool epoch_ended = last_height != 0;
+            const auto flush_pipeline =
+                has_unfinalized_intents() || last_block_pending(last_height, safety.finalized_height);
             const auto            now_retry      = std::chrono::steady_clock::now();
             std::set<std::string> deferred_requests;
             for (auto iterator = deferred_contract_intents_.begin();
