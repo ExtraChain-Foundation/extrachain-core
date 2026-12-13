@@ -18,6 +18,13 @@
 #        EXC_SHADOW_HOLD_S       keep a passed committee alive this long (default 0)
 #        EXC_SHADOW_MAX_FINALITY_GAP_S at the end of the hold, the last finality of each
 #                                live node must be at most this old (default 0: no check)
+#        EXC_SHADOW_EPOCH_END_LEAD_MS ("1000 600 1400") during the hold, node 0 sends one
+#                                transfer this many ms before the end of each epoch, the
+#                                values in turn; the run logs the requests in the last block
+#                                of each epoch (default empty: no such transfers); node 0
+#                                must not be in EXC_SHADOW_CLOCK_SKEW
+#        EXC_SHADOW_EPOCH_MS     epoch duration of the start document (default 1 hour)
+#        EXC_SHADOW_BOOTSTRAP_EPOCHS epochs with weight from stake alone (default 24)
 #        EXC_SHADOW_ALLOWED_DEAD this many committee nodes may die (chaos kills) and the
 #                                run still passes on the survivors (default 0)
 #        EXC_SHADOW_VECTOR_ROWS  every node also publishes an ExDFS vector with this many
@@ -103,6 +110,13 @@ MAX_FINALITY_GAP_S="${EXC_SHADOW_MAX_FINALITY_GAP_S:-0}"
 case "$MAX_FINALITY_GAP_S" in
     ""|*[!0-9]*) printf 'Invalid EXC_SHADOW_MAX_FINALITY_GAP_S: expected seconds\n' >&2; exit 2 ;;
 esac
+read -r -a EPOCH_END_LEADS <<< "${EXC_SHADOW_EPOCH_END_LEAD_MS:-}"
+for lead in "${EPOCH_END_LEADS[@]}"; do
+    if ! [[ "$lead" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$lead" -gt 30000 ]; then
+        printf 'Invalid EXC_SHADOW_EPOCH_END_LEAD_MS: expected values of 1..30000 ms\n' >&2
+        exit 2
+    fi
+done
 # Nodes found dead when the watch loop ends (chaos kills); set once, before cleanup.
 DEAD_NODES=""
 is_dead() { case " $DEAD_NODES " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -499,6 +513,7 @@ for index in $(seq 0 $((NODE_COUNT - 1))); do
             [ "${skew%%:*}" = "$index" ] || continue
             export LD_PRELOAD="$FAKETIME_LIB" FAKETIME="${skew#*:}" DONT_FAKE_MONOTONIC=1
         done
+        [ "$index" -eq 0 ] && [ "${#EPOCH_END_LEADS[@]}" -gt 0 ] && export EXC_EPOCH_END_REQUESTS=1
         EXC_DEBUG_LOG=1 EXC_BIND_IP="127.0.0.$((index + 1))" EXC_FUND_NODES="$FUND_NODES" \
             exec "$node_bin" committee data "$role" "$index" "$port" "$((BASE_PORT + 20))" "$NODE_COUNT" \
                  "$intents" "$RUN_SECONDS" "$BARRIER" 1 1
@@ -683,8 +698,57 @@ fi
 if [ "$verdict" = "pass" ] && [ "${EXC_SHADOW_HOLD_S:-0}" -gt 0 ]; then
     log "holding the committee for ${EXC_SHADOW_HOLD_S}s"
     # Lets a chaos agent leave a quiet tail before the final audits.
-    echo $(( $(date +%s) + EXC_SHADOW_HOLD_S )) > "$BARRIER/hold-until"
-    sleep "$EXC_SHADOW_HOLD_S"
+    hold_until=$(( $(date +%s) + EXC_SHADOW_HOLD_S ))
+    echo "$hold_until" > "$BARRIER/hold-until"
+    if [ "${#EPOCH_END_LEADS[@]}" -eq 0 ]; then
+        sleep "$EXC_SHADOW_HOLD_S"
+    else
+        epoch_start_ms="$(sed -n 's/.* start_time_ms=\([0-9]*\).*/\1/p' "$WORK/bundle.log")"
+        epoch_ms="$(sed -n 's/.* epoch_ms=\([0-9]*\).*/\1/p' "$WORK/bundle.log")"
+        [ -n "$epoch_start_ms" ] && [ -n "$epoch_ms" ] || fail "the bundle did not report the epoch times"
+        epoch=1 planned=0
+        plan_epoch_end_request() {
+            local lead="${EPOCH_END_LEADS[$((planned % ${#EPOCH_END_LEADS[@]}))]}"
+            local at_ms=$((epoch_start_ms + epoch_ms - lead))
+            if [ "$at_ms" -le "$(date +%s%3N)" ]; then
+                log "epoch $epoch: its end is before the hold, no transfer"
+                return
+            fi
+            printf '%s' "$at_ms" > "$BARRIER/epoch-end-request.tmp"
+            mv "$BARRIER/epoch-end-request.tmp" "$BARRIER/epoch-end-request"
+            planned=$((planned + 1))
+            log "epoch $epoch: node 0 sends a transfer ${lead} ms before the end ($(date -d "@$((at_ms / 1000))" +%T))"
+        }
+        plan_epoch_end_request
+        while [ "$(date +%s)" -lt "$hold_until" ]; do
+            # The next epoch starts at the block time of the last block of the epoch before it
+            started="$(grep -a '\[Shadow\] Started epoch' "$WORK/node-0.log" 2>/dev/null | tail -1 \
+                | sed -E 's/.*Started epoch ([0-9]+) at height ([0-9]+).*/\1 \2/')"
+            if [[ "$started" =~ ^([0-9]+)\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[1]}" -gt "$epoch" ]; then
+                next_epoch="${BASH_REMATCH[1]}" first_height="${BASH_REMATCH[2]}"
+                last_time="$(grep -a "\[Shadow\] Finalized height $((first_height - 1)) at .* block time" \
+                    "$WORK/node-0.log" | tail -1 | sed -E 's/.*block time ([0-9]+).*/\1/')"
+                if [[ "$last_time" =~ ^[0-9]+$ ]]; then
+                    epoch="$next_epoch" epoch_start_ms="$last_time"
+                    plan_epoch_end_request
+                fi
+            fi
+            sleep 5
+        done
+        # The last block of an epoch is the height before the first height of the next one
+        empty=0
+        while read -r next_epoch first_height; do
+            [ "$first_height" -gt 1 ] || continue
+            last_block=$((first_height - 1))
+            requests="$(grep -ah "\[Shadow\] Proposed height $last_block view" "$WORK"/node-*.log \
+                | sed -E 's/.*view ([0-9]+) .* ([0-9]+) intents.*/\1 \2/' | sort -n | tail -1 | cut -d' ' -f2)"
+            [ "$requests" = 0 ] && empty=$((empty + 1))
+            log "epoch $((next_epoch - 1)): the last block $last_block was proposed with ${requests:-unknown} requests"
+        done < <(grep -a '\[Shadow\] Started epoch' "$WORK/node-0.log" \
+            | sed -E 's/.*Started epoch ([0-9]+) at height ([0-9]+).*/\1 \2/')
+        log "epoch end transfers: $(grep -ac 'epoch end request .* hash=' "$WORK/node-0.log") sent," \
+            "$(grep -ac 'epoch end request .* missed' "$WORK/node-0.log") missed; empty last blocks: $empty"
+    fi
     # The transfers can all be final before a stop: an idle network still makes heights for the StakeActive
     # requests, and a stand once passed with no height in the last two hours of its hold
     if [ "$MAX_FINALITY_GAP_S" -gt 0 ]; then

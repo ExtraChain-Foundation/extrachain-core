@@ -1076,6 +1076,58 @@ int main(int argc, char* argv[]) {
         const auto run_deadline          = std::chrono::steady_clock::now() + std::chrono::seconds(run_seconds);
         bool       all_finalized         = submitted_hashes.empty();
         bool       finalization_reported = false;
+        // EXC_EPOCH_END_REQUESTS (stand runs): the harness writes a wall time in ms to
+        // <barrier>/epoch-end-request, and the node sends one more transfer at that time. A request just before
+        // the end of an epoch makes the last block of the epoch empty.
+        const bool    epoch_end_requests = std::getenv("EXC_EPOCH_END_REQUESTS") != nullptr
+                                        && !barrier_directory.empty() && !receiver.is_zero();
+        std::uint64_t handled_request_ms = 0;
+        const auto    send_epoch_end_request = [&]() {
+            const auto text = FileIo::read_all(barrier_directory / "epoch-end-request");
+            if (!text.has_value())
+                return;
+            std::uint64_t at_ms  = 0;
+            const auto    parsed = std::from_chars(text->data(), text->data() + text->size(), at_ms);
+            if (parsed.ec != std::errc {} || at_ms <= handled_request_ms)
+                return;
+            const auto at = std::chrono::system_clock::time_point(std::chrono::milliseconds(at_ms));
+            if (std::chrono::system_clock::now() + std::chrono::milliseconds(1'500) < at)
+                return;
+            handled_request_ms = at_ms;
+            if (std::chrono::system_clock::now() > at) {
+                std::printf("[node-run] epoch end request at_ms=%llu missed\n", static_cast<unsigned long long>(at_ms));
+                std::fflush(stdout);
+                return;
+            }
+            std::this_thread::sleep_until(at);
+            const auto metadata = "shadow-epoch-end-" + std::to_string(at_ms);
+            auto       sent     = node->consensus()->submit_local_intent(
+                TransactionIntentV2 {
+                    .network_id           = node->network_id(),
+                    .sender               = sender.id(),
+                    .receiver             = receiver,
+                    .token                = TokenId::create("468faf2f1be6504a9a26f7f027f7e43380b0d77d").value(),
+                    .amount               = "0.0001",
+                    .operation            = IntentOperation::Transfer,
+                    .valid_after_height   = 0,
+                    .expires_after_height = 1'000'000,
+                },
+                metadata,
+                sender);
+            const auto sent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+            if (sent.has_value())
+                std::printf("[node-run] epoch end request at_ms=%llu sent_ms=%lld hash=%s\n",
+                            static_cast<unsigned long long>(at_ms),
+                            static_cast<long long>(sent_ms),
+                            sent.value().c_str());
+            else
+                std::printf("[node-run] epoch end request at_ms=%llu failed (error %d)\n",
+                            static_cast<unsigned long long>(at_ms),
+                            static_cast<int>(sent.error()));
+            std::fflush(stdout);
+        };
         while (stop_requested == 0 && std::chrono::steady_clock::now() < run_deadline) {
             ExcoStand::poll(*node, node_index);
             if (mining_test) {
@@ -1156,6 +1208,8 @@ int main(int argc, char* argv[]) {
                     }
                 }
             }
+            if (epoch_end_requests)
+                send_epoch_end_request();
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
         const auto metrics    = node->consensus()->metrics();
