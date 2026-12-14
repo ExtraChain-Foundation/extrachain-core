@@ -110,5 +110,54 @@ int main() {
         TEST_REQUIRE_EQ(old_chains, std::size_t(1));
     });
 
+    tests.run("A folder of a build without the hash file has its old chain set aside by its epoch history", [] {
+        Committee  committee(std::vector<std::uint64_t>(4, 1));
+        Directory  stores("old-chain-no-hash");
+        const auto directory = stores.file("consensus");
+        const auto network   = committee.document().network_id;
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, committee.start()).has_value());
+        TEST_REQUIRE(ShadowConsensus::write_identity(directory, ShadowConsensus::make_identity()).has_value());
+        TEST_REQUIRE(load(directory, network).has_value());
+        // A phone that had the old chain, with its first epoch, before the hash file existed
+        const auto sets = start_validator_sets(committee.start());
+        TEST_REQUIRE(sets.has_value());
+        const std::vector<EpochStartV1> history { EpochStartV1 {
+            .validators      = sets.value().first,
+            .next_validators = sets.value().second,
+            .bootstrap       = make_start_bootstrap(committee.start(), sets.value().first) } };
+        TEST_REQUIRE(FileIo::write_atomic(directory / "epoch-history.msgpack", MessagePack::serialize(history))
+                         .has_value());
+        std::filesystem::remove(directory / "start-document.hash");
+
+        auto next = committee.start();
+        next.seed = std::string(64, 'd');
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, next).has_value());
+        const auto loaded = load(directory, network);
+        TEST_REQUIRE(loaded.has_value());
+        std::size_t old_chains = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(directory))
+            if (entry.is_directory() && entry.path().filename().string().starts_with("set-aside-start-")) {
+                ++old_chains;
+                TEST_REQUIRE(std::filesystem::exists(entry.path() / "epoch-history.msgpack"));
+            }
+        TEST_REQUIRE_EQ(old_chains, std::size_t(1));
+        TEST_REQUIRE(std::filesystem::exists(directory / "identity.msgpack"));
+        TEST_REQUIRE_EQ(FileIo::read_all(directory / "start-document.hash").value(), hash_start_document(next));
+    });
+
+    tests.run("A folder of a build without the hash file keeps a chain of its own document", [] {
+        Committee  committee(std::vector<std::uint64_t>(4, 1));
+        Directory  stores("own-chain-no-hash");
+        const auto directory = stores.file("consensus");
+        const auto network   = committee.document().network_id;
+        TEST_REQUIRE(ShadowConsensus::write_start_document(directory, committee.start()).has_value());
+        TEST_REQUIRE(ShadowConsensus::write_identity(directory, ShadowConsensus::make_identity()).has_value());
+        TEST_REQUIRE(load(directory, network).has_value());
+        std::filesystem::remove(directory / "start-document.hash");
+        TEST_REQUIRE(load(directory, network).has_value());
+        TEST_REQUIRE_EQ(set_aside_folders(directory), std::size_t(0));
+        TEST_REQUIRE(std::filesystem::exists(directory / "safety-epoch-1.sqlite"));
+    });
+
     return tests.result();
 }

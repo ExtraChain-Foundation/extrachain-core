@@ -96,14 +96,34 @@ namespace ExtraChain::Consensus {
 
         constexpr std::string_view StartHashFile = "start-document.hash";
 
+        // The hash of the start document that the epoch history of the folder begins with: a folder of a
+        // build before the hash file names its chain only by its history
+        std::optional<std::string> history_start(const std::filesystem::path& directory,
+                                                 const StartDocumentV1&       start,
+                                                 const std::string&           start_hash) {
+            if (!std::filesystem::exists(directory / EpochHistoryFile))
+                return std::nullopt;
+            const auto history = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
+            const auto sets    = start_validator_sets(start);
+            if (history.has_value() && !history.value().empty() && sets.has_value()
+                && hash_validator_set(history.value().front().validators) == hash_validator_set(sets.value().first))
+                return start_hash;
+            return std::string("unknown");
+        }
+
         // A new start document of the same network (a continuation after a stop) starts a new chain: the
         // files of the old chain have the same names, and the start stops on them. They go into a folder
         // beside them; the keys of the participant stay, because its stake record names them. A folder
-        // without the hash file is of the current document.
-        void set_aside_old_chain(const std::filesystem::path& directory, const std::string& start_hash) {
+        // without the hash file names its chain by its epoch history, or has no chain yet.
+        void set_aside_old_chain(const std::filesystem::path& directory, const StartDocumentV1& start) {
             std::error_code error;
-            const auto      marker = directory / StartHashFile;
-            const auto      known  = FileIo::read_all(marker);
+            const auto      start_hash = hash_start_document(start);
+            const auto      marker     = directory / StartHashFile;
+            std::optional<std::string> known;
+            if (const auto stored = FileIo::read_all(marker); stored.has_value())
+                known = stored.value();
+            else
+                known = history_start(directory, start, start_hash);
             if (known.has_value() && known.value() == start_hash)
                 return;
             if (known.has_value() && !known.value().empty()) {
@@ -332,7 +352,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
         set_aside_foreign_files(directory, start.value().network_id);
-        set_aside_old_chain(directory, hash_start_document(start.value()));
+        set_aside_old_chain(directory, start.value());
         std::vector<EpochStartV1> history;
         if (std::filesystem::exists(directory / EpochHistoryFile)) {
             auto loaded = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
