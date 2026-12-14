@@ -479,13 +479,25 @@ int main(int argc, char* argv[]) {
     std::set<std::string> validators;
     std::set<std::string> nodes;
     for (std::size_t index = 0; index < node_count; ++index) {
-        auto        record = records[index];
-        const auto* home   = homes[index].string().c_str();
+        auto              record = records[index];
+        const std::string home_text = homes[index].string();
+        const auto*       home      = home_text.c_str();
         if (!verify_validator_record(record, network_id)) {
+            // Name what differs: an account made before the keys gave the account its identifier is not one
+            const auto key     = ByteArray::fromBase64(record.actor_public_key);
+            const auto derived = key.has_value()
+                                     ? Utils::calculate_hash(key.value().toString(), Utils::HashAlgorithm::Blake3)
+                                           .substr(0, ActorId::SIZE)
+                                     : std::string("no key");
             std::fprintf(stderr,
                          "[shadow-bundle] the participant record of %s is of another network or has a bad "
-                         "signature\n",
-                         home);
+                         "signature: network %s (ours %s), account %s, account of its key %s, protocol %u\n",
+                         home,
+                         record.network_id.to_string().c_str(),
+                         network_id.to_string().c_str(),
+                         record.actor_id.to_string().c_str(),
+                         derived.c_str(),
+                         static_cast<unsigned>(record.protocol_version));
             return 3;
         }
         const char* repeated = !accounts.insert(record.actor_id.to_string()).second ? "system account"
