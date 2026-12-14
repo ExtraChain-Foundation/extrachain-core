@@ -37,6 +37,8 @@ namespace {
         bool          stores = true;
         // Online at a block time
         std::function<bool(std::uint64_t)> online = [](std::uint64_t) { return true; };
+        // The highest consensus rules that its build knows at a block time
+        std::function<std::uint32_t(std::uint64_t)> rules = [](std::uint64_t) { return std::uint32_t(1); };
     };
 
     struct Report {
@@ -50,6 +52,9 @@ namespace {
         bool          stalled_at_end      = false;
         std::size_t   smallest_set        = SIZE_MAX;
         std::size_t   last_set            = 0;
+        std::uint32_t rules               = 1;
+        // The block time at which the epoch of the last rules began
+        std::uint64_t rules_since_ms = 0;
     };
 
     Node node(std::uint8_t index, std::uint64_t coins = 1) {
@@ -133,6 +138,7 @@ namespace {
             }
             report.epochs   = epoch_;
             report.last_set = set_.size();
+            report.rules    = rules_;
             return report;
         }
 
@@ -142,14 +148,15 @@ namespace {
             return found == nodes_.end() ? nullptr : &*found;
         }
 
-        // Seats by weight: 5,049 of 7,500 expected seats is the quorum of the test network
+        // Seats by weight: 5,049 of 7,500 expected seats is the quorum of the test network. A node that does not
+        // know the rules of the epoch follows without voting
         bool quorum_online(std::uint64_t time) const {
             std::uint64_t total  = 0;
             std::uint64_t online = 0;
             for (const auto& record : set_) {
                 total += record.weight;
                 const auto* value = find(record.actor_id);
-                if (value != nullptr && value->online(time))
+                if (value != nullptr && value->online(time) && value->rules(time) >= rules_)
                     online += record.weight;
             }
             return total != 0 && online * 7'500 >= total * 5'049;
@@ -168,8 +175,12 @@ namespace {
                                                                   IntentOperation::StorageUnits,
                                                                   std::to_string(StoreUnit)),
                                                           time));
-                if (half_epoch)
-                    static_cast<void>(apply_stake_request(state_, request(value.actor, IntentOperation::StakeActive), time));
+                if (half_epoch) {
+                    const auto known  = value.rules(time);
+                    const auto signal = known > 1 ? std::to_string(known) : std::string();
+                    static_cast<void>(
+                        apply_stake_request(state_, request(value.actor, IntentOperation::StakeActive, signal), time));
+                }
             }
             check_storage(time);
             expire_storage_checks(state_, time);
@@ -181,7 +192,19 @@ namespace {
             ++epoch_;
             epoch_start_ = time;
             set_         = next_set_;
-            auto next    = stake_participants(state_, epoch_ + 1, time);
+            if (next_rules_ != rules_) {
+                rules_                 = next_rules_;
+                report.rules_since_ms = time;
+            }
+            // The accounts of this epoch say which rules their nodes know: the epoch after the next one can move up
+            const ValidatorSet current { .network_id     = Network,
+                                         .epoch          = epoch_,
+                                         .validators     = set_,
+                                         .expected_seats = 7'500,
+                                         .quorum_seats   = 5'049,
+                                         .rules_version  = rules_ };
+            next_rules_ = std::max(next_rules_, next_rules_version(state_, current));
+            auto next   = stake_participants(state_, epoch_ + 1, time);
             if (next.empty()) {
                 ++report.frozen_sets;
                 const bool storing = std::ranges::any_of(nodes_, [&](const Node& value) {
@@ -236,13 +259,15 @@ namespace {
         std::vector<ValidatorRecord> set_;
         std::vector<ValidatorRecord> next_set_;
         std::uint64_t                epoch_         = 1;
+        std::uint32_t                rules_         = 1;
+        std::uint32_t                next_rules_    = 1;
         std::uint64_t                epoch_start_   = 0;
         std::uint64_t                checked_round_ = UINT64_MAX;
     };
 
     void print(std::string_view name, const Report& report) {
         std::printf("  %.*s: %llu epochs, frozen sets %llu (with storage %llu), stalled %.1f h (longest %.1f h)%s, "
-                    "sets %zu..%zu\n",
+                    "sets %zu..%zu, rules %u since day %.1f\n",
                     static_cast<int>(name.size()),
                     name.data(),
                     static_cast<unsigned long long>(report.epochs),
@@ -252,7 +277,9 @@ namespace {
                     double(report.longest_stall_ms) / double(HourMs),
                     report.stalled_at_end ? ", stalled at the end" : "",
                     report.smallest_set == SIZE_MAX ? std::size_t(0) : report.smallest_set,
-                    report.last_set);
+                    report.last_set,
+                    report.rules,
+                    double(report.rules_since_ms) / double(DayMs));
     }
 } // namespace
 
@@ -281,6 +308,13 @@ int main() {
     auto outage = steady;
     for (std::uint8_t index = 2; index < 4; ++index)
         outage[index].online = [event](std::uint64_t time) { return time < event || time >= event + 2 * DayMs; };
+    // Three of four nodes update to rules 2 on day 3, the fourth never does; then only two of four update
+    auto upgrade = steady;
+    for (std::uint8_t index = 0; index < 3; ++index)
+        upgrade[index].rules = [](std::uint64_t time) { return time >= 3 * DayMs ? std::uint32_t(2) : std::uint32_t(1); };
+    auto minority = steady;
+    for (std::uint8_t index = 0; index < 2; ++index)
+        minority[index].rules = [](std::uint64_t time) { return time >= 3 * DayMs ? std::uint32_t(2) : std::uint32_t(1); };
     auto loss = steady;
     for (std::uint8_t index = 2; index < 4; ++index)
         loss[index].online = [event](std::uint64_t time) { return time < event; };
@@ -296,6 +330,8 @@ int main() {
     auto churn_run    = start(churn, span);
     auto outage_run   = start(outage, longer);
     auto loss_run     = start(loss, longer);
+    auto upgrade_run  = start(upgrade, span);
+    auto minority_run = start(minority, span);
     std::printf("Simulated %.0f days of block time\n", double(span) / double(DayMs));
 
     tests.run("Four storing participants run without a stop or a frozen set", [&] {
@@ -339,6 +375,22 @@ int main() {
         const auto report = loss_run.get();
         print("loss", report);
         TEST_REQUIRE(report.stalled_at_end);
+    });
+
+    tests.run("Three of four nodes that know rules 2 move the network to them; the fourth follows without voting", [&] {
+        const auto report = upgrade_run.get();
+        print("upgrade", report);
+        TEST_REQUIRE_EQ(report.rules, std::uint32_t(2));
+        TEST_REQUIRE(report.rules_since_ms >= 3 * DayMs);
+        TEST_REQUIRE(report.rules_since_ms <= 3 * DayMs + 4 * HourMs);
+        TEST_REQUIRE_EQ(report.stalled_ms, std::uint64_t(0));
+    });
+
+    tests.run("Two of four nodes that know rules 2 do not move the network", [&] {
+        const auto report = minority_run.get();
+        print("minority", report);
+        TEST_REQUIRE_EQ(report.rules, std::uint32_t(1));
+        TEST_REQUIRE_EQ(report.stalled_ms, std::uint64_t(0));
     });
 
     return tests.result();

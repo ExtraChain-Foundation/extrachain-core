@@ -244,7 +244,7 @@ int main() {
                          .has_value());
         TEST_REQUIRE_EQ(stake_participants(state, 3, window_end + 3).size(), std::size_t(2));
 
-        // A request with metadata, from an account without stake, or after the exit is refused.
+        // A request with metadata other than newer rules, from an account without stake, or after the exit is refused.
         auto with_metadata     = stake_request(network, bob, 3, IntentOperation::StakeActive);
         with_metadata.metadata = "1";
         TEST_REQUIRE(!apply_stake_request(state, with_metadata, window_end).has_value());
