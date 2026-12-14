@@ -652,10 +652,11 @@ int main(int argc, char* argv[]) {
             const auto submitted_at_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                              std::chrono::steady_clock::now().time_since_epoch())
                                              .count();
+            // The sender is the account of a participant: its node also sends StakeActive and storage requests
+            // from it, so the node chooses the nonce. A precomputed one was taken at the first epoch change of a
+            // stand with short epochs
             const auto submit = [&] {
-                return (mining_test || wave_count > 1)
-                           ? node->consensus()->submit_local_intent(intent.value(), metadata, sender)
-                           : node->consensus()->submit_intent(IntentEnvelope { intent.value(), metadata });
+                return node->consensus()->submit_local_intent(intent.value(), metadata, sender);
             };
             auto submitted = submit();
             const auto waiting_for_admission = [&] {
