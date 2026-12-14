@@ -26,6 +26,11 @@
 namespace ExtraChain::Consensus {
 
     inline constexpr std::uint16_t ProtocolVersion         = 9;
+    // The consensus rules that this build knows. A node says it in its StakeActive; when two thirds of the
+    // weight of an epoch know a higher version, the epoch after the next one runs it. No one decides by hand,
+    // and a network of any size moves by its own weight
+    inline constexpr std::uint32_t RulesVersion        = 1;
+    inline constexpr std::uint32_t MaximumRulesVersion = 1'000'000;
     inline constexpr std::uint64_t ShadowSectionInterval   = 20;
     inline constexpr std::uint64_t MaximumShadowBatchBytes = 64ULL * 1024ULL * 1024ULL;
     inline constexpr std::uint64_t MaximumShadowSyncBytes  = 32ULL * 1024ULL * 1024ULL;
@@ -184,15 +189,48 @@ namespace ExtraChain::Consensus {
         // the end to the proposer: only tests use that.
         std::uint64_t epoch_duration_ms = 0;
 
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       epoch,
-                       validators,
-                       seed,
-                       expected_seats,
-                       quorum_seats,
-                       proposal_seats,
-                       epoch_duration_ms)
+        // The rules of the epoch. A set at version 1 keeps the bytes and the hash it had before versions
+        std::uint32_t rules_version = 1;
+
+    private:
+        // Defined before its callers: clang refuses a deduced return type that is used before its definition
+        template <typename... Extra>
+        auto fields(const Extra&... extra) const {
+            return msgpack::type::make_define_array(protocol_version,
+                                                    network_id,
+                                                    epoch,
+                                                    validators,
+                                                    seed,
+                                                    expected_seats,
+                                                    quorum_seats,
+                                                    proposal_seats,
+                                                    epoch_duration_ms,
+                                                    extra...);
+        }
+
+    public:
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (rules_version > 1)
+                fields(rules_version).msgpack_pack(packer);
+            else
+                fields().msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            rules_version = 1;
+            msgpack::type::make_define_array(protocol_version,
+                                             network_id,
+                                             epoch,
+                                             validators,
+                                             seed,
+                                             expected_seats,
+                                             quorum_seats,
+                                             proposal_seats,
+                                             epoch_duration_ms,
+                                             rules_version)
+                .msgpack_unpack(object);
+        }
     };
 
     struct SortitionParameters {

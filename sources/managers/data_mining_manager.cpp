@@ -19,6 +19,7 @@
 
 #include "managers/data_mining_manager.h"
 
+#include <atomic>
 #include <fstream>
 #include <mutex>
 
@@ -109,6 +110,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
     std::map<std::uint64_t, std::string>                         proofs_pending;
     // The last reason why the proof of an open window was not sent.
     std::map<std::uint64_t, std::string>                         proof_notes;
+    // The rules of the epoch when this build does not know them, otherwise zero; the application shows why
+    std::atomic<std::uint32_t> outdated_rules = 0;
     std::map<std::string, std::chrono::steady_clock::time_point> retry_after;
     std::vector<boost::signals2::scoped_connection>              connections;
     bool                                                         enabled   = false;
@@ -349,6 +352,16 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
         const auto work     = node->consensus()->mining_work_state();
         if (!work.has_value())
             return;
+        // Requests made under rules this build does not know would be refused: mining waits and says why
+        if (const auto rules = node->consensus()->epoch_rules_version(); rules > ExtraChain::Consensus::RulesVersion) {
+            if (outdated_rules.exchange(rules) != rules)
+                eWarning("[Mining] The network runs consensus rules {} and this application knows {}: mining waits "
+                         "for an update of the application",
+                         rules,
+                         ExtraChain::Consensus::RulesVersion);
+            return;
+        }
+        outdated_rules = 0;
         std::map<std::string, std::pair<std::string, LocalJob>> datasets;
         for (auto& [key, job] : local) {
             if (!job.dataset.has_value())
@@ -659,6 +672,10 @@ void DataMiningManager::set_enabled(bool enabled) {
     if (enabled)
         request_reward();
 }
+std::uint32_t DataMiningManager::outdated_rules() const {
+    return work_->outdated_rules.load();
+}
+
 void DataMiningManager::prepare_shutdown() {
     std::lock_guard lock(work_->mutex);
     work_->stopped = true;

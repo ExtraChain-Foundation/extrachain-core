@@ -2,6 +2,7 @@
 
 #include <expected>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,13 @@ namespace ExtraChain::Consensus {
                                std::uint64_t      time);
 
     // The participants of an epoch from the stake state, by stake_weight. Empty when nobody qualifies.
+    // The rules version in the metadata of a StakeActive: empty is version 1, otherwise a decimal number above 1
+    std::optional<std::uint32_t> rules_signal(std::string_view metadata);
+
+    // The rules of the epoch after the next one: the highest version above the current one that accounts with
+    // the weight of a quorum of this set say their nodes know. A network never goes back to older rules
+    std::uint32_t next_rules_version(const MiningState& state, const ValidatorSet& validators);
+
     std::vector<ValidatorRecord> stake_participants(const MiningState& state,
                                                     std::uint64_t      epoch,
                                                     std::uint64_t      time);

@@ -1,6 +1,8 @@
 #include "consensus/stake_state.h"
 
 #include <algorithm>
+#include <charconv>
+#include <map>
 
 #include "consensus/mining_policy.h"
 #include "consensus/mining_state.h"
@@ -156,12 +158,17 @@ namespace ExtraChain::Consensus {
             return applied;
         }
         if (intent.operation == IntentOperation::StakeActive) {
-            const auto entry = state.stakes.find(intent.sender.to_string());
+            const auto entry  = state.stakes.find(intent.sender.to_string());
+            const auto signal = rules_signal(envelope.metadata);
             if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
-                || intent.amount != "0" || !envelope.metadata.empty() || entry == state.stakes.end()
+                || intent.amount != "0" || !signal.has_value() || entry == state.stakes.end()
                 || entry->second.release_time != 0)
                 return std::unexpected(ConsensusError::InvalidIntent);
             mark_active(state, intent.sender, parent_time);
+            if (signal.value() > 1)
+                state.rules_signals[intent.sender.to_string()] = signal.value();
+            else
+                state.rules_signals.erase(intent.sender.to_string());
             return {};
         }
         if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
@@ -196,6 +203,43 @@ namespace ExtraChain::Consensus {
         return { };
     }
 
+    std::optional<std::uint32_t> rules_signal(std::string_view metadata) {
+        // One spelling for each version: version 1 is only the empty metadata
+        if (metadata.empty())
+            return 1;
+        if (metadata.size() > 7 || metadata.front() == '0' || metadata == "1")
+            return std::nullopt;
+        std::uint32_t version = 0;
+        const auto    parsed  = std::from_chars(metadata.data(), metadata.data() + metadata.size(), version);
+        if (parsed.ec != std::errc { } || parsed.ptr != metadata.data() + metadata.size() || version == 0
+            || version > MaximumRulesVersion)
+            return std::nullopt;
+        return version;
+    }
+
+    std::uint32_t next_rules_version(const MiningState& state, const ValidatorSet& validators) {
+        const auto                              current = std::max<std::uint32_t>(validators.rules_version, 1);
+        std::uint64_t                           total   = 0;
+        std::map<std::uint32_t, std::uint64_t> weight;
+        for (const auto& record : validators.validators) {
+            const auto signal = state.rules_signals.find(record.actor_id.to_string());
+            total += record.weight;
+            weight[signal == state.rules_signals.end() ? 1 : signal->second] += record.weight;
+        }
+        if (total == 0 || validators.expected_seats == 0)
+            return current;
+        // The highest version that the weight of a quorum knows: a node that knows a version knows the older ones
+        std::uint64_t known = 0;
+        for (auto version = weight.rbegin(); version != weight.rend() && version->first > current; ++version) {
+            known += version->second;
+            const auto scaled_known = static_cast<unsigned __int128>(known) * validators.expected_seats;
+            const auto scaled_total = static_cast<unsigned __int128>(total) * validators.quorum_seats;
+            if (scaled_known >= scaled_total)
+                return version->first;
+        }
+        return current;
+    }
+
     StakeReleases release_stakes(MiningState& state, std::uint64_t parent_time) {
         StakeReleases released;
         for (auto entry = state.stakes.begin(); entry != state.stakes.end();) {
@@ -205,6 +249,7 @@ namespace ExtraChain::Consensus {
             }
             if (entry->second.units != 0)
                 released.emplace(entry->first, entry->second.units);
+            state.rules_signals.erase(entry->first);
             entry = state.stakes.erase(entry);
         }
         return released;

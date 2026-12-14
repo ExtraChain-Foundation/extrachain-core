@@ -26,17 +26,51 @@ namespace ExtraChain::Consensus {
         // The stake of each account, and the rules of the stake from the start document.
         std::map<std::string, StakeEntry> stakes;
         StakeParameters                   stake;
+        // The highest rules version that each stake account says its node knows, above version 1. An empty map
+        // keeps the bytes and the root that the state had before versions
+        std::map<std::string, std::uint32_t> rules_signals;
 
-        MSGPACK_DEFINE(network,
-                       section,
-                       reserved_units,
-                       minted_units,
-                       emission_policy_hash,
-                       registrations,
-                       epochs,
-                       next_epoch,
-                       stakes,
-                       stake)
+    private:
+        // Defined before its callers: clang refuses a deduced return type that is used before its definition
+        template <typename... Extra>
+        auto fields(const Extra&... extra) const {
+            return msgpack::type::make_define_array(network,
+                                                    section,
+                                                    reserved_units,
+                                                    minted_units,
+                                                    emission_policy_hash,
+                                                    registrations,
+                                                    epochs,
+                                                    next_epoch,
+                                                    stakes,
+                                                    stake,
+                                                    extra...);
+        }
+
+    public:
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (!rules_signals.empty())
+                fields(rules_signals).msgpack_pack(packer);
+            else
+                fields().msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            rules_signals.clear();
+            msgpack::type::make_define_array(network,
+                                             section,
+                                             reserved_units,
+                                             minted_units,
+                                             emission_policy_hash,
+                                             registrations,
+                                             epochs,
+                                             next_epoch,
+                                             stakes,
+                                             stake,
+                                             rules_signals)
+                .msgpack_unpack(object);
+        }
     };
 
     // Reads the finality proof that the branch of the next height gives for a section. No proof means

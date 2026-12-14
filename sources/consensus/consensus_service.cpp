@@ -345,6 +345,8 @@ namespace ExtraChain::Consensus {
         eInfo("[Consensus] Shadow certification enabled for epoch {} with {} validators",
               consensus_->engine().validators().document().epoch,
               consensus_->engine().validators().active().size());
+        if (!rules_known_locked())
+            voting_enabled_ = false;
         reset_timeout();
         queue_next_checkpoint();
         // The socket subscription above sees only later connections. A node that activates
@@ -4385,12 +4387,42 @@ namespace ExtraChain::Consensus {
                      next.epoch);
             participants = next.validators;
         }
-        return make_validator_set(start.network_id,
-                                  next.epoch + 1,
-                                  std::move(participants.value()),
-                                  next_seed(hash_start_document(start), next, last),
-                                  start.sortition,
-                                  start.stake.epoch_duration_ms);
+        // The accounts of this epoch say which rules their nodes know; the epoch after the next one can move up
+        const auto rules = std::max(next.rules_version,
+                                    next_rules_version(finalized_mining_.value().state,
+                                                       consensus_->engine().validators().document()));
+        if (rules > next.rules_version)
+            eWarning("[Shadow] Epoch {} moves to consensus rules {}: two thirds of the weight know them{}",
+                     next.epoch + 1,
+                     rules,
+                     rules > RulesVersion ? "; this build does not, update the node" : "");
+        auto set          = make_validator_set(start.network_id,
+                                      next.epoch + 1,
+                                      std::move(participants.value()),
+                                      next_seed(hash_start_document(start), next, last),
+                                      start.sortition,
+                                      start.stake.epoch_duration_ms);
+        set.rules_version = rules;
+        return set;
+    }
+
+    bool ConsensusService::rules_known_locked() const {
+        if (!consensus_)
+            return true;
+        const auto rules = consensus_->engine().validators().document().rules_version;
+        if (rules <= RulesVersion)
+            return true;
+        eCritical("[Shadow] Epoch {} runs consensus rules {} and this build knows {}: it follows without voting "
+                  "until the node is updated",
+                  consensus_->engine().validators().document().epoch,
+                  rules,
+                  RulesVersion);
+        return false;
+    }
+
+    std::uint32_t ConsensusService::epoch_rules_version() const {
+        std::lock_guard lock(mutex_);
+        return consensus_ ? consensus_->engine().validators().document().rules_version : 1;
     }
 
     std::expected<bool, ConsensusError> ConsensusService::start_due_epoch() {
@@ -4443,7 +4475,7 @@ namespace ExtraChain::Consensus {
         }
         authenticator_  = std::make_unique<PeerAuthenticator>(consensus_->engine().validators(),
                                                              consensus_->engine().identity());
-        voting_enabled_ = consensus_->engine().identity().has_value();
+        voting_enabled_ = consensus_->engine().identity().has_value() && rules_known_locked();
         voting_paused_  = false;
         latest_proposal_.reset();
         latest_certificate_.reset();

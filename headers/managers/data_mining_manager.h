@@ -38,6 +38,8 @@ public:
     void consensus_progress();
     void set_enabled(bool enabled);
     void prepare_shutdown();
+    // Non-zero when the network runs consensus rules newer than this build: mining waits for an update
+    [[nodiscard]] std::uint32_t outdated_rules() const;
     bool network_request_coin_reward(const Dfs::Reward::RequestReward& request, const Responder& responder);
 
 private:

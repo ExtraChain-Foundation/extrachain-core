@@ -76,6 +76,18 @@ namespace ExtraChain::Consensus {
             records.emplace_back(hash_validator_record(validator), validator.weight);
         }
         std::ranges::sort(records);
+        // The votes sign this hash, so it binds the rules of the epoch; version 1 keeps the hash it had before
+        if (validators.rules_version > 1)
+            return domain_payload(ValidatorSetDomain,
+                                  std::tuple { validators.protocol_version,
+                                               validators.network_id,
+                                               validators.epoch,
+                                               records,
+                                               validators.seed,
+                                               validators.expected_seats,
+                                               validators.quorum_seats,
+                                               validators.proposal_seats,
+                                               validators.rules_version });
         return domain_payload(ValidatorSetDomain,
                               std::tuple { validators.protocol_version,
                                            validators.network_id,

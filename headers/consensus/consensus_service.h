@@ -196,6 +196,8 @@ namespace ExtraChain::Consensus {
         // The stake of the system account of this node in the final state, with its weight in the next
         // set. Nothing without a stake or before the consensus starts.
         [[nodiscard]] std::optional<StakeStatus> stake_status() const;
+        // The consensus rules of the current epoch; above RulesVersion this build follows without voting and mining
+        [[nodiscard]] std::uint32_t epoch_rules_version() const;
 
     private:
         struct RelayContext {
@@ -330,6 +332,9 @@ namespace ExtraChain::Consensus {
                                                                               const SectionBatchData& batch);
         void evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch);
         // The participants of the epoch after next, from the stake state of the last block of the epoch.
+        // False, with the reason in the log, when the epoch runs rules newer than this build: the node then
+        // follows without voting. Called with the service mutex held
+        [[nodiscard]] bool rules_known_locked() const;
         [[nodiscard]] std::expected<ValidatorSet, ConsensusError> after_next_validators(
             const Proposal& last) const;
         // Starts the next epoch when the last block of the current one is final. True when it started.
