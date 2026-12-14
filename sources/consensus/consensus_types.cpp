@@ -241,6 +241,16 @@ namespace ExtraChain::Consensus {
         return Utils::to_base64(signature.value());
     }
 
+    bool key_names_actor(std::string_view encoded_public_key, const ActorId& actor_id) {
+        const auto decoded = ByteArray::fromBase64(encoded_public_key);
+        if (!decoded.has_value() || decoded.value().size() != crypto_sign_PUBLICKEYBYTES || actor_id.is_zero())
+            return false;
+        const auto key = decoded.value().toString();
+        const auto id  = actor_id.to_string();
+        return id == Utils::calculate_hash(key, Utils::HashAlgorithm::Blake3).substr(0, ActorId::SIZE)
+               || id == Utils::calculate_hash(key, Utils::HashAlgorithm::Sha3_512).substr(0, ActorId::SIZE);
+    }
+
     bool verify_payload(const std::string& public_key, const std::string& payload, const std::string& signature) {
         thread_local std::unordered_set<std::string> verified_payloads;
         const bool  cacheable = public_key.size() <= 128 && signature.size() <= 128 && payload.size() <= 4096;

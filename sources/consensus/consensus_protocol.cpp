@@ -49,16 +49,6 @@ namespace ExtraChain::Consensus {
                                          Utils::HashAlgorithm::Blake3);
         }
 
-        std::optional<ActorId> actor_id_for(std::string_view encoded_public_key) {
-            const auto decoded = ByteArray::fromBase64(encoded_public_key);
-            if (!decoded.has_value() || decoded.value().size() != crypto_sign_PUBLICKEYBYTES) {
-                return std::nullopt;
-            }
-            const auto hash = Utils::calculate_hash(decoded.value().toString(), Utils::HashAlgorithm::Blake3);
-            const auto id   = ActorId::create(hash.substr(0, ActorId::SIZE));
-            return id.has_value() ? std::optional<ActorId>(id.value()) : std::nullopt;
-        }
-
         std::string merkle_leaf(std::string_view value) {
             return Utils::calculate_hash(std::string(MerkleLeafDomain) + std::string(value),
                                          Utils::HashAlgorithm::Blake3);
@@ -289,8 +279,7 @@ namespace ExtraChain::Consensus {
     static bool verify_intent_of(const IntentEnvelope& envelope,
                                  std::string_view      sender_public_key,
                                  bool                  earlier_protocols) {
-        const auto& intent   = envelope.intent;
-        const auto  actor_id = actor_id_for(sender_public_key);
+        const auto& intent = envelope.intent;
         // The signed payload carries the version, so an earlier one cannot pass for the current one
         const bool version = intent.protocol_version == ProtocolVersion
                              || (earlier_protocols && intent.protocol_version != 0
@@ -298,8 +287,8 @@ namespace ExtraChain::Consensus {
         // An epoch change of the committee era stays valid in the history it is part of.
         const bool operation = valid_operation(intent.operation)
                                || (earlier_protocols && intent.operation == IntentOperation::EpochChange);
-        return version && !intent.network_id.is_zero() && actor_id.has_value()
-               && actor_id.value() == intent.sender && valid_stake_shape(intent) && valid_amount(intent.amount)
+        return version && !intent.network_id.is_zero() && key_names_actor(sender_public_key, intent.sender)
+               && valid_stake_shape(intent) && valid_amount(intent.amount)
                && operation && valid_cancel(intent, envelope.metadata)
                && ((intent.operation != IntentOperation::Transfer && intent.operation != IntentOperation::StakeDeposit)
                    || positive_amount(intent.amount))

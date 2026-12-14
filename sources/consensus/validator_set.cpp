@@ -34,16 +34,6 @@ namespace ExtraChain::Consensus {
         // Three times any sum of weights fits into 64 bits.
         constexpr std::uint64_t MaximumTotalWeight = std::numeric_limits<std::uint64_t>::max() / 3;
 
-        std::optional<ActorId> actor_id_for(std::string_view encoded_public_key) {
-            const auto decoded = ByteArray::fromBase64(encoded_public_key);
-            if (!decoded.has_value() || decoded.value().size() != crypto_sign_PUBLICKEYBYTES) {
-                return std::nullopt;
-            }
-            const auto hash     = Utils::calculate_hash(decoded.value().toString(), Utils::HashAlgorithm::Blake3);
-            const auto actor_id = ActorId::create(hash.substr(0, ActorId::SIZE));
-            return actor_id.has_value() ? std::optional<ActorId>(actor_id.value()) : std::nullopt;
-        }
-
         std::optional<std::string> raw_vrf_key(std::string_view encoded) {
             const auto decoded = ByteArray::fromBase64(encoded);
             if (!decoded.has_value() || decoded.value().size() != Vrf::PublicKeyBytes) {
@@ -63,13 +53,9 @@ namespace ExtraChain::Consensus {
 
     bool verify_validator_record(const ValidatorRecord& record, const ActorId& network_id) {
         const auto consensus_key = ByteArray::fromBase64(record.consensus_public_key);
-        const auto actor_id      = actor_id_for(record.actor_public_key);
         const auto vrf_key       = raw_vrf_key(record.vrf_public_key);
-        // An account made before its identifier came from its key keeps its own identifier. Its requests are
-        // signed with the key that the chain registered for it, so the key here authorizes nothing: it only
-        // signs the record
         return record.protocol_version == ProtocolVersion && record.network_id == network_id
-               && !record.validator_id.empty() && actor_id.has_value() && !record.actor_id.is_zero()
+               && !record.validator_id.empty() && key_names_actor(record.actor_public_key, record.actor_id)
                && consensus_key.has_value() && consensus_key.value().size() == crypto_sign_PUBLICKEYBYTES
                && record.validator_id == validator_id_for(consensus_key.value().toArray<crypto_sign_PUBLICKEYBYTES>())
                && vrf_key.has_value()

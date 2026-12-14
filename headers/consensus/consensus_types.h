@@ -684,6 +684,8 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT bool                                       verify_payload(const std::string& public_key,
                                                                                 const std::string& payload,
                                                                                 const std::string& signature);
+    // The key names the account: its BLAKE3, or its SHA3-512 for an account made before 2025-01-06
+    EXTRACHAIN_EXPORT bool key_names_actor(std::string_view encoded_public_key, const ActorId& actor_id);
 
 } // namespace ExtraChain::Consensus
 

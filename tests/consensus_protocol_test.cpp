@@ -90,6 +90,26 @@ int main() {
     IntentEnvelope first_envelope { .intent = signed_first.value(), .metadata = "memo-one" };
     const auto     sender_public_key = Utils::to_base64(sender.key().public_key());
     check("signed intent verifies", verify_intent(first_envelope, sender_public_key));
+    // An account made before 2025-01-06 has the SHA3-512 of its key as its id and signs its requests like any other
+    Actor<KeyPrivate> older;
+    older.create(ActorType::Service);
+    const auto older_key = Utils::to_base64(older.key().public_key());
+    older.set_id(ActorId(Utils::calculate_hash(ByteArray(older.key().public_key()).toString(),
+                                               Utils::HashAlgorithm::Sha3_512)
+                             .substr(0, ActorId::SIZE)));
+    auto older_intent   = first;
+    older_intent.sender = older.id();
+    const auto signed_older = make_intent(older_intent, "memo-one", older);
+    check("a request of an older account verifies",
+          signed_older.has_value()
+              && verify_intent(IntentEnvelope { .intent = signed_older.value(), .metadata = "memo-one" }, older_key));
+    older.set_id(ActorId("1234567890abcdef1234567890abcdef12345678"));
+    older_intent.sender         = older.id();
+    const auto signed_unnamed   = make_intent(older_intent, "memo-one", older);
+    check("a request of an account that its key does not name is refused",
+          signed_unnamed.has_value()
+              && !verify_intent(IntentEnvelope { .intent = signed_unnamed.value(), .metadata = "memo-one" },
+                                older_key));
     const auto materialized = materialize_intent(first_envelope, 220, 14, { "previous-hash" });
     check("consensus assigns a stable intent to a DAG section", materialized.has_value());
     check("materialized intent keeps the user authorization",

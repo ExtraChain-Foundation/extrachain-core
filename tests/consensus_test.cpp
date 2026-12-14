@@ -162,10 +162,12 @@ int main() {
                                                   OpenConsensus::full_seats(4));
     check("duplicate active actor is rejected", !ValidatorSetView::create(duplicate_set).has_value());
 
-    // A participant whose account is older than identifiers made from keys
+    // A participant whose account was made before 2025-01-06: its id is the SHA3-512 of its key
     Actor<KeyPrivate> legacy_actor;
     legacy_actor.create(ActorType::Service);
-    legacy_actor.set_id(ActorId("46710a2d823c23db9fc2ac01e0f84212a8128373"));
+    legacy_actor.set_id(ActorId(Utils::calculate_hash(ByteArray(legacy_actor.key().public_key()).toString(),
+                                                      Utils::HashAlgorithm::Sha3_512)
+                                    .substr(0, ActorId::SIZE)));
     KeyPrivate legacy_key;
     legacy_key.generate_random();
     auto legacy_record = make_validator_record(
@@ -173,6 +175,13 @@ int main() {
     check("a record of an older account is accepted",
           legacy_record.has_value() && verify_validator_record(legacy_record.value(), fixture.network.id()));
     if (legacy_record.has_value()) {
+        Actor<KeyPrivate> unnamed_actor;
+        unnamed_actor.create(ActorType::Service);
+        unnamed_actor.set_id(ActorId("46710a2d823c23db9fc2ac01e0f84212a8128373"));
+        const auto unnamed = make_validator_record(
+            fixture.network.id(), unnamed_actor, legacy_key, Vrf::generate_key().public_key, "unnamed-account");
+        check("a record of an account that its key does not name is refused",
+              !unnamed.has_value() || !verify_validator_record(unnamed.value(), fixture.network.id()));
         Actor<KeyPrivate> stranger;
         stranger.create(ActorType::Service);
         legacy_record.value().actor_public_key = Utils::to_base64(stranger.key().public_key());
