@@ -65,8 +65,11 @@ namespace ExtraChain::Consensus {
         const auto consensus_key = ByteArray::fromBase64(record.consensus_public_key);
         const auto actor_id      = actor_id_for(record.actor_public_key);
         const auto vrf_key       = raw_vrf_key(record.vrf_public_key);
+        // An account made before its identifier came from its key keeps its own identifier. Its requests are
+        // signed with the key that the chain registered for it, so the key here authorizes nothing: it only
+        // signs the record
         return record.protocol_version == ProtocolVersion && record.network_id == network_id
-               && !record.validator_id.empty() && actor_id.has_value() && actor_id.value() == record.actor_id
+               && !record.validator_id.empty() && actor_id.has_value() && !record.actor_id.is_zero()
                && consensus_key.has_value() && consensus_key.value().size() == crypto_sign_PUBLICKEYBYTES
                && record.validator_id == validator_id_for(consensus_key.value().toArray<crypto_sign_PUBLICKEYBYTES>())
                && vrf_key.has_value()

@@ -162,6 +162,24 @@ int main() {
                                                   OpenConsensus::full_seats(4));
     check("duplicate active actor is rejected", !ValidatorSetView::create(duplicate_set).has_value());
 
+    // A participant whose account is older than identifiers made from keys
+    Actor<KeyPrivate> legacy_actor;
+    legacy_actor.create(ActorType::Service);
+    legacy_actor.set_id(ActorId("46710a2d823c23db9fc2ac01e0f84212a8128373"));
+    KeyPrivate legacy_key;
+    legacy_key.generate_random();
+    auto legacy_record = make_validator_record(
+        fixture.network.id(), legacy_actor, legacy_key, Vrf::generate_key().public_key, "legacy-account");
+    check("a record of an older account is accepted",
+          legacy_record.has_value() && verify_validator_record(legacy_record.value(), fixture.network.id()));
+    if (legacy_record.has_value()) {
+        Actor<KeyPrivate> stranger;
+        stranger.create(ActorType::Service);
+        legacy_record.value().actor_public_key = Utils::to_base64(stranger.key().public_key());
+        check("a record with another account key is refused",
+              !verify_validator_record(legacy_record.value(), fixture.network.id()));
+    }
+
     const auto        authenticated_index  = std::size_t(0);
     const auto        authenticated_id     = fixture.participants[authenticated_index].validator_id();
     const auto*       authenticated_record = fixture.view.find(authenticated_id);
