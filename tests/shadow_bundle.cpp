@@ -456,14 +456,26 @@ int main(int argc, char* argv[]) {
         }
         start.stake.bootstrap_epochs = epochs;
     }
-    // Shorter epochs let one stand run pass many epoch changes
+    // Shorter epochs let one stand run pass many epoch changes: with 10 s epochs a day of a stand is about a
+    // year of one-hour epochs
     if (const char* text = std::getenv("EXC_SHADOW_EPOCH_MS"); text != nullptr) {
         const auto epoch_ms = std::strtoull(text, nullptr, 10);
-        if (epoch_ms < 60'000 || epoch_ms > 24ULL * 60ULL * 60ULL * 1'000ULL) {
-            std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_EPOCH_MS must be from 60000 to 86400000\n");
+        if (epoch_ms < 10'000 || epoch_ms > 24ULL * 60ULL * 60ULL * 1'000ULL) {
+            std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_EPOCH_MS must be from 10000 to 86400000\n");
             return 64;
         }
         start.stake.epoch_duration_ms = epoch_ms;
+    }
+    // A storage check round follows the epoch: half of it, at least a minute, at most 30 minutes. A round shorter
+    // than the bootstrap epochs lets the participants prove their units before the weight needs them
+    start.stake.check_round_ms = std::clamp<std::uint64_t>(start.stake.epoch_duration_ms / 2, 60'000, 30ULL * 60'000);
+    if (const char* text = std::getenv("EXC_SHADOW_CHECK_ROUND_MS"); text != nullptr) {
+        const auto round_ms = std::strtoull(text, nullptr, 10);
+        if (round_ms < 10'000 || round_ms > 24ULL * 60ULL * 60ULL * 1'000ULL) {
+            std::fprintf(stderr, "[shadow-bundle] EXC_SHADOW_CHECK_ROUND_MS must be from 10000 to 86400000\n");
+            return 64;
+        }
+        start.stake.check_round_ms = round_ms;
     }
     if (mining_test) {
         // Explicit fixtures: 32 ExC, or 1,000 ExC across the long test. Neither is a production schedule.

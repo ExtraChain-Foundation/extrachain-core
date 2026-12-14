@@ -254,6 +254,23 @@ Load profiles for the combined shape, chosen by environment variable:
 Run the clean version first; add chaos only once the clean run is green, so a failure can
 be attributed.
 
+### Compressed time: years without waiting for them
+
+The slow rules (stake activity, bootstrap epochs, storage check rounds, evidence periods,
+exits and releases) act over hours to months. Two layers compress them:
+
+- `long-horizon` (`tests/long_horizon.cpp`) runs the real stake, activity, storage and set
+  functions in block time; only the network is a model (an epoch makes blocks while the online
+  weight of its set has a quorum). A plain run is 30 days in about 30 seconds;
+  `EXC_LONG_HORIZON_YEARS=10` is the nightly run, about an hour. Each scenario states what it
+  expects; the loss of more than a third of the weight for good still stops the chain, and the
+  test keeps that known gap visible.
+- A stand with short epochs: `EXC_SHADOW_EPOCH_MS` from 10,000 ms, so a day of
+  `scripts/shadow_soak.sh` with `EXC_SHADOW_HOLD_S` is about a year of one-hour epochs. The storage
+  check round follows the epoch (half of it, 1 to 30 minutes); `EXC_SHADOW_CHECK_ROUND_MS` sets it.
+  Set `EXC_STORAGE_UNITS` for the nodes so that the weight after the bootstrap epochs comes from
+  proven storage, as on a real network.
+
 ---
 
 ## 6. Traps — verify the harness before trusting a metric

@@ -23,7 +23,8 @@
 #                                values in turn; the run logs the requests in the last block
 #                                of each epoch (default empty: no such transfers); node 0
 #                                must not be in EXC_SHADOW_CLOCK_SKEW
-#        EXC_SHADOW_EPOCH_MS     epoch duration of the start document (default 1 hour)
+#        EXC_SHADOW_EPOCH_MS     epoch duration of the start document (default 1 hour, from 10 s)
+#        EXC_SHADOW_CHECK_ROUND_MS storage check round (default half an epoch, 1 to 30 minutes)
 #        EXC_SHADOW_BOOTSTRAP_EPOCHS epochs with weight from stake alone (default 24)
 #        EXC_SHADOW_ALLOWED_DEAD this many committee nodes may die (chaos kills) and the
 #                                run still passes on the survivors (default 0)
