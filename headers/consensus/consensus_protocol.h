@@ -241,6 +241,28 @@ namespace ExtraChain::Consensus {
         // the weight of each record is that stake. A document without it keeps its old bytes and hash.
         std::optional<ContinuationV1> continuation;
 
+    private:
+        // Defined before its callers: clang refuses a deduced return type that is used before its definition
+        template <typename... Extra>
+        auto fields(const Extra&... extra) const {
+            return msgpack::type::make_define_array(protocol_version,
+                                                    network_id,
+                                                    activation_height,
+                                                    activation_dag_section,
+                                                    boundary_section_root,
+                                                    start_time_ms,
+                                                    proposal_timeout_ms,
+                                                    maximum_timeout_ms,
+                                                    maximum_batch_bytes,
+                                                    sortition,
+                                                    stake,
+                                                    seed,
+                                                    participants,
+                                                    mining_policy,
+                                                    extra...);
+        }
+
+    public:
         template <typename Packer>
         void msgpack_pack(Packer& packer) const {
             if (continuation.has_value())
@@ -268,25 +290,6 @@ namespace ExtraChain::Consensus {
                 .msgpack_unpack(object);
         }
 
-    private:
-        template <typename... Extra>
-        auto fields(const Extra&... extra) const {
-            return msgpack::type::make_define_array(protocol_version,
-                                                    network_id,
-                                                    activation_height,
-                                                    activation_dag_section,
-                                                    boundary_section_root,
-                                                    start_time_ms,
-                                                    proposal_timeout_ms,
-                                                    maximum_timeout_ms,
-                                                    maximum_batch_bytes,
-                                                    sortition,
-                                                    stake,
-                                                    seed,
-                                                    participants,
-                                                    mining_policy,
-                                                    extra...);
-        }
     };
 
     struct TransactionInclusionProofV1 {
