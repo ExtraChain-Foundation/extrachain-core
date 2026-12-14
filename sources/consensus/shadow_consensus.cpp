@@ -96,8 +96,7 @@ namespace ExtraChain::Consensus {
 
         constexpr std::string_view StartHashFile = "start-document.hash";
 
-        // The hash of the start document that the epoch history of the folder begins with: a folder of a
-        // build before the hash file names its chain only by its history
+        // The hash of the start document that the epoch history of the folder begins with
         std::optional<std::string> history_start(const std::filesystem::path& directory,
                                                  const StartDocumentV1&       start,
                                                  const std::string&           start_hash) {
@@ -119,11 +118,12 @@ namespace ExtraChain::Consensus {
             std::error_code error;
             const auto      start_hash = hash_start_document(start);
             const auto      marker     = directory / StartHashFile;
-            std::optional<std::string> known;
-            if (const auto stored = FileIo::read_all(marker); stored.has_value())
-                known = stored.value();
-            else
-                known = history_start(directory, start, start_hash);
+            // The epoch history names its chain better than the hash file: a build that wrote the file over
+            // an old chain left a hash of the new document beside the old history
+            std::optional<std::string> known = history_start(directory, start, start_hash);
+            if (!known.has_value())
+                if (const auto stored = FileIo::read_all(marker); stored.has_value())
+                    known = stored.value();
             if (known.has_value() && known.value() == start_hash)
                 return;
             if (known.has_value() && !known.value().empty()) {

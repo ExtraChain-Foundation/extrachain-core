@@ -110,7 +110,7 @@ int main() {
         TEST_REQUIRE_EQ(old_chains, std::size_t(1));
     });
 
-    tests.run("A folder of a build without the hash file has its old chain set aside by its epoch history", [] {
+    tests.run("An old chain is set aside by its epoch history, also under a hash file of the new document", [] {
         Committee  committee(std::vector<std::uint64_t>(4, 1));
         Directory  stores("old-chain-no-hash");
         const auto directory = stores.file("consensus");
@@ -131,6 +131,8 @@ int main() {
 
         auto next = committee.start();
         next.seed = std::string(64, 'd');
+        // A build that wrote the hash of the new document over the old chain
+        TEST_REQUIRE(FileIo::write_atomic(directory / "start-document.hash", hash_start_document(next)).has_value());
         TEST_REQUIRE(ShadowConsensus::write_start_document(directory, next).has_value());
         const auto loaded = load(directory, network);
         TEST_REQUIRE(loaded.has_value());
