@@ -2629,6 +2629,10 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || !consensus_->engine().safety_state().highest_certificate.has_value()) {
             return;
         }
+        // Mining builds on the final state without this payload: an observer after an epoch boundary
+        // advanced it only once a minute and missed every other proof epoch
+        if (node_.data_mining_manager() != nullptr)
+            node_.data_mining_manager()->consensus_progress();
         std::string missing_ancestor;
         const auto  nonces = local_nonce_frontier(&missing_ancestor);
         if (!nonces.has_value()) {
@@ -2638,8 +2642,6 @@ namespace ExtraChain::Consensus {
         }
         if (!restore_pending_intents().has_value() || !expire_pending_intents(nonces.value()).has_value())
             return;
-        if (node_.data_mining_manager() != nullptr)
-            node_.data_mining_manager()->consensus_progress();
         const auto&             highest = consensus_->engine().safety_state().highest_certificate.value();
         auto                    target  = consensus_->configuration().activation_dag_section;
         std::optional<Proposal> highest_proposal;

@@ -102,11 +102,6 @@ namespace ExtraChain::Consensus {
         if (!verifier.has_value())
             return std::unexpected(verifier.error());
         if (certified.has_value() && parent.has_value()) {
-            if (!work_state_gap_.empty()) {
-                eLog("[Mining] Local requests build on the newest certified block again at height {}",
-                     highest.height);
-                work_state_gap_.clear();
-            }
             auto state = *certified.value();
             if (state.section == UINT64_MAX)
                 return std::unexpected(ConsensusError::InvalidHeight);
@@ -130,17 +125,24 @@ namespace ExtraChain::Consensus {
         const auto error = certified.has_value() ? ConsensusError::DataUnavailable : certified.error();
         if (error != ConsensusError::DataUnavailable || !finalized_mining_.has_value())
             return std::unexpected(error);
+        // A payload often comes seconds after its certificate: one line per reason, then one each ten minutes
         auto gap = fmt::format("proposal {}, batch {}",
                                parent.has_value() ? "known" : "missing",
                                consensus_->engine().batch_for(highest.header_hash).has_value() ? "known" : "missing");
-        if (gap != work_state_gap_)
+        const auto now = std::chrono::steady_clock::now();
+        ++work_state_fallbacks_;
+        if (gap != work_state_gap_ || now - work_state_gap_logged_ >= std::chrono::minutes(10)) {
             eLog("[Mining] The newest certified block at height {} of epoch {} has no state here ({}): local requests "
-                 "build on the final state at section {}",
+                 "build on the final state at section {}, {} times since the last note",
                  highest.height,
                  consensus_->engine().validators().document().epoch,
                  gap,
-                 finalized_mining_.value().state.section);
-        work_state_gap_ = std::move(gap);
+                 finalized_mining_.value().state.section,
+                 work_state_fallbacks_);
+            work_state_gap_        = std::move(gap);
+            work_state_gap_logged_ = now;
+            work_state_fallbacks_  = 0;
+        }
         auto state      = finalized_mining_.value().state;
         if (state.section == UINT64_MAX)
             return std::unexpected(ConsensusError::InvalidHeight);
