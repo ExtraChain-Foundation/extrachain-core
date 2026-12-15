@@ -2592,7 +2592,8 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::checkpoint_ready(std::uint64_t section) {
         std::lock_guard lock(mutex_);
-        if (!consensus_) {
+        // Only a member of the set proposes: an observer built a batch and a state commitment for every control
+        if (!consensus_ || !consensus_->engine().identity().has_value()) {
             return;
         }
         const auto& highest = consensus_->engine().safety_state().highest_certificate;
