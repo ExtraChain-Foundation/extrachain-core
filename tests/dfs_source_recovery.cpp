@@ -206,11 +206,15 @@ public:
 
     // The state after a round in which every source refused, with `rounds` waits behind it: the next exhausted
     // round starts the next wait. Urgent, so that the vector gate of a busy test node does not hold the pass
-    static void exhaust(LoadManager& manager, const Dfs::FileLink& link, const std::string& source, int rounds) {
+    static void exhaust(LoadManager&         manager,
+                        const Dfs::FileLink& link,
+                        const std::string&   source,
+                        int                  rounds,
+                        int                  refresh_cycles = 1) {
         TEST_REQUIRE(with_info(manager, link, [&](LoadInfo& info) {
             info.identifier_list            = { { source, LoadInfo::Attempts { .counter = 3, .refused = true } } };
             info.identifier_storage_checker = { source };
-            info.source_refresh_cycles      = 1;
+            info.source_refresh_cycles      = refresh_cycles;
             info.cooldown_rounds            = rounds;
             info.cooldown_until             = {};
             info.forced                     = true;
@@ -405,6 +409,18 @@ int main(int argc, char** argv) {
             }
             return predicate();
         };
+        // A first round in which every source said it cannot serve the file is not asked again at once. The
+        // request of the queued file goes first, if the pass sends it, so that it does not land after the count
+        wait_for([&] {
+            return source->requests.load() > 0;
+        });
+        const auto asked = source->requests.load();
+        LoadManagerTestAccess::exhaust(manager, link, source->identifier(), 0, 0);
+        LoadManagerTestAccess::kick(manager);
+        TEST_REQUIRE(wait_long([&] {
+            return LoadManagerTestAccess::waiting(manager, link);
+        }));
+        TEST_REQUIRE_EQ(source->requests.load(), asked);
         for (const auto [rounds, at_least, at_most] : { std::tuple { 0, 25s, 30s },
                                                         std::tuple { 3, 200s, 240s },
                                                         std::tuple { 6, 1800s, 1920s },

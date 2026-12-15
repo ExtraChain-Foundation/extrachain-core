@@ -43,6 +43,8 @@ static constexpr std::size_t DFS_QUEUE_LOW_WATER  = 2 * 1024 * 1024;
 // peer has kept every node asking its neighbours every few seconds. A peer that gets it says so and ends the wait
 static constexpr int EXHAUSTED_REFRESH_CYCLES      = 1;
 static constexpr int EXHAUSTED_COOLDOWN_ROUNDS     = 7;
+// Background content up to 128 min, as a vector no peer has: a node kept 1886 such files at 32 min
+static constexpr int BACKGROUND_COOLDOWN_ROUNDS    = 9;
 static constexpr int NO_CONNECTION_COOLDOWN_ROUNDS = 2;
 
 LoadManager::LoadManager(ExtraChain::Core::ExtraChainNode* node)
@@ -517,12 +519,18 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                 // A pass cut short by the request budget says nothing about the
                 // sources — do not let it climb the refresh/cooldown counters.
                 if (!is_requested && !budget_hit && identifier_list_size > 0) {
-                    if (++load_info.source_refresh_cycles > EXHAUSTED_REFRESH_CYCLES) {
+                    // Every source said it cannot serve the file: asking them all again at once only doubled the
+                    // requests for content no peer has (some 40 000 an hour on one node)
+                    const bool all_refused = std::ranges::all_of(load_info.identifier_list, [](const auto& entry) {
+                        return entry.second.refused;
+                    });
+                    if (all_refused || ++load_info.source_refresh_cycles > EXHAUSTED_REFRESH_CYCLES) {
                         // Sources exhausted, but this is rarely terminal (the hub may not
                         // have fetched the content yet): back off exponentially and retry.
                         load_info.source_refresh_cycles = 0;
                         load_info.cooldown_rounds =
-                            std::min(load_info.cooldown_rounds + 1, EXHAUSTED_COOLDOWN_ROUNDS);
+                            std::min(load_info.cooldown_rounds + 1,
+                                     load_info.forced ? EXHAUSTED_COOLDOWN_ROUNDS : BACKGROUND_COOLDOWN_ROUNDS);
                         load_info.cooldown_until        = std::chrono::system_clock::now()
                                                    + std::chrono::seconds(30LL << (load_info.cooldown_rounds - 1));
                         eLog("[Load] COOLDOWN {}/{} for {}s after exhausted sources",
