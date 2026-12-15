@@ -3277,6 +3277,9 @@ std::vector<ActorId> DfsService::startup_sync_actors() const {
 
 void DfsService::sync(const std::string &identifier) {
     ensure_periodic_reconcile();
+    if (requires_update(identifier)) {
+        return;
+    }
     node->post_storage([this, identifier]() {
         // Not once-per-process: a file left in a non-final state (peer had it only
         // as Known when we first asked, or our queue was lost to a restart mid-
@@ -3299,6 +3302,12 @@ void DfsService::sync(const std::string &identifier) {
             });
         });
     });
+}
+
+bool DfsService::requires_update(const std::string &identifier) const {
+    // An outdated peer has restricted data access: each of its sync rounds sent thousands of file requests nowhere
+    const auto meta = node->network()->peer_meta_for(identifier);
+    return meta.has_value() && meta->update_required;
 }
 
 void DfsService::ensure_periodic_reconcile() {
@@ -3326,6 +3335,9 @@ void DfsService::reconcile_tick() {
         return;
     }
     auto identifiers = node->network()->active_connection_identifiers();
+    std::erase_if(identifiers, [this](const std::string &identifier) {
+        return requires_update(identifier);
+    });
 
     if (!identifiers.empty()) {
         const auto &pick = identifiers[reconcile_round_++ % identifiers.size()];

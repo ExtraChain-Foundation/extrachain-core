@@ -735,6 +735,7 @@ private:
     std::mutex                                   files_waiting_mutex_;
 
     void                 check_all_files(std::string identifier);
+    bool                 requires_update(const std::string &identifier) const;
     std::vector<ActorId> startup_sync_actors() const;
 
     // for store_vector and store_dictionary
