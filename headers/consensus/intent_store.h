@@ -78,10 +78,12 @@ namespace ExtraChain::Consensus {
         std::expected<std::vector<DisplacedIntent>, ConsensusError> displaced();
         // The caller must verify the finalized snapshot and every inclusion proof first.
         // A holder took the nonce of a request of this client; its proof must be among the receipts
+        // The nonces are those of the chain of one start document (`chain`, its hash): another one replaces them
         std::expected<void, ConsensusError> apply_verified_light_state(
             const std::map<ActorId, std::uint64_t>&         nonces,
             const std::vector<TransactionInclusionProofV1>& receipts,
-            const std::vector<TransactionIntentV2>&         holders = {});
+            const std::vector<TransactionIntentV2>&         holders = {},
+            std::string_view                                chain   = {});
         // The final request with this nonce of the sender, kept for the light clients a while
         std::expected<std::optional<TransactionIntentV2>, ConsensusError> nonce_holder(const ActorId& sender,
                                                                                          std::uint64_t  nonce);

@@ -591,7 +591,13 @@ void Dag::watchdog_tick() {
     eLog("[Dag] Watchdog: info timer active={}", node->info_timer_active());
 
     if (mode_ == DagMode::Light) {
-        start_check();
+        // A snapshot carries every balance of the network: after the first one only when the next is due, not
+        // every tick (three of them each 15 s, some 70 MB an hour)
+        const auto consensus = node->consensus();
+        if (consensus == nullptr || !consensus->verified_light_section().has_value()
+            || consensus->light_refresh_due()) {
+            start_check();
+        }
         return;
     }
     resume_state_recovery();
@@ -5035,8 +5041,13 @@ void Dag::network_response_light(const std::string &serialized, const Responder 
                 refuse(fmt::format("section {} is older than {}", section, cache_.section()));
                 return;
             }
-            if (node->consensus() == nullptr || !node->consensus()->accept_balance_snapshot(snapshot.value())) {
-                refuse("its finality proof does not verify");
+            if (node->consensus() == nullptr) {
+                refuse("no consensus");
+                return;
+            }
+            if (const auto accepted = node->consensus()->accept_balance_snapshot(snapshot.value());
+                !accepted.has_value()) {
+                refuse(accepted.error());
                 return;
             }
             if (!cache_.write_cached_balances(snapshot.value().balances, section)) {

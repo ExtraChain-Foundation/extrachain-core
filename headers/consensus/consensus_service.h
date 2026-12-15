@@ -122,7 +122,7 @@ namespace ExtraChain::Consensus {
 
         std::expected<BalanceSnapshotV2, ConsensusError> balance_snapshot(
             const LightSnapshotRequestV1& request = {}) const;
-        bool                                 accept_balance_snapshot(const BalanceSnapshotV2& snapshot);
+        std::expected<void, std::string>           accept_balance_snapshot(const BalanceSnapshotV2& snapshot);
         [[nodiscard]] LightSnapshotRequestV1 light_snapshot_request() const;
         [[nodiscard]] std::optional<std::uint64_t> verified_light_section() const;
         // A light client gets no balances pushed: whether it should ask for a snapshot now
@@ -352,7 +352,7 @@ namespace ExtraChain::Consensus {
         void repair_epoch_start(const BootstrapHistoryPageV1& page);
         std::expected<LightClientVerifier, ConsensusError> load_light_verifier() const;
         std::expected<void, ConsensusError>                activate_light(const ActorId& expected_network = {});
-        bool apply_light_snapshot(const BalanceSnapshotV2& snapshot, bool persist);
+        std::expected<void, std::string> apply_light_snapshot(const BalanceSnapshotV2& snapshot, bool persist);
 
         // Storage checks: consensus_service_storage.cpp.
         struct StorageWork;

@@ -701,12 +701,25 @@ namespace ExtraChain::Consensus {
     std::expected<void, ConsensusError> IntentStore::apply_verified_light_state(
         const std::map<ActorId, std::uint64_t>&         nonces,
         const std::vector<TransactionInclusionProofV1>& receipts,
-        const std::vector<TransactionIntentV2>&         holders) {
+        const std::vector<TransactionIntentV2>&         holders,
+        std::string_view                                chain) {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open())
             return std::unexpected(ConsensusError::StorageUnavailable);
         constexpr auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-        const auto     old     = database_->select("SELECT sender, nonce FROM consensus_intent_nonces");
+        // A test network restarted from a new start document left the nonces of the old chain above every verified
+        // one, and the light client refused each snapshot of the new chain for a day
+        bool other_chain = false;
+        if (!chain.empty()) {
+            const auto stored =
+                database_->select("SELECT header_hash FROM consensus_applied_checkpoint WHERE slot = 'light'");
+            other_chain = stored.size() != 1 || !stored.front().contains("header_hash")
+                          || stored.front().at("header_hash") != chain;
+        }
+        std::vector<DbRow> old;
+        if (!other_chain) {
+            old = database_->select("SELECT sender, nonce FROM consensus_intent_nonces");
+        }
         for (const auto& row : old) {
             if (!row.contains("sender") || !row.contains("nonce"))
                 return std::unexpected(ConsensusError::StorageFailure);
@@ -726,6 +739,14 @@ namespace ExtraChain::Consensus {
             database_->query("ROLLBACK");
             return std::unexpected(error);
         };
+        if (other_chain
+            && (!database_->query("DELETE FROM consensus_intent_nonces")
+                || !database_->replace("consensus_applied_checkpoint",
+                                       { { "slot", "light" },
+                                         { "height", "0" },
+                                         { "header_hash", std::string(chain) } }))) {
+            return fail(ConsensusError::StorageFailure);
+        }
         for (const auto& [actor, nonce] : nonces) {
             if (actor.is_zero() || nonce == 0 || nonce > maximum)
                 return fail(ConsensusError::InvalidNonce);

@@ -261,6 +261,19 @@ int main() {
         TEST_REQUIRE(refused.has_value() && refused.value().has_value()
                      && refused.value().value().status == IntentStatus::Rejected);
         TEST_REQUIRE_EQ(client.displaced().value().size(), std::size_t(1));
+
+        // Light nonces belong to one start document: a network restarted from another one starts lower
+        IntentStore restarted(directory / "restarted-intents.sqlite");
+        TEST_REQUIRE(restarted.open().has_value());
+        TEST_REQUIRE(
+            restarted.apply_verified_light_state({ { sender.id(), 7 } }, {}, {}, "old chain").has_value());
+        const auto lower = restarted.apply_verified_light_state({ { sender.id(), 3 } }, {}, {}, "old chain");
+        TEST_REQUIRE(!lower.has_value() && lower.error() == ConsensusError::InvalidNonce);
+        TEST_REQUIRE(
+            restarted.apply_verified_light_state({ { sender.id(), 3 } }, {}, {}, "new chain").has_value());
+        TEST_REQUIRE(restarted.load_committed_nonces().value().at(sender.id()) == 3);
+        const auto again = restarted.apply_verified_light_state({ { sender.id(), 2 } }, {}, {}, "new chain");
+        TEST_REQUIRE(!again.has_value() && again.error() == ConsensusError::InvalidNonce);
     }
 
     node->cleanUp();

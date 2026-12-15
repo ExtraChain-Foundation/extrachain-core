@@ -186,31 +186,56 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::StorageFailure);
         const auto snapshot = decode_balance_snapshot(bytes.value());
         // The stored snapshot only caches the last peer answer; without it the client waits for the next one.
-        if (!snapshot.has_value() || !apply_light_snapshot(snapshot.value(), false))
+        if (!snapshot.has_value() || !apply_light_snapshot(snapshot.value(), false).has_value())
             eLog("[Shadow] Stored light snapshot cannot be applied; waiting for a peer snapshot");
         return {};
     }
 
-    bool ConsensusService::apply_light_snapshot(const BalanceSnapshotV2& snapshot, bool persist) {
+    std::expected<void, std::string> ConsensusService::apply_light_snapshot(const BalanceSnapshotV2& snapshot,
+                                                                            bool                     persist) {
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
-        if (!light_verifier_.has_value() || !intent_store_
-            || !verify_balance_snapshot(snapshot, light_verifier_.value()))
-            return false;
+        if (!light_verifier_.has_value() || !intent_store_) {
+            return std::unexpected("the light client is not ready");
+        }
+        const auto& header = snapshot.proof.finalized_proposal.header;
+        // Three of four answers were refused every 15 s for a day, and the line did not say why
+        const auto trusted = fmt::format("trusted height {} of epoch {}",
+                                         light_verifier_.value().trusted_height(),
+                                         light_verifier_.value().snapshot().active_validators.epoch);
+        if (!verify_balance_snapshot(snapshot, light_verifier_.value())) {
+            return std::unexpected(fmt::format("its finality proof at height {} of epoch {} does not verify, {}",
+                                               header.height,
+                                               header.epoch,
+                                               trusted));
+        }
         auto verifier = light_verifier_.value();
-        if (!verifier.advance(snapshot.proof).has_value())
-            return false;
+        if (const auto advanced = verifier.advance(snapshot.proof); !advanced.has_value()) {
+            return std::unexpected(fmt::format("height {} of epoch {} does not follow the {} (error {})",
+                                               header.height,
+                                               header.epoch,
+                                               trusted,
+                                               std::to_underlying(advanced.error())));
+        }
         if (persist) {
             const auto bytes = MessagePack::serialize(snapshot);
             if (bytes.size() > MaximumBalanceSnapshotBytes
                 || !FileIo::write_atomic(directory_ / "light-state.msgpack", { bytes.data(), bytes.size() })
                         .has_value()
-                || !verifier.save(directory_ / "light-client.msgpack").has_value())
-                return false;
+                || !verifier.save(directory_ / "light-client.msgpack").has_value()) {
+                return std::unexpected("it could not be stored");
+            }
         }
+        const auto start = verifier.snapshot().start;
         const auto stored =
-            intent_store_->apply_verified_light_state(snapshot.nonces, snapshot.receipts, snapshot.holders);
-        if (!stored.has_value())
-            return false;
+            intent_store_->apply_verified_light_state(snapshot.nonces,
+                                                      snapshot.receipts,
+                                                      snapshot.holders,
+                                                      start.has_value() ? hash_start_document(start.value())
+                                                                        : std::string());
+        if (!stored.has_value()) {
+            return std::unexpected(fmt::format("its nonces and receipts could not be stored (error {})",
+                                               std::to_underlying(stored.error())));
+        }
         const bool advanced = !light_snapshot_.has_value()
                               || snapshot.proof.finalized_proposal.header.height
                                      > light_snapshot_.value().proof.finalized_proposal.header.height;
@@ -231,23 +256,28 @@ namespace ExtraChain::Consensus {
                                               SendMode::Broadcast,
                                               MessageStatus::NoStatus);
         }
-        return true;
+        return {};
     }
 
-    bool ConsensusService::accept_balance_snapshot(const BalanceSnapshotV2& snapshot) {
+    std::expected<void, std::string> ConsensusService::accept_balance_snapshot(const BalanceSnapshotV2& snapshot) {
         std::lock_guard lock(mutex_);
         if (node_.dag()->mode() != DagMode::Light
-            || snapshot.proof.finalized_proposal.header.network_id != node_.network_id())
-            return false;
+            || snapshot.proof.finalized_proposal.header.network_id != node_.network_id()) {
+            return std::unexpected("it is of another network");
+        }
         if (!light_verifier_.has_value()) {
-            if (!activate_light().has_value())
-                return false;
+            if (const auto activated = activate_light(); !activated.has_value()) {
+                return std::unexpected(fmt::format("the light client cannot start (error {})",
+                                                   std::to_underlying(activated.error())));
+            }
         }
         const auto trusted = light_verifier_.value().snapshot();
         if (snapshot.proof.finalized_proposal.header.epoch > trusted.active_validators.epoch
             && trusted.start.has_value()) {
             request_light_history();
-            return false;
+            return std::unexpected(fmt::format("its epoch {} is after the trusted epoch {}: the history is asked",
+                                               snapshot.proof.finalized_proposal.header.epoch,
+                                               trusted.active_validators.epoch));
         }
         return apply_light_snapshot(snapshot, true);
     }
