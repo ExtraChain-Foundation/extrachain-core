@@ -249,6 +249,8 @@ add_test(NAME dfs-vector-metadata-rejection COMMAND extrachain-dfs-vector-replic
 set_tests_properties(dfs-vector-metadata-rejection PROPERTIES TIMEOUT 30)
 add_test(NAME dfs-vector-absent COMMAND extrachain-dfs-vector-replication absent)
 set_tests_properties(dfs-vector-absent PROPERTIES TIMEOUT 30)
+add_test(NAME dfs-vector-lacking COMMAND extrachain-dfs-vector-replication lacking)
+set_tests_properties(dfs-vector-lacking PROPERTIES TIMEOUT 40)
 set_tests_properties(dfs-vector-proof-rejection PROPERTIES TIMEOUT 30)
 add_test(NAME dfs-vector-staged COMMAND extrachain-dfs-vector-replication staged)
 add_test(NAME dfs-vector-bounded COMMAND extrachain-dfs-vector-replication bounded)

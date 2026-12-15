@@ -85,6 +85,7 @@ namespace {
         std::atomic_bool         bad_metadata { false };
         std::atomic_uint         releases { 0 };
         std::atomic_uint         absences { 0 };
+        std::atomic_bool         lacking { false };
         std::atomic<std::size_t> served_rows { 0 };
 
         std::string protocol_string() const override {
@@ -152,6 +153,14 @@ namespace {
                 return;
             }
             Dfs::VectorSyncReply reply { .link = { owner_, file_id_ } };
+            if (request.snapshot.empty() && lacking) {
+                requests.fetch_add(1);
+                Responder responder;
+                responder.add_identifier(identifier_);
+                responder.set_message_id(message.value().message_id);
+                TEST_REQUIRE(node_.dfs()->vector_sync().receive_reply(MessagePack::serialize(reply), responder));
+                return;
+            }
             if (request.snapshot.empty()) {
                 requests.fetch_add(1);
                 snapshot_.reset();
@@ -397,6 +406,24 @@ int main(int argc, char **argv) {
             2s));
         std::this_thread::sleep_for(2s);
         TEST_REQUIRE_EQ(peer->requests.load(), 0U);
+    } else if (mode == "lacking") {
+        // The only peer has just the catalog row: the vector waits a minute instead of asking it again in 5 s
+        peer->lacking = true;
+        node->dfs()->request_vector_content(owner_id, file_id);
+        TEST_REQUIRE(wait_for(
+            [&] {
+                return peer->requests.load() > 0;
+            },
+            5s));
+        const auto asked = peer->requests.load();
+        std::this_thread::sleep_for(7s);
+        TEST_REQUIRE_EQ(peer->requests.load(), asked);
+        peer->lacking     = false;
+        peer->served_rows = TOTAL_ROWS;
+        node->dfs()->request_vector_content(owner_id, file_id, true);
+        TEST_REQUIRE(wait_for([&] {
+            return rows_now() == TOTAL_ROWS;
+        }));
     } else if (mode == "tamper") {
         peer->served_rows = TOTAL_ROWS;
         peer->tamper_once = true;

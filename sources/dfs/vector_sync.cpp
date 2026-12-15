@@ -12,6 +12,7 @@ namespace {
     constexpr std::size_t MaxServers       = 16;
     constexpr std::size_t MaxQueuedBytes   = 72ULL * 1024 * 1024;
     constexpr std::size_t MaxMetadataBytes = 256 * 1024;
+    constexpr std::string_view LacksIt          = "peer lacks it";
 
     bool valid_link(const Dfs::FileLink& link) {
         return !link.owner_id.is_zero() && Dfs::Path::file_path(link.owner_id, link.file_id).has_value();
@@ -57,6 +58,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
     struct Refusal {
         std::string           row;
         std::set<std::string> peers;
+        std::set<std::string> lacking;
         unsigned              rounds = 0;
         Clock::time_point     until;
     };
@@ -177,9 +179,9 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         return row.hash + '/' + std::to_string(row.last_modified) + '/' + std::to_string(row.metadata_revision) + '/'
                + row.template_hash;
     }
-    // Two peers (or the only one) served what our catalog refuses: the vector waits 1 min, doubling up to 128 min,
-    // or until its row changes. Legacy vectors of the network cycled through every peer every few seconds for good
-    void refuse(const FileLink& link, const std::string& peer) {
+    // Two peers (or the only one) served what our catalog refuses, or no peer has the file: the vector waits
+    // 1 min, doubling up to 128 min, or until its row changes. Either cycled through every peer for good
+    void refuse(const FileLink& link, const std::string& peer, bool lacking = false) {
         const auto row =
             Tables::DirsFile::ActorSpace::get_dir_row(node->dfs()->dirs_manager().get_db_instance(),
                                                       link.owner_id,
@@ -194,19 +196,28 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         if (refusal.row != row_state(row.value())) {
             refusal = Refusal { .row = row_state(row.value()) };
         }
-        refusal.peers.insert(peer);
-        if (refusal.peers.size()
-            < std::min<std::size_t>(node->network()->active_connection_identifiers().size(), 2)) {
+        auto& seen = lacking ? refusal.lacking : refusal.peers;
+        seen.insert(peer);
+        const auto connected = node->network()->active_connection_identifiers().size();
+        if (seen.size() < (lacking ? connected : std::min<std::size_t>(connected, 2))) {
             return;
         }
         refusal.peers.clear();
+        refusal.lacking.clear();
         refusal.rounds  = std::min(refusal.rounds + 1, 8U);
         const auto wait = std::chrono::minutes(1LL << (refusal.rounds - 1));
         refusal.until   = Clock::now() + wait;
-        eLog("[VectorSync] Our catalog refuses what the peers serve for {} / {}: next try in {} min",
-             link.owner_id,
-             link.file_id,
-             wait.count());
+        if (lacking) {
+            eLog("[VectorSync] No peer has {} / {}: next try in {} min",
+                 link.owner_id,
+                 link.file_id,
+                 wait.count());
+        } else {
+            eLog("[VectorSync] Our catalog refuses what the peers serve for {} / {}: next try in {} min",
+                 link.owner_id,
+                 link.file_id,
+                 wait.count());
+        }
         node->dfs()->download_manager().content_refused(link, std::chrono::system_clock::now() + wait);
     }
     void finish(FileLink link, bool complete, std::string_view reason = { }) {
@@ -214,7 +225,8 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         if (found == clients.end())
             return;
         auto client = std::move(found->second);
-        if (!complete)
+        // A peer without the file is no fault: one line reports when no peer has it
+        if (!complete && reason != LacksIt)
             eLog("[VectorSync] Retry {} / {} from {}, snapshot {}: {}",
                  link.owner_id,
                  link.file_id,
@@ -307,7 +319,8 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         const auto& reply = decoded.value();
         if (client.snapshot.empty() && reply.link == client.link && reply.snapshot.empty()
             && !reply.metadata.has_value() && !reply.slice.has_value()) {
-            finish(request.link, false, "peer lacks it");
+            refuse(request.link, client.peer, true);
+            finish(request.link, false, LacksIt);
             return;
         }
         if (reply.link != client.link || !valid_hex(reply.snapshot) || !VectorIndex::valid_root(reply.root)) {
