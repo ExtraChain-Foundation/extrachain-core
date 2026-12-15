@@ -2574,6 +2574,22 @@ namespace ExtraChain::Consensus {
         }
     }
 
+    void ConsensusService::challenge_before_request(const std::string& identifier) {
+        // An observer or a node outside the set has no pacemaker to refresh its peers, and a reply from a peer
+        // it has not authenticated in this epoch is dropped: its batches stopped at every epoch boundary
+        if (!authenticator_ || identifier.empty()
+            || authenticator_->authenticated_validator(identifier).has_value()) {
+            return;
+        }
+        const auto now  = std::chrono::steady_clock::now();
+        auto&      sent = request_challenges_[identifier];
+        if (now - sent < std::chrono::seconds(5)) {
+            return;
+        }
+        sent = now;
+        challenge_peer(identifier, false);
+    }
+
     void ConsensusService::checkpoint_ready(std::uint64_t section) {
         std::lock_guard lock(mutex_);
         if (!consensus_) {
@@ -3179,6 +3195,7 @@ namespace ExtraChain::Consensus {
                      selected);
         else
             eLog("[Shadow] Ancestor batch {} is missing; requesting it from {}", header_hash.substr(0, 12), selected);
+        challenge_before_request(selected);
         send_to_peer(
             SectionBatchRequest {
                 .protocol_version = ProtocolVersion,
@@ -3235,6 +3252,7 @@ namespace ExtraChain::Consensus {
             .epoch            = proposal.header.epoch,
             .header_hash      = hash_header(proposal.header),
         };
+        challenge_before_request(std::string(peer_identifier));
         send_to_peer(request,
                      MessageType::ConsensusBatchRequest,
                      std::string(peer_identifier),
@@ -4477,6 +4495,12 @@ namespace ExtraChain::Consensus {
         }
         authenticator_  = std::make_unique<PeerAuthenticator>(consensus_->engine().validators(),
                                                              consensus_->engine().identity());
+        request_challenges_.clear();
+        // The new authenticator knows no peer: a node without a pacemaker dropped every batch until it reconnected
+        for (const auto& identifier :
+             node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY)) {
+            challenge_peer(identifier, false);
+        }
         voting_enabled_ = consensus_->engine().identity().has_value() && rules_known_locked();
         voting_paused_  = false;
         latest_proposal_.reset();

@@ -218,6 +218,7 @@ namespace ExtraChain::Consensus {
         void                                peer_connected(const std::string& identifier);
         void                                challenge_peer(const std::string& identifier, bool reset_existing);
         void                                refresh_peer_authentication();
+        void                                challenge_before_request(const std::string& identifier);
         void                                checkpoint_ready(std::uint64_t section);
         void                                queue_next_checkpoint();
         bool apply_certificate(const QuorumCertificate& certificate, bool announce = false);
@@ -477,6 +478,8 @@ namespace ExtraChain::Consensus {
             std::string                           peer;
         };
         std::map<std::string, AncestorRequest>                        ancestor_requests_;
+        /// Last challenge sent before a request, by peer: a node without a pacemaker re-authenticates only here
+        std::map<std::string, std::chrono::steady_clock::time_point> request_challenges_;
         /// Batches that arrived before their parent, by header hash. Dropping them left one
         /// level of a missing chain per view timeout: an observer took minutes to catch up.
         struct OrphanBatch {
