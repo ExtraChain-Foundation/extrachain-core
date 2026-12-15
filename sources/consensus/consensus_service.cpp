@@ -1701,8 +1701,24 @@ namespace ExtraChain::Consensus {
             parent_time = certified.value().header.logical_time;
         }
         parent_time = batch_collection_time(parent_time);
+        // The leader applies a request on the state of the next section: a proof sent as its window opened was
+        // refused, and every miner made each proof twice
+        auto       state    = *parent.value();
+        const auto verifier = mining_verifier();
+        if (!verifier.has_value() || state.section == UINT64_MAX
+            || !advance_mining_state(
+                    state,
+                    state.section + 1,
+                    parent_time,
+                    consensus_->mining_policy(),
+                    [&](auto target) {
+                        return branch_finality(highest.value(), target);
+                    },
+                    *verifier.value())
+                    .has_value()) {
+            return {};
+        }
         // The earlier requests of the sender go first: a proof follows its registration, the units their stake
-        auto       state     = *parent.value();
         const auto committed = committed_nonces_.find(intent.sender);
         auto       earlier =
             intent_pool_.pending_after(intent.sender, committed == committed_nonces_.end() ? 0 : committed->second);
