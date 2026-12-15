@@ -45,6 +45,8 @@ namespace ExtraChain::Consensus {
     };
 
     class EXTRACHAIN_EXPORT ConsensusEngine {
+        friend class ConsensusStateTestFixture;
+
     public:
         using ProposalValidator = std::function<std::expected<void, ConsensusError>(const Proposal&)>;
 

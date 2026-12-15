@@ -2,6 +2,7 @@
 #include "chain/actor_index.h"
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
+#include "consensus/relay_transport.h"
 #include "core/extrachain_node.h"
 #include "managers/data_mining_manager.h"
 #include "managers/account_controller.h"
@@ -155,6 +156,10 @@ namespace ExtraChain::Consensus {
         }
         static ConsensusEngine& engine_of(ConsensusService& service) {
             return service.consensus_->engine();
+        }
+        // A seat of the validator set for this node, or none: some answers come from validators only
+        static void seat(ConsensusService& service, std::optional<ValidatorIdentity> identity) {
+            service.consensus_->engine().identity_ = std::move(identity);
         }
         static auto finalized_batch(ConsensusService& service, const Proposal& proposal) {
             return service.finalized_batch(proposal);
@@ -347,6 +352,7 @@ public:
         : SocketService(context) {
         identifier_ = std::move(identifier);
         peer_meta_.capabilities.insert(std::string(SHADOW_CONSENSUS_CAPABILITY));
+        peer_meta_.capabilities.insert(std::string(SHADOW_RELAY_CAPABILITY));
         activated_.store(true);
         mode_ = SocketMode::Full;
     }
@@ -374,16 +380,26 @@ public:
         const auto body = MessagePack::deserialize<MessageBody>(
             std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size() - crypto_sign_BYTES));
         TEST_REQUIRE(body.has_value());
-        if (body.value().message_type == MessageType::ConsensusCertificate) {
-            const auto value = MessagePack::deserialize<QuorumCertificate>(body.value().data);
+        auto type = body.value().message_type;
+        auto data = body.value().data;
+        // A validator sends through the relay: the message inside counts the same
+        if (type == MessageType::ConsensusRelay) {
+            const auto envelope = MessagePack::deserialize<RelayEnvelope>(data);
+            TEST_REQUIRE(envelope.has_value());
+            type = envelope.value().type;
+            data = envelope.value().payload;
+        }
+        if (type == MessageType::ConsensusCertificate) {
+            const auto value = MessagePack::deserialize<QuorumCertificate>(data);
             TEST_REQUIRE(value.has_value());
             certified_height.store(value.value().height);
             ++certificates;
         }
-        if (body.value().message_type == MessageType::ConsensusTimeoutCertificate)
+        if (type == MessageType::ConsensusTimeoutCertificate) {
             ++timeout_certificates;
-        if (body.value().message_type == MessageType::ConsensusSyncRequest) {
-            const auto value = MessagePack::deserialize<ShadowSyncRequest>(body.value().data);
+        }
+        if (type == MessageType::ConsensusSyncRequest) {
+            const auto value = MessagePack::deserialize<ShadowSyncRequest>(data);
             TEST_REQUIRE(value.has_value());
             sync_height.store(value.value().finalized_height);
             ++syncs;
@@ -1133,6 +1149,19 @@ int main() {
                         .highest_certificate = ConsensusStateTestFixture::certified_parent(service),
                         .validator_id        = peer_id };
     stale = signed_timeout(stale);
+    // A validator drops a certificate from an observer, so an observer leaves the answer to the validators
+    service.receive_timeout_vote(stale, peer);
+    TEST_REQUIRE_EQ(socket->certificates.load(), 0U);
+    // The answers to a lagging validator, from a seat of the set that is not its own. A validator relays, and the
+    // relay takes one copy of an envelope a millisecond: each answer waits for the next one
+    const auto next_ms = [] {
+        const auto start = Utils::current_date_ms();
+        while (Utils::current_date_ms() == start) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    };
+    ConsensusStateTestFixture::seat(service, participants[1].identity());
+    next_ms();
     service.receive_timeout_vote(stale, peer);
     TEST_REQUIRE_EQ(socket->certificates.load(), 1U);
     TEST_REQUIRE_EQ(socket->certified_height.load(), tip.height);
@@ -1161,6 +1190,7 @@ int main() {
                               .validator_id        = peer_id };
         lagging            = signed_timeout(lagging);
         const auto sent    = socket->timeout_certificates.load();
+        next_ms();
         service.receive_timeout_vote(lagging, peer);
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 1);
         // A validator that goes quiet after that vote gets the certificate again from the timer,
@@ -1168,10 +1198,12 @@ int main() {
         const auto voted = std::chrono::steady_clock::now();
         ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(5));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 1);
+        next_ms();
         ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(10));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 2);
         ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(15));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 2);
+        next_ms();
         ConsensusStateTestFixture::resend_missed(service, voted + std::chrono::seconds(20));
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), sent + 3);
         TimeoutVote current = lagging;
@@ -1193,10 +1225,12 @@ int main() {
             [](std::size_t) { return true; });
         const auto certificates = socket->certificates.load();
         const auto timeouts     = socket->timeout_certificates.load();
+        next_ms();
         service.receive_timeout_certificate(old, peer);
         TEST_REQUIRE_EQ(socket->certificates.load(), certificates + 1);
         TEST_REQUIRE_EQ(socket->timeout_certificates.load(), timeouts);
     }
+    ConsensusStateTestFixture::seat(service, std::nullopt);
     const auto unknown = OpenConsensus::certify(view,
                                                 participants,
                                                 Vote { .network_id  = network.id(),

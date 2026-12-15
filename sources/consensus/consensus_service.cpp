@@ -846,7 +846,8 @@ namespace ExtraChain::Consensus {
             // A certificate newer than this timeout means that its whole quorum is behind us. Do not
             // answer with a timeout certificate: the peer could answer it in the same way, forever.
             const auto& highest = consensus_->engine().safety_state().highest_certificate;
-            if (highest.has_value() && highest.value().view > certificate.view) {
+            if (consensus_->engine().identity().has_value() && highest.has_value()
+                && highest.value().view > certificate.view) {
                 send_to_peer(highest.value(),
                              MessageType::ConsensusCertificate,
                              std::string(peer_identifier),
@@ -3495,6 +3496,11 @@ namespace ExtraChain::Consensus {
     }
 
     void ConsensusService::send_view_end(std::uint64_t view, const std::string& identifier) {
+        // A validator drops it from an observer: after a restart a lagging validator got 2–4 such certificates a
+        // minute from the consoles that follow the chain
+        if (!consensus_->engine().identity().has_value()) {
+            return;
+        }
         const auto& state = consensus_->engine().safety_state();
         if (state.highest_certificate.has_value() && state.highest_certificate.value().view >= view) {
             send_to_peer(state.highest_certificate.value(),
