@@ -389,6 +389,15 @@ int main(int argc, char **argv) {
         }));
     } else if (mode == "absent") {
         // A peer asks for a vector we know only from the catalog: we stay silent instead of asking every peer
+        // Every snapshot slot is busy with other peers first: the answer must not wait for one
+        const auto busy = MessagePack::serialize(Dfs::VectorSyncRequest { .link = { owner_id, file_id } });
+        for (const char last : std::string("0123456789abcdef")) {
+            Responder other(node->network());
+            other.add_identifier(std::string(63, 'a') + last);
+            other = other.with_new_message_id();
+            TEST_REQUIRE(node->dfs()->vector_sync().receive_request(busy, other));
+            std::this_thread::sleep_for(50ms);
+        }
         std::error_code removed;
         std::filesystem::remove(vector_path->native(), removed);
         std::filesystem::remove(vector_path->native().string() + ".vector", removed);

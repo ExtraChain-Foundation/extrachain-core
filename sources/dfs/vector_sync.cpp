@@ -429,16 +429,6 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                                         MessageStatus::Response);
                 return;
             }
-            if (servers.size() >= MaxServers || std::ranges::count_if(servers, [&](const auto& item) {
-                                                    return item.second.peer == source;
-                                                }) >= 4) {
-                eLog("[VectorSync] Snapshot limit for {} / {} from {}: {} active",
-                     request.link.owner_id,
-                     request.link.file_id,
-                     source,
-                     servers.size());
-                return;
-            }
             const auto path = Path::file_path(request.link.owner_id, request.link.file_id);
             if (!path.has_value()) {
                 return;
@@ -447,11 +437,21 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             // did the same, and nodes kept a vector that none of them has in sync rounds for good
             std::error_code absent;
             if (!std::filesystem::exists(path->native(), absent)) {
-                // Said at once: silence held a sync slot of the asker for 10 s per peer that lacks the vector
+                // Said at once, even with every snapshot slot busy: silence held a sync slot of the asker for 10 s
                 responder.send_response(VectorSyncReply { .link = request.link },
                                         MessageType::DfsVectorSyncReply,
                                         SendMode::Focused,
                                         MessageStatus::Response);
+                return;
+            }
+            if (servers.size() >= MaxServers || std::ranges::count_if(servers, [&](const auto& item) {
+                                                    return item.second.peer == source;
+                                                }) >= 4) {
+                eLog("[VectorSync] Snapshot limit for {} / {} from {}: {} active",
+                     request.link.owner_id,
+                     request.link.file_id,
+                     source,
+                     servers.size());
                 return;
             }
             auto vector = node->dfs()->make_vector(request.link.owner_id, request.link.file_id);
