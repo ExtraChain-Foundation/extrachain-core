@@ -305,6 +305,11 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             return;
         }
         const auto& reply = decoded.value();
+        if (client.snapshot.empty() && reply.link == client.link && reply.snapshot.empty()
+            && !reply.metadata.has_value() && !reply.slice.has_value()) {
+            finish(request.link, false, "peer lacks it");
+            return;
+        }
         if (reply.link != client.link || !valid_hex(reply.snapshot) || !VectorIndex::valid_root(reply.root)) {
             finish(request.link, false, "invalid reply");
             return;
@@ -429,6 +434,11 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             // did the same, and nodes kept a vector that none of them has in sync rounds for good
             std::error_code absent;
             if (!std::filesystem::exists(path->native(), absent)) {
+                // Said at once: silence held a sync slot of the asker for 10 s per peer that lacks the vector
+                responder.send_response(VectorSyncReply { .link = request.link },
+                                        MessageType::DfsVectorSyncReply,
+                                        SendMode::Focused,
+                                        MessageStatus::Response);
                 return;
             }
             auto vector = node->dfs()->make_vector(request.link.owner_id, request.link.file_id);

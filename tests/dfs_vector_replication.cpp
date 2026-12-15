@@ -84,6 +84,7 @@ namespace {
         std::atomic_bool         tampered { false };
         std::atomic_bool         bad_metadata { false };
         std::atomic_uint         releases { 0 };
+        std::atomic_uint         absences { 0 };
         std::atomic<std::size_t> served_rows { 0 };
 
         std::string protocol_string() const override {
@@ -115,6 +116,13 @@ namespace {
                 return;
             }
             const auto type = message.value().message_type;
+            if (type == MessageType::DfsVectorSyncReply) {
+                const auto reply = MessagePack::deserialize<Dfs::VectorSyncReply>(message.value().data);
+                if (reply.has_value() && reply.value().snapshot.empty() && !reply.value().metadata.has_value()) {
+                    absences.fetch_add(1);
+                }
+                return;
+            }
             if (type != MessageType::DfsVectorSyncRequest && type != MessageType::DfsFileState) {
                 return;
             }
@@ -375,12 +383,18 @@ int main(int argc, char **argv) {
         std::error_code removed;
         std::filesystem::remove(vector_path->native(), removed);
         std::filesystem::remove(vector_path->native().string() + ".vector", removed);
-        Responder from_peer;
+        Responder from_peer(node->network());
         from_peer.add_identifier(std::string(64, 'f'));
         from_peer = from_peer.with_new_message_id();
         const auto request =
             MessagePack::serialize(Dfs::VectorSyncRequest { .link = { owner_id, file_id }, .snapshot = { } });
         TEST_REQUIRE(node->dfs()->vector_sync().receive_request(request, from_peer));
+        // And says so at once, so the asker does not hold a sync slot for 10 s
+        TEST_REQUIRE(wait_for(
+            [&] {
+                return peer->absences.load() > 0;
+            },
+            2s));
         std::this_thread::sleep_for(2s);
         TEST_REQUIRE_EQ(peer->requests.load(), 0U);
     } else if (mode == "tamper") {
