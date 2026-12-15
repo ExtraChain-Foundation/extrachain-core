@@ -402,6 +402,8 @@ namespace ExtraChain::Consensus {
         mutable std::optional<MiningSnapshot>      finalized_mining_;
         // By the header of a certified block. Its root is already checked.
         mutable std::map<std::string, SharedMiningState> staged_mining_;
+        // Why the last local request had no state to build on; logged when it changes
+        mutable std::string work_state_gap_;
         // By the parent and the content of a batch. Its root is not checked yet.
         mutable std::map<std::string, SharedMiningState> projected_mining_;
         // The pacemaker used to leave no trace when it stopped producing timeout votes;

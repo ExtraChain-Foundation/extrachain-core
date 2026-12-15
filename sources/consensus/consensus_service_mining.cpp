@@ -95,25 +95,67 @@ namespace ExtraChain::Consensus {
             || !consensus_->engine().safety_state().highest_certificate.has_value()
             || consensus_->engine().safety_state().highest_certificate.value().phase == Phase::Genesis)
             return std::unexpected(ConsensusError::NotReady);
-        const auto highest  = consensus_->engine().safety_state().highest_certificate.value();
+        const auto highest   = consensus_->engine().safety_state().highest_certificate.value();
         const auto certified = mining_state_for(highest);
         const auto verifier  = mining_verifier();
         const auto parent    = consensus_->engine().proposal_for(highest.header_hash);
-        if (!certified.has_value() || !verifier.has_value())
-            return std::unexpected(certified.has_value() ? verifier.error() : certified.error());
-        if (!parent.has_value())
-            return std::unexpected(ConsensusError::DataUnavailable);
-        auto state = *certified.value();
+        if (!verifier.has_value())
+            return std::unexpected(verifier.error());
+        if (certified.has_value() && parent.has_value()) {
+            if (!work_state_gap_.empty()) {
+                eLog("[Mining] Local requests build on the newest certified block again at height {}",
+                     highest.height);
+                work_state_gap_.clear();
+            }
+            auto state = *certified.value();
+            if (state.section == UINT64_MAX)
+                return std::unexpected(ConsensusError::InvalidHeight);
+            // The next height's batch carries the time it is collected at, as a leader stamps it
+            const auto advanced = advance_mining_state(
+                state,
+                state.section + 1,
+                batch_collection_time(parent.value().header.logical_time),
+                consensus_->mining_policy(),
+                [&](auto target) {
+                    return branch_finality(highest, target);
+                },
+                *verifier.value());
+            if (!advanced.has_value())
+                return std::unexpected(advanced.error());
+            return state;
+        }
+        // A node outside the epoch set gets the newest certified blocks without their payloads after an epoch
+        // boundary, and its stake, storage and mining requests stopped until a restart. The last final state is
+        // always here: the requests build on it, and the leader checks them on its own state anyway
+        const auto error = certified.has_value() ? ConsensusError::DataUnavailable : certified.error();
+        if (error != ConsensusError::DataUnavailable || !finalized_mining_.has_value())
+            return std::unexpected(error);
+        auto gap = fmt::format("proposal {}, batch {}",
+                               parent.has_value() ? "known" : "missing",
+                               consensus_->engine().batch_for(highest.header_hash).has_value() ? "known" : "missing");
+        if (gap != work_state_gap_)
+            eLog("[Mining] The newest certified block at height {} of epoch {} has no state here ({}): local requests "
+                 "build on the final state at section {}",
+                 highest.height,
+                 consensus_->engine().validators().document().epoch,
+                 gap,
+                 finalized_mining_.value().state.section);
+        work_state_gap_ = std::move(gap);
+        auto state      = finalized_mining_.value().state;
         if (state.section == UINT64_MAX)
             return std::unexpected(ConsensusError::InvalidHeight);
-        // The next height's batch carries the time it is collected at, as a leader stamps it
-        const auto advanced = advance_mining_state(
+        const auto final_block = consensus_->engine().proposal_for(finalized_mining_.value().header_hash);
+        const auto advanced    = advance_mining_state(
             state,
             state.section + 1,
-            batch_collection_time(parent.value().header.logical_time),
+            batch_collection_time(final_block.has_value() ? final_block.value().header.logical_time : 0),
             consensus_->mining_policy(),
-            [&](auto target) {
-                return branch_finality(highest, target);
+            [&](auto target) -> std::expected<std::optional<FinalityProof>, ConsensusError> {
+                // Only a final block is on this branch: one without a stored proof is not final here
+                auto proof = mining_finality(target);
+                if (!proof.has_value())
+                    return std::optional<FinalityProof> {};
+                return std::optional<FinalityProof>(std::move(proof.value()));
             },
             *verifier.value());
         if (!advanced.has_value())
