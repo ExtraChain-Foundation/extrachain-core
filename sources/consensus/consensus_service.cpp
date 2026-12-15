@@ -681,19 +681,21 @@ namespace ExtraChain::Consensus {
             return;
         }
         eLog("[Consensus] Authenticated validator {} on peer {}", verified.value(), peer_identifier);
-        if (latest_proposal_.has_value()) {
+        // A validator drops what an observer sends it: an observer only asks for the chain
+        const bool validator = consensus_ && consensus_->engine().identity().has_value();
+        if (validator && latest_proposal_.has_value()) {
             send_to_peer(latest_proposal_.value(),
                          MessageType::ConsensusProposal,
                          std::string(peer_identifier),
                          MessageStatus::NoStatus);
         }
-        if (latest_certificate_.has_value()) {
+        if (validator && latest_certificate_.has_value()) {
             send_to_peer(latest_certificate_.value(),
                          MessageType::ConsensusCertificate,
                          std::string(peer_identifier),
                          MessageStatus::NoStatus);
         }
-        if (latest_timeout_certificate_.has_value()) {
+        if (validator && latest_timeout_certificate_.has_value()) {
             send_to_peer(latest_timeout_certificate_.value(),
                          MessageType::ConsensusTimeoutCertificate,
                          std::string(peer_identifier),
@@ -732,8 +734,9 @@ namespace ExtraChain::Consensus {
             if (observed.error() == ConsensusError::InvalidNonce || observed.error() == ConsensusError::Replay) {
                 // A stale proposer may have missed our certificate. Send the tip
                 // so it can recover instead of repeating the same old proposal.
+                // Observers answered a losing proposal too, and every validator dropped their certificates
                 const auto& state = consensus_->engine().safety_state();
-                if (state.highest_certificate.has_value()
+                if (consensus_->engine().identity().has_value() && state.highest_certificate.has_value()
                     && state.highest_certificate.value().height >= proposal.header.height) {
                     send_to_peer(state.highest_certificate.value(),
                                  MessageType::ConsensusCertificate,
