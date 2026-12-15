@@ -112,6 +112,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
     std::map<std::uint64_t, std::string>                         proof_notes;
     // The rules of the epoch when this build does not know them, otherwise zero; the application shows why
     std::atomic<std::uint32_t> outdated_rules = 0;
+    // An open epoch of this provider is proven without a request of this device: another device of the account
+    std::atomic_bool                                             proven_elsewhere = false;
     std::map<std::string, std::chrono::steady_clock::time_point> retry_after;
     std::vector<boost::signals2::scoped_connection>              connections;
     bool                                                         enabled   = false;
@@ -539,6 +541,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
             return !work.epochs.contains(item.first);
         });
         const auto actor = provider.id().to_string();
+        // A phone with a third of the datasets of its account showed mining while a console of the account proved
+        bool elsewhere = false;
         for (const auto& [epoch_id, epoch] : work.epochs) {
             if (!epoch.challenge.has_value() || !mining_window_accepts(epoch, work.section))
                 continue;
@@ -549,10 +553,15 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                 continue;
             }
             const auto held = mining_provider_datasets(epoch, provider.id());
-            if (held.empty() || std::ranges::any_of(epoch.datasets, [&](const auto& item) {
-                    return item.second.accepted.contains(actor);
-                }))
+            if (held.empty()) {
                 continue;
+            }
+            if (std::ranges::any_of(epoch.datasets, [&](const auto& item) {
+                    return item.second.accepted.contains(actor);
+                })) {
+                elsewhere = elsewhere || !proofs_pending.contains(epoch_id);
+                continue;
+            }
             const auto pending = proofs_pending.find(epoch_id);
             if (pending != proofs_pending.end()) {
                 const auto receipt = node->consensus()->intent_receipt(pending->second);
@@ -622,6 +631,7 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                 note_unproven(epoch_id,
                               fmt::format("the request was refused ({})", std::to_underlying(accepted.error())));
         }
+        proven_elsewhere = elsewhere;
     }
 };
 
@@ -664,6 +674,9 @@ void DataMiningManager::set_enabled(bool enabled) {
     {
         std::lock_guard lock(work_->mutex);
         work_->enabled = enabled;
+        if (!enabled) {
+            work_->proven_elsewhere = false;
+        }
         if (enabled) {
             work_->retry_after.clear();
             work_->last_discovery = { };
@@ -674,6 +687,10 @@ void DataMiningManager::set_enabled(bool enabled) {
 }
 std::uint32_t DataMiningManager::outdated_rules() const {
     return work_->outdated_rules.load();
+}
+
+bool DataMiningManager::proven_elsewhere() const {
+    return work_->proven_elsewhere.load();
 }
 
 void DataMiningManager::prepare_shutdown() {
