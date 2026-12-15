@@ -490,14 +490,22 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
                                                        file_actor_id_,
                                                        file_id_);
     if (!catalog.has_value() || catalog.value().state == Dfs::FileState::Removed
-        || !schema_matches_catalog(catalog.value(), vector_template, dfs_vector_content.vector_file))
+        || !schema_matches_catalog(catalog.value(), vector_template, dfs_vector_content.vector_file)) {
+        eLog("[DfsVector] handle_package: the catalog row does not match the package: {} / {}",
+             file_actor_id_,
+             file_id_);
         return false;
-    if (!Dfs::vector_storage_template(vector_template, is_encrypted_).has_value())
+    }
+    if (!Dfs::vector_storage_template(vector_template, is_encrypted_).has_value()) {
+        eLog("[DfsVector] handle_package: no storage template: {} / {}", file_actor_id_, file_id_);
         return false;
+    }
     if (file_path_.exists()) {
         const auto existing = load_descriptor();
-        if (existing.has_value() && Json::serialize(existing.value().schema) != Json::serialize(vector_template))
+        if (existing.has_value() && Json::serialize(existing.value().schema) != Json::serialize(vector_template)) {
+            eLog("[DfsVector] handle_package: the local schema differs: {} / {}", file_actor_id_, file_id_);
             return false;
+        }
     }
     auto verifier                 = *this;
     verifier.collection_template_ = vector_template;

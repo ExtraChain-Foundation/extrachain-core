@@ -100,7 +100,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                 expired.push_back(link);
         }
         for (const auto& link : expired)
-            finish(link, false);
+            finish(link, false, "no reply in 10 s");
         if (!clients.empty() || !servers.empty())
             timer->schedule_after(std::chrono::seconds(1));
     }
@@ -158,17 +158,18 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         client.peer        = *source;
         send(client);
     }
-    void finish(FileLink link, bool complete) {
+    void finish(FileLink link, bool complete, std::string_view reason = { }) {
         const auto found = clients.find(link);
         if (found == clients.end())
             return;
         auto client = std::move(found->second);
         if (!complete)
-            eLog("[VectorSync] Retry {} / {} from {}, snapshot {}",
+            eLog("[VectorSync] Retry {} / {} from {}, snapshot {}: {}",
                  link.owner_id,
                  link.file_id,
                  client.peer,
-                 client.snapshot);
+                 client.snapshot,
+                 reason);
         clients.erase(found);
         {
             std::lock_guard lock(gate);
@@ -207,12 +208,12 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
     void next(Client& client) {
         const auto path = Path::file_path(client.link.owner_id, client.link.file_id);
         if (!path.has_value()) {
-            finish(client.link, false);
+            finish(client.link, false, "no local path");
             return;
         }
         DbConnector database(path.value());
         if (!database.open(false)) {
-            finish(client.link, false);
+            finish(client.link, false, "local database");
             return;
         }
         VectorIndex index(database, primary(client.metadata.vector_template));
@@ -233,7 +234,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         if (found == clients.end() || found->second.request_id != id)
             return;
         if (!MessagePack::has_bounded_structure(data, 1100000, 2048, 16)) {
-            finish(request.link, false);
+            finish(request.link, false, "malformed reply");
             return;
         }
         const auto current =
@@ -242,18 +243,18 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                                                       request.link.file_id);
         if (!current.has_value() || current.value().state == FileState::Removed
             || (current.value().type != FileType::Vector && current.value().type != FileType::Dictionary)) {
-            finish(request.link, false);
+            finish(request.link, false, "catalog row");
             return;
         }
         auto&      client  = found->second;
         const auto decoded = MessagePack::deserialize<VectorSyncReply>(data);
         if (!decoded.has_value()) {
-            finish(request.link, false);
+            finish(request.link, false, "malformed reply");
             return;
         }
         const auto& reply = decoded.value();
         if (reply.link != client.link || !valid_hex(reply.snapshot) || !VectorIndex::valid_root(reply.root)) {
-            finish(request.link, false);
+            finish(request.link, false, "invalid reply");
             return;
         }
         if (client.snapshot.empty()) {
@@ -262,24 +263,24 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                 || reply.metadata.value().owner_id != client.link.owner_id
                 || reply.metadata.value().file_id != client.link.file_id
                 || MessagePack::serialize(reply.metadata.value()).size() > MaxMetadataBytes) {
-                finish(request.link, false);
+                finish(request.link, false, "invalid metadata");
                 return;
             }
             auto vector = node->dfs()->make_vector(client.link.owner_id, client.link.file_id, true);
             if (!vector.has_value() || !vector.value().second.handle_package(reply.metadata.value())) {
-                finish(request.link, false);
+                finish(request.link, false, "metadata rejected");
                 return;
             }
             const auto  path = Path::file_path(client.link.owner_id, client.link.file_id);
             DbConnector database(path.value());
             if (!database.open(false)) {
-                finish(request.link, false);
+                finish(request.link, false, "local database");
                 return;
             }
             VectorIndex index(database, primary(reply.metadata.value().vector_template));
             const auto  local = index.root();
             if (!local.has_value() || local.value().schema != reply.root.schema) {
-                finish(request.link, false);
+                finish(request.link, false, "schema differs");
                 return;
             }
             client.metadata = reply.metadata.value();
@@ -287,17 +288,20 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             if (reply.root.tree.rows != 0)
                 client.todo.push_back(reply.root.tree);
         } else {
-            if (reply.snapshot != client.snapshot || reply.root.hash != client.root.hash
-                || reply.metadata.has_value() || !reply.slice.has_value() || !client.expected.has_value()
+            if (reply.snapshot != client.snapshot || reply.root.hash != client.root.hash) {
+                finish(request.link, false, "snapshot changed");
+                return;
+            }
+            if (reply.metadata.has_value() || !reply.slice.has_value() || !client.expected.has_value()
                 || !VectorSnapshot::verify(client.expected.value(),
                                            primary(client.metadata.vector_template),
                                            reply.slice.value())) {
-                finish(request.link, false);
+                finish(request.link, false, "slice rejected");
                 return;
             }
             const auto& slice = reply.slice.value();
             if (client.todo.size() + slice.children.size() > 1024) {
-                finish(request.link, false);
+                finish(request.link, false, "too many children");
                 return;
             }
             client.todo.insert(client.todo.end(), slice.children.begin(), slice.children.end());
@@ -306,7 +310,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                 auto package    = client.metadata;
                 package.content = slice.rows;
                 if (!vector.has_value() || !vector.value().second.handle_package(package)) {
-                    finish(request.link, false);
+                    finish(request.link, false, "rows rejected");
                     return;
                 }
             }
