@@ -40,7 +40,7 @@ public:
     void prepare_shutdown();
     // Non-zero when the network runs consensus rules newer than this build: mining waits for an update
     [[nodiscard]] std::uint32_t outdated_rules() const;
-    // True while another device of the account proves the open epoch of this provider, as this one lacks a dataset
+    // True for 2 min after another device of the account proved an epoch of this provider
     [[nodiscard]] bool proven_elsewhere() const;
     bool network_request_coin_reward(const Dfs::Reward::RequestReward& request, const Responder& responder);
 
