@@ -3253,11 +3253,22 @@ namespace ExtraChain::Consensus {
             .epoch            = proposal.header.epoch,
             .header_hash      = hash_header(proposal.header),
         };
-        challenge_before_request(std::string(peer_identifier));
-        send_to_peer(request,
-                     MessageType::ConsensusBatchRequest,
-                     std::string(peer_identifier),
-                     MessageStatus::Request);
+        // A relayed proposal names its author, and an observer is connected to some validators only: the request
+        // went nowhere about once a height. A connected validator holds the batch as well
+        std::string target(peer_identifier);
+        const auto  connected = node_.network() != nullptr ? node_.network()->active_connection_identifiers()
+                                                           : std::vector<std::string> {};
+        if (std::ranges::find(connected, target) == connected.end()) {
+            for (const auto& validator : consensus_->engine().validators().active()) {
+                if (validator.node_identifier != node_.node_identifier()
+                    && std::ranges::find(connected, validator.node_identifier) != connected.end()) {
+                    target = validator.node_identifier;
+                    break;
+                }
+            }
+        }
+        challenge_before_request(target);
+        send_to_peer(request, MessageType::ConsensusBatchRequest, target, MessageStatus::Request);
     }
 
     void ConsensusService::offer_proposal(const Proposal& proposal, std::string_view peer_identifier) {
