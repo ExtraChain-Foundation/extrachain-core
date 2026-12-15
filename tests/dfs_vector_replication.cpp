@@ -370,6 +370,19 @@ int main(int argc, char **argv) {
         TEST_REQUIRE(wait_for([&] {
             return rows_now() == TOTAL_ROWS;
         }));
+    } else if (mode == "absent") {
+        // A peer asks for a vector we know only from the catalog: we stay silent instead of asking every peer
+        std::error_code removed;
+        std::filesystem::remove(vector_path->native(), removed);
+        std::filesystem::remove(vector_path->native().string() + ".vector", removed);
+        Responder from_peer;
+        from_peer.add_identifier(std::string(64, 'f'));
+        from_peer = from_peer.with_new_message_id();
+        const auto request =
+            MessagePack::serialize(Dfs::VectorSyncRequest { .link = { owner_id, file_id }, .snapshot = { } });
+        TEST_REQUIRE(node->dfs()->vector_sync().receive_request(request, from_peer));
+        std::this_thread::sleep_for(2s);
+        TEST_REQUIRE_EQ(peer->requests.load(), 0U);
     } else if (mode == "tamper") {
         peer->served_rows = TOTAL_ROWS;
         peer->tamper_once = true;

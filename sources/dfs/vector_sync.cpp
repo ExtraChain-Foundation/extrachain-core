@@ -421,6 +421,16 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                      servers.size());
                 return;
             }
+            const auto path = Path::file_path(request.link.owner_id, request.link.file_id);
+            if (!path.has_value()) {
+                return;
+            }
+            // A catalog row without the file: nothing to serve. Opening it asked every peer for the vector, they
+            // did the same, and nodes kept a vector that none of them has in sync rounds for good
+            std::error_code absent;
+            if (!std::filesystem::exists(path->native(), absent)) {
+                return;
+            }
             auto vector = node->dfs()->make_vector(request.link.owner_id, request.link.file_id);
             if (!vector.has_value() || vector.value().first.state == FileState::Removed)
                 return;
@@ -430,12 +440,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             const auto metadata = vector.value().second.generate_content_package_empty();
             if (!metadata.has_value() || MessagePack::serialize(metadata.value()).size() > MaxMetadataBytes)
                 return;
-            const auto path = Path::file_path(request.link.owner_id, request.link.file_id).value();
-            // A catalog row without the file: this node has nothing to serve, and that is no fault
-            std::error_code absent;
-            if (!std::filesystem::exists(path.native(), absent))
-                return;
-            auto snapshot = VectorSnapshot::open(path, primary(metadata.value().vector_template));
+            auto snapshot = VectorSnapshot::open(path.value(), primary(metadata.value().vector_template));
             if (!snapshot.has_value()) {
                 eWarning("[VectorSync] Cannot serve {} / {} to {}: {}",
                          request.link.owner_id,

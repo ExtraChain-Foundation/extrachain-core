@@ -2078,6 +2078,11 @@ void DfsService::network_request_legacy_vector(const ActorId     &owner_id,
     auto work = [this, owner_id, file_id, responder, ticket] {
         if (ticket->stopped())
             return;
+        // Opening a vector we lack asks every peer for it: an old client polling it kept the nodes asking
+        const auto path = Dfs::Path::file_path(owner_id, file_id);
+        if (!path.has_value() || !path->exists()) {
+            return;
+        }
         auto vector = make_vector(owner_id, file_id);
         if (!vector.has_value() || !Dfs::legacy_public_vector(vector.value().first).has_value())
             return;
