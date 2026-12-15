@@ -1659,9 +1659,10 @@ void NetworkService::send_broadcast_message_further(const NetworkPackageStorage 
     }
 
     auto network_forwarded_messages_locked = *forwarded_messages_;
+    // A broadcast arrives from several peers and goes further once: a later copy is expected (847 a night on a
+    // phone at the warning level)
     if (network_forwarded_messages_locked->contains(package_data.msg_body.message_id)) {
-        eWarning("Send Broadcast Message error - message with the same message ID has already been sent: {}",
-                 package_data.msg_body.message_id);
+        eDebug("Broadcast {} was already sent further", package_data.msg_body.message_id);
         return;
     }
 

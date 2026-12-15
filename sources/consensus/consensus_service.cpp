@@ -3397,11 +3397,11 @@ namespace ExtraChain::Consensus {
                 eCritical("[Shadow] Rejected proposal batch could not be persisted");
                 pause_voting("a rejected proposal batch could not be persisted");
             }
-            const auto& st = consensus_->engine().safety_state();
-            eWarning(
+            const auto& st   = consensus_->engine().safety_state();
+            const auto  line = fmt::format(
                 "[Shadow] Proposal {} at height {} view {} was not voted for: {} "
-                "(my: last voted view {}, current view {}, highest view {}, locked view {}, finalized {}) "
-                "at +{} ms",
+                 "(my: last voted view {}, current view {}, highest view {}, locked view {}, finalized {}) "
+                 "at +{} ms",
                 hash_header(proposal.header),
                 proposal.header.height,
                 proposal.header.view,
@@ -3414,6 +3414,13 @@ namespace ExtraChain::Consensus {
                 std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()
                                                                       - view_opened_)
                     .count());
+            // Every validator proposes and a node votes once a view: the other proposals of a voted view are
+            // expected (2–14 a minute on each node) and hid the refusals that matter
+            if (vote.error() == ConsensusError::UnsafeProposal && st.last_voted_view >= proposal.header.view) {
+                eDebug("{}", line);
+            } else {
+                eWarning("{}", line);
+            }
             return;
         }
         // Only the proposer makes the certificate, and the batch may have come from another validator
