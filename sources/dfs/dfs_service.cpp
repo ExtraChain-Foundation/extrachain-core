@@ -1687,7 +1687,7 @@ void DfsService::request_vector_content(const ActorId &owner_id, const std::stri
         request_vector_times_[file_link] = now;
     }
 
-    vector_sync_->request(file_link);
+    vector_sync_->request(file_link, { }, force);
 }
 
 void DfsService::request_file(const ActorId &owner_id, const std::string &file_id) {

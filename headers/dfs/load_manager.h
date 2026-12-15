@@ -74,6 +74,8 @@ struct LoadInfo {
     int source_refresh_cycles { 0 };
     int cooldown_rounds { 0 };
     std::chrono::system_clock::time_point cooldown_until {};
+    // Our catalog refused the content every peer serves: a peer that answers Ready ends no cooldown
+    bool content_refused { false };
 
     std::set<std::string>                         identifier_storage_checker {};
     std::vector<std::pair<std::string, Attempts>> identifier_list {};
@@ -111,6 +113,8 @@ public:
     void prefer_source(const Dfs::FileLink& file_link, const std::string& identifier);
     /// A peer cannot serve this file: exhaust its attempts and free its request window.
     void drop_source(const Dfs::FileLink& file_link, const std::string& identifier);
+    /// Our catalog refuses what the peers serve for this vector: it waits until then.
+    void content_refused(const Dfs::FileLink& file_link, std::chrono::system_clock::time_point until);
     void remove_active_download(const Dfs::FileLinkFragment& file_link_fragment);
     void add_to_queue(const ActorId&     owner_id,
                       const Dfs::DirRow& dir_row,

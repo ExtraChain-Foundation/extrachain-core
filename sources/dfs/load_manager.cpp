@@ -596,6 +596,9 @@ void LoadManager::prefer_source(const Dfs::FileLink& file_link, const std::strin
                 std::rotate(list.begin(), pos, std::next(pos));
             }
         }
+        if (it->second.content_refused) {
+            return false;
+        }
         it->second.cooldown_until        = {};
         it->second.cooldown_rounds       = 0;
         it->second.source_refresh_cycles = 0;
@@ -603,6 +606,30 @@ void LoadManager::prefer_source(const Dfs::FileLink& file_link, const std::strin
     };
     if (process_func(m_active_downloads_priority) || process_func(m_active_downloads)) {
         kick(file_link);
+    }
+}
+
+void LoadManager::content_refused(const Dfs::FileLink& file_link, std::chrono::system_clock::time_point until) {
+    // Each peer answered Ready and served a package our catalog refuses: the source refresh
+    // found them again at once, and the vector cycled through them every few seconds for good
+    auto process_func = [&](SafePtr<std::unordered_map<Dfs::FileLink, LoadInfo>>& active_downloads) {
+        auto locked = *active_downloads;
+        auto it     = locked->find(file_link);
+        if (it == locked->end()) {
+            return false;
+        }
+        it->second.content_refused       = true;
+        it->second.cooldown_until        = std::max(it->second.cooldown_until, until);
+        it->second.source_refresh_cycles = 0;
+        it->second.identifier_list.clear();
+        it->second.identifier_storage_checker.clear();
+        return true;
+    };
+    if (process_func(m_active_downloads_priority) || process_func(m_active_downloads)) {
+        auto pending_locked = *m_amount_file_fragments_requests;
+        std::erase_if(*pending_locked, [&](const auto& entry) {
+            return entry.first.file_link == file_link;
+        });
     }
 }
 

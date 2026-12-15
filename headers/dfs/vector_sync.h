@@ -31,7 +31,8 @@ namespace Dfs {
         explicit VectorSync(ExtraChain::Core::ExtraChainNode* node);
         ~VectorSync();
         void stop();
-        void request(const FileLink& link, const std::string& preferred_peer = { });
+        /// A forced request also ends the wait of a vector whose package our catalog refused
+        void request(const FileLink& link, const std::string& preferred_peer = { }, bool force = false);
         bool receive_request(std::string_view data, const Responder& responder);
         bool receive_reply(std::string_view data, const Responder& responder);
 

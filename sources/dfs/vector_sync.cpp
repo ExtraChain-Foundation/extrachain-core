@@ -53,6 +53,13 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         Clock::time_point deadline;
         std::size_t       limit = 0;
     };
+    // Our catalog refused the package of these peers: until the row changes, every other peer serves the same
+    struct Refusal {
+        std::string           row;
+        std::set<std::string> peers;
+        unsigned              rounds = 0;
+        Clock::time_point     until;
+    };
 
     ExtraChain::Core::ExtraChainNode*                 node;
     boost::asio::strand<boost::asio::any_io_executor> strand;
@@ -64,6 +71,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
     std::map<FileLink, std::string>                   last_sources;
     // Failed attempts in a row: retried once per peer and at least twice, then the vector waits for the loader
     std::map<FileLink, std::size_t>                   failures;
+    std::map<FileLink, Refusal>                       refusals;
     std::mutex                                        gate;
     std::map<std::string, Pending>                    pending;
     std::map<std::string, unsigned>                   serving;
@@ -138,6 +146,13 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         if (!metadata.has_value() || metadata.value().state == FileState::Removed
             || (metadata.value().type != FileType::Vector && metadata.value().type != FileType::Dictionary))
             return;
+        if (const auto refusal = refusals.find(link); refusal != refusals.end()) {
+            if (refusal->second.row != row_state(metadata.value())) {
+                refusals.erase(refusal);
+            } else if (Clock::now() < refusal->second.until) {
+                return;
+            }
+        }
         auto peers = node->network()->active_connection_identifiers();
         if (peers.empty())
             return;
@@ -157,6 +172,42 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         client.link        = link;
         client.peer        = *source;
         send(client);
+    }
+    static std::string row_state(const DirRow& row) {
+        return row.hash + '/' + std::to_string(row.last_modified) + '/' + std::to_string(row.metadata_revision) + '/'
+               + row.template_hash;
+    }
+    // Two peers (or the only one) served what our catalog refuses: the vector waits 1 min, doubling up to 128 min,
+    // or until its row changes. Legacy vectors of the network cycled through every peer every few seconds for good
+    void refuse(const FileLink& link, const std::string& peer) {
+        const auto row =
+            Tables::DirsFile::ActorSpace::get_dir_row(node->dfs()->dirs_manager().get_db_instance(),
+                                                      link.owner_id,
+                                                      link.file_id);
+        if (!row.has_value()) {
+            return;
+        }
+        if (!refusals.contains(link) && refusals.size() >= 4096) {
+            refusals.erase(refusals.begin());
+        }
+        auto& refusal = refusals[link];
+        if (refusal.row != row_state(row.value())) {
+            refusal = Refusal { .row = row_state(row.value()) };
+        }
+        refusal.peers.insert(peer);
+        if (refusal.peers.size()
+            < std::min<std::size_t>(node->network()->active_connection_identifiers().size(), 2)) {
+            return;
+        }
+        refusal.peers.clear();
+        refusal.rounds  = std::min(refusal.rounds + 1, 8U);
+        const auto wait = std::chrono::minutes(1LL << (refusal.rounds - 1));
+        refusal.until   = Clock::now() + wait;
+        eLog("[VectorSync] Our catalog refuses what the peers serve for {} / {}: next try in {} min",
+             link.owner_id,
+             link.file_id,
+             wait.count());
+        node->dfs()->download_manager().content_refused(link, std::chrono::system_clock::now() + wait);
     }
     void finish(FileLink link, bool complete, std::string_view reason = { }) {
         const auto found = clients.find(link);
@@ -186,6 +237,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         }
         if (complete) {
             failures.erase(link);
+            refusals.erase(link);
             node->dfs()->network_response_content_vector(client.metadata);
         } else if (++failures[link]
                    >= std::max<std::size_t>(node->network()->active_connection_identifiers().size(), 2)) {
@@ -267,7 +319,12 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                 return;
             }
             auto vector = node->dfs()->make_vector(client.link.owner_id, client.link.file_id, true);
-            if (!vector.has_value() || !vector.value().second.handle_package(reply.metadata.value())) {
+            if (!vector.has_value()) {
+                finish(request.link, false, "local vector");
+                return;
+            }
+            if (!vector.value().second.handle_package(reply.metadata.value())) {
+                refuse(request.link, client.peer);
                 finish(request.link, false, "metadata rejected");
                 return;
             }
@@ -279,7 +336,12 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             }
             VectorIndex index(database, primary(reply.metadata.value().vector_template));
             const auto  local = index.root();
-            if (!local.has_value() || local.value().schema != reply.root.schema) {
+            if (!local.has_value()) {
+                finish(request.link, false, "local index");
+                return;
+            }
+            if (local.value().schema != reply.root.schema) {
+                refuse(request.link, client.peer);
                 finish(request.link, false, "schema differs");
                 return;
             }
@@ -450,7 +512,7 @@ void Dfs::VectorSync::stop() {
     });
 }
 
-void Dfs::VectorSync::request(const FileLink& link, const std::string& preferred_peer) {
+void Dfs::VectorSync::request(const FileLink& link, const std::string& preferred_peer, bool force) {
     const auto self = state_;
     if (self->stopped || !valid_link(link))
         return;
@@ -459,8 +521,11 @@ void Dfs::VectorSync::request(const FileLink& link, const std::string& preferred
         if (self->starting.size() >= MaxClients || !self->starting.insert(link).second)
             return;
     }
-    boost::asio::post(self->strand, [self, link, preferred_peer] {
+    boost::asio::post(self->strand, [self, link, preferred_peer, force] {
         self->run([&] {
+            if (force) {
+                self->refusals.erase(link);
+            }
             self->begin(link, preferred_peer);
         });
         std::lock_guard lock(self->gate);

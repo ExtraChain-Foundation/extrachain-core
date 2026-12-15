@@ -361,6 +361,10 @@ int main(int argc, char **argv) {
             },
             5s));
         TEST_REQUIRE_EQ(rows_now(), kept);
+        // Our catalog refuses what the only peer serves: the vector waits instead of asking it again in 5 s
+        const auto refused = peer->requests.load();
+        std::this_thread::sleep_for(7s);
+        TEST_REQUIRE_EQ(peer->requests.load(), refused);
         peer->bad_metadata = false;
         node->dfs()->request_vector_content(owner_id, file_id, true);
         TEST_REQUIRE(wait_for([&] {
