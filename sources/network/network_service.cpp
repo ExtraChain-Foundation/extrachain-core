@@ -1426,7 +1426,25 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
     }
 
     if (send_mode == SendMode::Focused && sent_to == 0) {
-        eWarning("[Network] Focused {} reached no connected target", message_type);
+        std::optional<std::size_t> report;
+        {
+            std::lock_guard lock(unreached_mutex_);
+            auto           &entry = unreached_[message_type];
+            const auto      now   = std::chrono::steady_clock::now();
+            if (now - entry.first >= std::chrono::seconds(10)) {
+                report = entry.second;
+                entry  = { now, 0 };
+            } else {
+                ++entry.second;
+            }
+        }
+        if (report.has_value() && report.value() == 0) {
+            eWarning("[Network] Focused {} reached no connected target", message_type);
+        } else if (report.has_value()) {
+            eWarning("[Network] Focused {} reached no connected target ({} more since the last line)",
+                     message_type,
+                     report.value());
+        }
     }
     if (message_type == MessageType::DagTransaction && sent_to == 0) {
         // Distinguish the two cases, because only one of them is a loss.

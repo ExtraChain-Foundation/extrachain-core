@@ -178,6 +178,10 @@ private:
     ConnectionErrorEvent                                                        connection_error_event_;
     CustomMessageEvent                                                          custom_message_event_;
 
+    // One line per kind of message in 10 s: a peer that left took a burst of 206 probes with it, a line each
+    std::mutex                                                                           unreached_mutex_;
+    std::map<MessageType, std::pair<std::chrono::steady_clock::time_point, std::size_t>> unreached_;
+
     std::string public_ip_;
     // Only an empty address book uses these addresses; they get no other right
     std::vector<std::string> seed_addresses_ =
