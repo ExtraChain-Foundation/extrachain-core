@@ -917,7 +917,9 @@ void LoadManager::add_to_queue(const ActorId&     owner_id,
     // All early-returns below used to permanently block re-download. Don't skip: the
     // content-package will restore both files.
     bool vector_broken_on_disk = false;
-    if (row.has_value() && row->type == Dfs::FileType::Vector) {
+    // A Known vector was never here: 569 of them on one node said REPAIR at every start
+    if (row.has_value() && row->type == Dfs::FileType::Vector
+        && (row->state == Dfs::FileState::Ready || row->state == Dfs::FileState::Partial)) {
         const auto main_path = std::filesystem::path(Dfs::Path::filePath(owner_id, dir_row.file_id));
         vector_broken_on_disk =
             !std::filesystem::exists(main_path) || !std::filesystem::exists(main_path.string() + ".vector");
