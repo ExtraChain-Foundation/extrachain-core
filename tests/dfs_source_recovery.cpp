@@ -448,6 +448,28 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             TEST_REQUIRE(left >= at_least && left <= at_most);
         }
+        // A sync leaves the waiting file to its wait: four clients syncing with a validator at once asked it about
+        // 7 600 such files every two minutes
+        {
+            std::lock_guard lock(source->frames_mutex);
+            source->probed.clear();
+        }
+        node->dfs()->sync(source->identifier());
+        std::atomic_bool synced { false };
+        node->post_storage([&] {
+            synced = true;
+        });
+        TEST_REQUIRE(wait_for([&] {
+            return synced.load();
+        }));
+        std::this_thread::sleep_for(200ms);
+        {
+            std::lock_guard lock(source->frames_mutex);
+            std::printf("DFS waiting file asked by a sync: %d\n",
+                        static_cast<int>(source->probed.contains(row.file_id)));
+            std::fflush(stdout);
+            TEST_REQUIRE(!source->probed.contains(row.file_id));
+        }
         source->available = true;
         Responder responder;
         responder.add_identifier(source->identifier());

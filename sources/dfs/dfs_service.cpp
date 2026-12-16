@@ -3222,6 +3222,11 @@ void DfsService::check_all_files(std::string identifier) {
             // A one-shot state request can arrive before the neighbour finishes
             // its copy. Restore retries before asking whether it can serve us.
             load_manager_.add_to_queue(owner_id, row, identifier);
+            // Content no peer had waits out its cooldown, and a peer that gets it says so: four clients syncing
+            // with a validator at once asked it about 7 600 such files every two minutes
+            if (load_manager_.is_cooling_down(file_link)) {
+                continue;
+            }
 
             // TODO: insert to queue
 
