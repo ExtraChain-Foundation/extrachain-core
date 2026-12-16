@@ -49,6 +49,8 @@ namespace ExtraChain::Consensus {
                                                                          std::uint64_t finalized_height);
     // How long after a view opens a vote still waits for a proposal of a lower rank that is still in validation
     EXTRACHAIN_EXPORT std::uint64_t lower_rank_wait_ms(std::uint64_t view_timeout_ms);
+    // Whether a proposal rank beats another: a proposer without a seat has no rank and never wins
+    EXTRACHAIN_EXPORT bool lower_rank(std::string_view rank, std::string_view other);
     // A mining request that the state of a leader refused with `error`: true while it waits instead of being refused
     EXTRACHAIN_EXPORT bool mining_request_waits(
         std::map<std::string, std::chrono::steady_clock::time_point>& first_refusals,

@@ -31,5 +31,14 @@ int main() {
         // The vote still reaches the proposer before the view times out
         TEST_REQUIRE(wait + timeout / 10 <= timeout);
     }
+    // Two validators that build an empty batch in the same millisecond propose one header: a later twin of a
+    // higher rank took its pending proposal, and the votes split between the two authors three times an hour
+    TEST_REQUIRE(lower_rank("1a", "2b"));
+    TEST_REQUIRE(!lower_rank("2b", "1a"));
+    TEST_REQUIRE(!lower_rank("1a", "1a"));
+    // A proposer without a seat has no rank and never wins
+    TEST_REQUIRE(lower_rank("ff", ""));
+    TEST_REQUIRE(!lower_rank("", "00"));
+    TEST_REQUIRE(!lower_rank("", ""));
     return 0;
 }

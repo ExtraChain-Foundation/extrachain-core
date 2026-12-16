@@ -758,7 +758,22 @@ namespace ExtraChain::Consensus {
         if (voting_enabled_ && consensus_->engine().safety_state().last_voted_view < proposal.header.view) {
             note_proposal_rank(proposal);
         }
-        pending_proposals_.insert_or_assign(hash_header(proposal.header), proposal);
+        // Two validators that build an empty batch in the same millisecond propose one header. The payload offers
+        // the pending one, so the lower rank keeps it: the later one took it, and the votes split between the two
+        const auto header_hash = hash_header(proposal.header);
+        const auto twin        = pending_proposals_.find(header_hash);
+        if (twin != pending_proposals_.end() && twin->second.proposer_id != proposal.proposer_id) {
+            eDebug("[Shadow] {} and {} proposed the same header at height {} view {}",
+                   twin->second.proposer_id.substr(0, 8),
+                   proposal.proposer_id.substr(0, 8),
+                   proposal.header.height,
+                   proposal.header.view);
+        }
+        if (twin == pending_proposals_.end() || twin->second.proposer_id == proposal.proposer_id
+            || lower_rank(consensus_->engine().proposal_rank(proposal),
+                          consensus_->engine().proposal_rank(twin->second))) {
+            pending_proposals_.insert_or_assign(header_hash, proposal);
+        }
         std::string missing_ancestor;
         const auto  available = validate_proposal(proposal, &missing_ancestor);
         if (!available.has_value()) {
@@ -1261,6 +1276,10 @@ namespace ExtraChain::Consensus {
     // for the vote and the certificate
     std::uint64_t lower_rank_wait_ms(std::uint64_t view_timeout_ms) {
         return view_timeout_ms - view_timeout_ms / 5;
+    }
+
+    bool lower_rank(std::string_view rank, std::string_view other) {
+        return !rank.empty() && (other.empty() || rank < other);
     }
 
     // Two heights of a new epoch take some 5 s: an early proof is in its window by then, a late one is refused
@@ -3377,7 +3396,9 @@ namespace ExtraChain::Consensus {
         proposal_candidate_ = ProposalCandidate { proposal, std::string(peer_identifier), rank };
         const auto window =
             consensus_->configuration().proposal_timeout_ms / ProposalWindowShare;
-        proposal_window_task_->schedule_earlier(std::chrono::milliseconds(window));
+        // The window of a view that the others certified first was still armed: it closed the new one 160 ms after
+        // the own block, and the vote went to it alone in 9 views of 283
+        proposal_window_task_->schedule_after(std::chrono::milliseconds(window));
     }
 
     void ConsensusService::note_proposal_rank(const Proposal& proposal) {
