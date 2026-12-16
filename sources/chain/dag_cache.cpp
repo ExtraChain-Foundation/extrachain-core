@@ -32,6 +32,8 @@
 #include "consensus/mining_transaction.h"
 #include "consensus/stake_state.h"
 
+#include <algorithm>
+
 #include <msgpack.hpp>
 
 const TokenId& frozen_mint_token() {
@@ -318,6 +320,28 @@ std::optional<Balances> DagCache::get_cached_balances_for_actors(const std::vect
 
     Balances balances;
 
+    // All the accounts of a state commitment in one pass: 415 queries of a hundred took ~120 ms at every height
+    constexpr std::size_t WholeTableActors = 1000;
+    if (actor_ids.size() > WholeTableActors) {
+        auto requested = actor_ids;
+        if (!std::is_sorted(requested.begin(), requested.end())) {
+            std::sort(requested.begin(), requested.end());
+        }
+        for (const auto& row : cache_db_->select("SELECT * FROM balance_cache", "balance_cache")) {
+            auto actor_id = ActorId::create(row.at("actor_id"));
+            if (!actor_id.has_value() || !std::binary_search(requested.begin(), requested.end(), actor_id.value())) {
+                continue;
+            }
+            auto token_id = TokenId::create(row.at("token_id"));
+            auto balance  = BigNumberFloat::create(row.at("balance"));
+            if (!token_id.has_value() || !balance.has_value()) {
+                continue;
+            }
+            balances[{ actor_id.value(), token_id.value() }] = balance.value();
+        }
+        return balances;
+    }
+
     const size_t ACTORS_PER_QUERY = 100;
 
     for (size_t i = 0; i < actor_ids.size(); i += ACTORS_PER_QUERY) {
@@ -453,19 +477,30 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
         return balances;
     }
 
+    // A state commitment asks for all 41 thousand accounts at every height: a scan of the list per transaction and
+    // per balance took most of its ~190 ms
+    auto requested = actor_ids;
+    if (!std::is_sorted(requested.begin(), requested.end())) {
+        std::sort(requested.begin(), requested.end());
+    }
+    requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+    const auto is_requested = [&requested](const ActorId& actor) {
+        return std::binary_search(requested.begin(), requested.end(), actor);
+    };
+
     const auto target_section = to_section.value_or(current_section);
     const bool live_request =
         dag != nullptr && dag->status() == DagStatus::Ready && target_section >= current_section;
     if (live_request) {
         std::lock_guard lock(live_balance_mutex_);
         const bool      complete = live_balance_section_ == current_section
-                              && std::ranges::all_of(actor_ids, [this](const ActorId& actor) {
+                              && std::ranges::all_of(requested, [this](const ActorId& actor) {
                                      return live_balance_actors_.contains(actor);
                                  });
         if (complete) {
             balances = live_balances_;
-            std::erase_if(balances, [&actor_ids](const auto& entry) {
-                return std::ranges::find(actor_ids, entry.first.first) == actor_ids.end();
+            std::erase_if(balances, [&is_requested](const auto& entry) {
+                return !is_requested(entry.first.first);
             });
             return balances;
         }
@@ -488,7 +523,7 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
             // We have some cache, which may be at an earlier point than the genesis_section
             balance_start_section = cached_section_ + 1;
 
-            auto cached_balances_opt = get_cached_balances_for_actors(actor_ids);
+            auto cached_balances_opt = get_cached_balances_for_actors(requested);
             if (cached_balances_opt.has_value()) {
                 balances = cached_balances_opt.value();
             }
@@ -500,7 +535,7 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
             // froze a validator for the rest of a run. Every delta is additive, so
             // seeding from the cache and undoing the sections past the target gives
             // the same answer the forward replay would, at the cost of the distance.
-            auto cached_balances_opt = get_cached_balances_for_actors(actor_ids);
+            auto cached_balances_opt = get_cached_balances_for_actors(requested);
             if (cached_balances_opt.has_value()) {
                 balances    = cached_balances_opt.value();
                 rewind_from = cached_section_;
@@ -512,17 +547,12 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
         }
     }
 
-    const auto affects_actors = [&actor_ids](const Transaction& tx) {
+    const auto affects_actors = [&is_requested](const Transaction& tx) {
         // Contract effects can change accounts outside the transaction endpoints.
         if (is_contract_transaction(tx.type()) || is_system_record(tx.type())) {
             return true;
         }
-        for (const auto& actor_id : actor_ids) {
-            if (tx.sender() == actor_id || tx.receiver() == actor_id) {
-                return true;
-            }
-        }
-        return false;
+        return is_requested(tx.sender()) || is_requested(tx.receiver());
     };
 
     // Process transactions after the balance_start_section up to current_section
@@ -559,9 +589,8 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
         }
     }
 
-    std::erase_if(balances, [&actor_ids](const auto& balance_entry) {
-        const ActorId& actor_id = balance_entry.first.first;
-        return std::find(actor_ids.begin(), actor_ids.end(), actor_id) == actor_ids.end();
+    std::erase_if(balances, [&is_requested](const auto& balance_entry) {
+        return !is_requested(balance_entry.first.first);
     });
 
     if (live_request && dag->current_section() == current_section) {
@@ -571,12 +600,10 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
             live_balance_actors_.clear();
             live_balance_section_ = current_section;
         }
-        for (const auto& actor : actor_ids) {
-            std::erase_if(live_balances_, [&actor](const auto& entry) {
-                return entry.first.first == actor;
-            });
-            live_balance_actors_.insert(actor);
-        }
+        std::erase_if(live_balances_, [&is_requested](const auto& entry) {
+            return is_requested(entry.first.first);
+        });
+        live_balance_actors_.insert(requested.begin(), requested.end());
         live_balances_.insert(balances.begin(), balances.end());
     }
 

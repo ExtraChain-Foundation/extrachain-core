@@ -1,7 +1,12 @@
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <memory>
+#include <vector>
 
+#include "chain/actor_index.h"
 #include "chain/dag.h"
 #include "contracts/contract_codec.h"
 #include "contracts/contract_transaction.h"
@@ -143,6 +148,52 @@ int main(int argc, char* argv[]) {
         node->dag()->cache().calculate_balances({ receiver.value() }, SectionId(10), SectionId(0), SectionId(8));
     TEST_REQUIRE(rewind.contains(balance_key));
     TEST_REQUIRE_EQ(rewind.at(balance_key), BigNumberFloat("0"));
+
+    // A state commitment asks for every account at every height: on a node of 41 thousand it took ~190 ms a
+    // height, the list was scanned once per balance and per transaction
+    {
+        const auto actors_from = [](std::size_t count) {
+            std::vector<ActorId> actors;
+            actors.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                actors.push_back(ActorId::create(std::format("{:040x}", index + 16)).value());
+            }
+            return actors;
+        };
+        const auto everyone = actors_from(20000);
+        Balances   cached;
+        for (const auto& actor : everyone) {
+            cached[{ actor, TokenId() }] = BigNumberFloat(1);
+        }
+        TEST_REQUIRE(node->dag()->cache().write_cached_balances(cached, SectionId(0)));
+        const auto timed = [&](const std::vector<ActorId>& actors) {
+            const auto began = std::chrono::steady_clock::now();
+            auto       result =
+                node->dag()->cache().calculate_balances(actors, SectionId(10), SectionId(0), SectionId(9));
+            return std::pair { std::move(result), std::chrono::steady_clock::now() - began };
+        };
+        const auto some = timed(actors_from(2000));
+        const auto all  = timed(everyone);
+        const auto ms   = [](auto duration) {
+            return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+        };
+        std::printf("balances of 2000 accounts %lld ms, of 20000 %lld ms\n", ms(some.second), ms(all.second));
+        TEST_REQUIRE_EQ(some.first.size(), std::size_t { 2000 });
+        TEST_REQUIRE_EQ(all.first.size(), std::size_t { 20000 });
+        TEST_REQUIRE_EQ(all.first.at({ everyone.back(), TokenId() }), BigNumberFloat(1));
+        TEST_REQUIRE(all.second < some.second * 20);
+    }
+
+    // The index keeps its ids in memory, and a new actor is among them at once
+    {
+        const auto        before = node->actor_index()->read_all_actors_ids();
+        Actor<KeyPrivate> newcomer;
+        newcomer.create(ActorType::User);
+        TEST_REQUIRE(node->actor_index()->save_actor(newcomer.to_public()).has_value());
+        const auto after = node->actor_index()->read_all_actors_ids();
+        TEST_REQUIRE_EQ(after.size(), before.size() + 1);
+        TEST_REQUIRE(std::binary_search(after.begin(), after.end(), newcomer.id()));
+    }
     node->cleanUp();
     node.reset();
     std::filesystem::current_path(original_path);

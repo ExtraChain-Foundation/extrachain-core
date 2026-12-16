@@ -22,6 +22,7 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string_view>
 
 #include "extrachain_global.h"
@@ -79,6 +80,10 @@ private:
     std::size_t                           sync_peer_rotation_ = 0;
     std::size_t                           round_batches_      = 0;
     std::uint64_t                         round_saved_        = 0;
+    // The indexed ids in id order: a state commitment reads them at every height, 41 thousand rows took 80 ms
+    std::mutex                          all_ids_mutex_;
+    std::optional<std::vector<ActorId>> all_ids_;
+    void                                forget_all_ids();
 
     struct ActorBatches;
     void send_actor_batches(std::shared_ptr<ActorBatches> batches);

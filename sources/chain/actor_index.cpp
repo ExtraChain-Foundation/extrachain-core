@@ -494,6 +494,7 @@ std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const st
         indexed.push_back(actor.id());
     }
     db.query("COMMIT");
+    forget_all_ids();
 
     synch_.apply_received_ids(indexed);
     records_ = static_cast<std::uint64_t>(db.count("Actors"));
@@ -514,6 +515,7 @@ bool ActorIndex::save_actor_index(const Actor<KeyPublic> &actor) {
 
     bool dbInsert = db.insert(Config::DataStorage::actorsTable,
                               { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
+    forget_all_ids();
     if (!dbInsert) {
         eCritical("db actor insert error");
         return false;
@@ -522,16 +524,29 @@ bool ActorIndex::save_actor_index(const Actor<KeyPublic> &actor) {
     return true;
 }
 
+void ActorIndex::forget_all_ids() {
+    std::lock_guard lock(all_ids_mutex_);
+    all_ids_.reset();
+}
+
 std::vector<ActorId> ActorIndex::read_all_actors_ids() {
+    // Held while the rows load: a write that resets the copy then waits and is never lost under an older one
+    std::lock_guard lock(all_ids_mutex_);
+    if (all_ids_.has_value()) {
+        return all_ids_.value();
+    }
     std::vector<ActorId> result;
 
     DbConnector db(folder_path_ + "actors");
-    db.open();
+    if (!db.open()) {
+        return result;
+    }
     auto actors = db.select("SELECT id FROM Actors ORDER by id");
+    result.reserve(actors.size());
     for (auto &actor : actors) {
         result.push_back(ActorId(actor["id"]));
     }
-
+    all_ids_ = result;
     return result;
 }
 
