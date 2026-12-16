@@ -849,6 +849,11 @@ namespace ExtraChain::Consensus {
             request_sync_from(peer_identifier);
             return;
         }
+        // A certificate at or below the final height decides nothing new, and its block is no longer in memory:
+        // a restarted validator sent its old ones, and each warned InvalidParent
+        if (certificate.height <= consensus_->engine().safety_state().finalized_height) {
+            return;
+        }
         // A certificate of a block not seen here yet asks for the chain up to it: applying it first only warned
         // InvalidParent on every start behind the network
         if (!consensus_->engine().proposal_for(certificate.header_hash).has_value()
