@@ -1236,6 +1236,22 @@ namespace ExtraChain::Consensus {
         return view_timeout_ms - view_timeout_ms / 5;
     }
 
+    // Two heights of a new epoch take some 5 s: an early proof is in its window by then, a late one is refused
+    bool mining_request_waits(std::map<std::string, std::chrono::steady_clock::time_point>& first_refusals,
+                              const std::string&                                            request,
+                              ConsensusError                                                error,
+                              std::chrono::steady_clock::time_point                         now) {
+        constexpr auto MiningRequestWait = std::chrono::seconds(8);
+        if (error != ConsensusError::InvalidHeight) {
+            return false;
+        }
+        if (first_refusals.size() > 1024) {
+            first_refusals.clear();
+        }
+        const auto first = first_refusals.try_emplace(request, now).first->second;
+        return now - first < MiningRequestWait;
+    }
+
     void ConsensusService::receive_sync_response(const ShadowSyncResponse& response,
                                                  std::string_view          peer_identifier) {
         std::lock_guard lock(mutex_);
@@ -2916,6 +2932,19 @@ namespace ExtraChain::Consensus {
                         },
                         *verifier.value(),
                         &invalid_request));
+                // A new epoch starts again from its last final block, under the certified blocks that admitted a
+                // proof: every provider's proof came before its window and was refused for good. It waits a little
+                if (!invalid_request.empty() && !refused_requests_.contains(invalid_request)
+                    && mining_request_waits(waiting_mining_requests_, invalid_request, state.error(), now_retry)) {
+                    deferred_contract_intents_.insert_or_assign(invalid_request, now_retry + std::chrono::seconds(1));
+                    if (intent_batch_task_) {
+                        intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
+                    }
+                    eDebug("[Shadow] The mining state takes request {} not yet: {}",
+                           invalid_request,
+                           std::to_underlying(state.error()));
+                    return;
+                }
                 // A refused request goes in the next batch as refused and uses its nonce, so the next requests
                 // of its sender do not wait for it to expire; one refused before that passes now goes in as it is
                 if (!invalid_request.empty()) {
@@ -2929,6 +2958,7 @@ namespace ExtraChain::Consensus {
                           std::to_underlying(state.error()));
                     if (intent_batch_task_)
                         intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
+                    return;
                 }
                 eWarning("[Shadow] Leader could not calculate the state commitment: {}",
                          std::to_underlying(state.error()));

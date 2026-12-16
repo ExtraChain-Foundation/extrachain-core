@@ -49,6 +49,12 @@ namespace ExtraChain::Consensus {
                                                                          std::uint64_t finalized_height);
     // How long after a view opens a vote still waits for a proposal of a lower rank that is still in validation
     EXTRACHAIN_EXPORT std::uint64_t lower_rank_wait_ms(std::uint64_t view_timeout_ms);
+    // A mining request that the state of a leader refused with `error`: true while it waits instead of being refused
+    EXTRACHAIN_EXPORT bool mining_request_waits(
+        std::map<std::string, std::chrono::steady_clock::time_point>& first_refusals,
+        const std::string&                                            request,
+        ConsensusError                                                error,
+        std::chrono::steady_clock::time_point                         now);
 
     class EXTRACHAIN_EXPORT ConsensusService {
         friend class ConsensusStateTestFixture;
@@ -432,6 +438,8 @@ namespace ExtraChain::Consensus {
         // Senders of intents submitted by this process; their pending intents are sent again.
         std::set<ActorId>                                             local_senders_;
         std::map<std::string, std::chrono::steady_clock::time_point>  deferred_contract_intents_;
+        // The mining requests that the state of this leader did not take yet, by the time it first did not
+        std::map<std::string, std::chrono::steady_clock::time_point>  waiting_mining_requests_;
         // The requests that this leader writes as refused: the balance or the mining state did not take them
         static constexpr std::size_t                                  MaximumRefusedRequests = 4096;
         std::set<std::string>                                         refused_requests_;
