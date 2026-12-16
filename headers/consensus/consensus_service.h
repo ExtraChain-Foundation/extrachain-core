@@ -525,6 +525,8 @@ namespace ExtraChain::Consensus {
             std::string rank;
         };
         std::optional<ProposalCandidate>                              proposal_candidate_;
+        // When the window of the candidate's view closes: a fired window of the view before waits for the lock
+        std::chrono::steady_clock::time_point proposal_window_closes_ {};
         // Nodes validate the batches of a view in different orders: the vote waits for the lowest rank seen, so that
         // four proposers do not split the votes one each
         struct SeenRank {

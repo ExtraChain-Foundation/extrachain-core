@@ -3398,6 +3398,7 @@ namespace ExtraChain::Consensus {
             consensus_->configuration().proposal_timeout_ms / ProposalWindowShare;
         // The window of a view that the others certified first was still armed: it closed the new one 160 ms after
         // the own block, and the vote went to it alone in 9 views of 283
+        proposal_window_closes_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(window);
         proposal_window_task_->schedule_after(std::chrono::milliseconds(window));
     }
 
@@ -3417,6 +3418,12 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::vote_for_candidate() {
         if (!consensus_ || !proposal_candidate_.has_value()) {
+            return;
+        }
+        // The window of the view before fired while the certificate and the new block held the lock, and then
+        // voted for that block 100 ms after it: cancelling the timer does not stop a handler that already waits
+        if (const auto now = std::chrono::steady_clock::now(); now < proposal_window_closes_) {
+            proposal_window_task_->schedule_after(proposal_window_closes_ - now);
             return;
         }
         // A lower rank of this view is still on its way or in validation: wait for it up to 4/5 of the view timeout
