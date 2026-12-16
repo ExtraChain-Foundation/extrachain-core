@@ -5,8 +5,10 @@
 #include "utils/db_connector.h"
 #include "utils/exc_utils.h"
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -96,6 +98,26 @@ int main() {
         index->note_network_count(before + actors.size());
         index->network_actors_response(actors);
         TEST_REQUIRE_EQ(index->records(), before + actors.size());
+        TEST_REQUIRE(index->is_prepare());
+    }
+    {
+        // A node with no more actors answers with nothing. A peer told of more, so the next node is asked: counted
+        // as a batch, the nothing ended the sync of a client behind the network
+        auto  node  = start();
+        auto *index = node->actor_index();
+        TEST_REQUIRE(!index->is_prepare());
+        index->note_network_count(index->records() + 100);
+        index->network_actors_response({});
+        TEST_REQUIRE(!index->is_prepare());
+        std::this_thread::sleep_for(std::chrono::seconds(21));
+        index->continue_sync();
+        TEST_REQUIRE(!index->is_prepare());
+    }
+    {
+        // No peer told of more: the first sync is over. A phone that held every actor asked node after node
+        auto  node  = start();
+        auto *index = node->actor_index();
+        index->network_actors_response({});
         TEST_REQUIRE(index->is_prepare());
     }
     std::filesystem::current_path(original);

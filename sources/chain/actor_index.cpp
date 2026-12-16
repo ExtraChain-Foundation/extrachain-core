@@ -184,6 +184,17 @@ void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
         }
         return;
     }
+    // A node with no more actors than this one answers with nothing: the first sync is over unless a peer told of
+    // more, and then the next node is asked. Counted as a batch, it ended the sync of a client behind the network
+    if (actors.empty()) {
+        if (synch_count_ <= records_ + 15) {
+            sync_first_done_ = true;
+            eLog("[ActorIndex] First sync done: {} actors, the node had nothing more", records_);
+            node->account_controller()->dogenerate();
+            first_sync_ended_event_.publish();
+        }
+        return;
+    }
     const auto saved = save_actor_batch(actors);
     if (!saved.has_value()) {
         eWarning("[ActorIndex] Cannot save an actor batch: error {}", static_cast<int>(saved.error()));
@@ -280,6 +291,7 @@ void ActorIndex::network_actors_hash_request(std::uint64_t               count,
                                              const std::vector<uint8_t> &bits,
                                              const Responder            &responder) {
     std::vector<ActorId> actor_ids;
+    bool                 holds_all = false;
     {
         std::lock_guard lock(sync_mutex_);
         synch_count_ = std::max(synch_count_, count);
@@ -291,17 +303,29 @@ void ActorIndex::network_actors_hash_request(std::uint64_t               count,
             sync_first_done_ = true;
             node->account_controller()->dogenerate();
         }
+        holds_all = count >= records_ && count <= records_ + 15;
         // A peer that holds more actors learns nothing from this node: a phone sent each node its whole list on
         // every start
         if (count > records_) {
             eLog("[ActorIndex] Peer holds {} actors, this node {}: nothing to send", count, records_);
-            return;
+        } else {
+            actor_ids = synch_.process_sync_request(bits);
+            eLog("[ActorIndex] Diff size: {}, need: {}, local: {}", actor_ids.size(), count, records_);
         }
-        actor_ids = synch_.process_sync_request(bits);
     }
 
-    eLog("[ActorIndex] Diff size: {}, need: {}, local: {}", actor_ids.size(), count, records_);
-    if (actor_ids.empty() || responder.identifiers().empty()) {
+    if (responder.identifiers().empty()) {
+        return;
+    }
+    // A peer with as many actors as this node got no answer and asked node after node: its first sync ended only
+    // when a node asked it, and none did in a quiet window after a restart: a phone kept "Loading actors"
+    if (actor_ids.empty()) {
+        if (holds_all) {
+            responder.with_new_message_id().send_response(std::vector<Actor<KeyPublic>> {},
+                                                          MessageType::Actors,
+                                                          SendMode::Focused,
+                                                          MessageStatus::Response);
+        }
         return;
     }
     send_actor_batches(std::make_shared<ActorBatches>(ActorBatches {
