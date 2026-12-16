@@ -5334,6 +5334,17 @@ void Dag::handle_sync_request() {
         }
     }
 
+    // Finality installs the sections of Shadow and refuses them from a section sync: a start behind the network
+    // downloaded the tail twice and held the wallet in Sync for 30 s until the request timed out
+    if (need_sync && !need_recontrol && mode_ == DagMode::Full && node->consensus() != nullptr) {
+        const auto first = needed_from.to_int();
+        if (first.has_value() && first.value() >= 0
+            && node->consensus()->controls_section(static_cast<std::uint64_t>(first.value()))) {
+            eLog("[Dag] Sections from {} come with finality", needed_from.to_string());
+            need_sync = false;
+        }
+    }
+
     if (!need_sync && !need_recontrol && mode_ == DagMode::Full) {
         std::string peers;
         for (const auto &[id, info] : last_info_) {
