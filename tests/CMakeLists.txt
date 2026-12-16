@@ -236,6 +236,7 @@ set_tests_properties(dfs-completion-notice dfs-completion-before-catalog PROPERT
 add_test(NAME dfs-cooldown-reprobe COMMAND extrachain-dfs-source-tests reprobe)
 add_test(NAME dfs-hopeless-backoff COMMAND extrachain-dfs-source-tests hopeless)
 add_test(NAME dfs-background-wait COMMAND extrachain-dfs-source-tests background)
+add_test(NAME dfs-legacy-vector COMMAND extrachain-dfs-source-tests legacy)
 set_tests_properties(dfs-hopeless-backoff PROPERTIES TIMEOUT 30)
 add_core_test_executable(extrachain-network-priority network_priority.cpp)
 add_test(NAME network-priority COMMAND extrachain-network-priority)

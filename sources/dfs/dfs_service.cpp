@@ -3197,7 +3197,10 @@ void DfsService::check_all_files(std::string identifier) {
                         auto vector = make_vector(owner_id, row.file_id);
                         if (vector.has_value()) {
                             const auto root = vector.value().second.data_hash_size();
-                            intact          = root.has_value() && root.value().first == row.hash;
+                            // A row of the old network carries the hash of the template its owner signed: every
+                            // sync asked the neighbours for 254 such vectors again
+                            intact = root.has_value()
+                                     && (root.value().first == row.hash || Dfs::legacy_catalog_row(row));
                         }
                     } else {
                         const auto [hash, size] =

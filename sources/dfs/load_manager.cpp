@@ -25,6 +25,7 @@
 #include "dfs/dfs_service.h"
 #include "utils/exc_logs.h"
 #include "dfs/dfs_utils.h"
+#include "dfs/legacy_catalog.h"
 
 #include "runtime/deadline_task.h"
 
@@ -838,7 +839,9 @@ void LoadManager::add_to_queue(const ActorId&     owner_id,
                     auto& [dir_row, dfs_vector] = res.value();
                     if (row.has_value()) {
                         auto hash_size = dfs_vector.data_hash_size();
-                        if (hash_size.has_value() && dir_row.hash == hash_size.value().first) {
+                        // A row of the old network carries the hash of the template its owner signed, not of the rows
+                        if (hash_size.has_value()
+                            && (dir_row.hash == hash_size.value().first || Dfs::legacy_catalog_row(dir_row))) {
                             return;
                         }
                     }

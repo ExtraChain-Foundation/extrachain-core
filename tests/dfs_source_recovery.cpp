@@ -14,6 +14,7 @@
 #include "chain/actor_index.h"
 #include "core/extrachain_node.h"
 #include "dfs/dfs_service.h"
+#include "dfs/legacy_catalog.h"
 #include "managers/account_controller.h"
 #include "network/network_service.h"
 #include "test_support.h"
@@ -38,6 +39,7 @@ namespace {
         Actor<KeyPrivate>         signer;
         std::mutex                frames_mutex;
         std::vector<MessageBody>  frames;
+        std::set<std::string>     probed;
 
         std::vector<MessageBody> captured() {
             std::lock_guard lock(frames_mutex);
@@ -91,6 +93,11 @@ namespace {
             }
             if (message.value().message_type == MessageType::DfsFileState
                 && message.value().status == MessageStatus::Request) {
+                if (const auto link = MessagePack::deserialize<Dfs::FileLink>(message.value().data);
+                    link.has_value()) {
+                    std::lock_guard lock(frames_mutex);
+                    probed.insert(link.value().file_id);
+                }
                 probes.fetch_add(1);
                 return;
             }
@@ -510,6 +517,50 @@ int main(int argc, char** argv) {
             waits.insert(wait.count());
         }
         TEST_REQUIRE(waits.size() > 32);
+    } else if (std::string_view(argv[1]) == "legacy") {
+        // A Ready vector of the old network carries the hash of the template its owner signed, not of its rows.
+        // Every sync queued it again and asked the neighbours for it: 254 such files, ~8 000 requests an hour
+        auto schema = Dfs::CollectionTemplate::create("legacy_rows").value();
+        schema.use_id().add_fields({ Dfs::Field::String("payload").not_null() });
+        const auto stored = node->dfs()->store_template(owner.id(), schema).value();
+        const auto vector =
+            node->dfs()->store_vector(owner.id(), owner.id(), "legacy_rows", owner.id(), stored.file_id).value();
+        TEST_REQUIRE(db->update(TableNameActorsFiles,
+                                { { "hash", std::string(64, 'c') },
+                                  { "metadata_revision", "0" },
+                                  { "template_hash", "" } },
+                                { { "owner_id", owner.id().to_string() }, { "file_id", vector.file_id } }));
+        const auto legacy = ActorSpace::get_dir_row(db, owner.id(), vector.file_id);
+        TEST_REQUIRE(legacy.has_value() && Dfs::legacy_catalog_row(legacy.value()));
+        TEST_REQUIRE(legacy.value().state == Dfs::FileState::Ready && legacy.value().hash == std::string(64, 'c'));
+        auto& manager = node->dfs()->download_manager();
+        manager.add_to_queue(owner.id(), legacy.value(), "");
+        const bool queued = manager.is_downloading({ .owner_id = owner.id(), .file_id = vector.file_id });
+        // A sync with a peer looks over every Ready row: the known file of this test is asked, the vector is not
+        auto source = std::make_shared<Source>(*node);
+        node->network()->connections()->insert(source);
+        node->dfs()->sync(source->identifier());
+        TEST_REQUIRE(wait_for([&] {
+            std::lock_guard lock(source->frames_mutex);
+            return source->probed.contains(row.file_id);
+        }));
+        std::atomic_bool looked { false };
+        node->post_storage([&] {
+            looked = true;
+        });
+        TEST_REQUIRE(wait_for([&] {
+            return looked.load();
+        }));
+        bool asked = false;
+        {
+            std::lock_guard lock(source->frames_mutex);
+            asked = source->probed.contains(vector.file_id);
+        }
+        std::printf("DFS legacy vector: queued %d, asked %d\n", queued, asked);
+        std::fflush(stdout);
+        TEST_REQUIRE(!queued && !asked);
+        source->close_connection();
+        node->network()->connections()->erase(source);
     } else {
         const bool plain_completion = std::string_view(argv[1]) == "completion";
         TEST_REQUIRE(plain_completion || notice_before_catalog || std::string_view(argv[1]) == "backoff");
