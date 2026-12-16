@@ -47,6 +47,8 @@ namespace ExtraChain::Consensus {
     // this one is applied, so the reply travels while the page is validated.
     EXTRACHAIN_EXPORT std::optional<std::uint64_t> pipelined_sync_height(const ShadowSyncResponse& response,
                                                                          std::uint64_t finalized_height);
+    // How long after a view opens a vote still waits for a proposal of a lower rank that is still in validation
+    EXTRACHAIN_EXPORT std::uint64_t lower_rank_wait_ms(std::uint64_t view_timeout_ms);
 
     class EXTRACHAIN_EXPORT ConsensusService {
         friend class ConsensusStateTestFixture;

@@ -1230,6 +1230,12 @@ namespace ExtraChain::Consensus {
         return last;
     }
 
+    // Half the timeout ended before the window of a proposer closed, and the votes of a view split; a fifth is left
+    // for the vote and the certificate
+    std::uint64_t lower_rank_wait_ms(std::uint64_t view_timeout_ms) {
+        return view_timeout_ms - view_timeout_ms / 5;
+    }
+
     void ConsensusService::receive_sync_response(const ShadowSyncResponse& response,
                                                  std::string_view          peer_identifier) {
         std::lock_guard lock(mutex_);
@@ -3335,13 +3341,13 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || !proposal_candidate_.has_value()) {
             return;
         }
-        // A lower rank of this view is still on its way or in validation: wait for it up to half of the view timeout
+        // A lower rank of this view is still on its way or in validation: wait for it up to 4/5 of the view timeout
         const auto& waiting = proposal_candidate_.value();
         if (lowest_seen_rank_.has_value() && lowest_seen_rank_.value().view == waiting.proposal.header.view
             && lowest_seen_rank_.value().rank < waiting.rank
             && waiting.proposal.header.view == consensus_->engine().safety_state().current_view) {
-            const auto limit = std::chrono::milliseconds(
-                view_timeout_ms(consensus_->configuration(), consensus_->engine().timer_doublings()) / 2);
+            const auto limit = std::chrono::milliseconds(lower_rank_wait_ms(
+                view_timeout_ms(consensus_->configuration(), consensus_->engine().timer_doublings())));
             if (std::chrono::steady_clock::now() - view_opened_ < limit) {
                 proposal_window_task_->schedule_after(std::chrono::milliseconds(ProposalPollMs));
                 return;
