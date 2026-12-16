@@ -1,4 +1,7 @@
+#include <chrono>
 #include <condition_variable>
+#include <fstream>
+#include <iostream>
 #include <mutex>
 #include <thread>
 
@@ -186,6 +189,51 @@ int main() {
     dirs.network_response_digest(reply, target("digest-peer", digest_id));
     drain();
     TEST_REQUIRE(dirs.digest_answered("digest-peer"));
+
+    // Vectors of the old network this node does not keep: a digest verified two signatures of each every time,
+    // and four clients asking a validator at once held it for a second
+    const std::string legacy_template = R"({"name":"Names","fields":[{"name":"name","type":5}]})";
+    const auto        legacy_vector   = [&](unsigned index) {
+        Dfs::DirRow row;
+        row.owner_id = stranger.id();
+        row.actor_id = stranger.id();
+        row.file_id  = Utils::calculate_hash(fmt::format("legacy-vector-{}", index));
+        row.name     = fmt::format("Names{}", index);
+        row.type     = Dfs::FileType::Vector;
+        row.hash     = Utils::calculate_hash(legacy_template);
+        row.size     = 42;
+        row.state    = Dfs::FileState::Ready;
+        row.sign     = stranger.key().sign(row.calculate_legacy_hash(stranger.id())).value();
+        // Every node of the old network wrote the hash of its rows there and kept the signature
+        row.hash = std::string(64, 'e');
+        return row;
+    };
+    constexpr unsigned LegacyVectors = 1500;
+    for (unsigned index = 0; index < LegacyVectors; ++index) {
+        TEST_REQUIRE(dirs.get_db_instance()->insert("ActorsFiles", Utils::to_dbrow(legacy_vector(index))));
+    }
+    const auto timed_digests = [&] {
+        const auto started = std::chrono::steady_clock::now();
+        auto       digests = dirs.catalog_digests({ stranger.id() });
+        return std::pair { std::move(digests), std::chrono::steady_clock::now() - started };
+    };
+    const auto checked = timed_digests();
+    const auto again   = timed_digests();
+    std::cout << "digests of " << LegacyVectors << " unsettled vectors: "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(checked.second).count() << " ms, again "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(again.second).count() << " ms" << std::endl;
+    TEST_REQUIRE(checked.first.empty() && again.first.empty());
+    TEST_REQUIRE(again.second * 3 < checked.second);
+    // Its template arrives: the row is checked again and stands
+    const auto vector_path = Dfs::Path::file_path(stranger.id(), legacy_vector(0).file_id);
+    TEST_REQUIRE(vector_path.has_value());
+    std::filesystem::create_directories(vector_path.value().native().parent_path());
+    {
+        std::ofstream companion(vector_path.value().native().string() + Dfs::Basic::VECTOR_FILE);
+        companion << legacy_template;
+    }
+    const auto settled = dirs.catalog_digests({ stranger.id() });
+    TEST_REQUIRE(settled.size() == 1 && settled.front().rows == 1);
 
     const auto prior_mode = dfs.mode();
     dfs.set_mode(DfsMode::Selective);

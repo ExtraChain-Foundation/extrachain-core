@@ -86,6 +86,8 @@ private:
         Signature                  sign;
         std::optional<std::string> hash;
         std::optional<std::size_t> created_size;
+        // The hashes of a row whose vector is not here yet: it waits for the vector or its template
+        std::optional<std::string> unsettled;
     };
     std::mutex                                                     legacy_mutex_;
     std::map<std::pair<ActorId, std::string>, LegacySignature> legacy_signed_;

@@ -88,6 +88,22 @@ namespace {
         return names.empty() ? std::nullopt : std::optional(Dfs::legacy_created_size(names));
     }
 
+    // Whether this node keeps a vector of the old network or its template
+    bool local_vector_files(const ActorId &owner, const std::string &file_id) {
+        const auto path = Dfs::Path::file_path(owner, file_id);
+        if (!path.has_value()) {
+            return false;
+        }
+        std::error_code absent;
+        return std::filesystem::exists(path.value().native(), absent)
+               || std::filesystem::exists(path.value().native().string() + Dfs::Basic::VECTOR_FILE, absent);
+    }
+
+    // What the owner's signature of a row of the old network covers
+    std::string legacy_fingerprint(const Dfs::DirRow &row) {
+        return row.calculate_legacy_hash(row.owner_id) + row.calculate_original_hash();
+    }
+
     void use_local_vector_content(const ActorId &owner, Dfs::DirRow &row) {
         if (row.state == Dfs::FileState::Removed
             || (row.type != Dfs::FileType::Vector && row.type != Dfs::FileType::Dictionary))
@@ -364,31 +380,50 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
 }
 
 bool DirsManager::legacy_row(Dfs::DirRow &row) {
-    const auto key = std::pair { row.owner_id, row.file_id };
+    const auto                 key = std::pair { row.owner_id, row.file_id };
+    std::optional<std::string> unsettled;
     {
         std::lock_guard lock(legacy_mutex_);
         const auto      found = legacy_signed_.find(key);
         if (found != legacy_signed_.end() && found->second.sign == row.sign) {
-            if (!found->second.hash.has_value())
-                return false;
-            row.hash = found->second.hash.value();
-            if (found->second.created_size.has_value()) {
-                row.size          = found->second.created_size.value();
-                row.last_modified = row.created;
+            unsettled = found->second.unsettled;
+            if (!unsettled.has_value()) {
+                if (!found->second.hash.has_value()) {
+                    return false;
+                }
+                row.hash = found->second.hash.value();
+                if (found->second.created_size.has_value()) {
+                    row.size          = found->second.created_size.value();
+                    row.last_modified = row.created;
+                }
+                return true;
             }
-            return true;
         }
+    }
+    const bool vector = row.type == Dfs::FileType::Vector;
+    // A vector this node does not keep is checked again only once it or its template is here: four clients asking
+    // a validator for digests at once verified two thousand signatures each time and held it for a second
+    const bool local = vector && local_vector_files(row.owner_id, row.file_id);
+    if (unsettled.has_value() && !local && unsettled.value() == legacy_fingerprint(row)) {
+        return false;
     }
     const auto owner = node->actor_index()->read_actor(row.owner_id);
     if (!owner.has_value())
         return false;
-    const bool vector  = row.type == Dfs::FileType::Vector;
     const auto text    = vector ? legacy_template_text(row.owner_id, row.file_id) : std::string { };
     const auto created = vector ? local_created_size(row.owner_id, row.file_id) : std::nullopt;
     const auto signed_row = Dfs::legacy_signed_row(row, owner.value(), text, created);
-    // The owner's actor, the template or the vector itself can still arrive: only a settled answer is kept
-    if (!signed_row.has_value() && vector && (text.empty() || !created.has_value()))
+    // The owner's actor, the template or the vector itself can still arrive: such an answer waits for them
+    if (!signed_row.has_value() && vector && (text.empty() || !created.has_value())) {
+        if (!local) {
+            std::lock_guard lock(legacy_mutex_);
+            if (legacy_signed_.size() >= 65536) {
+                legacy_signed_.clear();
+            }
+            legacy_signed_[key] = { .sign = row.sign, .unsettled = legacy_fingerprint(row) };
+        }
         return false;
+    }
     // A vector of the original format travels as it was created: that is all its owner signed
     const bool as_created =
         signed_row.has_value() && vector && Dfs::legacy_original_row(signed_row.value(), owner.value());
