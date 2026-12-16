@@ -8,6 +8,7 @@
 #include <set>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 
 #include <boost/asio/post.hpp>
 
@@ -237,6 +238,10 @@ public:
 
     static void kick(LoadManager& manager) {
         manager.kick();
+    }
+
+    static void save(LoadManager& manager) {
+        manager.save_cooldowns();
     }
 };
 
@@ -517,6 +522,46 @@ int main(int argc, char** argv) {
             waits.insert(wait.count());
         }
         TEST_REQUIRE(waits.size() > 32);
+    } else if (std::string_view(argv[1]) == "restart-wait") {
+        // A restart forgot the waits of content that no peer had: 2538 such files of one node were asked again from
+        // 30 s up, 117 000 refusals in the first hour. The waits are kept, and those already over come back spread
+        const auto now = std::chrono::system_clock::now();
+        const auto ms  = [](std::chrono::system_clock::time_point point) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(point.time_since_epoch()).count();
+        };
+        const Dfs::FileLink link { .owner_id = owner.id(), .file_id = row.file_id };
+        const Dfs::FileLink other { .owner_id = owner.id(), .file_id = std::string(64, 'd') };
+        const std::unordered_map<Dfs::FileLink, LoadManager::SavedCooldown> saved {
+            { link, { .rounds = 9, .until_ms = ms(now + 1h) } },
+            { other, { .rounds = 11, .until_ms = ms(now - 1h) } },
+        };
+        const std::filesystem::path file = std::filesystem::path(Dfs::Basic::DFS_FOLDER) / "load-cooldowns.txt";
+        TEST_REQUIRE(LoadManager::write_cooldowns(file, saved));
+        const auto read = LoadManager::read_cooldowns(file);
+        TEST_REQUIRE(read.size() == 2 && read.at(link).rounds == 9 && read.at(other).until_ms == ms(now - 1h));
+        const auto over = LoadManager::restored_until(read.at(other), 128, now);
+        TEST_REQUIRE(over >= now + 14min && over <= now + 16min);
+        TEST_REQUIRE(LoadManager::restored_until(read.at(link), 128, now) >= now + 59min);
+        std::filesystem::remove(Dfs::Path::filePath(owner.id(), row.file_id));
+        auto& manager = node->dfs()->download_manager();
+        auto  source  = std::make_shared<Source>(*node);
+        node->network()->connections()->insert(source);
+        manager.add_to_queue(owner.id(), row, source->identifier());
+        TEST_REQUIRE(wait_for([&] {
+            return LoadManagerTestAccess::waiting(manager, link);
+        }));
+        const auto left = LoadManagerTestAccess::wait_left(manager, link);
+        std::printf("DFS restored wait: %llds\n", static_cast<long long>(left.count()));
+        std::fflush(stdout);
+        TEST_REQUIRE(left >= 3500s && left <= 3600s);
+        std::this_thread::sleep_for(300ms);
+        TEST_REQUIRE_EQ(source->requests.load(), 0u);
+        // The long waits of the pools are written down, with those not queued yet
+        LoadManagerTestAccess::save(manager);
+        const auto kept = LoadManager::read_cooldowns(file);
+        TEST_REQUIRE(kept.contains(link) && kept.at(link).rounds == 9 && kept.contains(other));
+        source->close_connection();
+        node->network()->connections()->erase(source);
     } else if (std::string_view(argv[1]) == "legacy") {
         // A Ready vector of the old network carries the hash of the template its owner signed, not of its rows.
         // Every sync queued it again and asked the neighbours for it: 254 such files, ~8 000 requests an hour

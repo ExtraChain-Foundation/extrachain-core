@@ -27,7 +27,10 @@
 #include <set>
 #include <string>
 #include <chrono>
+#include <cstdint>
 #include <expected>
+#include <filesystem>
+#include <optional>
 #include <unordered_set>
 #include <unordered_map>
 #include <boost/signals2/connection.hpp>
@@ -141,6 +144,18 @@ public:
     bool is_cooling_down(const Dfs::FileLink& file_link) const;
     // The wait after a round in which every source failed: `rounds` counts the waits and grows up to the cap
     static std::chrono::seconds exhausted_wait(int& rounds, bool forced, std::size_t spread);
+    // The wait of a file that no peer had, kept over a restart
+    struct SavedCooldown {
+        int          rounds { 0 };
+        std::int64_t until_ms { 0 };
+    };
+    static std::unordered_map<Dfs::FileLink, SavedCooldown> read_cooldowns(const std::filesystem::path& path);
+    static bool write_cooldowns(const std::filesystem::path&                            path,
+                                const std::unordered_map<Dfs::FileLink, SavedCooldown>& cooldowns);
+    // A restored wait that is already over comes back spread by file over up to half an hour
+    static std::chrono::system_clock::time_point restored_until(const SavedCooldown&                  saved,
+                                                                std::size_t                           spread,
+                                                                std::chrono::system_clock::time_point now);
 
     size_t active_downloads_size() {
         const auto regular  = m_active_downloads->size();
@@ -158,6 +173,12 @@ private:
     // Instant (coalesced) scheduler wakeup — without it new queue items waited for the next
     // 5-second timer tick.
     void kick(const Dfs::FileLink& file_link_to_proceed = {});
+    // Writes the long waits of the pools down every few minutes; the scheduler calls it
+    void                         save_cooldowns();
+    std::optional<SavedCooldown> take_saved_cooldown(const Dfs::FileLink& file_link);
+    std::mutex                                                      saved_cooldowns_mutex_;
+    std::optional<std::unordered_map<Dfs::FileLink, SavedCooldown>> saved_cooldowns_;
+    std::chrono::steady_clock::time_point                           cooldowns_saved_ {};
 
     std::atomic_bool                 kick_pending_ { false };
     std::atomic_int                  vector_gate_state_ { -1 };

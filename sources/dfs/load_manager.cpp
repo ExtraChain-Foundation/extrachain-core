@@ -36,6 +36,7 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/post.hpp>
 #include <algorithm>
+#include <fstream>
 #include <optional>
 
 static constexpr std::size_t DFS_QUEUE_HIGH_WATER = 4 * 1024 * 1024;
@@ -58,6 +59,120 @@ std::chrono::seconds LoadManager::exhausted_wait(int& rounds, bool forced, std::
     }
     // Up to a quarter longer, by file: files queued together no longer come back together
     return wait + wait * static_cast<long long>(spread % 256) / 1024;
+}
+
+// Waits of content that no peer had outlive a restart: each restart asked the peers for 2538 such files of one node
+// again from 30 s up, 117 000 refusals in the first hour. Waits from the fifth on are kept
+static constexpr int         SAVED_COOLDOWN_ROUNDS   = 5;
+static constexpr auto        COOLDOWNS_SAVE_PERIOD   = std::chrono::minutes(10);
+static constexpr std::size_t MAXIMUM_SAVED_COOLDOWNS = 100'000;
+
+static std::filesystem::path cooldowns_path()
+{
+    return std::filesystem::path(Dfs::Basic::DFS_FOLDER) / "load-cooldowns.txt";
+}
+
+std::unordered_map<Dfs::FileLink, LoadManager::SavedCooldown> LoadManager::read_cooldowns(
+    const std::filesystem::path& path)
+{
+    std::unordered_map<Dfs::FileLink, SavedCooldown> result;
+    std::ifstream                                    file(path);
+    std::string                                      owner;
+    std::string                                      file_id;
+    SavedCooldown                                    saved;
+    while (result.size() < MAXIMUM_SAVED_COOLDOWNS && file >> owner >> file_id >> saved.rounds >> saved.until_ms) {
+        const auto actor = ActorId::create(owner);
+        if (!actor.has_value() || file_id.size() > 128 || saved.rounds < 1
+            || saved.rounds > BACKGROUND_COOLDOWN_ROUNDS) {
+            continue;
+        }
+        result.insert_or_assign(Dfs::FileLink { .owner_id = actor.value(), .file_id = file_id }, saved);
+    }
+    return result;
+}
+
+bool LoadManager::write_cooldowns(const std::filesystem::path&                            path,
+                                  const std::unordered_map<Dfs::FileLink, SavedCooldown>& cooldowns)
+{
+    auto temporary = path;
+    temporary += ".new";
+    {
+        std::ofstream file(temporary, std::ios::trunc);
+        for (const auto& [link, saved] : cooldowns) {
+            file << link.owner_id.to_string() << ' ' << link.file_id << ' ' << saved.rounds << ' ' << saved.until_ms
+                 << '\n';
+        }
+        if (!file.flush()) {
+            return false;
+        }
+    }
+    std::error_code error;
+    std::filesystem::rename(temporary, path, error);
+    return !error;
+}
+
+std::chrono::system_clock::time_point LoadManager::restored_until(const SavedCooldown&                  saved,
+                                                                  std::size_t                           spread,
+                                                                  std::chrono::system_clock::time_point now)
+{
+    const auto until  = std::chrono::system_clock::time_point(std::chrono::milliseconds(saved.until_ms));
+    const auto rounds = std::clamp(saved.rounds, 1, BACKGROUND_COOLDOWN_ROUNDS);
+    const std::chrono::system_clock::duration span =
+        std::min<std::chrono::seconds>(std::chrono::seconds(30LL << (rounds - 1)), std::chrono::minutes(30));
+    return std::max(until, now + span * static_cast<std::chrono::system_clock::rep>(spread % 256) / 256);
+}
+
+std::optional<LoadManager::SavedCooldown> LoadManager::take_saved_cooldown(const Dfs::FileLink& file_link)
+{
+    std::lock_guard lock(saved_cooldowns_mutex_);
+    if (!saved_cooldowns_.has_value()) {
+        saved_cooldowns_ = read_cooldowns(cooldowns_path());
+        if (!saved_cooldowns_.value().empty()) {
+            eLog("[Load] {} waits of content that no peer had are restored", saved_cooldowns_.value().size());
+        }
+    }
+    const auto found = saved_cooldowns_.value().find(file_link);
+    if (found == saved_cooldowns_.value().end()) {
+        return std::nullopt;
+    }
+    const auto saved = found->second;
+    saved_cooldowns_.value().erase(found);
+    return saved;
+}
+
+void LoadManager::save_cooldowns()
+{
+    const auto steady = std::chrono::steady_clock::now();
+    if (cooldowns_saved_.time_since_epoch().count() != 0 && steady - cooldowns_saved_ < COOLDOWNS_SAVE_PERIOD) {
+        return;
+    }
+    cooldowns_saved_ = steady;
+    std::unordered_map<Dfs::FileLink, SavedCooldown> cooldowns;
+    {
+        std::lock_guard lock(saved_cooldowns_mutex_);
+        if (!saved_cooldowns_.has_value()) {
+            saved_cooldowns_ = read_cooldowns(cooldowns_path());
+        }
+        cooldowns = saved_cooldowns_.value();
+    }
+    const auto now = std::chrono::system_clock::now();
+    for (auto* pool : { &m_active_downloads_priority, &m_active_downloads }) {
+        auto locked = **pool;
+        for (const auto& [link, info] : *locked) {
+            if (!info.forced && info.cooldown_rounds >= SAVED_COOLDOWN_ROUNDS && info.cooldown_until > now) {
+                const auto until = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    info.cooldown_until.time_since_epoch());
+                cooldowns.insert_or_assign(link,
+                                           SavedCooldown { .rounds = info.cooldown_rounds, .until_ms = until.count() });
+            }
+        }
+    }
+    if (cooldowns.empty() && !std::filesystem::exists(cooldowns_path())) {
+        return;
+    }
+    if (!write_cooldowns(cooldowns_path(), cooldowns)) {
+        eWarning("[Load] The waits of {} files could not be written down", cooldowns.size());
+    }
 }
 
 LoadManager::LoadManager(ExtraChain::Core::ExtraChainNode* node)
@@ -228,6 +343,7 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
     if (download_limit == 0 || node->runtime_activity() == RuntimeActivity::Background) {
         return;
     }
+    save_cooldowns();
     {
         auto amount_file_fragments_requests_locked = *m_amount_file_fragments_requests;
         auto now                                   = std::chrono::steady_clock::now();
@@ -869,6 +985,13 @@ void LoadManager::add_to_queue(const ActorId&     owner_id,
 
     auto load_info   = LoadInfo { .dir_row = dir_row };
     load_info.queued = std::chrono::system_clock::now();
+    // Content that no peer had before a restart waits on
+    if (!is_forced) {
+        if (const auto saved = take_saved_cooldown(file_link); saved.has_value()) {
+            load_info.cooldown_rounds = saved.value().rounds;
+            load_info.cooldown_until  = restored_until(saved.value(), file_link.hash(), load_info.queued);
+        }
+    }
     // LoadInfo::Attempts attempts { .counter = 1, .last_attempt = std::chrono::system_clock::now()};
     LoadInfo::Attempts attempts { .counter = 0 };
     if (!identifier.empty()) {
