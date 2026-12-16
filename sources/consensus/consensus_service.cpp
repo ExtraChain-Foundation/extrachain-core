@@ -1699,6 +1699,14 @@ namespace ExtraChain::Consensus {
             // A Light node sends its pending intents to each new peer (see peer_connected).
             if (!consensus_ || node_.dag()->mode() == DagMode::Light || local_senders_.empty())
                 return;
+            // A phone back from a stop sent the requests of its account that the network took meanwhile: its
+            // committed nonces were still those of the stop, and every validator refused them as InvalidNonce
+            constexpr std::uint64_t behind_ms = 30'000;
+            const auto              final =
+                consensus_->engine().proposal_for(consensus_->engine().safety_state().finalized_hash);
+            if (final.has_value() && final->header.logical_time + behind_ms < Utils::current_date_ms()) {
+                return;
+            }
             for (auto& envelope : intent_pool_.ready(committed_nonces_, intent_height(), 64, 4 * 1024 * 1024)) {
                 if (local_senders_.contains(envelope.intent.sender))
                     pending.push_back(std::move(envelope));
