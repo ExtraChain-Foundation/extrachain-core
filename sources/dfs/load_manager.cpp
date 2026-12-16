@@ -43,9 +43,21 @@ static constexpr std::size_t DFS_QUEUE_LOW_WATER  = 2 * 1024 * 1024;
 // peer has kept every node asking its neighbours every few seconds. A peer that gets it says so and ends the wait
 static constexpr int EXHAUSTED_REFRESH_CYCLES      = 1;
 static constexpr int EXHAUSTED_COOLDOWN_ROUNDS     = 7;
-// Background content up to 128 min, as a vector no peer has: a node kept 1886 such files at 32 min
-static constexpr int BACKGROUND_COOLDOWN_ROUNDS    = 9;
+// Background content up to 8.5 hours, as a vector no peer has: 2538 such files of one node at 128 min still made
+// 21 000 refusals in a burst. A peer that gets the file says so and ends the wait
+static constexpr int BACKGROUND_COOLDOWN_ROUNDS    = 11;
 static constexpr int NO_CONNECTION_COOLDOWN_ROUNDS = 2;
+
+std::chrono::seconds LoadManager::exhausted_wait(int& rounds, bool forced, std::size_t spread)
+{
+    rounds          = std::min(rounds + 1, forced ? EXHAUSTED_COOLDOWN_ROUNDS : BACKGROUND_COOLDOWN_ROUNDS);
+    const auto wait = std::chrono::seconds(30LL << (rounds - 1));
+    if (forced) {
+        return wait;
+    }
+    // Up to a quarter longer, by file: files queued together no longer come back together
+    return wait + wait * static_cast<long long>(spread % 256) / 1024;
+}
 
 LoadManager::LoadManager(ExtraChain::Core::ExtraChainNode* node)
     : node(node) {
@@ -528,15 +540,13 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                         // Sources exhausted, but this is rarely terminal (the hub may not
                         // have fetched the content yet): back off exponentially and retry.
                         load_info.source_refresh_cycles = 0;
-                        load_info.cooldown_rounds =
-                            std::min(load_info.cooldown_rounds + 1,
-                                     load_info.forced ? EXHAUSTED_COOLDOWN_ROUNDS : BACKGROUND_COOLDOWN_ROUNDS);
-                        load_info.cooldown_until        = std::chrono::system_clock::now()
-                                                   + std::chrono::seconds(30LL << (load_info.cooldown_rounds - 1));
+                        const auto wait =
+                            exhausted_wait(load_info.cooldown_rounds, load_info.forced, file_link.hash());
+                        load_info.cooldown_until = std::chrono::system_clock::now() + wait;
                         eLog("[Load] COOLDOWN {}/{} for {}s after exhausted sources",
                              file_link.owner_id,
                              file_link.file_id,
-                             30LL << (load_info.cooldown_rounds - 1));
+                             wait.count());
                         continue;
                     }
                     eLog("[LoadManager] Exhausted identifiers for file {}, refreshing sources", file_link.file_id);

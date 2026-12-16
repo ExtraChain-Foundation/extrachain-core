@@ -5,6 +5,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -485,6 +486,30 @@ int main(int argc, char** argv) {
         TEST_REQUIRE(!LoadManagerTestAccess::forced(manager, link));
         source->close_connection();
         node->network()->connections()->erase(source);
+    } else if (std::string_view(argv[1]) == "background") {
+        // Content that no peer has: 2538 such files of one node came back together every 128 min, 21 000 refusals
+        // in a burst. A background file waits up to 8.5 hours, each at its own time; an urgent one up to 32 min
+        int  urgent_rounds = 0;
+        auto urgent        = 0s;
+        for (int round = 0; round < 16; ++round) {
+            urgent = LoadManager::exhausted_wait(urgent_rounds, true, 12345);
+        }
+        TEST_REQUIRE(urgent == 1920s);
+        std::set<long long> waits;
+        for (std::size_t file = 0; file < 64; ++file) {
+            int  rounds = 0;
+            auto wait   = 0s;
+            for (int round = 0; round < 16; ++round) {
+                wait = LoadManager::exhausted_wait(rounds, false, file * 977);
+            }
+            if (file == 0) {
+                std::printf("DFS background wait: %llds\n", static_cast<long long>(wait.count()));
+                std::fflush(stdout);
+            }
+            TEST_REQUIRE(wait >= 30720s && wait <= 38400s);
+            waits.insert(wait.count());
+        }
+        TEST_REQUIRE(waits.size() > 32);
     } else {
         const bool plain_completion = std::string_view(argv[1]) == "completion";
         TEST_REQUIRE(plain_completion || notice_before_catalog || std::string_view(argv[1]) == "backoff");

@@ -139,6 +139,8 @@ public:
     bool is_downloading(const Dfs::FileLink& file_link) const;
     // Queued and waiting out a cooldown: no peer had it the last rounds
     bool is_cooling_down(const Dfs::FileLink& file_link) const;
+    // The wait after a round in which every source failed: `rounds` counts the waits and grows up to the cap
+    static std::chrono::seconds exhausted_wait(int& rounds, bool forced, std::size_t spread);
 
     size_t active_downloads_size() {
         const auto regular  = m_active_downloads->size();
