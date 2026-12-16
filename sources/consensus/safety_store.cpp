@@ -268,6 +268,19 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
+    std::expected<void, ConsensusError> SafetyStore::open_for_reading() {
+        std::lock_guard lock(mutex_);
+        if (database_ && database_->is_open()) {
+            return {};
+        }
+        database_ = std::make_unique<DbConnector>(database_path_);
+        if (!database_->open(false)) {
+            database_.reset();
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        }
+        return {};
+    }
+
     std::expected<std::optional<SafetyState>, ConsensusError> SafetyStore::load_state() {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {

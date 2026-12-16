@@ -1114,7 +1114,7 @@ namespace ExtraChain::Consensus {
                 return std::nullopt;
             }
             past = std::make_unique<SafetyStore>(path);
-            if (!past->open().has_value()) {
+            if (!past->open_for_reading().has_value()) {
                 return std::nullopt;
             }
         }

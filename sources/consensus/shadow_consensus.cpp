@@ -169,7 +169,7 @@ namespace ExtraChain::Consensus {
                 const auto name = entry.path().filename().string();
                 if (name.starts_with("safety-epoch-") && name.ends_with(".sqlite")) {
                     SafetyStore store(entry.path());
-                    if (!store.open().has_value())
+                    if (!store.open_for_reading().has_value())
                         continue;
                     const auto state = store.load_state();
                     if (state.has_value() && state.value().has_value()

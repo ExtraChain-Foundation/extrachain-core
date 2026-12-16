@@ -32,7 +32,10 @@ namespace ExtraChain::Consensus {
         SafetyStore(const SafetyStore&)            = delete;
         SafetyStore& operator=(const SafetyStore&) = delete;
 
-        std::expected<void, ConsensusError>                       open();
+        std::expected<void, ConsensusError> open();
+        // A store of a past epoch, opened only to read: it was checked while it was live, and a check of each one
+        // read every epoch file on each start (2.5 GB on a phone after two days) and on each sync answer
+        std::expected<void, ConsensusError>                       open_for_reading();
         std::expected<std::optional<SafetyState>, ConsensusError> load_state();
         std::expected<bool, ConsensusError> persist_vote(const Vote& vote, const SafetyState& state);
         // A vote with a newer highest certificate replaces the stored vote of the same view. One with

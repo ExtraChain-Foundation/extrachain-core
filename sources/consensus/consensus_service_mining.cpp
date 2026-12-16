@@ -300,7 +300,7 @@ namespace ExtraChain::Consensus {
             if (!std::filesystem::is_regular_file(path, error) || error)
                 return std::unexpected(ConsensusError::StorageUnavailable);
             SafetyStore store(path);
-            const auto  opened = store.open();
+            const auto  opened = store.open_for_reading();
             if (!opened.has_value())
                 return std::unexpected(opened.error());
             return store.load_finality_proof_for_section(section);
