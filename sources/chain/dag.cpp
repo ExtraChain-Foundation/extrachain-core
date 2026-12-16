@@ -3405,6 +3405,9 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         }
     }
     update_range(true);
+    // Finality writes every live section here: without this a validator and a phone packed only when a sync check
+    // ran, hours of sections at once
+    try_pack_hot();
     return {};
 }
 
