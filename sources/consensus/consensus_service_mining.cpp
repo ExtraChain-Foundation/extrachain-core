@@ -48,22 +48,41 @@ namespace ExtraChain::Consensus {
         if (mining_verifier_.has_value()
             && mining_verifier_.value().active_validators().hash() == validators.hash())
             return &mining_verifier_.value();
+        // The starts after the epoch the verifier trusts, in order
+        const auto extend = [&](LightClientVerifier& verifier) -> std::expected<void, ConsensusError> {
+            for (const auto& start : source->epoch_starts()) {
+                // The first epoch comes from the start document itself
+                if (!start.previous_end.has_value()
+                    || start.validators.epoch <= verifier.active_validators().document().epoch) {
+                    continue;
+                }
+                const BootstrapHistoryPageV1 page {
+                    .network_id          = validators.document().network_id,
+                    .start_document_hash = hash_start_document(source->start()),
+                    .after_epoch         = verifier.active_validators().document().epoch,
+                    .entries             = { start },
+                };
+                const auto applied = verifier.apply_history_page(page);
+                if (!applied.has_value()) {
+                    return std::unexpected(applied.error());
+                }
+            }
+            return {};
+        };
+        // A new epoch adds only its own start: the whole history again held the lock of a node 1.6 s at epoch 38
+        if (mining_verifier_.has_value()) {
+            auto extended = mining_verifier_.value();
+            if (extend(extended).has_value() && extended.active_validators().hash() == validators.hash()) {
+                mining_verifier_ = std::move(extended);
+                return &mining_verifier_.value();
+            }
+        }
         auto verifier = LightClientVerifier::bootstrap(source->start());
         if (!verifier.has_value())
             return std::unexpected(verifier.error());
-        for (const auto& start : source->epoch_starts()) {
-            // The first epoch comes from the start document itself.
-            if (!start.previous_end.has_value())
-                continue;
-            const BootstrapHistoryPageV1 page {
-                .network_id          = validators.document().network_id,
-                .start_document_hash = hash_start_document(source->start()),
-                .after_epoch         = verifier.value().active_validators().document().epoch,
-                .entries             = { start },
-            };
-            const auto applied = verifier.value().apply_history_page(page);
-            if (!applied.has_value())
-                return std::unexpected(applied.error());
+        const auto extended = extend(verifier.value());
+        if (!extended.has_value()) {
+            return std::unexpected(extended.error());
         }
         if (verifier.value().active_validators().hash() != validators.hash())
             return std::unexpected(ConsensusError::InvalidEpoch);

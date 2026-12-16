@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -20,6 +21,14 @@ namespace ExtraChain::Consensus {
     public:
         static void attach(ConsensusService& service, std::unique_ptr<ShadowConsensus> shadow) {
             service.consensus_ = std::move(shadow);
+        }
+        static std::unique_ptr<ShadowConsensus> detach(ConsensusService& service) {
+            return std::move(service.consensus_);
+        }
+        static std::uint64_t mining_verifier_epoch(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
+            const auto      verifier = service.mining_verifier();
+            return verifier.has_value() ? verifier.value()->active_validators().document().epoch : 0;
         }
         static auto respond(ConsensusService& service, const ShadowSyncRequest& request) {
             std::lock_guard lock(service.mutex_);
@@ -411,6 +420,60 @@ int main() {
                           && second.has_value() && second.value().proofs.size() == 1
                           && second.value().proofs.front().finalized_proposal.header.height == 2);
                 check("an epoch the node has not reached is not answered", !answer(5, 3).has_value());
+                service.deactivate();
+            }
+            node->cleanUp();
+            node.reset();
+            std::filesystem::current_path(original);
+        }
+
+        // At an epoch change the verifier of mining proofs takes only the new start: checking the whole history
+        // again held the lock of a node 1.6 s at epoch 38, longer with each epoch
+        {
+            shadow = ShadowConsensus::load(root, network.id());
+            check("the node continues epoch 4",
+                  shadow.has_value() && shadow.value()->engine().validators().document().epoch == 4);
+            // Epoch 4 has the participants the final blocks of epoch 3 named: one less
+            const auto everyone = participants;
+            participants.pop_back();
+            bool started = true;
+            for (std::uint64_t epoch = 4; epoch < 12; ++epoch) {
+                run_epoch(epoch, hash_validator_set(shadow.value()->next_validators()));
+                participants    = everyone;
+                const auto next = shadow.value()->start_next_epoch(after_next());
+                started         = started && next.has_value() && next.value();
+            }
+            check("epochs 5 to 12 start", started && shadow.value()->engine().validators().document().epoch == 12);
+            const auto original = std::filesystem::current_path();
+            std::filesystem::create_directories(root / "verifier-node");
+            std::filesystem::current_path(root / "verifier-node");
+            auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+            node->process();
+            {
+                ConsensusService service(*node, root);
+                const auto       timed = [&] {
+                    const auto began = std::chrono::steady_clock::now();
+                    const auto epoch = ConsensusStateTestFixture::mining_verifier_epoch(service);
+                    return std::pair { epoch, std::chrono::steady_clock::now() - began };
+                };
+                ConsensusStateTestFixture::attach(service, std::move(shadow.value()));
+                const auto whole = timed();
+                shadow           = ConsensusStateTestFixture::detach(service);
+                run_epoch(12, hash_validator_set(shadow.value()->next_validators()));
+                const auto next = shadow.value()->start_next_epoch(after_next());
+                ConsensusStateTestFixture::attach(service, std::move(shadow.value()));
+                const auto added = timed();
+                const auto ms    = [](auto duration) {
+                    return static_cast<long long>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+                };
+                std::printf("  mining verifier: 11 epochs %lld ms, then one more %lld ms\n",
+                            ms(whole.second),
+                            ms(added.second));
+                check("the verifier of mining proofs follows the epochs",
+                      whole.first == 12 && next.has_value() && next.value() && added.first == 13);
+                check("a new epoch adds only its own start to the verifier of mining proofs",
+                      added.second * 3 < whole.second);
                 service.deactivate();
             }
             node->cleanUp();
