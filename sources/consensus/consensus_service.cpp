@@ -706,7 +706,16 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::receive_proposal(const Proposal& proposal, std::string_view peer_identifier) {
         std::lock_guard lock(mutex_);
-        if (!consensus_ || !authenticator_ || !(authenticated_sender(peer_identifier) == proposal.proposer_id)) {
+        if (!consensus_ || !authenticator_) {
+            return;
+        }
+        // A proposal lost here splits the votes of its view, and the timeout costs the chain ten seconds
+        if (!(authenticated_sender(peer_identifier) == proposal.proposer_id)) {
+            eDebug("[Shadow] Proposal at height {} view {} of {} dropped: peer {} is not authenticated as it",
+                   proposal.header.height,
+                   proposal.header.view,
+                   proposal.proposer_id.substr(0, 8),
+                   peer_identifier.substr(0, 8));
             return;
         }
         // A proposal carries its parent quorum certificate. Applying it before
@@ -771,13 +780,31 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::receive_vote(const Vote& vote, std::string_view peer_identifier) {
         std::lock_guard lock(mutex_);
-        if (!consensus_ || !authenticator_ || !(authenticated_sender(peer_identifier) == vote.validator_id)) {
+        if (!consensus_ || !authenticator_) {
+            return;
+        }
+        if (!(authenticated_sender(peer_identifier) == vote.validator_id)) {
+            eDebug("[Shadow] Vote of {} at height {} view {} dropped: peer {} is not authenticated as it",
+                   vote.validator_id.substr(0, 8),
+                   vote.height,
+                   vote.view,
+                   peer_identifier.substr(0, 8));
             return;
         }
         const auto accepted = consensus_->receive_vote(vote, peer_identifier);
         if (!accepted.has_value()) {
+            eDebug("[Shadow] Vote of {} at height {} view {} was refused: {}",
+                   vote.validator_id.substr(0, 8),
+                   vote.height,
+                   vote.view,
+                   std::to_underlying(accepted.error()));
             return;
         }
+        eDebug("[Shadow] Vote of {} at height {} view {} with {} seats",
+               vote.validator_id.substr(0, 8),
+               vote.height,
+               vote.view,
+               vote.seats);
         if (accepted.value().double_vote.has_value()) {
             eCritical("[Consensus] Double vote detected for validator {} at height {} view {}",
                       vote.validator_id,
@@ -3363,7 +3390,7 @@ namespace ExtraChain::Consensus {
         }
         if (!lowest_seen_rank_.has_value() || lowest_seen_rank_.value().view != proposal.header.view
             || rank < lowest_seen_rank_.value().rank) {
-            lowest_seen_rank_ = SeenRank { proposal.header.view, std::move(rank) };
+            lowest_seen_rank_ = SeenRank { proposal.header.view, std::move(rank), proposal.proposer_id };
         }
     }
 
@@ -3382,6 +3409,11 @@ namespace ExtraChain::Consensus {
                 proposal_window_task_->schedule_after(std::chrono::milliseconds(ProposalPollMs));
                 return;
             }
+            eInfo("[Shadow] The proposal of {} in view {} was not ready in {} ms: the vote goes to {}",
+                  lowest_seen_rank_.value().proposer.substr(0, 8),
+                  waiting.proposal.header.view,
+                  limit.count(),
+                  waiting.proposal.proposer_id.substr(0, 8));
         }
         auto candidate = std::move(proposal_candidate_.value());
         proposal_candidate_.reset();
@@ -3408,6 +3440,12 @@ namespace ExtraChain::Consensus {
             eWarning("[Shadow] Proposer could not accept its vote");
             return;
         }
+        eInfo("[Shadow] Voted height {} view {} for own proposal at +{} ms",
+              proposal.header.height,
+              proposal.header.view,
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()
+                                                                    - view_opened_)
+                  .count());
         if (accepted.value().certificate.has_value())
             apply_certificate(accepted.value().certificate.value(), true);
     }
@@ -3466,9 +3504,10 @@ namespace ExtraChain::Consensus {
                      MessageType::ConsensusVote,
                      proposer != nullptr ? proposer->node_identifier : std::string(peer_identifier),
                      MessageStatus::NoStatus);
-        eInfo("[Shadow] Voted height {} view {} at +{} ms",
+        eInfo("[Shadow] Voted height {} view {} for {} at +{} ms",
               proposal.header.height,
               proposal.header.view,
+              proposal.proposer_id.substr(0, 8),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()
                                                                     - view_opened_)
                   .count());

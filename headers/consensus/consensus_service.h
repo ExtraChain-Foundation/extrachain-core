@@ -528,6 +528,7 @@ namespace ExtraChain::Consensus {
         struct SeenRank {
             std::uint64_t view = 0;
             std::string   rank;
+            std::string   proposer;
         };
         std::optional<SeenRank>                                       lowest_seen_rank_;
         std::shared_ptr<Core::DeadlineTask>                           proposal_window_task_;
