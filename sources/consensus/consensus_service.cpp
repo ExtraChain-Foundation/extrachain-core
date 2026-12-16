@@ -849,11 +849,14 @@ namespace ExtraChain::Consensus {
             request_sync_from(peer_identifier);
             return;
         }
-        if (!apply_certificate(certificate)
-            && !consensus_->engine().proposal_for(certificate.header_hash).has_value()
+        // A certificate of a block not seen here yet asks for the chain up to it: applying it first only warned
+        // InvalidParent on every start behind the network
+        if (!consensus_->engine().proposal_for(certificate.header_hash).has_value()
             && consensus_->engine().verify_certificate(certificate)) {
             request_sync_from(peer_identifier);
+            return;
         }
+        apply_certificate(certificate);
     }
 
     void ConsensusService::receive_timeout_vote(const TimeoutVote& vote, std::string_view peer_identifier) {
