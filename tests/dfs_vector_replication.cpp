@@ -13,6 +13,7 @@
 //   bounded   — the peer never has more than the node does; the node must stop
 //               asking instead of looping forever.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -351,8 +352,24 @@ int main(int argc, char **argv) {
     // A partial copy must not look complete to the completeness check.
     TEST_REQUIRE(!node->dfs()->is_file_already_downloaded(owner_id, file_id, complete_hash));
 
-    auto peer =
-        std::make_shared<VectorPeer>(*node, owner_id, file_id, vector_template, all_rows.value(), companion);
+    auto served = all_rows.value();
+    if (mode == "rows") {
+        // Another author signed the last row of a vector only its owner writes, as in the old shared vectors
+        Actor<KeyPrivate> stranger;
+        stranger.create(ActorType::User);
+        const auto last = std::ranges::find_if(served, [&](const DbRow &row) {
+            return row.at("id") == "row_" + std::to_string(TOTAL_ROWS - 1);
+        });
+        TEST_REQUIRE(last != served.end());
+        last->erase("sign");
+        (*last)["actor"] = stranger.id().to_string();
+        const auto hash  = dfs_vector.calculate_hash(*last);
+        TEST_REQUIRE(!hash.first.empty());
+        const auto sign = stranger.key().sign(hash.first);
+        TEST_REQUIRE(sign.has_value());
+        (*last)["sign"] = ByteArray(sign.value()).toString();
+    }
+    auto peer = std::make_shared<VectorPeer>(*node, owner_id, file_id, vector_template, served, companion);
     node->network()->connections()->insert(peer);
 
     std::shared_ptr<VectorPeer> unavailable;
@@ -387,6 +404,26 @@ int main(int argc, char **argv) {
         TEST_REQUIRE(wait_for([&] {
             return rows_now() == TOTAL_ROWS;
         }));
+    } else if (mode == "rows") {
+        // The only peer serves a row our rules refuse: the vector waits instead of asking it again in 5 s
+        peer->served_rows = TOTAL_ROWS;
+        node->dfs()->request_vector_content(owner_id, file_id);
+        TEST_REQUIRE(wait_for(
+            [&] {
+                return peer->releases.load() > 0;
+            },
+            5s));
+        TEST_REQUIRE(rows_now() < TOTAL_ROWS);
+        const auto refused = peer->requests.load();
+        std::this_thread::sleep_for(7s);
+        TEST_REQUIRE_EQ(peer->requests.load(), refused);
+        // A request of the user still asks at once
+        node->dfs()->request_vector_content(owner_id, file_id, true);
+        TEST_REQUIRE(wait_for(
+            [&] {
+                return peer->requests.load() > refused;
+            },
+            5s));
     } else if (mode == "absent") {
         // A peer asks for a vector we know only from the catalog: we stay silent instead of asking every peer
         // Every snapshot slot is busy with other peers first: the answer must not wait for one
