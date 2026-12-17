@@ -1104,7 +1104,11 @@ namespace ExtraChain::Core {
 
     void ExtraChainNode::start() {
         static_cast<void>(node_identifier());
-        activate_consensus();
+        // On the serial executor, as its retries: the login of the app called this on the screen's thread, and the
+        // activation held a phone's screen for 6 s. The network starts after it, on the same executor
+        boost::asio::post(serial_executor(), [this] {
+            activate_consensus();
+        });
         if (!started_) {
             started_     = true;
             ready_timer_ = DeadlineTask::create(serial_executor(), [this] {
