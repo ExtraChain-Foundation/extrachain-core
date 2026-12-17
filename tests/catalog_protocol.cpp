@@ -209,8 +209,15 @@ int main() {
         return row;
     };
     constexpr unsigned LegacyVectors = 1500;
-    for (unsigned index = 0; index < LegacyVectors; ++index) {
-        TEST_REQUIRE(dirs.get_db_instance()->insert("ActorsFiles", Utils::to_dbrow(legacy_vector(index))));
+    {
+        // In one transaction: one by one they took 26 of the 58 s the test ran, at its limit of 60
+        const auto database = dirs.get_db_instance();
+        const auto lock     = database->transaction_lock();
+        TEST_REQUIRE(database->query("BEGIN IMMEDIATE"));
+        for (unsigned index = 0; index < LegacyVectors; ++index) {
+            TEST_REQUIRE(database->insert("ActorsFiles", Utils::to_dbrow(legacy_vector(index))));
+        }
+        TEST_REQUIRE(database->query("COMMIT"));
     }
     const auto timed_digests = [&] {
         const auto started = std::chrono::steady_clock::now();
