@@ -894,6 +894,20 @@ namespace ExtraChain::Consensus {
         if (accepted.value().certificate.has_value()) {
             const auto& certificate = accepted.value().certificate.value();
             apply_certificate(certificate, true);
+            return;
+        }
+        // Three of four voted while the window of this node was still open, and its vote was lost: 17-19 % of the
+        // views of one validator. A vote for its candidate shows the votes meet, and the window waits for nothing
+        if (proposal_candidate_.has_value() && proposal_candidate_->proposal.header.view == vote.view
+            && vote.view == consensus_->engine().safety_state().current_view
+            && vote_ends_window(vote.header_hash,
+                                hash_header(proposal_candidate_->proposal.header),
+                                proposal_candidate_->rank,
+                                lowest_seen_rank_.has_value() && lowest_seen_rank_->view == vote.view
+                                    ? std::string_view(lowest_seen_rank_->rank)
+                                    : std::string_view())) {
+            proposal_window_closes_ = std::chrono::steady_clock::now();
+            vote_for_candidate();
         }
     }
 
@@ -1419,6 +1433,14 @@ namespace ExtraChain::Consensus {
 
     bool lower_rank(std::string_view rank, std::string_view other) {
         return !rank.empty() && (other.empty() || rank < other);
+    }
+
+    bool vote_ends_window(std::string_view vote_header,
+                          std::string_view candidate_header,
+                          std::string_view candidate_rank,
+                          std::string_view lowest_seen_rank) {
+        return !candidate_header.empty() && vote_header == candidate_header
+               && !lower_rank(lowest_seen_rank, candidate_rank);
     }
 
     // Two heights of a new epoch take some 5 s: an early proof is in its window by then, a late one is refused
@@ -2158,6 +2180,9 @@ namespace ExtraChain::Consensus {
         // A certificate that does not change the view must not restart its timer. On the stand, copies
         // of one certificate restarted a 16-second timer every few seconds, and it never fired.
         if (consensus_->engine().safety_state().current_view != view) {
+            if (voting_enabled_ && consensus_->engine().safety_state().last_voted_view < view) {
+                note_missed_vote(view);
+            }
             view_opened_ = std::chrono::steady_clock::now();
             reset_timeout();
         }
@@ -3601,6 +3626,37 @@ namespace ExtraChain::Consensus {
         } else {
             vote_for_proposal(candidate.proposal, candidate.peer);
         }
+    }
+
+    void ConsensusService::note_missed_vote(std::uint64_t view) const {
+        const auto  now       = std::chrono::steady_clock::now();
+        std::size_t pending   = 0;
+        std::size_t validated = 0;
+        for (const auto& [hash, proposal] : pending_proposals_) {
+            if (proposal.header.view == view) {
+                ++pending;
+                validated += consensus_->engine().has_batch(hash) ? 1 : 0;
+            }
+        }
+        std::string candidate = "none";
+        if (proposal_candidate_.has_value() && proposal_candidate_->proposal.header.view == view) {
+            candidate =
+                fmt::format("{}, its window {} ms",
+                            proposal_candidate_->proposal.proposer_id.substr(0, 8),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(proposal_window_closes_ - now)
+                                .count());
+        }
+        eDebug(
+            "[Shadow] View {} closed after {} ms without a vote here: {} of {} proposals validated, candidate {}, "
+            "lowest rank seen {}",
+            view,
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - view_opened_).count(),
+            validated,
+            pending,
+            candidate,
+            lowest_seen_rank_.has_value() && lowest_seen_rank_->view == view
+                ? lowest_seen_rank_->proposer.substr(0, 8)
+                : std::string("none"));
     }
 
     void ConsensusService::vote_for_own_proposal(const Proposal& proposal) {

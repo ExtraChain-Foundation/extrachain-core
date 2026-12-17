@@ -52,6 +52,12 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT std::uint64_t lower_rank_wait_ms(std::uint64_t view_timeout_ms);
     // Whether a proposal rank beats another: a proposer without a seat has no rank and never wins
     EXTRACHAIN_EXPORT bool lower_rank(std::string_view rank, std::string_view other);
+    // Whether the vote of another participant ends the window of this node's candidate: it is for the candidate,
+    // and no lower rank seen in the view is waited for
+    EXTRACHAIN_EXPORT bool vote_ends_window(std::string_view vote_header,
+                                            std::string_view candidate_header,
+                                            std::string_view candidate_rank,
+                                            std::string_view lowest_seen_rank);
     // A mining request that the state of a leader refused with `error`: true while it waits instead of being refused
     EXTRACHAIN_EXPORT bool mining_request_waits(
         std::map<std::string, std::chrono::steady_clock::time_point>& first_refusals,
@@ -275,6 +281,8 @@ namespace ExtraChain::Consensus {
         // Keeps the lowest rank of the view as the proposal arrives, before its batch is fetched and validated.
         void note_proposal_rank(const Proposal& proposal);
         void vote_for_candidate();
+        // Why a view that others closed has no vote of this node: such votes were lost without a trace
+        void note_missed_vote(std::uint64_t view) const;
         void vote_for_own_proposal(const Proposal& proposal);
         void timeout_elapsed();
         void reset_timeout();

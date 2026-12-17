@@ -40,5 +40,13 @@ int main() {
     TEST_REQUIRE(lower_rank("ff", ""));
     TEST_REQUIRE(!lower_rank("", "00"));
     TEST_REQUIRE(!lower_rank("", ""));
+    // Three of four voted while the window of the fourth was still open, 2-60 ms before it closed, and its vote
+    // was lost in 17-19 % of views: a vote for the candidate ends the window, unless a lower rank is waited for
+    TEST_REQUIRE(vote_ends_window("block-a", "block-a", "2b", "2b"));
+    TEST_REQUIRE(vote_ends_window("block-a", "block-a", "2b", ""));
+    TEST_REQUIRE(vote_ends_window("block-a", "block-a", "2b", "3c"));
+    TEST_REQUIRE(!vote_ends_window("block-a", "block-a", "2b", "1a"));
+    TEST_REQUIRE(!vote_ends_window("block-b", "block-a", "2b", "2b"));
+    TEST_REQUIRE(!vote_ends_window("", "", "2b", "2b"));
     return 0;
 }
