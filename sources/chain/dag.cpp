@@ -6453,6 +6453,10 @@ void Dag::request_cache_snapshot(const Responder &responder) {
 void Dag::try_pack_hot() {
     if (!pack_registry_)
         return;
+    // A light chain holds the genesis and loose sections, no history: each start tried pack 0 and was refused
+    if (mode_ == DagMode::Light) {
+        return;
+    }
 
     // Sealing a pack is irreversible. Never do it while a sync is in flight:
     // set_current_section() only moves forward, so a high section arriving first
