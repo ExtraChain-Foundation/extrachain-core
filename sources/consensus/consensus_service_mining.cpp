@@ -300,7 +300,7 @@ namespace ExtraChain::Consensus {
             if (!std::filesystem::is_regular_file(path, error) || error)
                 return std::unexpected(ConsensusError::StorageUnavailable);
             SafetyStore store(path);
-            const auto  opened = store.open_for_reading();
+            const auto  opened = store.open_past();
             if (!opened.has_value())
                 return std::unexpected(opened.error());
             return store.load_finality_proof_for_section(section);
@@ -440,6 +440,7 @@ namespace ExtraChain::Consensus {
             const auto bytes = MessagePack::serialize(snapshot);
             if (bytes.size() > MaximumMiningSnapshotBytes || !FileIo::write_atomic(path, bytes).has_value())
                 return std::unexpected(ConsensusError::StorageFailure);
+            saved_mining_section_ = snapshot.state.section;
         }
         finalized_mining_ = std::move(snapshot);
         return { };
@@ -621,6 +622,7 @@ namespace ExtraChain::Consensus {
             if (bytes.size() > MaximumMiningSnapshotBytes
                 || !FileIo::write_atomic(directory_ / MiningSnapshotFile, bytes).has_value())
                 return std::unexpected(ConsensusError::StorageFailure);
+            saved_mining_section_ = snapshot.state.section;
         }
         finalized_mining_ = std::move(snapshot);
         // Each kept state depends only on its batch and ancestry, so states above the

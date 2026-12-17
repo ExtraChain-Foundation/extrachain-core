@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -411,6 +412,13 @@ namespace ExtraChain::Consensus {
             std::uint64_t            section) const;
         mutable std::optional<LightClientVerifier> mining_verifier_;
         mutable std::optional<MiningSnapshot>      finalized_mining_;
+        // The section of the mining state on disk: a start replays from it, through the epochs after it
+        mutable std::optional<std::uint64_t> saved_mining_section_;
+        // Past epoch files, once an epoch: an app keeps the last two, a full node compacts the older ones
+        void                                  tidy_past_epochs();
+        std::uint64_t                         tidied_epoch_ = 0;
+        std::chrono::steady_clock::time_point next_tidy_ {};
+        std::shared_ptr<std::atomic<bool>>    tidy_running_ = std::make_shared<std::atomic<bool>>(false);
         // By the header of a certified block. Its root is already checked.
         mutable std::map<std::string, SharedMiningState> staged_mining_;
         // Why local requests last built on the final state, when that was logged and how often it happened since

@@ -59,6 +59,71 @@ namespace ExtraChain::Consensus {
         // it can no longer postpone that validator's next timeout vote.
         constexpr std::uint64_t QuietValidatorMarginMs = 1'250;
 
+        // The files of past epochs, one per storage job: the other work of that thread goes on between them
+        struct PastEpochFiles {
+            Core::ExtraChainNode&              node;
+            std::vector<std::filesystem::path> files;
+            bool                               remove = false;
+            std::shared_ptr<std::atomic<bool>> running;
+            std::uintmax_t                     before = 0;
+            std::uintmax_t                     after  = 0;
+            std::size_t                        done   = 0;
+        };
+
+        std::uintmax_t size_of(const std::filesystem::path& path) {
+            std::error_code error;
+            const auto      size = std::filesystem::file_size(path, error);
+            return error ? 0 : size;
+        }
+
+        void tidy_next_epoch_file(std::shared_ptr<PastEpochFiles> work) {
+            if (work->files.empty()) {
+                if (work->done != 0) {
+                    eLog("[Shadow] {} {} files of past epochs: {} MB, now {} MB",
+                         work->remove ? "Removed" : "Compacted",
+                         work->done,
+                         work->before >> 20,
+                         work->after >> 20);
+                }
+                work->running->store(false);
+                return;
+            }
+            const auto path = std::move(work->files.back());
+            work->files.pop_back();
+            std::error_code error;
+            const auto      before = size_of(path);
+            if (work->remove) {
+                if (std::filesystem::remove(path, error)) {
+                    work->before += before;
+                    ++work->done;
+                }
+                for (const std::string_view suffix : { "-wal", "-shm" }) {
+                    std::filesystem::remove(std::filesystem::path(path.string() + std::string(suffix)), error);
+                }
+            } else {
+                std::expected<bool, ConsensusError> compacted =
+                    std::unexpected(ConsensusError::StorageUnavailable);
+                {
+                    SafetyStore store(path);
+                    if (store.open_past().has_value()) {
+                        compacted = store.compact_closed_epoch();
+                    }
+                }
+                if (!compacted.has_value()) {
+                    eLog("[Shadow] {} was not compacted: error {}",
+                         path.filename().string(),
+                         std::to_underlying(compacted.error()));
+                } else if (compacted.value()) {
+                    work->before += before;
+                    work->after += size_of(path);
+                    ++work->done;
+                }
+            }
+            work->node.post_storage([work] {
+                tidy_next_epoch_file(work);
+            });
+        }
+
         template <typename Map>
         std::vector<std::pair<std::string, std::string>> state_entries(const Map& values) {
             return { values.begin(), values.end() };
@@ -1119,7 +1184,7 @@ namespace ExtraChain::Consensus {
                 return std::nullopt;
             }
             past = std::make_unique<SafetyStore>(path);
-            if (!past->open_for_reading().has_value()) {
+            if (!past->open_past().has_value()) {
                 return std::nullopt;
             }
         }
@@ -1238,6 +1303,72 @@ namespace ExtraChain::Consensus {
             return std::nullopt;
         rebuilt.value().manifest = std::move(manifest.value());
         return std::move(rebuilt.value());
+    }
+
+    void ConsensusService::tidy_past_epochs() {
+        const auto now = std::chrono::steady_clock::now();
+        if (!consensus_ || now < next_tidy_ || tidy_running_->load()) {
+            return;
+        }
+        // The current epoch and the one before it stay whole: a peer that missed the end of an epoch asks for it
+        const auto current = consensus_->engine().validators().document().epoch;
+        if (current < 3 || tidied_epoch_ == current) {
+            return;
+        }
+        next_tidy_       = now + std::chrono::minutes(10);
+        const bool app   = node_.runtime_profile() != RuntimeProfile::FullNode;
+        auto       below = current - 1;
+        if (app) {
+            // A start replays the mining state from the one on disk: the epochs from it on stay
+            std::uint64_t reached = 0;
+            for (const auto& start : consensus_->epoch_starts()) {
+                if (!saved_mining_section_.has_value()
+                    || start.bootstrap.first_dag_section > saved_mining_section_.value()) {
+                    break;
+                }
+                reached = start.validators.epoch;
+            }
+            if (reached >= below) {
+                tidied_epoch_ = current;
+            }
+            below = std::min(below, reached);
+        } else {
+            tidied_epoch_ = current;
+            // A light DAG cannot rebuild the batches that a compaction drops
+            if (node_.dag()->mode() != DagMode::Full) {
+                return;
+            }
+        }
+        constexpr std::string_view         prefix = "safety-epoch-";
+        constexpr std::string_view         suffix = ".sqlite";
+        std::vector<std::filesystem::path> files;
+        std::error_code                    error;
+        for (const auto& entry : std::filesystem::directory_iterator(directory_, error)) {
+            const auto name = entry.path().filename().string();
+            if (!name.starts_with(prefix) || !name.ends_with(suffix)) {
+                continue;
+            }
+            std::uint64_t epoch = 0;
+            const auto    digits =
+                std::string_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), epoch);
+            if (parsed.ec == std::errc() && parsed.ptr == digits.data() + digits.size() && epoch < below) {
+                files.push_back(entry.path());
+            }
+        }
+        if (files.empty()) {
+            return;
+        }
+        tidy_running_->store(true);
+        auto work = std::make_shared<PastEpochFiles>(PastEpochFiles {
+            .node    = node_,
+            .files   = std::move(files),
+            .remove  = app,
+            .running = tidy_running_,
+        });
+        node_.post_storage([work] {
+            tidy_next_epoch_file(work);
+        });
     }
 
     // Names the parts of the state that a proposal commits differently from this node
@@ -2195,6 +2326,7 @@ namespace ExtraChain::Consensus {
               finalized_checkpoint.height,
               finalized_checkpoint.dag_section,
               proposal.header.logical_time);
+        tidy_past_epochs();
         return {};
     }
 

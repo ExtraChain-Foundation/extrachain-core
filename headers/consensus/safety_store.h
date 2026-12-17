@@ -33,9 +33,9 @@ namespace ExtraChain::Consensus {
         SafetyStore& operator=(const SafetyStore&) = delete;
 
         std::expected<void, ConsensusError> open();
-        // A store of a past epoch, opened only to read: it was checked while it was live, and a check of each one
+        // A past epoch's store, without the checks of a live one: it was checked while live, and checking each one
         // read every epoch file on each start (2.5 GB on a phone after two days) and on each sync answer
-        std::expected<void, ConsensusError>                       open_for_reading();
+        std::expected<void, ConsensusError>                       open_past();
         std::expected<std::optional<SafetyState>, ConsensusError> load_state();
         std::expected<bool, ConsensusError> persist_vote(const Vote& vote, const SafetyState& state);
         // A vote with a newer highest certificate replaces the stored vote of the same view. One with
@@ -74,6 +74,9 @@ namespace ExtraChain::Consensus {
             std::uint64_t section);
         std::expected<std::optional<FinalityProof>, ConsensusError> load_finality_proof_for_transaction(
             std::string_view transaction_hash);
+        // Leaves a closed epoch its final chain: proofs, their blocks and certificates. A client kept every block
+        // offered for a height and the batches a full DAG rebuilds, 61 MB an hour. False when nothing was left
+        std::expected<bool, ConsensusError> compact_closed_epoch();
 
     private:
         [[nodiscard]] static std::string    vote_key(const Vote& vote);

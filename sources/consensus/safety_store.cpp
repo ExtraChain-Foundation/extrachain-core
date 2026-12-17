@@ -11,6 +11,7 @@
 #include "consensus/safety_store.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 #include <fmt/format.h>
 
@@ -58,6 +59,7 @@ namespace ExtraChain::Consensus {
             "CREATE TABLE IF NOT EXISTS consensus_finalized_transactions (transaction_hash TEXT PRIMARY KEY, "
             "height INTEGER NOT NULL)";
         constexpr std::string_view FinalizedTransactionIndexSlot = "finalized_transactions";
+        constexpr std::string_view CompactedSlot                 = "compacted";
 
         template <typename T>
         std::expected<T, ConsensusError> decode(const std::string& encoded) {
@@ -268,7 +270,7 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
-    std::expected<void, ConsensusError> SafetyStore::open_for_reading() {
+    std::expected<void, ConsensusError> SafetyStore::open_past() {
         std::lock_guard lock(mutex_);
         if (database_ && database_->is_open()) {
             return {};
@@ -805,6 +807,64 @@ namespace ExtraChain::Consensus {
             return std::unexpected(proof.error());
         }
         return std::optional<FinalityProof>(std::move(proof.value()));
+    }
+
+    std::expected<bool, ConsensusError> SafetyStore::compact_closed_epoch() {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open()) {
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        }
+        if (!database_->select(fmt::format("SELECT slot FROM safety_state WHERE slot = '{}'", CompactedSlot))
+                 .empty()) {
+            return false;
+        }
+        std::unordered_set<std::string> chain;
+        for (const auto& row :
+             database_->select("SELECT finalized_hash, descendant_hashes FROM consensus_finality_proofs")) {
+            const auto finalized   = row.find("finalized_hash");
+            const auto descendants = row.find("descendant_hashes");
+            if (finalized == row.end() || descendants == row.end()) {
+                return std::unexpected(ConsensusError::StorageFailure);
+            }
+            const auto hashes = decode<std::vector<std::string>>(descendants->second);
+            if (!hashes.has_value()) {
+                return std::unexpected(hashes.error());
+            }
+            chain.insert(finalized->second);
+            chain.insert(hashes.value().begin(), hashes.value().end());
+        }
+        // An epoch without a final block has no chain to keep
+        if (chain.empty()) {
+            return false;
+        }
+        if (!database_->query("BEGIN IMMEDIATE TRANSACTION")) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        // The proposal of a final block carries its manifest, and a full DAG rebuilds the batch from it
+        bool removed = database_->query("DELETE FROM consensus_batches")
+                       && database_->query("DELETE FROM consensus_batch_manifests");
+        for (const auto& row : database_->select("SELECT hash FROM consensus_proposals")) {
+            const auto hash = row.find("hash");
+            if (!removed || hash == row.end()) {
+                removed = false;
+                break;
+            }
+            if (!chain.contains(hash->second)) {
+                removed = database_->delete_row("consensus_proposals", { { "hash", hash->second } });
+            }
+        }
+        if (!removed || !database_->query("COMMIT")) {
+            database_->query("ROLLBACK");
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        // The file gives the space back only when it is rewritten
+        if (!database_->query("VACUUM")
+            || !database_->replace("safety_state",
+                                   { { "slot", std::string(CompactedSlot) }, { "payload", "1" } })) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        static_cast<void>(database_->select("PRAGMA wal_checkpoint(TRUNCATE)"));
+        return true;
     }
 
     std::string SafetyStore::vote_key(const Vote& vote) {
