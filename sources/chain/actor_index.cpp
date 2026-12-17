@@ -554,24 +554,28 @@ void ActorIndex::forget_all_ids() {
 }
 
 std::vector<ActorId> ActorIndex::read_all_actors_ids() {
+    return *sorted_actor_ids();
+}
+
+std::shared_ptr<const std::vector<ActorId>> ActorIndex::sorted_actor_ids() {
     // Held while the rows load: a write that resets the copy then waits and is never lost under an older one
     std::lock_guard lock(all_ids_mutex_);
-    if (all_ids_.has_value()) {
-        return all_ids_.value();
+    if (all_ids_ != nullptr) {
+        return all_ids_;
     }
-    std::vector<ActorId> result;
+    auto result = std::make_shared<std::vector<ActorId>>();
 
     DbConnector db(folder_path_ + "actors");
     if (!db.open()) {
         return result;
     }
     auto actors = db.select("SELECT id FROM Actors ORDER by id");
-    result.reserve(actors.size());
+    result->reserve(actors.size());
     for (auto &actor : actors) {
-        result.push_back(ActorId(actor["id"]));
+        result->push_back(ActorId(actor["id"]));
     }
-    all_ids_ = result;
-    return result;
+    all_ids_ = std::move(result);
+    return all_ids_;
 }
 
 bool ActorIndex::is_prepare() {

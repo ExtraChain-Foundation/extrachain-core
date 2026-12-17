@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -81,9 +82,9 @@ private:
     std::size_t                           round_batches_      = 0;
     std::uint64_t                         round_saved_        = 0;
     // The indexed ids in id order: a state commitment reads them at every height, 41 thousand rows took 80 ms
-    std::mutex                          all_ids_mutex_;
-    std::optional<std::vector<ActorId>> all_ids_;
-    void                                forget_all_ids();
+    std::mutex                                  all_ids_mutex_;
+    std::shared_ptr<const std::vector<ActorId>> all_ids_;
+    void                                        forget_all_ids();
 
     struct ActorBatches;
     void send_actor_batches(std::shared_ptr<ActorBatches> batches);
@@ -160,7 +161,9 @@ public:
     // Writes a received batch in one transaction and returns how many of its actors were new
     std::expected<std::size_t, ActorSaveError> save_actor_batch(const std::vector<Actor<KeyPublic>> &actors);
     std::vector<ActorId>                read_all_actors_ids();
-    bool                                is_prepare();
+    // The same ids without a copy: a new actor makes a new list, and the one given out stays as it was
+    std::shared_ptr<const std::vector<ActorId>> sorted_actor_ids();
+    bool                                        is_prepare();
 
     void network_actors_request(const std::set<ActorId> &actors, const Responder &responder);
     void network_actors_response(const std::vector<Actor<KeyPublic>> &actors);

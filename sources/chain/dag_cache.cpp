@@ -330,17 +330,27 @@ std::optional<Balances> DagCache::get_cached_balances_for_actors(const std::vect
             std::sort(reordered.begin(), reordered.end());
         }
         const auto& requested = in_order ? actor_ids : reordered;
-        for (const auto& row : cache_db_->select("SELECT * FROM balance_cache", "balance_cache")) {
-            auto actor_id = ActorId::create(row.at("actor_id"));
-            if (!actor_id.has_value() || !std::binary_search(requested.begin(), requested.end(), actor_id.value())) {
-                continue;
+        if (!table_balances_.has_value() || table_balances_->first != cached_section_) {
+            Balances table;
+            for (const auto& row : cache_db_->select("SELECT * FROM balance_cache", "balance_cache")) {
+                auto actor_id = ActorId::create(row.at("actor_id"));
+                auto token_id = TokenId::create(row.at("token_id"));
+                auto balance  = BigNumberFloat::create(row.at("balance"));
+                if (!actor_id.has_value() || !token_id.has_value() || !balance.has_value()) {
+                    continue;
+                }
+                table[{ actor_id.value(), token_id.value() }] = balance.value();
             }
-            auto token_id = TokenId::create(row.at("token_id"));
-            auto balance  = BigNumberFloat::create(row.at("balance"));
-            if (!token_id.has_value() || !balance.has_value()) {
-                continue;
+            // A failed read gives no rows as well: an empty table is read again next time
+            if (table.empty()) {
+                return balances;
             }
-            balances[{ actor_id.value(), token_id.value() }] = balance.value();
+            table_balances_.emplace(cached_section_, std::move(table));
+        }
+        for (const auto& [key, balance] : table_balances_->second) {
+            if (std::binary_search(requested.begin(), requested.end(), key.first)) {
+                balances.emplace(key, balance);
+            }
         }
         return balances;
     }
@@ -383,6 +393,7 @@ bool DagCache::write_cached_balances(const Balances& balances, const SectionId& 
     }
 
     pass_balances_.reset();
+    table_balances_.reset();
     if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION") || !cache_db_->query("DELETE FROM balance_cache")) {
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return false;
@@ -451,6 +462,7 @@ bool DagCache::write_cache_section(const SectionId& section_id) {
 
 bool DagCache::clear_balance_snapshot() {
     pass_balances_.reset();
+    table_balances_.reset();
     if (cache_db_ == nullptr || !cache_db_->query("BEGIN IMMEDIATE TRANSACTION")
         || !cache_db_->query("DELETE FROM balance_cache") || !cache_db_->query("DELETE FROM balance_cache_meta")
         || !write_cache_section(SectionId(-1)) || !cache_db_->query("COMMIT")) {
@@ -496,8 +508,11 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
     };
 
     const auto target_section = to_section.value_or(current_section);
-    const bool live_request =
-        dag != nullptr && dag->status() == DagStatus::Ready && target_section >= current_section;
+    // Not for a state commitment: checking its 41 thousand accounts against the kept set, and filling the set
+    // again after each new section, took 34-48 ms on half of them. The stored rows and the sections give it in ~5
+    constexpr std::size_t LiveActors = 1000;
+    const bool            live_request = dag != nullptr && dag->status() == DagStatus::Ready
+                              && target_section >= current_section && requested.size() <= LiveActors;
     if (live_request) {
         std::lock_guard lock(live_balance_mutex_);
         const bool      complete = live_balance_section_ == current_section
@@ -1000,6 +1015,38 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return { false, start_section };
     }
+    // The copy of the rows takes the rows just written, each as a read of its text gives it
+    if (cached_section_ != BigNumber(-1) && table_balances_.has_value()
+        && table_balances_->first == cached_section_) {
+        for (const auto& [key, balance] : balances) {
+            if (const auto stored = stored_balances.find(key);
+                stored != stored_balances.end() && stored->second == balance) {
+                continue;
+            }
+            const auto actor_id = ActorId::create(key.first.to_string());
+            const auto token_id = TokenId::create(key.second.to_string());
+            if (!actor_id.has_value() || !token_id.has_value() || actor_id.value() != key.first
+                || token_id.value() != key.second) {
+                table_balances_.reset();
+                break;
+            }
+            if (balance == 0) {
+                table_balances_->second.erase(key);
+                continue;
+            }
+            const auto read = BigNumberFloat::create(balance.to_string());
+            if (!read.has_value()) {
+                table_balances_.reset();
+                break;
+            }
+            table_balances_->second.insert_or_assign(key, read.value());
+        }
+        if (table_balances_.has_value()) {
+            table_balances_->first = genesis_section;
+        }
+    } else {
+        table_balances_.reset();
+    }
     cached_section_ = genesis_section;
     legacy_tokens_  = std::move(legacy_tokens);
     // As the table holds them: a zero balance has no row
@@ -1178,6 +1225,7 @@ bool DagCache::init_db() {
     std::string db_path = ChainConst::BALANCE_CACHE;
     cache_db_           = std::make_unique<DbConnector>(db_path);
     pass_balances_.reset();
+    table_balances_.reset();
 
     if (!cache_db_->open()) {
         eLog("[DagCache] Failed to open cache database");
@@ -1224,6 +1272,7 @@ bool DagCache::reset_db(std::source_location caller) {
     invalidate_live_balances();
     std::unique_lock<std::recursive_mutex> lock(mutex_);
     pass_balances_.reset();
+    table_balances_.reset();
     std::unique_lock<std::mutex>           catalog_lock(contract_catalog_mutex_);
     if (!init_db() || !cache_db_->query("BEGIN IMMEDIATE TRANSACTION")
         || !cache_db_->query("DELETE FROM balance_cache") || !cache_db_->query("DELETE FROM balance_cache_meta")
@@ -1280,6 +1329,7 @@ bool DagCache::ensure_balance_cache_schema() {
     }
     cached_section_ = section.value();
     pass_balances_.reset();
+    table_balances_.reset();
     return true;
 }
 

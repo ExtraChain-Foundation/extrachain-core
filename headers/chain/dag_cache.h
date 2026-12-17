@@ -281,6 +281,9 @@ private:
     // The balances a cache pass ended with and its section: the next pass starts from them instead of reading
     // every account back. Anything else that writes the stored balances drops them
     std::optional<std::pair<SectionId, Balances>> pass_balances_;
+    // The stored balances as a read of their rows gives them: each state commitment read and parsed the whole
+    // table on the thread of every message. Dropped with pass_balances_, a pass takes its own changes into it
+    std::optional<std::pair<SectionId, Balances>> table_balances_;
     bool                              db_initialized_           = false; // Whether DB is initialized
     bool                              contract_catalog_scanned_ = false;
     mutable std::recursive_mutex      mutex_;

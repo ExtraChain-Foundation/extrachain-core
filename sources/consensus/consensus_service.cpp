@@ -12,7 +12,9 @@
 
 #include <tuple>
 
+#include <algorithm>
 #include <charconv>
+#include <iterator>
 #include <ranges>
 
 #include "chain/actor_index.h"
@@ -1443,14 +1445,30 @@ namespace ExtraChain::Consensus {
                && !lower_rank(lowest_seen_rank, candidate_rank);
     }
 
-    void sort_actor_ids(std::vector<ActorId>& actors, std::size_t sorted) {
-        const auto added = actors.begin() + static_cast<std::ptrdiff_t>(std::min(sorted, actors.size()));
-        if (!std::ranges::is_sorted(actors.begin(), added, {}, &ActorId::to_string)) {
-            std::ranges::sort(actors.begin(), added, {}, &ActorId::to_string);
+    const std::vector<ActorId>& actor_ids_with(const std::vector<ActorId>& index,
+                                               std::vector<ActorId>&       added,
+                                               std::vector<ActorId>&       merged) {
+        std::sort(added.begin(), added.end());
+        added.erase(std::unique(added.begin(), added.end()), added.end());
+        // The database gives the ids in order: an index out of it is sorted with the rest
+        if (!std::is_sorted(index.begin(), index.end())
+            || std::adjacent_find(index.begin(), index.end()) != index.end()) {
+            merged = index;
+            merged.insert(merged.end(), added.begin(), added.end());
+            std::sort(merged.begin(), merged.end());
+            merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+            return merged;
         }
-        std::ranges::sort(added, actors.end(), {}, &ActorId::to_string);
-        std::ranges::inplace_merge(actors.begin(), added, actors.end(), {}, &ActorId::to_string);
-        actors.erase(std::unique(actors.begin(), actors.end()), actors.end());
+        std::erase_if(added, [&index](const ActorId& actor) {
+            return std::binary_search(index.begin(), index.end(), actor);
+        });
+        if (added.empty()) {
+            return index;
+        }
+        merged.clear();
+        merged.reserve(index.size() + added.size());
+        std::merge(index.begin(), index.end(), added.begin(), added.end(), std::back_inserter(merged));
+        return merged;
     }
 
     // Two heights of a new epoch take some 5 s: an early proof is in its window by then, a late one is refused
@@ -4069,8 +4087,8 @@ namespace ExtraChain::Consensus {
         }
 
         std::vector<Transaction> transactions = std::move(ancestry.value());
-        std::vector<ActorId>     actors = node_.actor_index()->read_all_actors_ids();
-        const auto               indexed = actors.size();
+        const auto               index = node_.actor_index()->sorted_actor_ids();
+        std::vector<ActorId>     actors;
         for (const auto& transaction : transactions) {
             if (!transaction.sender().is_zero()) {
                 actors.push_back(transaction.sender());
@@ -4114,8 +4132,9 @@ namespace ExtraChain::Consensus {
                     actors.push_back(account);
             }
         }
-        // Twice a view on the thread of every message: 35 ms of 100 sorted the sorted index again
-        sort_actor_ids(actors, indexed);
+        // Twice a view on the thread of every message: a copy of the index and a sort of it took ~40 ms of 100
+        std::vector<ActorId> merged;
+        const auto&          requested = actor_ids_with(*index, actors, merged);
 
         Balances balances;
         if (batch.manifest.first_section != 0) {
@@ -4127,7 +4146,8 @@ namespace ExtraChain::Consensus {
                        > node_.dag()->first_saved_section() + LongestUncachedWalk) {
                 return std::unexpected(ConsensusError::DataUnavailable);
             }
-            balances = node_.dag()->calculate_actors_balance(actors, SectionId(batch.manifest.first_section - 1));
+            balances =
+                node_.dag()->calculate_actors_balance(requested, SectionId(batch.manifest.first_section - 1));
         }
         // Replay the certified-but-unfinalized ancestors first: their spends are not
         // in the canonical balances above, and our own batch is only valid relative

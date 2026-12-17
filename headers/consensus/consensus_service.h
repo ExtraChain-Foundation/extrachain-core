@@ -58,9 +58,12 @@ namespace ExtraChain::Consensus {
                                             std::string_view candidate_header,
                                             std::string_view candidate_rank,
                                             std::string_view lowest_seen_rank);
-    // Sorts actor ids and drops repeats when the first `sorted` of them are in order already: the index lists its
-    // 41 thousand actors sorted, and sorting them all again took a third of each state commitment
-    EXTRACHAIN_EXPORT void sort_actor_ids(std::vector<ActorId>& actors, std::size_t sorted);
+    // The accounts of a state commitment in order and without repeats: the sorted index of actors with the
+    // accounts it lacks merged into `merged`, or the index itself when it has them all. A copy of its 41 thousand
+    // ids and a merge took 13 of the 38 ms of each commitment
+    EXTRACHAIN_EXPORT const std::vector<ActorId>& actor_ids_with(const std::vector<ActorId>& index,
+                                                                 std::vector<ActorId>&       added,
+                                                                 std::vector<ActorId>&       merged);
     // A mining request that the state of a leader refused with `error`: true while it waits instead of being refused
     EXTRACHAIN_EXPORT bool mining_request_waits(
         std::map<std::string, std::chrono::steady_clock::time_point>& first_refusals,

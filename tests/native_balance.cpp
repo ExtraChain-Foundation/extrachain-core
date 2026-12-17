@@ -193,15 +193,87 @@ int main(int argc, char* argv[]) {
         TEST_REQUIRE(timed(repeated).first == all.first);
     }
 
+    // The stored balances stay in memory after a read: through cache passes they are what a read of the table
+    // gives, for amounts longer than the 60 digits a balance prints and for one that falls to zero
+    {
+        auto&                cache = node->dag()->cache();
+        std::vector<ActorId> everyone;
+        Balances             seeded;
+        for (std::size_t index = 0; index < 1500; ++index) {
+            everyone.push_back(ActorId::create(std::format("{:040x}", index + 0x100000)).value());
+            seeded[{ everyone.back(), TokenId() }] =
+                BigNumberFloat(1) / BigNumberFloat(3) + BigNumberFloat(static_cast<long long>(index));
+        }
+        TEST_REQUIRE(cache.write_cached_balances(seeded, SectionId(30)));
+        const auto read_back = [&cache, &everyone] {
+            auto stored = cache.read_cached_balances().second;
+            std::erase_if(stored, [&everyone](const auto& entry) {
+                return !std::binary_search(everyone.begin(), everyone.end(), entry.first.first);
+            });
+            return stored;
+        };
+        TEST_REQUIRE(cache.get_cached_balances_for_actors(everyone) == read_back());
+
+        std::uint64_t timestamp = 1'797'000'000'000;
+        const auto    transfer  = [&timestamp](TransactionType       type,
+                                           const ActorId&        from,
+                                           const ActorId&        to,
+                                           const BigNumberFloat& amount) {
+            Transaction transaction;
+            transaction.set_type(type);
+            transaction.set_sender(from);
+            transaction.set_receiver(to);
+            transaction.set_token(TokenId());
+            transaction.set_amount(amount);
+            transaction.set_timestamp(++timestamp);
+            return transaction;
+        };
+        const auto long_amount = BigNumberFloat::create("0.12345678901234567890123456789012345678901234567890"
+                                                        "12345678901234567").value();
+        const auto seventh     = BigNumberFloat(1) / BigNumberFloat(7);
+        const auto ninth       = BigNumberFloat(1) / BigNumberFloat(9);
+        const auto all_of_one  = cache.read_cached_balance(everyone[1], TokenId());
+        std::map<SectionId, Section> sections;
+        sections[SectionId(31)] = Section {
+            .id           = SectionId(31),
+            .transactions = { transfer(TransactionType::Reward, everyone[0], everyone[0], long_amount),
+                              transfer(TransactionType::Regular, everyone[1], everyone[2], all_of_one),
+                              transfer(TransactionType::Regular, everyone[3], everyone[4], seventh) },
+        };
+        sections[SectionId(32)] = Section {
+            .id           = SectionId(32),
+            .transactions = { transfer(TransactionType::Reward, everyone[0], everyone[0], seventh),
+                              transfer(TransactionType::Regular, everyone[2], everyone[1], ninth) },
+        };
+        const auto section_of = [&sections](const SectionId& id) -> std::optional<Section> {
+            const auto found = sections.find(id);
+            return found == sections.end() ? std::nullopt : std::optional<Section>(found->second);
+        };
+        // The first pass starts from the rows, the second from the balances the first one ended with
+        for (const auto section : { SectionId(31), SectionId(32) }) {
+            TEST_REQUIRE(cache.update_to_genesis_section(section, section, SectionId(0), section_of).first);
+            const auto kept = cache.get_cached_balances_for_actors(everyone);
+            TEST_REQUIRE(kept.has_value());
+            TEST_REQUIRE(kept.value() == read_back());
+            TEST_REQUIRE_EQ(kept.value().size(), everyone.size() - (section == SectionId(31) ? 1 : 0));
+        }
+        const auto returned = cache.get_cached_balances_for_actors(everyone).value();
+        TEST_REQUIRE(returned.at({ everyone[1], TokenId() }).to_string() == ninth.to_string());
+    }
+
     // The index keeps its ids in memory, and a new actor is among them at once
     {
         const auto        before = node->actor_index()->read_all_actors_ids();
+        const auto        shared = node->actor_index()->sorted_actor_ids();
         Actor<KeyPrivate> newcomer;
         newcomer.create(ActorType::User);
         TEST_REQUIRE(node->actor_index()->save_actor(newcomer.to_public()).has_value());
         const auto after = node->actor_index()->read_all_actors_ids();
         TEST_REQUIRE_EQ(after.size(), before.size() + 1);
         TEST_REQUIRE(std::binary_search(after.begin(), after.end(), newcomer.id()));
+        // A list given out before stays as it was, the next one has the newcomer
+        TEST_REQUIRE(*shared == before);
+        TEST_REQUIRE(*node->actor_index()->sorted_actor_ids() == after);
     }
     node->cleanUp();
     node.reset();
