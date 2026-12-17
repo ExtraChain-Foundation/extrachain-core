@@ -3161,6 +3161,51 @@ size_t DfsService::load_manager_downloads_size() {
 }
 
 void DfsService::check_all_files(std::string identifier) {
+    // Peers that connect together share one scan: it hashes every vector of the catalog, and four clients at once
+    // ran four that took every storage thread for ~3 s, so the catalog digest of one went unanswered
+    constexpr auto                               FileScanReuse = std::chrono::seconds(10);
+    std::vector<std::pair<ActorId, Dfs::DirRow>> missing;
+    bool                                         scanning = false;
+    {
+        std::lock_guard lock(file_scan_.mutex);
+        if (file_scan_.running) {
+            file_scan_.waiting.push_back(std::move(identifier));
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (file_scan_.at.has_value() && now - file_scan_.at.value() < FileScanReuse) {
+            missing = file_scan_.missing;
+        } else {
+            file_scan_.running = true;
+            scanning           = true;
+        }
+    }
+    if (scanning) {
+        try {
+            missing = missing_files();
+        } catch (...) {
+            std::lock_guard lock(file_scan_.mutex);
+            file_scan_.running = false;
+            file_scan_.waiting.clear();
+            throw;
+        }
+        std::vector<std::string> waiting;
+        {
+            std::lock_guard lock(file_scan_.mutex);
+            file_scan_.missing = missing;
+            file_scan_.at      = std::chrono::steady_clock::now();
+            file_scan_.running = false;
+            waiting.swap(file_scan_.waiting);
+        }
+        for (const auto &peer : waiting) {
+            request_files(missing, peer);
+        }
+    }
+    request_files(missing, identifier);
+}
+
+std::vector<std::pair<ActorId, Dfs::DirRow>> DfsService::missing_files() {
+    std::vector<std::pair<ActorId, Dfs::DirRow>> missing;
     auto db_instance = dirs_manager_.get_db_instance();
 
     for (const auto &owner_id : Dfs::Tables::DirsFile::ActorSpace::get_owners(db_instance)) {
@@ -3216,44 +3261,45 @@ void DfsService::check_all_files(std::string identifier) {
                 // Never held it, and this mode does not pull it.
                 continue;
             }
-
-            auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = row.file_id };
-
-            // A one-shot state request can arrive before the neighbour finishes
-            // its copy. Restore retries before asking whether it can serve us.
-            load_manager_.add_to_queue(owner_id, row, identifier);
-            // Content no peer had waits out its cooldown, and a peer that gets it says so: four clients syncing
-            // with a validator at once asked it about 7 600 such files every two minutes
-            if (load_manager_.is_cooling_down(file_link)) {
-                continue;
-            }
-
-            // TODO: insert to queue
-
-            // TODO: process from queue
-            // search file
-            if (identifier.empty()) {
-                this->node->network()->send_message(file_link,
-                                                    MessageType::DfsFileState,
-                                                    SendMode::Neighbours,
-                                                    MessageStatus::Request);
-            } else {
-                Responder responder(nullptr);
-                responder.add_identifier(identifier);
-                this->node->network()->send_message(file_link,
-                                                    MessageType::DfsFileState,
-                                                    SendMode::Focused,
-                                                    MessageStatus::Request,
-                                                    responder);
-            }
+            missing.emplace_back(owner_id, row);
         }
     }
+    return missing;
+}
 
-    // bool is_downloaded = node->dfs()->is_file_already_downloaded(file_link.owner_id,
-    //                                                              file_link.file_id,
-    //                                                              active_download.dir_row.hash);
-    // if (!is_downloaded) {5
-    // }
+void DfsService::request_files(const std::vector<std::pair<ActorId, Dfs::DirRow>> &rows,
+                               const std::string                                  &identifier) {
+    for (const auto &[owner_id, row] : rows) {
+        auto file_link = Dfs::FileLink { .owner_id = owner_id, .file_id = row.file_id };
+
+        // A one-shot state request can arrive before the neighbour finishes
+        // its copy. Restore retries before asking whether it can serve us.
+        load_manager_.add_to_queue(owner_id, row, identifier);
+        // Content no peer had waits out its cooldown, and a peer that gets it says so: four clients syncing
+        // with a validator at once asked it about 7 600 such files every two minutes
+        if (load_manager_.is_cooling_down(file_link)) {
+            continue;
+        }
+
+        // TODO: insert to queue
+
+        // TODO: process from queue
+        // search file
+        if (identifier.empty()) {
+            this->node->network()->send_message(file_link,
+                                                MessageType::DfsFileState,
+                                                SendMode::Neighbours,
+                                                MessageStatus::Request);
+        } else {
+            Responder responder(nullptr);
+            responder.add_identifier(identifier);
+            this->node->network()->send_message(file_link,
+                                                MessageType::DfsFileState,
+                                                SendMode::Focused,
+                                                MessageStatus::Request,
+                                                responder);
+        }
+    }
 }
 
 std::vector<ActorId> DfsService::startup_sync_actors() const {
@@ -3294,13 +3340,9 @@ void DfsService::sync(const std::string &identifier) {
         return;
     }
     node->post_storage([this, identifier]() {
-        // Not once-per-process: a file left in a non-final state (peer had it only
-        // as Known when we first asked, or our queue was lost to a restart mid-
-        // download) gets re-offered on every sync until it actually lands.
-        check_all_files(identifier);
-
         // Equal catalogs need no row transfer. A timed-out digest exchange
         // can use the same authenticated page protocol to recover.
+        // Asked first: the scan of files below takes seconds on a node with many vectors
         const auto allowed = mode() == DfsMode::Selective ? startup_sync_actors() : std::vector<ActorId> { };
         dirs_manager_.sync_digest(identifier, allowed);
 
@@ -3314,6 +3356,11 @@ void DfsService::sync(const std::string &identifier) {
                 request_catalog(identifier);
             });
         });
+
+        // Not once-per-process: a file left in a non-final state (peer had it only
+        // as Known when we first asked, or our queue was lost to a restart mid-
+        // download) gets re-offered on every sync until it actually lands.
+        check_all_files(identifier);
     });
 }
 

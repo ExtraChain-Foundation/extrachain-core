@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -164,7 +165,19 @@ private:
     bool                                                         delayed_tasks_stopped_ = false;
     std::vector<std::shared_ptr<ExtraChain::Core::DeadlineTask>> delayed_tasks_;
 
+    // The files a scan of the catalog found missing or damaged, with the peers that wait for it
+    struct FileScan {
+        std::mutex                                           mutex;
+        bool                                                 running = false;
+        std::optional<std::chrono::steady_clock::time_point> at;
+        std::vector<std::pair<ActorId, Dfs::DirRow>>         missing;
+        std::vector<std::string>                             waiting;
+    };
+    FileScan file_scan_;
+
     void schedule_after(std::chrono::steady_clock::duration delay, std::function<void()> callback);
+    std::vector<std::pair<ActorId, Dfs::DirRow>> missing_files();
+    void request_files(const std::vector<std::pair<ActorId, Dfs::DirRow>> &rows, const std::string &identifier);
 
 public:
     explicit DfsService(ExtraChain::Core::ExtraChainNode *node);
