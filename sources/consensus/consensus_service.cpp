@@ -4068,6 +4068,48 @@ namespace ExtraChain::Consensus {
         std::uint64_t            height,
         const QuorumCertificate& parent) const {
         WireFormat::Scope canonical_scope(WireFormat::Mode::Canonical);
+        if (!consensus_) {
+            return std::unexpected(ConsensusError::InvalidRoot);
+        }
+        // The batch and the chain it extends decide the state; the local state a node reads it with is in the key
+        // too, so that a node that catches up meanwhile builds it again
+        const auto key = fmt::format("{}|{}|{}|{}|{}|{}|{}|{}",
+                                     hash_batch_manifest(batch.manifest),
+                                     section_root,
+                                     height,
+                                     parent.header_hash,
+                                     consensus_->engine().validators().document().epoch,
+                                     consensus_->engine().safety_state().finalized_height,
+                                     node_.dag()->cache().section().to_string(),
+                                     node_.actor_index()->sorted_actor_ids()->size());
+        {
+            std::lock_guard lock(kept_states_mutex_);
+            const auto      kept = std::ranges::find(kept_states_, key, &KeptStateCommitment::key);
+            if (kept != kept_states_.end()) {
+                auto state                    = kept->state;
+                state.validator_set_hash      = consensus_->engine().validators().hash();
+                state.next_validator_set_hash = hash_validator_set(consensus_->next_validators());
+                return state;
+            }
+        }
+        auto state = compute_state_commitment(batch, section_root, height, parent);
+        if (state.has_value()) {
+            constexpr std::size_t KeptStates = 4;
+            std::lock_guard       lock(kept_states_mutex_);
+            kept_states_.push_back({ .key = key, .state = state.value() });
+            if (kept_states_.size() > KeptStates) {
+                kept_states_.pop_front();
+            }
+        }
+        return state;
+    }
+
+    std::expected<StateCommitmentV2, ConsensusError> ConsensusService::compute_state_commitment(
+        const SectionBatchData&  batch,
+        std::string_view         section_root,
+        std::uint64_t            height,
+        const QuorumCertificate& parent) const {
+        WireFormat::Scope canonical_scope(WireFormat::Mode::Canonical);
         if (!consensus_ || batch.sections.empty() || section_root.empty()
             || batch.manifest.first_section > batch.manifest.last_section) {
             return std::unexpected(ConsensusError::InvalidRoot);

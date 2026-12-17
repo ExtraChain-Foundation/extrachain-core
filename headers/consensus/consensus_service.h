@@ -15,6 +15,7 @@
 #include <functional>
 #include <memory>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -312,6 +313,11 @@ namespace ExtraChain::Consensus {
             std::string_view         section_root,
             std::uint64_t            height,
             const QuorumCertificate& parent) const;
+        [[nodiscard]] std::expected<StateCommitmentV2, ConsensusError> compute_state_commitment(
+            const SectionBatchData&  batch,
+            std::string_view         section_root,
+            std::uint64_t            height,
+            const QuorumCertificate& parent) const;
         /// \p missing_ancestor, when given, receives the header hash of the first
         /// ancestor whose batch we simply do not hold yet. Absent data and corrupt
         /// data both break the walk, but only the former is worth another request.
@@ -425,6 +431,14 @@ namespace ExtraChain::Consensus {
             const QuorumCertificate& parent,
             std::uint64_t            section) const;
         mutable std::optional<LightClientVerifier> mining_verifier_;
+        // The last state commitments with their inputs: the proposals of a height carry the same batch, and a node
+        // built its state again for each of them and for its own, three to four times a height
+        struct KeptStateCommitment {
+            std::string       key;
+            StateCommitmentV2 state;
+        };
+        mutable std::mutex                      kept_states_mutex_;
+        mutable std::deque<KeptStateCommitment> kept_states_;
         mutable std::optional<MiningSnapshot>      finalized_mining_;
         // The section of the mining state on disk: a start replays from it, through the epochs after it
         mutable std::optional<std::uint64_t> saved_mining_section_;
