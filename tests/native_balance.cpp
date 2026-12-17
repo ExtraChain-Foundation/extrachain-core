@@ -182,6 +182,15 @@ int main(int argc, char* argv[]) {
         TEST_REQUIRE_EQ(all.first.size(), std::size_t { 20000 });
         TEST_REQUIRE_EQ(all.first.at({ everyone.back(), TokenId() }), BigNumberFloat(1));
         TEST_REQUIRE(all.second < some.second * 20);
+        // An ordered list is read as it is; a list out of order or with repeats gives the same balances
+        auto shuffled = everyone;
+        std::ranges::reverse(shuffled);
+        shuffled.push_back(everyone.front());
+        shuffled.push_back(everyone[777]);
+        TEST_REQUIRE(timed(shuffled).first == all.first);
+        auto repeated = everyone;
+        repeated.insert(repeated.begin() + 5000, everyone[5000]);
+        TEST_REQUIRE(timed(repeated).first == all.first);
     }
 
     // The index keeps its ids in memory, and a new actor is among them at once

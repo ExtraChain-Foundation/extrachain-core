@@ -323,10 +323,13 @@ std::optional<Balances> DagCache::get_cached_balances_for_actors(const std::vect
     // All the accounts of a state commitment in one pass: 415 queries of a hundred took ~120 ms at every height
     constexpr std::size_t WholeTableActors = 1000;
     if (actor_ids.size() > WholeTableActors) {
-        auto requested = actor_ids;
-        if (!std::is_sorted(requested.begin(), requested.end())) {
-            std::sort(requested.begin(), requested.end());
+        std::vector<ActorId> reordered;
+        const bool           in_order = std::is_sorted(actor_ids.begin(), actor_ids.end());
+        if (!in_order) {
+            reordered = actor_ids;
+            std::sort(reordered.begin(), reordered.end());
         }
+        const auto& requested = in_order ? actor_ids : reordered;
         for (const auto& row : cache_db_->select("SELECT * FROM balance_cache", "balance_cache")) {
             auto actor_id = ActorId::create(row.at("actor_id"));
             if (!actor_id.has_value() || !std::binary_search(requested.begin(), requested.end(), actor_id.value())) {
@@ -478,13 +481,17 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
     }
 
     // A state commitment asks for all 41 thousand accounts at every height: a scan of the list per transaction and
-    // per balance took most of its ~190 ms
-    auto requested = actor_ids;
-    if (!std::is_sorted(requested.begin(), requested.end())) {
-        std::sort(requested.begin(), requested.end());
+    // per balance took most of its ~190 ms. Its list comes in order, and a copy of it took 9 ms more
+    std::vector<ActorId> reordered;
+    const bool           in_order = std::is_sorted(actor_ids.begin(), actor_ids.end())
+                          && std::adjacent_find(actor_ids.begin(), actor_ids.end()) == actor_ids.end();
+    if (!in_order) {
+        reordered = actor_ids;
+        std::sort(reordered.begin(), reordered.end());
+        reordered.erase(std::unique(reordered.begin(), reordered.end()), reordered.end());
     }
-    requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
-    const auto is_requested = [&requested](const ActorId& actor) {
+    const auto& requested    = in_order ? actor_ids : reordered;
+    const auto  is_requested = [&requested](const ActorId& actor) {
         return std::binary_search(requested.begin(), requested.end(), actor);
     };
 
