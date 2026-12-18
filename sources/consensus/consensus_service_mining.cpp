@@ -48,42 +48,20 @@ namespace ExtraChain::Consensus {
         if (mining_verifier_.has_value()
             && mining_verifier_.value().active_validators().hash() == validators.hash())
             return &mining_verifier_.value();
-        // The starts after the epoch the verifier trusts, in order
-        const auto extend = [&](LightClientVerifier& verifier) -> std::expected<void, ConsensusError> {
-            for (const auto& start : source->epoch_starts()) {
-                // The first epoch comes from the start document itself
-                if (!start.previous_end.has_value()
-                    || start.validators.epoch <= verifier.active_validators().document().epoch) {
-                    continue;
-                }
-                const BootstrapHistoryPageV1 page {
-                    .network_id          = validators.document().network_id,
-                    .start_document_hash = hash_start_document(source->start()),
-                    .after_epoch         = verifier.active_validators().document().epoch,
-                    .entries             = { start },
-                };
-                const auto applied = verifier.apply_history_page(page);
-                if (!applied.has_value()) {
-                    return std::unexpected(applied.error());
-                }
-            }
-            return {};
-        };
         // A new epoch adds only its own start: the whole history again held the lock of a node 1.6 s at epoch 38
         if (mining_verifier_.has_value()) {
             auto extended = mining_verifier_.value();
-            if (extend(extended).has_value() && extended.active_validators().hash() == validators.hash()) {
+            if (extended.follow_checked_history(source->epoch_starts()).has_value()
+                && extended.active_validators().hash() == validators.hash()) {
                 mining_verifier_ = std::move(extended);
                 return &mining_verifier_.value();
             }
         }
-        auto verifier = LightClientVerifier::bootstrap(source->start());
+        // The history of the loaded consensus is checked: built again from the start document, the proof of each
+        // epoch end took a phone 4.8 s at epoch 97 on top of the same check in the load
+        auto verifier = LightClientVerifier::from_checked_history(source->start(), source->epoch_starts());
         if (!verifier.has_value())
             return std::unexpected(verifier.error());
-        const auto extended = extend(verifier.value());
-        if (!extended.has_value()) {
-            return std::unexpected(extended.error());
-        }
         if (verifier.value().active_validators().hash() != validators.hash())
             return std::unexpected(ConsensusError::InvalidEpoch);
         mining_verifier_ = std::move(verifier.value());

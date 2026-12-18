@@ -91,6 +91,13 @@ namespace ExtraChain::Consensus {
         // A phone client from its saved state, with LightHistory::Recent.
         static std::expected<LightClientVerifier, ConsensusError> restore(LightClientStateV2 state);
         static std::expected<LightClientVerifier, ConsensusError> load(const std::filesystem::path& path);
+        // A node from the epoch history that its ShadowConsensus checked: the proofs of the epoch ends are not
+        // checked a second time
+        static std::expected<LightClientVerifier, ConsensusError> from_checked_history(
+            StartDocumentV1                  start,
+            const std::vector<EpochStartV1>& history);
+        // The epochs of such a history after the active one
+        std::expected<void, ConsensusError> follow_checked_history(const std::vector<EpochStartV1>& history);
 
         [[nodiscard]] bool                  verify_finality_proof(const FinalityProof& proof) const;
         std::expected<void, ConsensusError> advance(const FinalityProof& proof);
@@ -108,6 +115,7 @@ namespace ExtraChain::Consensus {
 
     private:
         explicit LightClientVerifier(ValidatorSetView trusted_set, std::optional<EpochBootstrapV1> bootstrap);
+        std::expected<void, ConsensusError> start_epoch(const EpochStartV1& start, bool end_checked);
         [[nodiscard]] const ValidatorSetView* validators_for(std::uint64_t epoch,
                                                              std::uint64_t height) const noexcept;
         [[nodiscard]] const EpochBootstrapV1* bootstrap_for(std::uint64_t epoch) const noexcept;

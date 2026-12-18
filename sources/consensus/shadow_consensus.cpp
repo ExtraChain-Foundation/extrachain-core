@@ -19,6 +19,7 @@
 #include "consensus/voting_rules.h"
 #include "utils/exc_logs.h"
 #include "utils/file_io.h"
+#include "utils/hash.h"
 #include "utils/serialization.h"
 
 namespace ExtraChain::Consensus {
@@ -26,6 +27,9 @@ namespace ExtraChain::Consensus {
         constexpr std::string_view IdentityFile      = "identity.msgpack";
         constexpr std::string_view StartDocumentFile = "start.msgpack";
         constexpr std::string_view EpochHistoryFile  = "epoch-history.msgpack";
+        // The hash of the epoch history this node checked or wrote: each start checked again the proof of every
+        // epoch end, 4.7 s of a phone at epoch 97 and an epoch more each hour
+        constexpr std::string_view CheckedHistoryFile = "epoch-history.checked";
 
         template <typename T>
         std::expected<T, ConsensusError> read_document(const std::filesystem::path& path) {
@@ -46,6 +50,18 @@ namespace ExtraChain::Consensus {
             if (!result.has_value()) {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
+            return {};
+        }
+
+        // The mark follows the file: a stop between them leaves a mark of the old history, and the next start
+        // checks the whole new one
+        std::expected<void, ConsensusError> write_history(const std::filesystem::path&     directory,
+                                                          const std::vector<EpochStartV1>& history) {
+            const auto bytes = MessagePack::serialize(history);
+            if (!FileIo::write_atomic(directory / EpochHistoryFile, bytes).has_value()) {
+                return std::unexpected(ConsensusError::StorageFailure);
+            }
+            static_cast<void>(FileIo::write_atomic(directory / CheckedHistoryFile, Utils::calculate_hash(bytes)));
             return {};
         }
 
@@ -354,12 +370,21 @@ namespace ExtraChain::Consensus {
         set_aside_foreign_files(directory, start.value().network_id);
         set_aside_old_chain(directory, start.value());
         std::vector<EpochStartV1> history;
+        std::optional<std::string> history_hash;
+        bool                       checked = false;
         if (std::filesystem::exists(directory / EpochHistoryFile)) {
-            auto loaded = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
+            const auto bytes = FileIo::read_all(directory / EpochHistoryFile);
+            if (!bytes.has_value()) {
+                return std::unexpected(ConsensusError::InvalidEpoch);
+            }
+            auto loaded = MessagePack::deserialize<std::vector<EpochStartV1>>(bytes.value());
             if (!loaded.has_value()) {
                 return std::unexpected(ConsensusError::InvalidEpoch);
             }
-            history = std::move(loaded.value());
+            history      = std::move(loaded.value());
+            history_hash = Utils::calculate_hash(bytes.value());
+            const auto mark = FileIo::read_all(directory / CheckedHistoryFile);
+            checked         = mark.has_value() && mark.value() == history_hash.value();
         } else {
             const auto sets = start_validator_sets(start.value());
             if (!sets.has_value()) {
@@ -371,9 +396,14 @@ namespace ExtraChain::Consensus {
                 .bootstrap       = make_start_bootstrap(start.value(), sets.value().first),
             });
         }
-        const auto verified = verify_history(start.value(), history);
-        if (!verified.has_value()) {
-            return std::unexpected(verified.error());
+        if (!checked) {
+            const auto verified = verify_history(start.value(), history);
+            if (!verified.has_value()) {
+                return std::unexpected(verified.error());
+            }
+            if (history_hash.has_value()) {
+                static_cast<void>(FileIo::write_atomic(directory / CheckedHistoryFile, history_hash.value()));
+            }
         }
 
         auto identity = read_identity(directory);
@@ -601,7 +631,7 @@ namespace ExtraChain::Consensus {
             .bootstrap       = bootstrap.value(),
             .previous_end    = end,
         });
-        const auto written = write_document(directory_ / EpochHistoryFile, history);
+        const auto written = write_history(directory_, history);
         if (!written.has_value()) {
             return std::unexpected(written.error());
         }
@@ -648,7 +678,7 @@ namespace ExtraChain::Consensus {
         if (!verified.has_value()) {
             return std::unexpected(verified.error());
         }
-        const auto written = write_document(directory_ / EpochHistoryFile, history);
+        const auto written = write_history(directory_, history);
         if (!written.has_value()) {
             return std::unexpected(written.error());
         }

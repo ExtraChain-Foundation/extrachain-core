@@ -15,6 +15,7 @@
 #include "core/extrachain_node.h"
 #include "open_consensus_support.h"
 #include "utils/exc_utils.h"
+#include "utils/serialization.h"
 
 namespace ExtraChain::Consensus {
     class ConsensusStateTestFixture {
@@ -374,6 +375,36 @@ int main() {
         check("a light client follows the epoch history of the node",
               light.has_value() && light.value().apply_history_page(page).has_value()
                   && light.value().active_validators().hash() == shadow.value()->engine().validators().hash());
+
+        // A node builds its mining verifier from the history its consensus checked, without the proofs again
+        const auto from_checked = LightClientVerifier::from_checked_history(start, starts);
+        check("the verifier of the checked history is the verifier of the whole check",
+              from_checked.has_value()
+                  && from_checked.value().active_validators().hash() == light.value().active_validators().hash()
+                  && from_checked.value().trusted_height() == light.value().trusted_height()
+                  && from_checked.value().verify_finality_proof(starts[1].previous_end.value()));
+
+        // Each start checked the proof of every epoch end again: the history this node checked is marked, and one
+        // changed after the mark is checked in full
+        {
+            const auto history_path = root / "epoch-history.msgpack";
+            const auto write        = [&](const std::vector<EpochStartV1>& history) {
+                std::ofstream file(history_path, std::ios::binary | std::ios::trunc);
+                const auto    bytes = MessagePack::serialize(history);
+                file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            };
+            check("the node marks the epoch history it checked",
+                  std::filesystem::exists(root / "epoch-history.checked"));
+            auto changed = starts;
+            auto& signature = changed[2].previous_end.value().decision_certificate.signatures.front();
+            signature[signature.size() / 2] = signature[signature.size() / 2] == 'A' ? 'B' : 'A';
+            write(changed);
+            check("a history changed after the mark is checked again and refused",
+                  !ShadowConsensus::load(root, network.id()).has_value());
+            write(starts);
+            check("the history the node checked loads without the check",
+                  ShadowConsensus::load(root, network.id()).has_value());
+        }
 
         // A phone keeps the last two epochs before the active one, and its saved state starts without the
         // history before them.

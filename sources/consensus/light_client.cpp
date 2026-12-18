@@ -64,6 +64,37 @@ namespace ExtraChain::Consensus {
         return verifier;
     }
 
+    std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::from_checked_history(
+        StartDocumentV1                  start,
+        const std::vector<EpochStartV1>& history) {
+        auto verifier = bootstrap(std::move(start));
+        if (!verifier.has_value()) {
+            return std::unexpected(verifier.error());
+        }
+        const auto followed = verifier.value().follow_checked_history(history);
+        if (!followed.has_value()) {
+            return std::unexpected(followed.error());
+        }
+        return verifier;
+    }
+
+    std::expected<void, ConsensusError> LightClientVerifier::follow_checked_history(
+        const std::vector<EpochStartV1>& history) {
+        auto candidate = *this;
+        // The first epoch comes from the start document itself
+        for (const auto& entry : history) {
+            if (!entry.previous_end.has_value() || entry.validators.epoch <= candidate.active_.document().epoch) {
+                continue;
+            }
+            const auto started = candidate.start_epoch(entry, true);
+            if (!started.has_value()) {
+                return std::unexpected(started.error());
+            }
+        }
+        *this = std::move(candidate);
+        return {};
+    }
+
     std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::restore(LightClientStateV2 state) {
         if (state.protocol_version != ProtocolVersion || state.network_id != state.active_validators.network_id
             || state.trusted_epoch != state.active_validators.epoch
@@ -173,6 +204,11 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<void, ConsensusError> LightClientVerifier::start_epoch(const EpochStartV1& start) {
+        return start_epoch(start, false);
+    }
+
+    std::expected<void, ConsensusError> LightClientVerifier::start_epoch(const EpochStartV1& start,
+                                                                         bool                end_checked) {
         if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
@@ -183,7 +219,7 @@ namespace ExtraChain::Consensus {
         // The final last block names the participants (make_epoch_bootstrap): the ones this client derived may come
         // from another proposal of the previous last block
         if (!set.has_value() || last.header.epoch != active_.document().epoch
-            || !checked_finality(end, active_, bootstrap_for(last.header.epoch))
+            || (!end_checked && !checked_finality(end, active_, bootstrap_for(last.header.epoch)))
             || last.header.height < trusted_height_
             || (last.header.height == trusted_height_ && !trusted_header_hash_.empty()
                 && trusted_header_hash_ != hash_header(last.header))
