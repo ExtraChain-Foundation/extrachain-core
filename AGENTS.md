@@ -22,3 +22,10 @@ Do not use repeated model calls to wait for completion. Acceptance and retention
 are defined in `docs/TESTING.md` and `docs/STAND.md`.
 
 Open work is tracked in **[docs/TODO.md](docs/TODO.md)**.
+
+## Model rules
+
+These rules apply to all tasks that work with repositories connected with `naim-docs`.
+
+- Write code with the Opus model at medium effort.
+- Do not run more than one Fable session at medium effort for assets.
