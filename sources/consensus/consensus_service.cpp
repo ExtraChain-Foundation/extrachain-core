@@ -730,6 +730,11 @@ namespace ExtraChain::Consensus {
                                     MessageType::ConsensusAuthentication,
                                     SendMode::Focused,
                                     MessageStatus::Response);
+        } else if (consensus_ && challenge.epoch != consensus_->engine().validators().document().epoch) {
+            // A peer still in another epoch: a phone that caught up after half an hour asked every 5 s for 90 s
+            eLog("[Consensus] A challenge of epoch {} is not answered in epoch {}",
+                 challenge.epoch,
+                 consensus_->engine().validators().document().epoch);
         } else {
             eWarning("[Consensus] Validator challenge could not be answered: {}",
                      std::to_underlying(response.error()));
