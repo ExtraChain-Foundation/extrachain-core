@@ -214,6 +214,24 @@ int main() {
 
         auto made = node->dfs()->make_vector(owner.id(), linked.file_id, true);
         TEST_REQUIRE(made.has_value());
+        // A copy of it that took only the template is empty and stays Known: it is not the whole vector, even when
+        // the catalog carries the hash the owner signed
+        {
+            auto empty = made.value().second;
+            auto first = Dfs::Packets::DfsVectorContentPackage { .owner_id        = owner.id(),
+                                                                 .file_id         = linked.file_id,
+                                                                 .vector_template = schema.value(),
+                                                                 .vector_file     = link };
+            TEST_REQUIRE(empty.handle_package(first));
+            const DbRow where { { "owner_id", owner.id().to_string() }, { "file_id", linked.file_id } };
+            TEST_REQUIRE(database->update(Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                          { { "hash", Utils::calculate_hash(link) }, { "state", "1" } },
+                                          where));
+            TEST_REQUIRE(!node->dfs()->is_file_already_downloaded(owner.id(), linked.file_id,
+                                                                  Utils::calculate_hash(link)));
+            TEST_REQUIRE(!node->dfs()->is_file_already_downloaded(owner.id(), linked.file_id,
+                                                                  catalog(linked.file_id).hash));
+        }
         auto&                                  target = made.value().second;
         Dfs::Packets::DfsVectorContentPackage package { .owner_id        = owner.id(),
                                                         .file_id         = linked.file_id,

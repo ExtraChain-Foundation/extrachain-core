@@ -1534,6 +1534,11 @@ bool DfsService::is_file_already_downloaded(const ActorId     &owner_id,
         }
 
         if (dir_row.value().type == Dfs::FileType::Vector || dir_row.value().type == Dfs::FileType::Dictionary) {
+            // A copy that never completed is not here, whatever its rows hash to: an empty copy of an old vector
+            // passed for the whole one, and a light client never asked for Usernames again
+            if (dir_row.value().state != Dfs::FileState::Ready) {
+                return false;
+            }
             auto vector = make_vector(owner_id, file_id);
             if (vector.has_value()) {
                 const auto root = vector.value().second.data_hash_size();
