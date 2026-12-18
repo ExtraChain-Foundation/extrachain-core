@@ -3291,6 +3291,23 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
             }
         }
     }
+    // A repair writes history the balance cache covers again, mostly with the same transactions: the cache stays
+    // right then, and its rebuild from the first section held this thread for the whole chain
+    bool cached_history_changed = false;
+    if (recovery_incidents.empty()) {
+        const auto cached = cache_.section();
+        for (const auto &[section_id, bytes] : sections) {
+            if (section_id > cached) {
+                break;
+            }
+            const auto stored  = read_section(section_id);
+            const auto written = Json::deserialize<Section>(bytes);
+            if (!stored.has_value() || !written.has_value() || stored.value().hashs() != written.value().hashs()) {
+                cached_history_changed = true;
+                break;
+            }
+        }
+    }
     const auto previous_control  = read_control(last);
     auto       finalized_section = Json::deserialize<Section>(sections.at(last));
     if (!finalized_section.has_value()) {
@@ -3319,7 +3336,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
     if (control_index_) {
         control_index_->put(last, proposal.header.section_root);
     }
-    if (recovery_incidents.empty() && first <= cache_.section()) {
+    if (recovery_incidents.empty() && first <= cache_.section() && cached_history_changed) {
         // Rebuilding the cache walks the controls, which takes
         // controls_generation_mutex_ and then save_mutex_. Holding save_mutex_
         // across that call inverts the order against every control generation

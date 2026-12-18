@@ -307,9 +307,23 @@ int main(int argc, char *argv[]) {
     TEST_REQUIRE_EQ(unchanged_control_20.value().control, control_20_after);
     TEST_REQUIRE_EQ(unchanged_control_40.value().control, control_40_after);
 
+    // A marker row in the balance cache tells whether an install rebuilt it
+    const auto marked_actor = ActorId::create("5555555555555555555555555555555555555555").value();
+    const auto marker       = std::pair { marked_actor, TokenId() };
+    const auto mark_cache   = [&] {
+        auto marked = node->dag()->cache().read_cached_balances().second;
+        marked.insert_or_assign(marker, BigNumberFloat(7));
+        TEST_REQUIRE(node->dag()->cache().write_cached_balances(marked, SectionId(40)));
+    };
+    const auto cache_marked = [&] {
+        return node->dag()->cache().read_cached_balances().second.contains(marker);
+    };
+    // The batch takes a transaction out of section 5, which the cache covers: it is built again
+    mark_cache();
     TEST_REQUIRE(node->dag()
                      ->install_shadow_batch(shadow_proposal, shadow_batch.value(), 16ULL * 1024ULL * 1024ULL)
                      .has_value());
+    TEST_REQUIRE(!cache_marked());
     TEST_REQUIRE_EQ(node->dag()->state_projection().status, StateProjectionStatus::Ready);
     const auto installed_control_20   = node->dag()->read_control(SectionId(20));
     const auto invalidated_control_40 = node->dag()->read_control(SectionId(40));
@@ -331,6 +345,23 @@ int main(int argc, char *argv[]) {
     TEST_REQUIRE_EQ(ExtraChain::Consensus::hash_batch_manifest(rebuilt_shadow_batch.value().manifest),
                     shadow_proposal.header.batch_root);
     TEST_REQUIRE_EQ(rebuilt_shadow_batch.value().sections, shadow_batch.value().sections);
+    // The same sections over a control that is gone: they are written again, and the cache keeps its rows
+    {
+        const auto [kept_section, kept_balances] = node->dag()->cache().read_cached_balances();
+        mark_cache();
+        node->dag()->clear_controls(SectionId(20));
+        TEST_REQUIRE(!node->dag()->read_control(SectionId(20)).has_value());
+        TEST_REQUIRE(node->dag()
+                         ->install_shadow_batch(shadow_proposal, shadow_batch.value(), 16ULL * 1024ULL * 1024ULL)
+                         .has_value());
+        TEST_REQUIRE(cache_marked());
+        TEST_REQUIRE_EQ(node->dag()->read_control(SectionId(20)).value().control, control_20_before);
+        if (kept_section == SectionId(-1)) {
+            TEST_REQUIRE(node->dag()->cache().reset_db());
+        } else {
+            TEST_REQUIRE(node->dag()->cache().write_cached_balances(kept_balances, kept_section));
+        }
+    }
     auto staged_funding = make_funding(SectionId(21), 4);
     staged_funding.set_amount(BigNumberFloat("1"));
     TEST_REQUIRE(staged_funding.sign(bank));
