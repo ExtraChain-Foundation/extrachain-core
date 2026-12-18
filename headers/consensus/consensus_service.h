@@ -541,6 +541,8 @@ namespace ExtraChain::Consensus {
         std::uint64_t                                                 stalled_sync_height_ = 0;
         std::chrono::steady_clock::time_point stalled_sync_since_ = std::chrono::steady_clock::now();
         std::string                                                   last_sync_peer_;
+        // A request that no connected peer or relay could take: asked again once a peer connects
+        bool sync_unsent_ = false;
         // Sync answers without the next height, counted per finalized height: each asks the next peer at once
         static constexpr std::size_t                                  MaximumEmptySyncAnswers = 4;
         std::uint64_t                                                 empty_sync_height_      = 0;

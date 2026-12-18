@@ -2439,6 +2439,9 @@ namespace ExtraChain::Consensus {
         if ((missing_batches_after_.has_value() || now - stalled_sync_since_ >= std::chrono::minutes(1))
             && now - last_sync_request_ >= std::chrono::seconds(30)) {
             request_sync_from({});
+        } else if (sync_unsent_
+                   && !node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY).empty()) {
+            request_sync_from({}, false, std::nullopt, true);
         }
     }
 
@@ -3413,9 +3416,8 @@ namespace ExtraChain::Consensus {
             selected = previous == peers.end() || std::next(previous) == peers.end() ? peers.front()
                                                                                      : *std::next(previous);
         }
-        last_sync_request_ = now;
-        last_sync_peer_    = selected;
-        const auto height  = after_height.value_or(
+        last_sync_peer_   = selected;
+        const auto height = after_height.value_or(
             missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
         if (active_validator() && !routine)
             eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
@@ -3435,9 +3437,21 @@ namespace ExtraChain::Consensus {
             responder.add_identifier(selected);
             node_.network()->send_message(
                 request, MessageType::ConsensusSyncRequest, SendMode::Focused, MessageStatus::Request, responder);
+        } else if (!send_relay(MessageType::ConsensusSyncRequest,
+                               MessageStatus::Request,
+                               MessagePack::serialize(request),
+                               selected)) {
+            Responder responder(node_.network());
+            responder.add_identifier(selected);
+            node_.network()->send_message(
+                request, MessageType::ConsensusSyncRequest, SendMode::Focused, MessageStatus::Request, responder);
+            // Not connected and no relay: at start a phone asked a validator before any socket opened, and the 2 s
+            // this request held back covered the first peer that connected; the next try came a minute later
+            sync_unsent_ = true;
             return;
         }
-        send_to_peer(request, MessageType::ConsensusSyncRequest, selected, MessageStatus::Request);
+        sync_unsent_       = false;
+        last_sync_request_ = now;
     }
 
     bool ConsensusService::active_validator() const {
