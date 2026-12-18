@@ -354,20 +354,14 @@ int main(int argc, char **argv) {
 
     auto served = all_rows.value();
     if (mode == "rows") {
-        // Another author signed the last row of a vector only its owner writes, as in the old shared vectors
-        Actor<KeyPrivate> stranger;
-        stranger.create(ActorType::User);
+        // The signature of the last row is broken: no rule takes it
         const auto last = std::ranges::find_if(served, [&](const DbRow &row) {
             return row.at("id") == "row_" + std::to_string(TOTAL_ROWS - 1);
         });
         TEST_REQUIRE(last != served.end());
-        last->erase("sign");
-        (*last)["actor"] = stranger.id().to_string();
-        const auto hash  = dfs_vector.calculate_hash(*last);
-        TEST_REQUIRE(!hash.first.empty());
-        const auto sign = stranger.key().sign(hash.first);
-        TEST_REQUIRE(sign.has_value());
-        (*last)["sign"] = ByteArray(sign.value()).toString();
+        auto &sign = (*last)["sign"];
+        TEST_REQUIRE(!sign.empty());
+        sign.back() = static_cast<char>(sign.back() ^ 0x5a);
     }
     auto peer = std::make_shared<VectorPeer>(*node, owner_id, file_id, vector_template, served, companion);
     node->network()->connections()->insert(peer);
