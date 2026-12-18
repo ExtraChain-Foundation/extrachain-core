@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -162,6 +163,73 @@ int main() {
     TEST_REQUIRE(keys == std::set<std::string>({ "before", "subscriber" }));
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     TEST_REQUIRE(outbox.wait(1).size() == 1);
+
+    // A vector the old network created after 23.04.2025 keeps a link to its template file, and its owner signed
+    // the hash of that link: a client takes the vector with the template of the linked file, and nothing else
+    {
+        const std::string template_text =
+            R"({"name":"FilesListState","fields":[{"name":"owner","type":6,"required":true},)"
+            R"({"name":"state","type":3}],"primary":{"name":"id","type":5,"required":true,"unique":true}})";
+        const auto schema = Json::deserialize<Dfs::CollectionTemplate>(template_text);
+        TEST_REQUIRE(schema.has_value() && !schema.value().fields().empty());
+        const auto template_id   = Utils::calculate_hash(std::string("linked-template"));
+        const auto template_path = Dfs::Path::file_path(owner.id(), template_id).value();
+        std::filesystem::create_directories(template_path.native().parent_path());
+        {
+            std::ofstream written(template_path.native(), std::ios::binary);
+            written << template_text;
+        }
+        Dfs::DirRow template_row;
+        template_row.owner_id = owner.id();
+        template_row.actor_id = owner.id();
+        template_row.file_id  = template_id;
+        template_row.name     = "FilesListState";
+        template_row.type     = Dfs::FileType::File;
+        template_row.hash     = Utils::calculate_hash(template_text);
+        template_row.size     = template_text.size();
+        template_row.state    = Dfs::FileState::Ready;
+        TEST_REQUIRE(database->insert("ActorsFiles", Utils::to_dbrow(template_row)));
+
+        const auto link_to = [&](const std::string& id) {
+            return fmt::format(R"({{"owner_id":"{}","file_id":"{}","name":"FilesListState"}})",
+                               owner.id().to_string(),
+                               id);
+        };
+        const auto  link = link_to(template_id);
+        Dfs::DirRow linked;
+        linked.owner_id = owner.id();
+        linked.actor_id = owner.id();
+        linked.file_id  = Utils::calculate_hash(std::string("linked-vector"));
+        linked.name     = "FilesListState";
+        linked.type     = Dfs::FileType::Vector;
+        linked.created  = 1'763'741'858'125;
+        linked.size     = 272;
+        linked.state    = Dfs::FileState::Known;
+        linked.hash     = Utils::calculate_hash(link);
+        linked.sign     = owner.key().sign(linked.calculate_legacy_hash(owner.id())).value();
+        // Every node of the old network wrote the hash of its rows there and kept the signature
+        linked.hash = std::string(64, 'e');
+        TEST_REQUIRE(database->insert("ActorsFiles", Utils::to_dbrow(linked)));
+        TEST_REQUIRE(Dfs::legacy_catalog_row(catalog(linked.file_id)));
+
+        auto made = node->dfs()->make_vector(owner.id(), linked.file_id, true);
+        TEST_REQUIRE(made.has_value());
+        auto&                                  target = made.value().second;
+        Dfs::Packets::DfsVectorContentPackage package { .owner_id        = owner.id(),
+                                                        .file_id         = linked.file_id,
+                                                        .vector_template = schema.value(),
+                                                        .vector_file     = link };
+        auto other = package;
+        other.vector_template =
+            Json::deserialize<Dfs::CollectionTemplate>(
+                std::string(R"({"name":"FilesListState","fields":[{"name":"owner","type":6,"required":true}]})"))
+                .value();
+        TEST_REQUIRE(!target.handle_package(other));
+        auto unsigned_link        = package;
+        unsigned_link.vector_file = link_to(Utils::calculate_hash(std::string("another-template")));
+        TEST_REQUIRE(!target.handle_package(unsigned_link));
+        TEST_REQUIRE(target.handle_package(package));
+    }
 
     node.reset();
     std::filesystem::current_path(original);

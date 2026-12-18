@@ -945,9 +945,24 @@ bool DfsVector::schema_matches_catalog(const Dfs::DirRow            &catalog,
             return false;
         text = descriptor.value().companion;
     }
+    if (!Dfs::legacy_template_signed(catalog, owner.value(), text))
+        return false;
     const auto parsed = Json::deserialize<Dfs::CollectionTemplate>(text);
-    return parsed.has_value() && Json::serialize(parsed.value()) == Json::serialize(schema)
-           && Dfs::legacy_template_signed(catalog, owner.value(), text);
+    if (parsed.has_value() && !parsed.value().fields().empty())
+        return Json::serialize(parsed.value()) == Json::serialize(schema);
+    // Its owner signed a link to the template file instead (FilesListState, Thoth): no client of the new
+    // network could take such a vector. The template is the one of that file, which arrives as a ready file
+    const auto link = Json::deserialize<Dfs::CollectionTemplateLink>(text);
+    if (!link.has_value() || link.value().name != schema.name())
+        return false;
+    const auto row = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(node->dfs()->dirs_manager().get_db_instance(),
+                                                                    link.value().owner_id,
+                                                                    link.value().file_id);
+    if (!row.has_value() || row.value().state != Dfs::FileState::Ready)
+        return false;
+    const auto linked = Dfs::Tables::DirsFile::ActorSpace::get_collection_template_file_id(link.value().owner_id,
+                                                                                           link.value().file_id);
+    return linked.has_value() && Json::serialize(linked.value()) == Json::serialize(schema);
 }
 
 // A row is changed by its author, and a dictionary row by the dictionary's creator as well
