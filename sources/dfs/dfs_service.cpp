@@ -3354,13 +3354,15 @@ void DfsService::sync(const std::string &identifier) {
         const auto allowed = mode() == DfsMode::Selective ? startup_sync_actors() : std::vector<ActorId> { };
         dirs_manager_.sync_digest(identifier, allowed);
 
-        constexpr auto digestFallbackDelay = std::chrono::seconds(3);
+        // A phone that starts takes catalog pages first and answered after 3 s: each such start sent the whole
+        // catalog of the phone again and warned on the node
+        constexpr auto digestFallbackDelay = std::chrono::seconds(10);
         schedule_after(digestFallbackDelay, [this, identifier]() {
             node->post_storage([this, identifier]() {
                 if (dirs_manager_.digest_answered(identifier)) {
                     return;
                 }
-                eWarning("[Dfs] Catalog digest sync unanswered, full sync: identifier={}", identifier);
+                eInfo("[Dfs] Catalog digest sync unanswered, full sync: identifier={}", identifier);
                 request_catalog(identifier);
             });
         });
