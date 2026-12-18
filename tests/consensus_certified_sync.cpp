@@ -31,6 +31,21 @@ namespace ExtraChain::Consensus {
         static std::string& sync_peer(ConsensusService& service) {
             return service.last_sync_peer_;
         }
+        // A candidate and its batch arrive from a validator
+        static void candidate(ConsensusService& service, const Proposal& proposal, const SectionBatchData& batch) {
+            std::lock_guard lock(service.mutex_);
+            service.pending_proposals_.insert_or_assign(batch.header_hash, proposal);
+            service.accept_batch_data(batch, "peer");
+        }
+        static bool deferred(ConsensusService& service, const std::string& header_hash) {
+            std::lock_guard lock(service.mutex_);
+            return service.deferred_batches_.contains(header_hash);
+        }
+        // A later block names the batch
+        static void need(ConsensusService& service, const std::string& header_hash) {
+            std::lock_guard lock(service.mutex_);
+            service.request_ancestor_batch(header_hash, "peer");
+        }
     };
 } // namespace ExtraChain::Consensus
 using namespace ConsensusCluster;
@@ -301,6 +316,34 @@ int main() {
             TEST_REQUIRE(served.value().batches[index].sections == batches[index].sections);
         }
         lost_service.deactivate();
+
+        // An observer of an application checks a candidate batch once a certificate or a later block names it: a
+        // phone checked three candidates a height and applied one
+        {
+            TEST_REQUIRE(
+                ShadowConsensus::write_start_document(directory / "observer", committee.start()).has_value());
+            auto watching = ShadowConsensus::load(directory / "observer", committee.document().network_id);
+            TEST_REQUIRE(watching.has_value() && !watching.value()->engine().identity().has_value());
+            ConsensusService observer(*node, directory / "observer");
+            ConsensusStateTestFixture::attach(observer, std::move(watching.value()));
+            observer.set_deferred_candidates(true);
+            const auto candidate = validators.front()->proposal_for(batches[5].header_hash);
+            TEST_REQUIRE(candidate.has_value());
+            ConsensusStateTestFixture::candidate(observer, candidate.value(), batches[5]);
+            TEST_REQUIRE(ConsensusStateTestFixture::deferred(observer, batches[5].header_hash));
+            ConsensusStateTestFixture::need(observer, batches[5].header_hash);
+            TEST_REQUIRE(!ConsensusStateTestFixture::deferred(observer, batches[5].header_hash));
+            // Switched off, the batches it holds are checked at once, and the next ones are not held
+            const auto other = validators.front()->proposal_for(batches[4].header_hash);
+            TEST_REQUIRE(other.has_value());
+            ConsensusStateTestFixture::candidate(observer, other.value(), batches[4]);
+            TEST_REQUIRE(ConsensusStateTestFixture::deferred(observer, batches[4].header_hash));
+            observer.set_deferred_candidates(false);
+            TEST_REQUIRE(!ConsensusStateTestFixture::deferred(observer, batches[4].header_hash));
+            ConsensusStateTestFixture::candidate(observer, candidate.value(), batches[5]);
+            TEST_REQUIRE(!ConsensusStateTestFixture::deferred(observer, batches[5].header_hash));
+            observer.deactivate();
+        }
     }
     node->cleanUp();
     node.reset();

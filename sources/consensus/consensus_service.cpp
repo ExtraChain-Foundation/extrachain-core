@@ -849,7 +849,11 @@ namespace ExtraChain::Consensus {
                 // Distinguish the two gaps: our own payload is fetched from the peer
                 // that proposed it, an ancestor's from whoever still holds it.
                 if (missing_ancestor.empty()) {
-                    request_batch(proposal, peer_identifier);
+                    // An observer of an application asks for the batch once a certificate names the block: three
+                    // candidates a height from a phone slowed the votes of the validator that served them
+                    if (!defers_candidate(proposal)) {
+                        request_batch(proposal, peer_identifier);
+                    }
                 } else {
                     request_ancestor_batch(missing_ancestor, peer_identifier);
                 }
@@ -1070,7 +1074,9 @@ namespace ExtraChain::Consensus {
         accept_batch_data(batch, peer_identifier);
     }
 
-    void ConsensusService::accept_batch_data(const SectionBatchData& batch, std::string_view peer_identifier) {
+    void ConsensusService::accept_batch_data(const SectionBatchData& batch,
+                                             std::string_view        peer_identifier,
+                                             bool                    needed) {
         // Batch requests go to the whole committee, so one payload comes back from
         // every validator that holds it. Staging the same bytes again changes
         // nothing, but each copy still pays a full deserialize-and-validate pass
@@ -1102,6 +1108,10 @@ namespace ExtraChain::Consensus {
             eDebug("[Shadow] Dropped a copy of batch {} that already failed at finalized height {}",
                    batch.header_hash.substr(0, 12),
                    finalized);
+            return;
+        }
+        if (!needed && defers_candidate(proposal->second)) {
+            keep_deferred_batch(batch, peer_identifier);
             return;
         }
         eDebug("[Shadow] Resuming validation for batch {}", batch.header_hash.substr(0, 12));
@@ -2207,6 +2217,13 @@ namespace ExtraChain::Consensus {
             return false;
         }
         latest_certificate_ = certificate;
+        // Checked here, two views before its height can be final; one never asked for is asked now
+        if (!check_deferred_batch(certificate.header_hash) && defers_candidates()
+            && !consensus_->engine().identity().has_value()
+            && !consensus_->engine().has_batch(certificate.header_hash)
+            && pending_proposals_.contains(certificate.header_hash)) {
+            request_ancestor_batch(certificate.header_hash, {});
+        }
         // Mining callbacks can reuse expired nonces; peers must receive their new height first.
         if (announce)
             send_to_validators(certificate, MessageType::ConsensusCertificate);
@@ -3474,6 +3491,9 @@ namespace ExtraChain::Consensus {
         if (!consensus_ || header_hash.empty()) {
             return;
         }
+        if (check_deferred_batch(header_hash)) {
+            return;
+        }
         const auto now  = std::chrono::steady_clock::now();
         const auto last = ancestor_requests_.find(header_hash);
         if (last != ancestor_requests_.end() && now - last->second.sent < std::chrono::seconds(2))
@@ -3540,6 +3560,70 @@ namespace ExtraChain::Consensus {
             MessageType::ConsensusBatchRequest,
             selected,
             MessageStatus::Request);
+    }
+
+    void ConsensusService::set_deferred_candidates(std::optional<bool> enabled) {
+        std::lock_guard lock(mutex_);
+        deferred_candidates_ = enabled;
+        if (!defers_candidates()) {
+            std::vector<std::string> held;
+            for (const auto& [header_hash, _] : deferred_batches_)
+                held.push_back(header_hash);
+            for (const auto& header_hash : held)
+                check_deferred_batch(header_hash);
+        }
+    }
+
+    bool ConsensusService::defers_candidates() const {
+        return deferred_candidates_.value_or(node_.runtime_profile() != RuntimeProfile::FullNode);
+    }
+
+    bool ConsensusService::defers_candidate(const Proposal& proposal) const {
+        return defers_candidates() && !consensus_->engine().identity().has_value()
+               && !consensus_->engine().certified(hash_header(proposal.header))
+               && proposal.header.height > consensus_->engine().safety_state().finalized_height;
+    }
+
+    void ConsensusService::keep_deferred_batch(const SectionBatchData& batch, std::string_view peer) {
+        // Each validator sends the same batch
+        if (deferred_batches_.contains(batch.header_hash))
+            return;
+        // Three candidates a view and a certificate a view later: a few views of them, and a phone holds no more
+        // than 32 MB. One dropped here is asked from the network if a block names it
+        constexpr std::size_t   MaximumDeferredBatches = 16;
+        constexpr std::uint64_t MaximumDeferredBytes   = 32ULL * 1024 * 1024;
+        const auto              finalized              = consensus_->engine().safety_state().finalized_height;
+        std::erase_if(deferred_batches_, [&](const auto& entry) {
+            const auto pending = pending_proposals_.find(entry.first);
+            return pending == pending_proposals_.end() || pending->second.header.height <= finalized;
+        });
+        const auto held_bytes = [&] {
+            std::uint64_t bytes = batch.manifest.payload_bytes;
+            for (const auto& [_, held] : deferred_batches_)
+                bytes += held.batch.manifest.payload_bytes;
+            return bytes;
+        };
+        while (!deferred_batches_.empty()
+               && (deferred_batches_.size() >= MaximumDeferredBatches || held_bytes() > MaximumDeferredBytes)) {
+            const auto oldest = std::ranges::min_element(deferred_batches_, {}, [](const auto& entry) {
+                return entry.second.received;
+            });
+            deferred_batches_.erase(oldest);
+        }
+        deferred_batches_.insert_or_assign(batch.header_hash,
+                                           OrphanBatch { .batch    = batch,
+                                                         .peer     = std::string(peer),
+                                                         .received = std::chrono::steady_clock::now() });
+    }
+
+    bool ConsensusService::check_deferred_batch(const std::string& header_hash) {
+        const auto deferred = deferred_batches_.find(header_hash);
+        if (deferred == deferred_batches_.end())
+            return false;
+        auto held = std::move(deferred->second);
+        deferred_batches_.erase(deferred);
+        accept_batch_data(held.batch, held.peer, true);
+        return true;
     }
 
     void ConsensusService::keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier) {

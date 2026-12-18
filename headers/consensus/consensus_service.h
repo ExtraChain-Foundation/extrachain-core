@@ -199,6 +199,10 @@ namespace ExtraChain::Consensus {
         void               resend_local_intents();
         // Asks a validator again when the final height has not moved for a minute or final heights lack batches
         void               retry_stalled_sync();
+        // An observer asks for and checks the batch of a candidate once a certificate or a later block names it: a
+        // phone took about three candidates a height and applied one. On in the applications, off on nodes; empty
+        // is that
+        void set_deferred_candidates(std::optional<bool> enabled);
         [[nodiscard]] bool voting() const noexcept;
         [[nodiscard]] bool controls_section(std::uint64_t section) const;
         [[nodiscard]] bool requires_intent_v2() const noexcept;
@@ -276,7 +280,9 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] bool active_validator() const;
         // A kept batch can be tried again only here. Its sender was checked when the batch came, and a
         // relayed message proves its sender only then.
-        void accept_batch_data(const SectionBatchData& batch, std::string_view peer_identifier);
+        void accept_batch_data(const SectionBatchData& batch,
+                               std::string_view        peer_identifier,
+                               bool                    needed = false);
         void keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier);
         void retry_orphan_children(const std::string& parent_hash);
         void request_sync_from(std::string_view             peer_identifier,
@@ -537,6 +543,15 @@ namespace ExtraChain::Consensus {
             std::chrono::steady_clock::time_point received;
         };
         std::map<std::string, OrphanBatch>                            orphan_batches_;
+        /// Candidate batches an observer has not checked yet, by header hash
+        std::map<std::string, OrphanBatch> deferred_batches_;
+        std::optional<bool>                deferred_candidates_;
+        [[nodiscard]] bool                 defers_candidates() const;
+        // A candidate of an observer that is not certified yet: its batch is neither asked for nor checked
+        [[nodiscard]] bool defers_candidate(const Proposal& proposal) const;
+        void keep_deferred_batch(const SectionBatchData& batch, std::string_view peer);
+        // The deferred batch of a block that a certificate or a later block names, checked now
+        bool check_deferred_batch(const std::string& header_hash);
         std::chrono::steady_clock::time_point                         last_sync_request_ {};
         std::uint64_t                                                 stalled_sync_height_ = 0;
         std::chrono::steady_clock::time_point stalled_sync_since_ = std::chrono::steady_clock::now();
