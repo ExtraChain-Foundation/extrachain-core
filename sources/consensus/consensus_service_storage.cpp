@@ -88,6 +88,8 @@ namespace ExtraChain::Consensus {
             std::uint64_t round = 0;
             std::string   vrf_proof;
             bool          passed = false;
+            // The first refusal while the state of a node that just started was not ready
+            std::chrono::steady_clock::time_point unsent_since {};
         };
     } // namespace
 
@@ -556,18 +558,36 @@ namespace ExtraChain::Consensus {
             std::lock_guard worker(work.mutex);
             results.swap(work.results);
         }
-        for (const auto& result : results) {
+        std::vector<CheckResult> unsent;
+        for (auto& result : results) {
             const PackedAttestation attestation { .participant = result.participant,
                                                   .round       = result.round,
                                                   .vrf_proof   = result.vrf_proof,
                                                   .passed      = result.passed };
             const auto              sent = submit_storage_request(IntentOperation::StorageAttest,
                                                      Utils::to_base64(MessagePack::serialize(attestation)));
-            if (!sent.has_value())
-                eWarning("[Storage] The check of {} in round {} was not sent: {}",
-                         result.participant.to_string(),
-                         result.round,
-                         std::to_underlying(sent.error()));
+            if (sent.has_value())
+                continue;
+            // A node that just started has no state for the request yet: the result waits for it two minutes
+            // instead of being lost with a warning
+            if ((sent.error() == ConsensusError::DataUnavailable || sent.error() == ConsensusError::NotReady)
+                && (result.unsent_since == std::chrono::steady_clock::time_point {}
+                    || steady - result.unsent_since < std::chrono::minutes(2))) {
+                if (result.unsent_since == std::chrono::steady_clock::time_point {})
+                    result.unsent_since = steady;
+                unsent.push_back(std::move(result));
+                continue;
+            }
+            eWarning("[Storage] The check of {} in round {} was not sent: {}",
+                     result.participant.to_string(),
+                     result.round,
+                     std::to_underlying(sent.error()));
+        }
+        if (!unsent.empty()) {
+            std::lock_guard worker(work.mutex);
+            work.results.insert(work.results.end(),
+                                std::make_move_iterator(unsent.begin()),
+                                std::make_move_iterator(unsent.end()));
         }
     }
 
@@ -660,12 +680,25 @@ namespace ExtraChain::Consensus {
             std::string       proof;
         };
         std::vector<Candidate> candidates;
+        // A participant this node attested in this round before a restart: it was checked again for 12 s, and
+        // the second attestation was refused. The work state also has the attestations not final yet
+        const auto  attested_state = mining_work_state();
+        const auto& attested       = attested_state.has_value() ? attested_state.value() : state.value();
+        std::size_t attested_here  = 0;
         for (const auto& [other, participant] : state.value().stakes) {
             if (other == actor.to_string() || participant.storage_units == 0
                 || participant.record.node_identifier.empty()
                 || active_stake_coins(state.value(), participant) == 0
                 || work.pending.size() >= MaximumPendingChecks)
                 continue;
+            if (const auto known = attested.stakes.find(other); known != attested.stakes.end()) {
+                const auto checks = known->second.storage_checks.find(round);
+                if (checks != known->second.storage_checks.end()
+                    && checks->second.checkers.contains(entry.record.validator_id)) {
+                    ++attested_here;
+                    continue;
+                }
+            }
             const auto participant_id = ActorId::create(other);
             if (!participant_id.has_value())
                 continue;
@@ -685,6 +718,8 @@ namespace ExtraChain::Consensus {
                                              .entry       = &participant,
                                              .proof       = proof.value() });
         }
+        if (attested_here != 0)
+            eLog("[Storage] Round {}: {} participants are attested here already", round, attested_here);
         // Within the budget the checks with the most seats go first: they decide the most weight.
         const auto budget = work.check_budget(stake);
         if (candidates.size() > budget) {
