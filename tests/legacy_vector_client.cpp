@@ -229,6 +229,31 @@ int main() {
         unsigned_link.vector_file = link_to(Utils::calculate_hash(std::string("another-template")));
         TEST_REQUIRE(!target.handle_package(unsigned_link));
         TEST_REQUIRE(target.handle_package(package));
+
+        // Another account wrote its own row there, as the old network let it: the row is taken, a forged one not
+        TEST_REQUIRE(node->actor_index()->save_actor(stranger.to_public()).has_value());
+        // The vector on disk now: its template signs the row, the network side takes the package
+        auto stored = node->dfs()->make_vector(owner.id(), linked.file_id);
+        TEST_REQUIRE(stored.has_value());
+        DbRow written { { "id", "device-1" },
+                        { "owner", stranger.id().to_string() },
+                        { "state", "1" },
+                        { "actor", stranger.id().to_string() },
+                        { "timestamp", "1763741858200" },
+                        { "status", "1" } };
+        const auto [row_hash, no_content] = stored.value().second.calculate_hash(written);
+        TEST_REQUIRE(!row_hash.empty() && !no_content);
+        const auto signature = stranger.key().sign(row_hash);
+        TEST_REQUIRE(signature.has_value());
+        written["sign"] =
+            std::string(reinterpret_cast<const char*>(signature.value().data()), signature.value().size());
+        auto forged     = written;
+        forged["state"] = "2";
+        auto with_row    = package;
+        with_row.content = { forged };
+        TEST_REQUIRE(!target.handle_package(with_row));
+        with_row.content = { written };
+        TEST_REQUIRE(target.handle_package(with_row));
     }
 
     node.reset();

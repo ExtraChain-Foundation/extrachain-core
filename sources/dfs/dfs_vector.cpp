@@ -900,7 +900,9 @@ bool DfsVector::authorized(const DbRow &row) {
         return false;
     switch (collection_template_.write_policy()) {
     case Dfs::VectorWritePolicy::OwnerOnly:
-        return actor.value() == file_actor_id_;
+        // A vector of the old network has no policy, and every account wrote its own rows there: nodes keep
+        // such rows (Thoth, FilesListState), and new clients refused them, so the same vector differed
+        return actor.value() == file_actor_id_ || (file_type_ == Dfs::FileType::Vector && legacy_catalog());
     case Dfs::VectorWritePolicy::ActorNamespace:
         if (!collection_template_.primary.has_value())
             return true;
