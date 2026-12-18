@@ -1748,10 +1748,11 @@ namespace ExtraChain::Consensus {
         if (accepted.has_value() || accepted.error() == ConsensusError::DuplicateIntent)
             return;
         const auto hash = hash_intent(envelope.intent);
-        // A late copy of a request final here, or one this node cannot check while it catches up: a phone behind
-        // took and sent again requests of the last minutes, and each validator warned of each of them
+        // A late copy of a request final or expired here, or one this node cannot check while it catches up: a
+        // phone behind took and sent again requests of the last minutes, and each validator warned of each of them
         const auto committed = committed_nonces_.find(envelope.intent.sender);
         if (accepted.error() == ConsensusError::DataUnavailable || accepted.error() == ConsensusError::NotReady
+            || accepted.error() == ConsensusError::IntentExpired
             || (accepted.error() == ConsensusError::InvalidNonce && committed != committed_nonces_.end()
                 && envelope.intent.account_nonce <= committed->second)) {
             eLog("[Shadow] Intent {} is not taken here, error {}", hash, std::to_underlying(accepted.error()));
