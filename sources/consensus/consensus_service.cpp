@@ -3537,7 +3537,8 @@ namespace ExtraChain::Consensus {
             selected = previous == peers.end() || std::next(previous) == peers.end() ? peers.front()
                                                                                      : *std::next(previous);
         } else if (std::ranges::find(peers, selected) == peers.end()) {
-            selected = peers.front();
+            // Each block from another validator: every phone asked the first one of the set for every block
+            selected = peers[std::hash<std::string> {}(header_hash) % peers.size()];
         }
         std::erase_if(ancestor_requests_, [now](const auto& entry) {
             return now - entry.second.sent > std::chrono::minutes(5);
