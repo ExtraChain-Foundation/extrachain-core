@@ -2583,12 +2583,15 @@ std::vector<std::expected<Dfs::CatalogUpdate, std::string>> DfsService::accept_c
         const Actor<KeyPublic> *signer = nullptr;
         bool                    legacy = false;
         std::string             error;
+        const Actor<KeyPublic> *writer = nullptr;
     };
     std::vector<Signed> signers;
     signers.reserve(rows.size());
     for (const auto &row : rows) {
         Signed item { .signer = actor(row.owner_id), .legacy = Dfs::legacy_catalog_row(row) };
         if (item.legacy) {
+            if (row.actor_id != row.owner_id)
+                item.writer = actor(row.actor_id);
             if (item.signer == nullptr)
                 item.error = "Catalog owner unavailable";
         } else if (item.signer == nullptr || !Dfs::valid_catalog_metadata(row, *item.signer)) {
@@ -2616,7 +2619,7 @@ std::vector<std::expected<Dfs::CatalogUpdate, std::string>> DfsService::accept_c
         if (item.signer == nullptr)
             results.emplace_back(std::unexpected(item.error));
         else
-            results.push_back(item.legacy ? transaction.store_legacy(rows[index], *item.signer)
+            results.push_back(item.legacy ? transaction.store_legacy(rows[index], *item.signer, item.writer)
                                           : transaction.store(rows[index], *item.signer));
     }
     if (!transaction.commit()) {

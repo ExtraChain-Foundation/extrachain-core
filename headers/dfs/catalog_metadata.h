@@ -36,7 +36,9 @@ namespace Dfs {
         std::expected<CatalogUpdate, std::string> store(const DirRow           &row,
                                                         const Actor<KeyPublic> &signer,
                                                         bool                    local_payload = false);
-        std::expected<CatalogUpdate, std::string> store_legacy(const DirRow &row, const Actor<KeyPublic> &owner);
+        std::expected<CatalogUpdate, std::string> store_legacy(const DirRow           &row,
+                                                               const Actor<KeyPublic> &owner,
+                                                               const Actor<KeyPublic> *writer = nullptr);
         // Nothing stored stays until this succeeds; a failed write fails the whole transaction
         bool commit();
 

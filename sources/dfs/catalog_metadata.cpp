@@ -212,11 +212,12 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::CatalogTransaction::store(co
 
 std::expected<Dfs::CatalogUpdate, std::string> Dfs::CatalogTransaction::store_legacy(
     const DirRow           &received,
-    const Actor<KeyPublic> &owner) {
+    const Actor<KeyPublic> &owner,
+    const Actor<KeyPublic> *writer) {
     if (!valid_catalog_fields(received)) {
         return std::unexpected("Invalid legacy catalog fields");
     }
-    auto row = legacy_signed_row(received, owner);
+    auto row = legacy_signed_row(received, owner, { }, std::nullopt, writer);
     if (!row.has_value()) {
         return std::unexpected("Invalid legacy catalog signature");
     }

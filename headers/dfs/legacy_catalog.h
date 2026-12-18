@@ -87,18 +87,28 @@ namespace Dfs {
     // its rows there and kept the signature. The owner's signature still says who created the vector and with
     // what template: this returns the row as the owner signed it, or nothing. created_size is the size of the
     // names of the vector this node holds, for a row of the original format
+    // An account that wrote a file into the space of another one signed its row itself: `writer` is that account
     inline std::optional<DirRow> legacy_signed_row(DirRow                     row,
                                                    const Actor<KeyPublic>    &owner,
                                                    std::string_view           template_text = { },
-                                                   std::optional<std::size_t> created_size  = std::nullopt) {
+                                                   std::optional<std::size_t> created_size  = std::nullopt,
+                                                   const Actor<KeyPublic>    *writer        = nullptr) {
         if (!legacy_catalog_row(row) || row.owner_id != owner.id())
             return std::nullopt;
-        const auto signed_by_owner = [&](const DirRow &candidate) {
+        const auto signed_by = [&](const Actor<KeyPublic> &signer, const DirRow &candidate) {
             const auto hash     = candidate.calculate_legacy_hash(owner.id());
-            const auto verified = owner.key().verify(hash, candidate.sign);
+            const auto verified = signer.key().verify(hash, candidate.sign);
             return verified.has_value() && verified.value();
         };
+        const auto signed_by_owner = [&](const DirRow &candidate) {
+            return signed_by(owner, candidate);
+        };
         if (signed_by_owner(row))
+            return row;
+        // The old network let any account write into another's space, and its nodes keep such rows: new clients
+        // never got them
+        if (writer != nullptr && row.actor_id != row.owner_id && writer->id() == row.actor_id
+            && signed_by(*writer, row))
             return row;
         auto original = legacy_original_row(row, owner) ? std::optional<DirRow>(row) : std::nullopt;
         if (!original.has_value() && created_size.has_value())

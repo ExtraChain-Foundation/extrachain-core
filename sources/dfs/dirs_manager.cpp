@@ -412,7 +412,14 @@ bool DirsManager::legacy_row(Dfs::DirRow &row) {
         return false;
     const auto text    = vector ? legacy_template_text(row.owner_id, row.file_id) : std::string { };
     const auto created = vector ? local_created_size(row.owner_id, row.file_id) : std::nullopt;
-    const auto signed_row = Dfs::legacy_signed_row(row, owner.value(), text, created);
+    std::optional<Actor<KeyPublic>> writer;
+    if (row.actor_id != row.owner_id) {
+        if (auto read = node->actor_index()->read_actor(row.actor_id); read.has_value()) {
+            writer = std::move(read.value());
+        }
+    }
+    const auto signed_row =
+        Dfs::legacy_signed_row(row, owner.value(), text, created, writer.has_value() ? &writer.value() : nullptr);
     // The owner's actor, the template or the vector itself can still arrive: such an answer waits for them
     if (!signed_row.has_value() && vector && (text.empty() || !created.has_value())) {
         if (!local) {

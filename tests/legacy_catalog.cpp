@@ -88,6 +88,20 @@ int main() {
     foreign.sign     = stranger.key().sign(foreign.calculate_original_hash()).value();
     TEST_REQUIRE(!Dfs::legacy_signed_row(foreign, owner_key).has_value());
     TEST_REQUIRE(!Dfs::legacy_signed_row(foreign, stranger.to_public()).has_value());
+    // From 23.04.2025 an account that wrote a file into another's space signed its row itself, as the old network
+    // took it: such a row stands with its writer, the original format above still does not
+    const auto stranger_key = stranger.to_public();
+    TEST_REQUIRE(!Dfs::legacy_signed_row(foreign, owner_key, { }, std::nullopt, &stranger_key).has_value());
+    auto written     = old_file;
+    written.actor_id = stranger.id();
+    written.created  = 1795459648870;
+    written.sign     = stranger.key().sign(written.calculate_legacy_hash(owner.id())).value();
+    TEST_REQUIRE(!Dfs::legacy_signed_row(written, owner_key).has_value());
+    TEST_REQUIRE(Dfs::legacy_signed_row(written, owner_key, { }, std::nullopt, &stranger_key).has_value());
+    TEST_REQUIRE(!Dfs::legacy_signed_row(written, owner_key, { }, std::nullopt, &owner_key).has_value());
+    auto altered = written;
+    altered.size = 545;
+    TEST_REQUIRE(!Dfs::legacy_signed_row(altered, owner_key, { }, std::nullopt, &stranger_key).has_value());
     auto later              = old_file;
     later.metadata_revision = 1;
     TEST_REQUIRE(!Dfs::legacy_signed_row(later, owner_key).has_value());
