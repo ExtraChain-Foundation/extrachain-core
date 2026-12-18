@@ -409,6 +409,7 @@ namespace ExtraChain::Consensus {
             }
         }));
         pending_activation_section_.reset();
+        catching_up_since_ = std::chrono::steady_clock::now();
         eInfo("[Consensus] Shadow certification enabled for epoch {} with {} validators",
               consensus_->engine().validators().document().epoch,
               consensus_->engine().validators().active().size());
@@ -3451,7 +3452,7 @@ namespace ExtraChain::Consensus {
         last_sync_peer_   = selected;
         const auto height = after_height.value_or(
             missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
-        if (active_validator() && !routine)
+        if (active_validator() && !routine && !catching_up())
             eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
         else
             eLog("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
@@ -3484,6 +3485,12 @@ namespace ExtraChain::Consensus {
         }
         sync_unsent_       = false;
         last_sync_request_ = now;
+    }
+
+    bool ConsensusService::catching_up() const {
+        // A restarted validator repaired its tip for 0-5 s and warned 4-8 times, after its first vote too
+        return catching_up_since_.has_value()
+               && std::chrono::steady_clock::now() - catching_up_since_.value() < std::chrono::seconds(60);
     }
 
     bool ConsensusService::active_validator() const {
@@ -3550,7 +3557,7 @@ namespace ExtraChain::Consensus {
             return;
         }
         pending_proposals_.insert_or_assign(header_hash, proposal.value());
-        if (active_validator())
+        if (active_validator() && !catching_up())
             eWarning("[Shadow] Ancestor batch {} is missing; requesting it from {}",
                      header_hash.substr(0, 12),
                      selected);
@@ -3874,6 +3881,8 @@ namespace ExtraChain::Consensus {
             // expected (2–14 a minute on each node) and hid the refusals that matter
             if (vote.error() == ConsensusError::UnsafeProposal && st.last_voted_view >= proposal.header.view) {
                 eDebug("{}", line);
+            } else if (catching_up()) {
+                eLog("{}", line);
             } else {
                 eWarning("{}", line);
             }

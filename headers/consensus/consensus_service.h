@@ -558,6 +558,9 @@ namespace ExtraChain::Consensus {
         std::string                                                   last_sync_peer_;
         // A request that no connected peer or relay could take: asked again once a peer connects
         bool sync_unsent_ = false;
+        // The activation of a validator: in the next minute what it misses is the catch-up of a start
+        std::optional<std::chrono::steady_clock::time_point> catching_up_since_;
+        [[nodiscard]] bool                                   catching_up() const;
         // Sync answers without the next height, counted per finalized height: each asks the next peer at once
         static constexpr std::size_t                                  MaximumEmptySyncAnswers = 4;
         std::uint64_t                                                 empty_sync_height_      = 0;
