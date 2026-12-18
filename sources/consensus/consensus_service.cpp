@@ -768,7 +768,8 @@ namespace ExtraChain::Consensus {
                          std::string(peer_identifier),
                          MessageStatus::NoStatus);
         }
-        request_sync_from(peer_identifier);
+        // Only in case it is behind: an epoch authenticates the validators again, and an active one warned of it
+        request_sync_from(peer_identifier, false, std::nullopt, true);
     }
 
     void ConsensusService::receive_proposal(const Proposal& proposal, std::string_view peer_identifier) {
@@ -2903,6 +2904,11 @@ namespace ExtraChain::Consensus {
                 return;
             }
             parent_time = certified.value().header.logical_time;
+        } else if (const auto& bootstrap = consensus_->engine().epoch_bootstrap();
+                   bootstrap.has_value() && section < bootstrap.value().first_dag_section) {
+            // The previous epoch covered it: the control of its last sections came after this epoch began, and
+            // its batch failed at every node each hour
+            return;
         }
         const auto control = node_.dag()->read_control(SectionId(section));
         const auto first   = section == 0 ? SectionId(0) : SectionId(section) - CONTROL_INTERVAL_DIFF;
@@ -3377,7 +3383,8 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::request_sync_from(std::string_view             peer_identifier,
                                              bool                         page_progress,
-                                             std::optional<std::uint64_t> after_height) {
+                                             std::optional<std::uint64_t> after_height,
+                                             bool                         routine) {
         if (!consensus_) {
             return;
         }
@@ -3410,7 +3417,7 @@ namespace ExtraChain::Consensus {
         last_sync_peer_    = selected;
         const auto height  = after_height.value_or(
             missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
-        if (active_validator())
+        if (active_validator() && !routine)
             eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
         else
             eLog("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);

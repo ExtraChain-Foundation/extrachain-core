@@ -281,7 +281,8 @@ namespace ExtraChain::Consensus {
         void retry_orphan_children(const std::string& parent_hash);
         void request_sync_from(std::string_view             peer_identifier,
                                bool                         page_progress = false,
-                               std::optional<std::uint64_t> after_height  = std::nullopt);
+                               std::optional<std::uint64_t> after_height  = std::nullopt,
+                               bool                         routine       = false);
         void vote_for_proposal(const Proposal& proposal, std::string_view peer_identifier);
         // Keeps the proposal while the window of its view is open, or votes at once after it.
         void offer_proposal(const Proposal& proposal, std::string_view peer_identifier);
