@@ -3317,7 +3317,18 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
     sections.insert_or_assign(last, Json::serialize(finalized_section.value()));
     const auto committed_first =
         first_saved_section_ < SectionId(0) ? first : std::min(first_saved_section_, first);
-    const auto committed_last = std::max(current_section_, last);
+    // Local sections above a final one of another branch are no history: a validator back from light mode kept
+    // 3000 of them as its current section, and each final block rebuilt the balance cache over them for 2.5 min
+    const bool other_branch = cached_history_changed && previous_control.has_value()
+                              && previous_control.value().control != proposal.header.section_root;
+    const auto committed_last = other_branch ? last : std::max(current_section_, last);
+    if (other_branch && current_section_ > last) {
+        eInfo("[Dag] Sections {}..{} are of another branch than the final section {}: the current section is {}",
+              (last + SectionId(1)).to_string(),
+              current_section_.to_string(),
+              last.to_string(),
+              last.to_string());
+    }
     {
         std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
         if (!hot_section_store_ || !hot_section_store_->is_open()
