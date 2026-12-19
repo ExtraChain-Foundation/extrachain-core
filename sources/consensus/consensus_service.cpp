@@ -1104,6 +1104,16 @@ namespace ExtraChain::Consensus {
             eDebug("[Shadow] Dropped batch {} without a pending proposal", batch.header_hash.substr(0, 12));
             return;
         }
+        // A candidate of a height another block made final: that block committed its requests, and an observer
+        // that caught up several heights at once checked the losers after it and warned of InvalidNonce
+        if (proposal->second.header.height <= consensus_->engine().safety_state().finalized_height
+            && !consensus_->engine().certified(batch.header_hash)) {
+            eDebug("[Shadow] Dropped batch {}: its height {} is final with another block",
+                   batch.header_hash.substr(0, 12),
+                   proposal->second.header.height);
+            pending_proposals_.erase(proposal);
+            return;
+        }
         // A batch that failed validation or admission is never staged, so the
         // duplicate check above cannot catch its other copies: every validator's
         // reply gets the full validate-and-admit pass again. Its outcome only
