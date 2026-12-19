@@ -3348,24 +3348,29 @@ void DfsService::sync(const std::string &identifier) {
         return;
     }
     node->post_storage([this, identifier]() {
-        // Equal catalogs need no row transfer. A timed-out digest exchange
-        // can use the same authenticated page protocol to recover.
-        // Asked first: the scan of files below takes seconds on a node with many vectors
-        const auto allowed = mode() == DfsMode::Selective ? startup_sync_actors() : std::vector<ActorId> { };
-        dirs_manager_.sync_digest(identifier, allowed);
+        // No digest for a peer that left while this waited in the queue: a phone that changed networks warned on
+        // the node
+        if (const auto connected = node->network()->active_connection_identifiers();
+            std::ranges::find(connected, identifier) != connected.end()) {
+            // Equal catalogs need no row transfer. A timed-out digest exchange
+            // can use the same authenticated page protocol to recover.
+            // Asked first: the scan of files below takes seconds on a node with many vectors
+            const auto allowed = mode() == DfsMode::Selective ? startup_sync_actors() : std::vector<ActorId> { };
+            dirs_manager_.sync_digest(identifier, allowed);
 
-        // A phone that starts takes catalog pages first and answered after 3 s: each such start sent the whole
-        // catalog of the phone again and warned on the node
-        constexpr auto digestFallbackDelay = std::chrono::seconds(10);
-        schedule_after(digestFallbackDelay, [this, identifier]() {
-            node->post_storage([this, identifier]() {
-                if (dirs_manager_.digest_answered(identifier)) {
-                    return;
-                }
-                eInfo("[Dfs] Catalog digest sync unanswered, full sync: identifier={}", identifier);
-                request_catalog(identifier);
+            // A phone that starts takes catalog pages first and answered after 3 s: each such start sent the
+            // whole catalog of the phone again and warned on the node
+            constexpr auto digestFallbackDelay = std::chrono::seconds(10);
+            schedule_after(digestFallbackDelay, [this, identifier]() {
+                node->post_storage([this, identifier]() {
+                    if (dirs_manager_.digest_answered(identifier)) {
+                        return;
+                    }
+                    eInfo("[Dfs] Catalog digest sync unanswered, full sync: identifier={}", identifier);
+                    request_catalog(identifier);
+                });
             });
-        });
+        }
 
         // Not once-per-process: a file left in a non-final state (peer had it only
         // as Known when we first asked, or our queue was lost to a restart mid-
