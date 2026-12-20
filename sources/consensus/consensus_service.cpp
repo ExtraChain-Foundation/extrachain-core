@@ -3612,6 +3612,7 @@ namespace ExtraChain::Consensus {
             // Each block from another validator: every phone asked the first one of the set for every block
             selected = peers[std::hash<std::string> {}(header_hash) % peers.size()];
         }
+        const bool retry = last != ancestor_requests_.end();
         std::erase_if(ancestor_requests_, [now](const auto& entry) {
             return now - entry.second.sent > std::chrono::minutes(5);
         });
@@ -3622,7 +3623,9 @@ namespace ExtraChain::Consensus {
             return;
         }
         pending_proposals_.insert_or_assign(header_hash, proposal.value());
-        if (active_validator() && !catching_up())
+        // The first request is routine: each restart of a validator made the others warn 4-5 times while the
+        // first peer answered. A second request means that peer did not
+        if (retry && active_validator() && !catching_up())
             eWarning("[Shadow] Ancestor batch {} is missing; requesting it from {}",
                      header_hash.substr(0, 12),
                      selected);
