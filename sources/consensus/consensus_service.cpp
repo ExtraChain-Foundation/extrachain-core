@@ -804,7 +804,6 @@ namespace ExtraChain::Consensus {
                    peer_identifier.substr(0, 8));
             return;
         }
-        heard_height_ = std::max(heard_height_, proposal.header.height);
         // A proposal carries its parent quorum certificate. Applying it before
         // judging the child lets a node that missed the certificate broadcast
         // advance along the certified branch (and unlock from a competing one):
@@ -1660,6 +1659,9 @@ namespace ExtraChain::Consensus {
             retry_orphan_children(batch.header_hash);
         reset_timeout();
         const auto finalized_height = consensus_->engine().safety_state().finalized_height;
+        if (finalized_height > initial_height + 1) {
+            synced_page_ = std::chrono::steady_clock::now();
+        }
         if (!response.proofs.empty() && peer_identifier == last_sync_peer_ && finalized_height > initial_height
             && pipelined != finalized_height) {
             request_sync_from(peer_identifier, true);
@@ -3538,9 +3540,9 @@ namespace ExtraChain::Consensus {
             && std::chrono::steady_clock::now() - catching_up_since_.value() < std::chrono::seconds(60)) {
             return true;
         }
-        // A validator back after a day replayed 54 000 heights and warned of each ancestor the tip lacked here
-        constexpr std::uint64_t BehindHeights = 16;
-        return consensus_ && heard_height_ > consensus_->engine().safety_state().finalized_height + BehindHeights;
+        // Pages of proofs mean the node is behind: one back after a day warned of each ancestor the tip lacked
+        return synced_page_.has_value()
+               && std::chrono::steady_clock::now() - synced_page_.value() < std::chrono::seconds(30);
     }
 
     bool ConsensusService::active_validator() const {
