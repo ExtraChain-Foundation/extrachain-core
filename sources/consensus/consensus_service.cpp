@@ -3007,8 +3007,9 @@ namespace ExtraChain::Consensus {
         }
         pending_checkpoints_.insert_or_assign(section,
                                               ShadowCheckpoint {
-                                                  .batch = batch.value().manifest,
-                                                  .state = state.value(),
+                                                  .batch       = batch.value().manifest,
+                                                  .state       = state.value(),
+                                                  .parent_hash = highest.value().header_hash,
                                               });
         pending_batches_.insert_or_assign(section, batch.value());
         propose_checkpoint();
@@ -3303,8 +3304,9 @@ namespace ExtraChain::Consensus {
             // The block time decides the end of the epoch.
             pending_checkpoints_.insert_or_assign(target,
                                                   ShadowCheckpoint {
-                                                      .batch = batch.value().manifest,
-                                                      .state = state.value(),
+                                                      .batch       = batch.value().manifest,
+                                                      .state       = state.value(),
+                                                      .parent_hash = highest.header_hash,
                                                   });
             pending_batches_.insert_or_assign(target, std::move(batch.value()));
             propose_checkpoint();
@@ -3373,6 +3375,17 @@ namespace ExtraChain::Consensus {
                      pending_checkpoints_.begin()->second.batch.first_section,
                      pending_checkpoints_.begin()->second.batch.last_section,
                      next_section);
+            discard_stale_checkpoints(next_section);
+            return;
+        }
+        // Two certificates of one height end at the same section, but the state of a batch is that of its parent:
+        // leaders proposed one built on the other branch for 25 minutes, and every validator refused it
+        if (next_section != 0 && pending_checkpoints_.begin()->second.parent_hash != highest.value().header_hash) {
+            eInfo("[Shadow] Pending checkpoint {}..{} was built on another parent; rebuilding",
+                  pending_checkpoints_.begin()->second.batch.first_section,
+                  pending_checkpoints_.begin()->second.batch.last_section);
+            pending_batches_.erase(pending_checkpoints_.begin()->first);
+            pending_checkpoints_.erase(pending_checkpoints_.begin());
             discard_stale_checkpoints(next_section);
             return;
         }

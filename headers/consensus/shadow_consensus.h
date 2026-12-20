@@ -34,6 +34,8 @@ namespace ExtraChain::Consensus {
         SectionBatchManifest batch;
         StateCommitmentV2    state;
         bool                 ends_epoch = false;
+        // The certified block the batch and its state were built on
+        std::string          parent_hash;
     };
 
     // The start document that Core contains for a network.
