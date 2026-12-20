@@ -560,6 +560,8 @@ namespace ExtraChain::Consensus {
         bool sync_unsent_ = false;
         // The activation of a validator: in the next minute what it misses is the catch-up of a start
         std::optional<std::chrono::steady_clock::time_point> catching_up_since_;
+        // The highest proposal a validator sent: a node far below it is catching up too
+        std::uint64_t                                        heard_height_ = 0;
         [[nodiscard]] bool                                   catching_up() const;
         // Sync answers without the next height, counted per finalized height: each asks the next peer at once
         static constexpr std::size_t                                  MaximumEmptySyncAnswers = 4;

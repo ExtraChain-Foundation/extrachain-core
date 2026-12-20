@@ -804,6 +804,7 @@ namespace ExtraChain::Consensus {
                    peer_identifier.substr(0, 8));
             return;
         }
+        heard_height_ = std::max(heard_height_, proposal.header.height);
         // A proposal carries its parent quorum certificate. Applying it before
         // judging the child lets a node that missed the certificate broadcast
         // advance along the certified branch (and unlock from a competing one):
@@ -1798,7 +1799,12 @@ namespace ExtraChain::Consensus {
             return;
         }
         if (!refused_admissions_.contains(hash)) {
-            eWarning("[Shadow] Intent {} was rejected with error {}", hash, std::to_underlying(accepted.error()));
+            if (catching_up()) {
+                eLog("[Shadow] Intent {} was rejected with error {}", hash, std::to_underlying(accepted.error()));
+            } else {
+                eWarning(
+                    "[Shadow] Intent {} was rejected with error {}", hash, std::to_underlying(accepted.error()));
+            }
             return;
         }
         // A spammer sends a thousand of them a second: a line for each filled the log
@@ -3223,8 +3229,14 @@ namespace ExtraChain::Consensus {
             if ((!rejected_contracts.empty() || !deferred_contracts.empty()) && intent_batch_task_)
                 intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
             if (!batch.has_value()) {
-                eWarning("[Shadow] Leader could not materialize the next intent batch: {}",
+                // A leader far behind lacks the state of the tip: the view times out either way
+                if (catching_up()) {
+                    eLog("[Shadow] Leader could not materialize the next intent batch: {}",
                          std::to_underlying(batch.error()));
+                } else {
+                    eWarning("[Shadow] Leader could not materialize the next intent batch: {}",
+                             std::to_underlying(batch.error()));
+                }
                 return;
             }
             if (batch.value().manifest.transaction_hashes.empty() && !intents.empty() && !flush_pipeline
@@ -3522,8 +3534,13 @@ namespace ExtraChain::Consensus {
 
     bool ConsensusService::catching_up() const {
         // A restarted validator repaired its tip for 0-5 s and warned 4-8 times, after its first vote too
-        return catching_up_since_.has_value()
-               && std::chrono::steady_clock::now() - catching_up_since_.value() < std::chrono::seconds(60);
+        if (catching_up_since_.has_value()
+            && std::chrono::steady_clock::now() - catching_up_since_.value() < std::chrono::seconds(60)) {
+            return true;
+        }
+        // A validator back after a day replayed 54 000 heights and warned of each ancestor the tip lacked here
+        constexpr std::uint64_t BehindHeights = 16;
+        return consensus_ && heard_height_ > consensus_->engine().safety_state().finalized_height + BehindHeights;
     }
 
     bool ConsensusService::active_validator() const {
