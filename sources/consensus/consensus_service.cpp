@@ -316,6 +316,18 @@ namespace ExtraChain::Consensus {
             intent_store_.reset();
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
+        // Ten minutes of light mode on a small disk left a validator the nonces of a later snapshot: the next
+        // final block took them for replays, and it never caught up again
+        const auto light_nonces = intent_store_->drop_light_nonces();
+        if (!light_nonces.has_value()) {
+            consensus_.reset();
+            intent_store_.reset();
+            return std::unexpected(light_nonces.error());
+        }
+        if (light_nonces.value() > 0) {
+            eInfo("[Shadow] Nonces of {} senders from a light snapshot went back to the full state",
+                  light_nonces.value());
+        }
         const auto committed_nonces = intent_store_->load_committed_nonces();
         if (!committed_nonces.has_value()) {
             consensus_.reset();
@@ -1593,17 +1605,28 @@ namespace ExtraChain::Consensus {
                 eWarning("[Shadow] Finality proof {} has no batch data", finalized_hash);
                 return;
             }
-            auto       ancestors = staged_ancestors_for(proof.finalized_proposal);
-            const auto valid =
-                ancestors.has_value()
-                    ? node_.dag()->validate_shadow_batch(proof.finalized_proposal,
-                                                         batch->second,
-                                                         consensus_->configuration().maximum_batch_bytes,
-                                                         std::move(ancestors.value()))
-                    : std::unexpected(ancestors.error());
-            if (!valid.has_value() || !admit_batch_intents(proof.finalized_proposal, batch->second).has_value()
-                || !consensus_->engine().stage_batch(batch->second).has_value()) {
-                eWarning("[Shadow] Finality proof batch {} failed validation", finalized_hash);
+            // The line names the check that refused: a validator stuck at one height said only "failed" for a day
+            auto                                ancestors = staged_ancestors_for(proof.finalized_proposal);
+            std::expected<void, ConsensusError> valid;
+            if (ancestors.has_value()) {
+                valid = node_.dag()->validate_shadow_batch(proof.finalized_proposal,
+                                                           batch->second,
+                                                           consensus_->configuration().maximum_batch_bytes,
+                                                           std::move(ancestors.value()));
+            } else {
+                valid = std::unexpected(ancestors.error());
+            }
+            if (valid.has_value()) {
+                valid = admit_batch_intents(proof.finalized_proposal, batch->second);
+            }
+            if (valid.has_value()) {
+                valid = consensus_->engine().stage_batch(batch->second);
+            }
+            if (!valid.has_value()) {
+                eWarning("[Shadow] Finality proof batch {} of height {} failed validation: {}",
+                         finalized_hash,
+                         proof.finalized_proposal.header.height,
+                         std::to_underlying(valid.error()));
                 return;
             }
 

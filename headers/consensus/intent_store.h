@@ -91,6 +91,9 @@ namespace ExtraChain::Consensus {
             std::string_view intent_hash);
         // A full state replayed again from the activation: committed nonces and the applied checkpoint go
         std::expected<void, ConsensusError> reset_finalized_state();
+        // A full node that ran light kept the nonces of its last snapshot: they go back to its applied height.
+        // Returns the number of senders set back
+        std::expected<std::size_t, ConsensusError> drop_light_nonces();
 
     private:
         std::filesystem::path        database_path_;

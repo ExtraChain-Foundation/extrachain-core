@@ -274,6 +274,24 @@ int main() {
         TEST_REQUIRE(restarted.load_committed_nonces().value().at(sender.id()) == 3);
         const auto again = restarted.apply_verified_light_state({ { sender.id(), 2 } }, {}, {}, "new chain");
         TEST_REQUIRE(!again.has_value() && again.error() == ConsensusError::InvalidNonce);
+
+        // A full node that ran light for a while: the nonces of the snapshot go back to its applied height
+        IntentStore switched(directory / "switched-intents.sqlite");
+        TEST_REQUIRE(switched.open().has_value());
+        TEST_REQUIRE_EQ(switched.drop_light_nonces().value(), std::size_t(0));
+        TEST_REQUIRE(switched
+                         .commit_finalized({ { taken, final_receipt } },
+                                           AppliedCheckpoint { .height = 5, .header_hash = "five" })
+                         .has_value());
+        TEST_REQUIRE(switched.apply_verified_light_state({ { sender.id(), 4 } }, {}, {}, "chain").has_value());
+        TEST_REQUIRE(switched.load_committed_nonces().value().at(sender.id()) == 4);
+        TEST_REQUIRE_EQ(switched.drop_light_nonces().value(), std::size_t(1));
+        TEST_REQUIRE(switched.load_committed_nonces().value().at(sender.id()) == 1);
+        TEST_REQUIRE_EQ(switched.load_applied_checkpoint().value().value().height, std::uint64_t(5));
+        TEST_REQUIRE_EQ(switched.drop_light_nonces().value(), std::size_t(0));
+        // A light client that turns full starts its nonces again, as a new node
+        TEST_REQUIRE_EQ(restarted.drop_light_nonces().value(), std::size_t(1));
+        TEST_REQUIRE(restarted.load_committed_nonces().value().empty());
     }
 
     node->cleanUp();

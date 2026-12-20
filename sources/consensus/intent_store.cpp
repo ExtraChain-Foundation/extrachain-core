@@ -394,6 +394,62 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
+    std::expected<std::size_t, ConsensusError> IntentStore::drop_light_nonces() {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open()) {
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        }
+        if (database_->select("SELECT height FROM consensus_applied_checkpoint WHERE slot = 'light'").empty()) {
+            return std::size_t { 0 };
+        }
+        const auto current =
+            database_->select("SELECT height FROM consensus_applied_checkpoint WHERE slot = 'current'");
+        if (current.size() > 1 || (current.size() == 1 && !current.front().contains("height"))) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        if (!database_->query("BEGIN IMMEDIATE TRANSACTION")) {
+            return std::unexpected(ConsensusError::StorageFailure);
+        }
+        const auto fail = [&]() -> std::expected<std::size_t, ConsensusError> {
+            database_->query("ROLLBACK");
+            return std::unexpected(ConsensusError::StorageFailure);
+        };
+        std::size_t dropped = 0;
+        const auto  rows    = database_->select("SELECT sender, nonce FROM consensus_intent_nonces");
+        if (current.empty()) {
+            // Without a full height the replay starts from the activation, as on a new node
+            if (!database_->query("DELETE FROM consensus_intent_nonces")) {
+                return fail();
+            }
+            dropped = rows.size();
+        }
+        for (const auto& row : current.empty() ? std::vector<DbRow> {} : rows) {
+            if (!row.contains("sender") || !row.contains("nonce")) {
+                return fail();
+            }
+            const auto final = database_->select("SELECT max(nonce) AS nonce FROM consensus_final_nonces "
+                                                 "WHERE sender = :sender AND height <= :height",
+                                                 "consensus_final_nonces",
+                                                 { { "sender", row.at("sender") },
+                                                   { "height", current.front().at("height") } });
+            // A sender without a final request in the kept heights keeps the nonce of the snapshot
+            if (final.size() != 1 || !final.front().contains("nonce") || final.front().at("nonce").empty()
+                || final.front().at("nonce") == row.at("nonce")) {
+                continue;
+            }
+            if (!database_->replace("consensus_intent_nonces",
+                                    { { "sender", row.at("sender") }, { "nonce", final.front().at("nonce") } })) {
+                return fail();
+            }
+            ++dropped;
+        }
+        if (!database_->query("DELETE FROM consensus_applied_checkpoint WHERE slot = 'light'")
+            || !database_->query("COMMIT")) {
+            return fail();
+        }
+        return dropped;
+    }
+
     std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> IntentStore::load_committed_nonces() {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {
