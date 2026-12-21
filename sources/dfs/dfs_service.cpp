@@ -2303,6 +2303,14 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         || !row.contains("status") || row.at("sign").size() != crypto_sign_BYTES
         || (row.at("status") != "0" && row.at("status") != "1") || !ActorId::create(row.at("actor")).has_value())
         return false;
+    // A peer awaiting an update writes only a row of the public user names of a service
+    if (requires_update(std::string(peer))) {
+        const auto catalog =
+            Dfs::Tables::DirsFile::ActorSpace::get_dir_row(dirs_manager_.get_db_instance(), owner_id, file_id);
+        if (!startup_metadata_actors_.contains(owner_id) || !catalog.has_value()
+            || !Dfs::legacy_writable_vector(catalog.value()))
+            return false;
+    }
     const auto   &text      = row.at("timestamp");
     std::uint64_t timestamp = 0;
     const auto    parsed    = std::from_chars(text.data(), text.data() + text.size(), timestamp);

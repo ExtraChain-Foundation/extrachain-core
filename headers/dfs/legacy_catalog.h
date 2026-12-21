@@ -155,6 +155,12 @@ namespace Dfs {
         return legacy_public_row(row);
     }
 
+    // The only vector an old client writes to: the public user names, where its messenger stops until one is set
+    inline bool legacy_writable_vector(const DirRow &row) {
+        return row.type == FileType::Vector && row.folder == Basic::TEMPLATE_VECTOR && row.name == "Usernames"
+               && legacy_public_row(row).has_value();
+    }
+
     inline std::optional<LegacyFileRow> legacy_public_file(const DirRow &row, const Actor<KeyPrivate> &owner) {
         if (row.owner_id != owner.id() || row.actor_id != owner.id() || row.type != FileType::File
             || row.encryption || row.state != FileState::Ready || row.metadata_revision == 0)

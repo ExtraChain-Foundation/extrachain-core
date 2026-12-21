@@ -49,7 +49,8 @@ namespace Network {
         case MessageType::DfsFileFragment:
             return !incoming && (status == MessageStatus::NoStatus || status == MessageStatus::Response);
         case MessageType::DfsVectorAdd:
-            return !incoming && status == MessageStatus::NoStatus; // Only rows the node addresses to it itself
+            // Out: rows the node addresses to it itself; in: its own name only (DfsService::network_vector_add)
+            return status == MessageStatus::NoStatus;
         default:
             return false;
         }

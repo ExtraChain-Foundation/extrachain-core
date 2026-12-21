@@ -4,6 +4,7 @@
 
 #include "core/extrachain_node.h"
 #include "chain/actor_index.h"
+#include "dfs/dfs_service.h"
 #include "network/network_service.h"
 #include "managers/account_controller.h"
 #include "utils/exc_utils.h"
@@ -317,9 +318,10 @@ int main() {
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(type, status, false));
         }
     }
-    // A vector row only leaves for an old peer: it follows a service vector and writes nothing here
+    // A vector row leaves for an old peer as it follows a service vector, and comes in only as its name
     for (const auto status : { MessageStatus::NoStatus, MessageStatus::Request, MessageStatus::Response }) {
-        TEST_REQUIRE(!Network::restricted_peer_message_allowed(MessageType::DfsVectorAdd, status, true));
+        TEST_REQUIRE(Network::restricted_peer_message_allowed(MessageType::DfsVectorAdd, status, true)
+                     == (status == MessageStatus::NoStatus));
         TEST_REQUIRE(Network::restricted_peer_message_allowed(MessageType::DfsVectorAdd, status, false)
                      == (status == MessageStatus::NoStatus));
     }
@@ -362,6 +364,31 @@ int main() {
         const auto sources   = node->network()->active_data_peer_identifiers();
         TEST_REQUIRE(std::ranges::find(connected, restricted->identifier()) != connected.end());
         TEST_REQUIRE(std::ranges::find(sources, restricted->identifier()) == sources.end());
+        // Of all the public vectors of a service, it writes only into the user names: its messenger stops until
+        // a name is set
+        const ActorId service("46710a2d823c23db9fc2ac01e0f84212a8128373");
+        const auto    self   = node->account_controller()->system_actor().id();
+        const auto    legacy = [&](const std::string& name) {
+            const auto stored = node->dfs()->store_dictionary(self, self, name);
+            TEST_REQUIRE(stored.has_value());
+            const auto file = stored.value().file_id;
+            TEST_REQUIRE(node->dfs()->get_db_instance()->query(
+                "UPDATE ActorsFiles SET owner_id='" + service.to_string() + "', actor_id='" + service.to_string()
+                + "', folder=':Vector', type=30, state=2, hash='ab', metadata_revision=0, template_hash='' "
+                + "WHERE file_id='" + file + "'"));
+            return file;
+        };
+        const auto  names = legacy("Usernames");
+        const auto  paid  = legacy("RaccoonSubscription");
+        const DbRow name { { "id", self.to_string() },
+                           { "actor", self.to_string() },
+                           { "sign", std::string(crypto_sign_BYTES, 's') },
+                           { "timestamp", "1" },
+                           { "status", "1" },
+                           { "name", "old" } };
+        TEST_REQUIRE(node->dfs()->network_vector_add(service, names, name, restricted->identifier(), { }));
+        TEST_REQUIRE(!node->dfs()->network_vector_add(service, paid, name, restricted->identifier(), { }));
+        TEST_REQUIRE(node->dfs()->network_vector_add(service, paid, name, std::string(64, 'd'), { }));
         Responder target(node->network());
         target.add_identifier(restricted->identifier());
         for (const auto mode : { SendMode::Focused,
