@@ -315,7 +315,12 @@ asio::awaitable<void> WebSocketService::read_loop() {
         }
 
         if (websocket_->got_text()) {
-            eWarning("[WS] Unexpected text message after activation from {}", ip_);
+            // An old client sends its error code as text before it closes the connection
+            if (peer_meta_.update_required) {
+                eLog("[WS] Text message after activation from {}: an outdated peer closing on its error", ip_);
+            } else {
+                eWarning("[WS] Unexpected text message after activation from {}", ip_);
+            }
         } else {
             std::vector<std::uint8_t> raw(buffer.size());
             asio::buffer_copy(asio::buffer(raw), buffer.data());
