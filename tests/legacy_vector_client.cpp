@@ -127,6 +127,16 @@ int main() {
     hidden          = catalog(file);
     hidden.actor_id = stranger.id();
     TEST_REQUIRE(!Dfs::legacy_public_vector(hidden).has_value());
+    TEST_REQUIRE(!Dfs::legacy_public_row(hidden).has_value());
+
+    // The service template the old messenger waits for goes to it as well, a folder does not
+    auto shared   = catalog(file);
+    shared.type   = Dfs::FileType::File;
+    shared.folder = Dfs::Basic::TEMPLATE_COLLECTION_TEMPLATE;
+    shared.name   = "Usernames";
+    TEST_REQUIRE(Dfs::legacy_public_row(shared).has_value() && !Dfs::legacy_public_vector(shared).has_value());
+    shared.type = Dfs::FileType::Folder;
+    TEST_REQUIRE(!Dfs::legacy_public_row(shared).has_value());
 
     // Anyone may still add a key to a dictionary; the old app would take such a row for the owner's word
     {

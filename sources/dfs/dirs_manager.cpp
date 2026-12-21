@@ -616,7 +616,8 @@ void DirsManager::network_request_legacy_files(const std::vector<ActorId> &owner
         if (ticket->stopped())
             return;
         std::vector<std::pair<ActorId, std::vector<Dfs::LegacyFileRow>>> response;
-        // An old client finds a service dictionary by its catalog row and asks for the content after
+        // An old client finds a service dictionary by its catalog row and asks for the content after; its messenger
+        // waits for the Usernames template of the service as well
         for (const auto &service : services) {
             const auto rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db_, service);
             if (!rows.has_value())
@@ -627,7 +628,7 @@ void DirsManager::network_request_legacy_files(const std::vector<ActorId> &owner
                     return;
                 if (vectors.size() >= Dfs::CatalogPageRows)
                     break;
-                const auto converted = Dfs::legacy_public_vector(row);
+                const auto converted = Dfs::legacy_public_row(row);
                 if (converted.has_value())
                     vectors.push_back(converted.value());
             }
