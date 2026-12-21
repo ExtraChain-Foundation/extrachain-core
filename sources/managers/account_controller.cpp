@@ -191,6 +191,13 @@ bool AccountController::load_profile(const ActorId                &actor_id,
                 }
             }
 
+            // As with an old profile above: a seed imported where the network never saw it stays unknown otherwise
+            for (const auto &actor : profile.actors()) {
+                if (node->actor_index()->read_by_id(actor.id()).isEmpty()) {
+                    node->actor_index()->save_actor(actor.to_public());
+                }
+            }
+
             profiles_.push_back(profile);
             current_profile_ = try_new->actors()[0].id();
             insert_to_profile_set(try_new->actors()[0].id());
