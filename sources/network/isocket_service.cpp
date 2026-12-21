@@ -177,7 +177,7 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
 
     if (peer_meta_.update_required) {
         peer_meta_.capabilities.clear();
-        eWarning("[Socket] Peer {} requires an update to {}: restricted data access; Shadow and rewards disabled",
+        eInfo("[Socket] Peer {} requires an update to {}: restricted data access; Shadow and rewards disabled",
                  identifier_,
                  extrachain_node_version);
     }
