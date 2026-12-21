@@ -155,7 +155,8 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                 return;
             }
         }
-        auto peers = node->network()->active_connection_identifiers();
+        // An outdated peer only reads: the requests to it reached no connected target
+        auto peers = node->network()->active_data_peer_identifiers();
         if (peers.empty())
             return;
         std::ranges::sort(peers);
@@ -198,7 +199,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         }
         auto& seen = lacking ? refusal.lacking : refusal.peers;
         seen.insert(peer);
-        const auto connected = node->network()->active_connection_identifiers().size();
+        const auto connected = node->network()->active_data_peer_identifiers().size();
         if (seen.size() < (lacking ? connected : std::min<std::size_t>(connected, 2))) {
             return;
         }
@@ -252,7 +253,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             refusals.erase(link);
             node->dfs()->network_response_content_vector(client.metadata);
         } else if (++failures[link]
-                   >= std::max<std::size_t>(node->network()->active_connection_identifiers().size(), 2)) {
+                   >= std::max<std::size_t>(node->network()->active_data_peer_identifiers().size(), 2)) {
             failures.erase(link);
         } else {
             if (failures.size() > 4096)

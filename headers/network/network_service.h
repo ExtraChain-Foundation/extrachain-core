@@ -368,6 +368,8 @@ public:
     int                      active_connections_count();
     int                      max_connections() const;
     std::vector<std::string> active_connection_identifiers() const;
+    // Active peers that answer data requests: a peer awaiting an update only reads
+    std::vector<std::string> active_data_peer_identifiers() const;
     std::vector<std::string> active_full_peer_identifiers() const;
     // Messages waiting in the outbound queue to this peer, or nothing when it is not connected
     std::optional<std::size_t> queued_messages(std::string_view identifier) const;

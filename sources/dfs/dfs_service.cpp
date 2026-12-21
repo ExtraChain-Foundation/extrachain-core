@@ -1825,7 +1825,7 @@ void DfsService::request_collection(const Dfs::FileLink &link, const std::string
                               if (!catalog.has_value() || catalog.value().type != Dfs::FileType::Collection
                                   || catalog.value().state == Dfs::FileState::Removed)
                                   return;
-                              auto peers = node->network()->active_connection_identifiers();
+                              auto peers = node->network()->active_data_peer_identifiers();
                               if (peers.empty())
                                   return;
                               std::ranges::sort(peers);
@@ -3473,7 +3473,7 @@ bool DfsService::refresh_actors(const std::vector<ActorId> &actors) {
         return false;
     }
 
-    auto identifiers = node->network()->active_connection_identifiers();
+    auto identifiers = node->network()->active_data_peer_identifiers();
     if (identifiers.empty()) {
         eLog("[Dfs] Targeted actor refresh deferred: no active connections");
         return false;
@@ -3510,7 +3510,7 @@ bool DfsService::refresh_actors(const std::vector<ActorId> &actors) {
                 if (staged_startup_response_count() != responses_before) {
                     return;
                 }
-                auto identifiers = node->network()->active_connection_identifiers();
+                auto identifiers = node->network()->active_data_peer_identifiers();
                 for (const auto &identifier : identifiers) {
                     eWarning("[Dfs] Targeted actor refresh fallback to full sync: identifier={}", identifier);
                     dirs_manager_.temp_sync_all(identifier);

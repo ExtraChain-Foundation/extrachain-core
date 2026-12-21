@@ -357,6 +357,11 @@ int main() {
             connections->insert(restricted);
         }
         TEST_REQUIRE(node->network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY).empty());
+        // It is connected, yet no data source: a download request to it reached no connected target
+        const auto connected = node->network()->active_connection_identifiers();
+        const auto sources   = node->network()->active_data_peer_identifiers();
+        TEST_REQUIRE(std::ranges::find(connected, restricted->identifier()) != connected.end());
+        TEST_REQUIRE(std::ranges::find(sources, restricted->identifier()) == sources.end());
         Responder target(node->network());
         target.add_identifier(restricted->identifier());
         for (const auto mode : { SendMode::Focused,

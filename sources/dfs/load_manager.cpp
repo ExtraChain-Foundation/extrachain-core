@@ -495,7 +495,7 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                     // Add all active connections as potential sources
                     auto connections_locked = *node->network()->connections();
                     for (const auto& socket : *connections_locked) {
-                        if (!socket || !socket->is_active())
+                        if (!socket || !socket->is_active() || socket->peer_meta().update_required)
                             continue;
                         const auto& conn_id = socket->identifier();
                         if (conn_id.empty())
@@ -1004,7 +1004,8 @@ void LoadManager::add_to_queue(const ActorId&     owner_id,
     if (is_forced) {
         auto connections_locked = *node->network()->connections();
         for (const auto& socket : *connections_locked) {
-            if (!socket || !socket->is_active()) {
+            // An outdated peer only reads: a request to it reached no connected target
+            if (!socket || !socket->is_active() || socket->peer_meta().update_required) {
                 continue;
             }
 
