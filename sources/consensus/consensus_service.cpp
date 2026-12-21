@@ -3949,7 +3949,10 @@ namespace ExtraChain::Consensus {
             // expected (2–14 a minute on each node) and hid the refusals that matter
             if (vote.error() == ConsensusError::UnsafeProposal && st.last_voted_view >= proposal.header.view) {
                 eDebug("{}", line);
-            } else if (catching_up()) {
+            } else if (const bool late = vote.error() == ConsensusError::UnsafeProposal
+                                         && st.current_view > proposal.header.view;
+                       late || catching_up()) {
+                // A proposal of a view decided without this node came late: its missed vote is the whole story
                 eLog("{}", line);
             } else {
                 eWarning("{}", line);
