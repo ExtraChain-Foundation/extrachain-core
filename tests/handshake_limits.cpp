@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
             2s));
 
         std::vector<std::shared_ptr<Pending>> placeholders;
-        for (unsigned i = 0; i < 32; ++i) {
+        for (unsigned i = 0; i < 128; ++i) {
             auto pending = std::make_shared<Pending>(*node->network());
             node->network()->connections()->insert(pending);
             placeholders.push_back(pending);

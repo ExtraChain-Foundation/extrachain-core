@@ -53,6 +53,39 @@ namespace {
     constexpr std::size_t  LIVE_DAG_BATCH_MAX_BYTES        = 128 * 1024;
     constexpr int          LIVE_DAG_BATCH_DELAY_MS         = 5;
 
+    // The first key of the map went when it was full: with ids in order, a flood of high ones kept every honest id
+    // out, and each copy of a message was handled and passed on again
+    template <class Map>
+    void forget_oldest(Map &entries, std::deque<std::string> &order, const std::string &added, std::size_t limit) {
+        order.push_back(added);
+        while (order.size() > std::max<std::size_t>(limit, 1)) {
+            entries.erase(order.front());
+            order.pop_front();
+        }
+    }
+
+    constexpr std::size_t MaximumPendingAccepts = 128;
+    // A peer shares a few addresses at a time, as numbers: names were dialled one behind another through its DNS
+    constexpr std::size_t MaximumSharedAddresses = 64;
+    // Below this size a payload cannot grow into much memory
+    constexpr std::size_t UnboundedPayload = 64 * 1024;
+
+    // The host of an IPv4 address, and the network an IPv6 host is given as a whole
+    std::string address_block(const std::string &ip) {
+        boost::system::error_code error;
+        const auto                address = boost::asio::ip::make_address(ip, error);
+        if (error || address.is_v4() || address.to_v6().is_v4_mapped())
+            return ip;
+        const auto bytes = address.to_v6().to_bytes();
+        return std::string(bytes.begin(), bytes.begin() + 8);
+    }
+
+    bool is_ip_literal(std::string_view host) {
+        boost::system::error_code error;
+        static_cast<void>(boost::asio::ip::make_address(std::string(host), error));
+        return !error;
+    }
+
     bool is_migration_protocol_transaction(std::string_view payload) {
         const auto decode = [&](WireFormat::Mode mode) -> std::optional<Transaction> {
             WireFormat::Scope scope(mode);
@@ -185,10 +218,18 @@ NetworkService::CustomMessageEvent &NetworkService::custom_message_event() noexc
 }
 
 std::string NetworkService::public_ip() const {
+    std::lock_guard lock(public_ip_mutex_);
     return public_ip_;
 }
 
-void NetworkService::set_public_ip(const std::string &reported_ip) {
+// One peer could tell a node the address of another as its own, and the node never dialled that one again
+bool NetworkService::is_confirmed_public_ip(const std::string &host) const {
+    std::lock_guard lock(public_ip_mutex_);
+    const auto      reporters = public_ip_reporters_.find(host);
+    return reporters != public_ip_reporters_.end() && reporters->second.size() >= 2;
+}
+
+void NetworkService::set_public_ip(const std::string &reported_ip, const std::string &reporter) {
     if (reported_ip.empty()) {
         return;
     }
@@ -198,7 +239,17 @@ void NetworkService::set_public_ip(const std::string &reported_ip) {
         return;
     }
 
+    std::lock_guard lock(public_ip_mutex_);
     public_ip_ = new_public_ip;
+    if (!reporter.empty()) {
+        if (public_ip_reporters_.size() >= 32 && !public_ip_reporters_.contains(new_public_ip)) {
+            public_ip_reporters_.clear();
+        }
+        auto &reporters = public_ip_reporters_[new_public_ip];
+        if (reporters.size() < 16) {
+            reporters.insert(reporter);
+        }
+    }
 }
 
 ActorId NetworkService::local_network_id() const {
@@ -298,7 +349,7 @@ void NetworkService::peer_authenticated(std::string_view identifier, std::string
     Responder responder(this);
     responder.add_identifier(std::string(identifier));
     node->actor_index()->send_system_actor(responder);
-    set_public_ip(std::string(public_ip));
+    set_public_ip(std::string(public_ip), std::string(identifier));
 }
 
 std::uint16_t NetworkService::local_server_port() const {
@@ -524,7 +575,7 @@ void NetworkService::reconnection() {
             break;
         }
         const bool own_endpoint =
-            endpoint.port == ws_port_ && (endpoint.host == public_ip_ || is_own_address(endpoint.host));
+            endpoint.port == ws_port_ && (is_confirmed_public_ip(endpoint.host) || is_own_address(endpoint.host));
         if (own_endpoint || dialed.contains(endpoint) || failed_ips_.contains(endpoint.host)
             || is_avoided_peer(endpoint.host)) {
             continue;
@@ -545,6 +596,7 @@ void NetworkService::reconnection() {
 void NetworkService::learn_address(std::string_view listed, std::string_view sender_ip) {
     const auto endpoint = Network::parse_endpoint(listed, ExtraChain::Core::DefaultPeerPort);
     if (!endpoint.has_value() || failed_ips_.contains(endpoint.value().host)
+        || (listed != sender_ip && !is_ip_literal(endpoint.value().host))
         || (Network::is_loopback(endpoint.value().host) && !Network::is_loopback(sender_ip))) {
         return;
     }
@@ -609,6 +661,10 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
         }
         if (!message.reservation)
             message.reservation = incoming_budget_.reserve_waiting(identifier, message.data.size());
+        // Two peers could fill the shared budget, and every other one was dropped with its next frame: it waits
+        // now
+        if (!message.reservation && incoming_budget_.has_share(identifier, message.data.size()))
+            return false;
         if (!message.reservation) {
             eWarning("[Network] Inbound byte or waiting-frame budget exhausted for {}: message={} bytes",
                      identifier,
@@ -833,20 +889,27 @@ void NetworkService::start_network() {
                                      const auto  ip      = ExtraChain::Core::peer_address(endpoint.address());
                                      std::size_t pending = 0;
                                      std::size_t pending_from_ip = 0;
-                                     std::size_t active          = 0;
+                                     std::size_t active            = 0;
+                                     std::size_t active_from_range = 0;
+                                     const auto  block             = address_block(ip);
                                      for (const auto &connection : connection_snapshot()) {
                                          if (connection->is_closed()) {
                                              continue;
                                          }
                                          if (connection->is_active()) {
                                              ++active;
+                                             active_from_range += address_block(connection->ip()) == block ? 1 : 0;
                                          } else {
                                              ++pending;
-                                             pending_from_ip += connection->ip() == ip ? 1 : 0;
+                                             pending_from_ip += address_block(connection->ip()) == block ? 1 : 0;
                                          }
                                      }
-                                     if (active >= static_cast<std::size_t>(max_connections()) || pending >= 32
-                                         || pending_from_ip >= 4) {
+                                     // One host took every place with free identities, and the node itself could
+                                     // not dial out then. Phones behind one carrier address still fit in a share
+                                     const auto limit = static_cast<std::size_t>(std::max(max_connections(), 1));
+                                     if (active + limit / 16 >= limit
+                                         || active_from_range >= std::max<std::size_t>(limit / 8, 8)
+                                         || pending >= MaximumPendingAccepts || pending_from_ip >= 4) {
                                          socket.close(error);
                                          return;
                                      }
@@ -1707,10 +1770,10 @@ void NetworkService::send_broadcast_message_further(const NetworkPackageStorage 
     network_forwarded_messages_locked->emplace(message_edited.message_id,
                                                std::make_pair(package_data.prev_identifier,
                                                               std::chrono::steady_clock::now()));
-    const auto max_entries = node->runtime_limits().cached_transactions;
-    while (network_forwarded_messages_locked->size() > max_entries) {
-        network_forwarded_messages_locked->erase(network_forwarded_messages_locked->begin());
-    }
+    forget_oldest(*network_forwarded_messages_locked,
+                  forwarded_order_,
+                  message_edited.message_id,
+                  node->runtime_limits().cached_transactions);
     schedule_cache_cleanup();
 }
 
@@ -1874,10 +1937,7 @@ bool NetworkService::check_message_count(const std::string &msg) {
 
     if (it == msg_hash_list_.end()) {
         msg_hash_list_.emplace(hashMsg, std::make_pair(0, std::chrono::steady_clock::now()));
-        const auto max_entries = node->runtime_limits().cached_transactions;
-        while (msg_hash_list_.size() > max_entries) {
-            msg_hash_list_.erase(msg_hash_list_.begin());
-        }
+        forget_oldest(msg_hash_list_, msg_hash_order_, hashMsg, node->runtime_limits().cached_transactions);
         schedule_cache_cleanup();
     } else {
         if (connections_->empty() || it->second.first == connections_->size() - 1) {
@@ -1923,7 +1983,6 @@ std::optional<Actor<KeyPublic>> NetworkService::envelope_actor(const ActorId &ac
 }
 
 void NetworkService::retry_envelopes(const ActorId &actor_id) {
-    std::vector<PendingEnvelope> ready;
     {
         std::lock_guard lock(envelope_actors_mutex_);
         envelope_actor_misses_.erase(actor_id.to_string());
@@ -1933,15 +1992,36 @@ void NetworkService::retry_envelopes(const ActorId &actor_id) {
                 return false;
             }
             pending_envelope_bytes_ -= pending.message.size();
-            ready.push_back(std::move(pending));
+            ready_envelopes_.push_back(std::move(pending));
             return true;
         });
     }
-    for (const auto &pending : ready) {
-        if (std::chrono::steady_clock::now() - pending.received < std::chrono::seconds(30)) {
-            message_received(pending.message, pending.ip, pending.identifier);
-        }
+    // A waiting envelope can carry the actor that the next one waits for: called from within, 256 of them were as
+    // many calls deep
+    if (retrying_envelopes_) {
+        return;
     }
+    retrying_envelopes_ = true;
+    try {
+        while (true) {
+            PendingEnvelope pending;
+            {
+                std::lock_guard lock(envelope_actors_mutex_);
+                if (ready_envelopes_.empty()) {
+                    break;
+                }
+                pending = std::move(ready_envelopes_.front());
+                ready_envelopes_.pop_front();
+            }
+            if (std::chrono::steady_clock::now() - pending.received < std::chrono::seconds(30)) {
+                message_received(pending.message, pending.ip, pending.identifier);
+            }
+        }
+    } catch (...) {
+        retrying_envelopes_ = false;
+        throw;
+    }
+    retrying_envelopes_ = false;
 }
 
 bool NetworkService::verify_envelope(const MessageBody &message_body,
@@ -2055,6 +2135,16 @@ void NetworkService::message_received(const std::string &message,
     default:
         break;
     }
+    // A list of empty elements takes 24 times its size once it is read: 72 MB asked for 1.8 GB
+    if (payload_limit == 0 && message_body.data.size() > UnboundedPayload) {
+        const auto elements = UnboundedPayload + message_body.data.size() / 8;
+        if (!MessagePack::has_bounded_structure(message_body.data, elements, elements, 16)) {
+            eLog("[NetworkService] A {} of {} bytes is built to fill the memory: dropped",
+                 message_body.message_type,
+                 message_body.data.size());
+            return;
+        }
+    }
     if (payload_limit != 0
         && (message_body.data.size() > payload_limit
             || !MessagePack::has_bounded_structure(message_body.data, 8192, 2048, 16)
@@ -2121,10 +2211,10 @@ void NetworkService::message_received(const std::string &message,
                 return;
             }
 
-            const auto max_entries = node->runtime_limits().cached_transactions;
-            while (messages_locked->size() > max_entries) {
-                messages_locked->erase(messages_locked->begin());
-            }
+            forget_oldest(*messages_locked,
+                          messages_order_,
+                          message_id,
+                          node->runtime_limits().cached_transactions);
         }
         schedule_cache_cleanup();
     } else if (status == MessageStatus::Response) {
@@ -2304,7 +2394,7 @@ void NetworkService::message_received(const std::string &message,
                 return;
             }
 
-            for (const auto &listed : deserialized_ips_result.value()) {
+            for (const auto &listed : deserialized_ips_result.value() | std::views::take(MaximumSharedAddresses)) {
                 learn_address(listed, ip);
             }
             schedule_reconnection(0);
@@ -2401,7 +2491,9 @@ void NetworkService::message_received(const std::string &message,
                 break;
             }
 
-            node->actor_index()->network_actors_response(actors_list_result.value());
+            if (!node->actor_index()->network_actors_response(actors_list_result.value(), identifier)) {
+                break;
+            }
             for (const auto &actor : actors_list_result.value()) {
                 if (actor.has_valid_id()) {
                     retry_envelopes(actor.id());
@@ -2427,7 +2519,9 @@ void NetworkService::message_received(const std::string &message,
                 break;
             }
 
-            node->actor_index()->network_actors_response(actors_list_result.value());
+            if (!node->actor_index()->network_actors_response(actors_list_result.value(), identifier)) {
+                break;
+            }
             for (const auto &actor : actors_list_result.value()) {
                 if (actor.has_valid_id()) {
                     retry_envelopes(actor.id());
@@ -3126,6 +3220,12 @@ void NetworkService::socket_error(Network::SocketServiceError error,
     if (error == Network::SocketServiceError::IncompatibleNetwork
         || error == Network::SocketServiceError::VersionTooOld
         || error == Network::SocketServiceError::VersionTooNew) {
+        // Only a peer that this node dialled is what stands at the address: a stranger behind the same address, or
+        // one using that node as its way out, had it struck from the book of every other node
+        if (direction != SocketDirection::Outgoing) {
+            connection_error_event_.publish(error, ip, identifier, error_data);
+            return;
+        }
         // A version mismatch can pass with an update and a restart, another network never becomes ours
         if (error == Network::SocketServiceError::IncompatibleNetwork) {
             address_book_.forget_host(ip);

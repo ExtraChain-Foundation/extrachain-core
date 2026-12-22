@@ -151,6 +151,16 @@ namespace ExtraChain::Core {
             boost::system::error_code error;
             auto                      socket =
                 co_await acceptor->async_accept(boost::asio::redirect_error(boost::asio::use_awaitable, error));
+            // A moment without free descriptors ended the listener until the next restart, without a word
+            if (error && error != boost::asio::error::operation_aborted && acceptor->is_open()
+                && !stopping_.load(std::memory_order_acquire)) {
+                eWarning("[NetworkRuntime] A connection was not accepted: {}", error.message());
+                boost::asio::steady_timer pause(co_await boost::asio::this_coro::executor,
+                                                std::chrono::milliseconds(500));
+                boost::system::error_code ignored;
+                co_await pause.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+                continue;
+            }
             if (error) {
                 if (acceptor_ == acceptor) {
                     listening_.store(false, std::memory_order_release);

@@ -146,6 +146,9 @@ private:
     mutable std::mutex                                         avoided_peers_mutex_;
     std::set<std::string>                                      avoided_peers_;
     std::unordered_map<std::string, std::pair<int, CacheTime>> msg_hash_list_;
+    std::deque<std::string>                                    msg_hash_order_;
+    std::deque<std::string>                                    messages_order_;
+    std::deque<std::string>                                    forwarded_order_;
 
     ExtraChain::Core::ExtraChainNode*                         node;
     std::string                                               local_ip_;
@@ -182,7 +185,10 @@ private:
     std::mutex                                                                           unreached_mutex_;
     std::map<MessageType, std::pair<std::chrono::steady_clock::time_point, std::size_t>> unreached_;
 
-    std::string public_ip_;
+    mutable std::mutex                           public_ip_mutex_;
+    std::string                                  public_ip_;
+    std::map<std::string, std::set<std::string>> public_ip_reporters_;
+    [[nodiscard]] bool                           is_confirmed_public_ip(const std::string& host) const;
     // Only an empty address book uses these addresses; they get no other right
     std::vector<std::string> seed_addresses_ =
 #if defined(EXTRACHAIN_NO_SEEDS)
@@ -208,6 +214,8 @@ private:
         std::chrono::steady_clock::time_point received;
     };
     std::vector<PendingEnvelope> pending_envelopes_;
+    std::deque<PendingEnvelope>  ready_envelopes_;
+    bool                         retrying_envelopes_     = false;
     std::size_t                  pending_envelope_bytes_ = 0;
     void                         retry_envelopes(const ActorId& actor_id);
 
@@ -451,7 +459,7 @@ public:
 
     CalculateTraffic* calculate_traffic() const;
     std::string       public_ip() const;
-    void              set_public_ip(const std::string& newPublic_ip);
+    void              set_public_ip(const std::string& newPublic_ip, const std::string& reporter = {});
 
     [[nodiscard]] ActorId     local_network_id() const override;
     void                      adopt_network_id(const ActorId& network_id) override;

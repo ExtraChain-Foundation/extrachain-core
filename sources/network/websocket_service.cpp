@@ -37,6 +37,7 @@ namespace websocket = beast::websocket;
 namespace {
     constexpr std::size_t MAX_HANDSHAKE_BYTES          = 8 * 1024;
     constexpr std::size_t MAX_INBOUND_MESSAGE_BYTES    = 72 * 1024 * 1024;
+    constexpr std::size_t MAX_OUTDATED_MESSAGE_BYTES   = 2 * 1024 * 1024;
     constexpr std::size_t ASYNC_CRYPTO_THRESHOLD_BYTES = 64 * 1024;
 
     std::uint64_t current_time_ms() {
@@ -180,7 +181,9 @@ asio::awaitable<void> WebSocketService::run_on_strand(bool accepted_socket) {
     }
 
     handshake_deadline_.cancel();
-    websocket_->read_message_max(MAX_INBOUND_MESSAGE_BYTES);
+    // An outdated peer only reads: it owes this node no large answer
+    websocket_->read_message_max(peer_meta_.update_required ? MAX_OUTDATED_MESSAGE_BYTES
+                                                            : MAX_INBOUND_MESSAGE_BYTES);
 
     const auto self = std::static_pointer_cast<WebSocketService>(shared_from_this());
     active_operations_.fetch_add(1, std::memory_order_acq_rel);
