@@ -506,6 +506,13 @@ add_test(NAME gateway-entry COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE
     $<TARGET_FILE:extrachain-gen-sections> $<TARGET_FILE:extrachain-node-run>)
 set_tests_properties(gateway-entry PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 
+# The stand script needs the date and the shell of Linux
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME shadow-epochs-live COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/shadow_epochs_live.py
+        $<TARGET_FILE_DIR:extrachain-node-run>)
+    set_tests_properties(shadow-epochs-live PROPERTIES TIMEOUT 700 RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
+endif ()
+
 add_core_test_executable(extrachain-mining-epoch mining_epoch.cpp)
 add_core_test_executable(extrachain-mining-format mining_format.cpp)
 add_test(NAME mining-format COMMAND extrachain-mining-format)

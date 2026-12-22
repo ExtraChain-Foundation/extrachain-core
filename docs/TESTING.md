@@ -270,6 +270,8 @@ exits and releases) act over hours to months. Two layers compress them:
   check round follows the epoch (half of it, 1 to 30 minutes); `EXC_SHADOW_CHECK_ROUND_MS` sets it.
   Set `EXC_STORAGE_UNITS` for the nodes so that the weight after the bootstrap epochs comes from
   proven storage, as on a real network.
+- `shadow-epochs-live` in the test suite is a short run of that stand: four nodes pass six epochs or more in two
+  minutes. It needs Linux and a `python3` of 3.14 in `PATH`, and is skipped without it.
 
 ---
 
