@@ -128,8 +128,8 @@ add_test(NAME audit-admission COMMAND extrachain-audit-admission)
 set_tests_properties(audit-admission PROPERTIES TIMEOUT 30)
 add_core_test_executable(extrachain-hostile-input hostile_input.cpp)
 foreach(case IN ITEMS
-        account-type closed-admission damaged-pack encrypted-remove endless-start file-name-text foreign-invite
-        known-token long-amount long-name moved-digit request-encodings request-text second-wallet unasked-accounts
+        account-type closed-admission conflicting-row damaged-pack encrypted-remove endless-start file-name-text foreign-invite
+        known-token long-amount long-name moved-digit older-export owner-of-a-key random-ids request-encodings request-text second-wallet unasked-accounts
         unknown-account)
     add_test(NAME hostile-${case} COMMAND extrachain-hostile-input ${case})
     set_tests_properties(hostile-${case} PROPERTIES TIMEOUT 120)

@@ -308,6 +308,16 @@ namespace {
         TEST_REQUIRE(BigNumberFloat::create("123456789012345678901234567890.5", NumeralBase::Dec).has_value());
     }
 
+    void random_ids() {
+        std::set<std::string> ids;
+        for (int count = 0; count < 200'000; ++count) {
+            ids.insert(Utils::generate_random_hex(20));
+        }
+        // With a 32-bit seed some 5 of them met
+        TEST_REQUIRE_EQ(ids.size(), std::size_t(200'000));
+        TEST_REQUIRE_EQ(Utils::generate_random_hex(7).size(), std::size_t(7));
+    }
+
     void long_name() {
         // std::regex ran out of stack here
         TEST_REQUIRE(!SqlValidator::validate_identifier(std::string(120'000, 'a')).has_value());
@@ -417,6 +427,106 @@ namespace {
         TEST_REQUIRE(dfs.dictionary_remove_value(quiet.owner.id(), file, "m1", quiet.owner.id()));
     }
 
+    struct SharedDictionary {
+        Quiet             quiet;
+        Actor<KeyPrivate> stranger = user();
+        std::string       file;
+
+        SharedDictionary() {
+            TEST_REQUIRE(quiet.node->actor_index()->save_actor(stranger.to_public()).has_value());
+            file =
+                quiet.node->dfs()->store_dictionary(quiet.owner.id(), quiet.owner.id(), "Shared").value().file_id;
+        }
+
+        [[nodiscard]] DfsVector vector() const {
+            return quiet.node->dfs()->make_vector(quiet.owner.id(), file).value().second;
+        }
+
+        [[nodiscard]] static DbRow row(DfsVector&               vector,
+                                       const Actor<KeyPrivate>& author,
+                                       const std::string&       key,
+                                       const std::string&       value,
+                                       std::uint64_t            timestamp) {
+            DbRow result { { "id", key },
+                           { "value", value },
+                           { "actor", author.id().to_string() },
+                           { "status", "1" },
+                           { "timestamp", std::to_string(timestamp) } };
+            result["sign"] = ByteArray(author.key().sign(vector.calculate_hash(result).first).value()).toString();
+            return result;
+        }
+
+        [[nodiscard]] std::optional<std::string> value(const std::string& key) const {
+            return quiet.node->dfs()->read_dictionary(quiet.owner.id(), file, key);
+        }
+    };
+
+    // A stranger wrote a key first, dated for the end of time: the owner of the dictionary still has the last word
+    void owner_of_a_key() {
+        SharedDictionary shared;
+        auto             vector = shared.vector();
+        const auto       held   = SharedDictionary::row(vector,
+                                                shared.stranger,
+                                                "avatar",
+                                                "stranger",
+                                                std::numeric_limits<std::int64_t>::max());
+        TEST_REQUIRE(vector.local_add(held, true).has_value());
+        TEST_REQUIRE_EQ(shared.value("avatar").value(), std::string("stranger"));
+        const auto& owner = shared.quiet.owner.id();
+        TEST_REQUIRE(shared.quiet.node->dfs()->dictionary_set_value(owner, shared.file, "avatar", "owner", owner));
+        TEST_REQUIRE_EQ(shared.value("avatar").value(), std::string("owner"));
+        static_cast<void>(vector.local_add(held, true));
+        TEST_REQUIRE_EQ(shared.value("avatar").value(), std::string("owner"));
+    }
+
+    // One row that cannot go in does not hold the others of its page
+    void conflicting_row() {
+        SharedDictionary shared;
+        auto             vector = shared.vector();
+        const auto&      owner  = shared.quiet.owner.id();
+        TEST_REQUIRE(shared.quiet.node->dfs()->dictionary_set_value(owner, shared.file, "taken", "owner", owner));
+        auto package    = vector.generate_content_package_empty().value();
+        package.content = {
+            SharedDictionary::row(vector, shared.stranger, "first", "1", 1000),
+            SharedDictionary::row(vector, shared.stranger, "taken", "stranger", Utils::current_date_ms() + 60'000),
+            SharedDictionary::row(vector, shared.stranger, "zlast", "3", 1000),
+        };
+        TEST_REQUIRE(vector.handle_package(package));
+        TEST_REQUIRE_EQ(shared.value("first").value(), std::string("1"));
+        TEST_REQUIRE_EQ(shared.value("taken").value(), std::string("owner"));
+        TEST_REQUIRE_EQ(shared.value("zlast").value(), std::string("3"));
+    }
+
+    // An export from before a wallet was made comes back over the profile that has it
+    void older_export() {
+        Home home;
+        auto node = std::make_unique<CoreNode>(false, true, 0);
+        node->process();
+        const auto system = user();
+        const auto main   = user();
+        const auto wallet = user();
+        auto       here   = PrivateProfile::create(system, main, "password", node.get());
+        here.add_wallet(wallet);
+        const ImportedUser old { .system        = system.id(),
+                                 .main          = main.id(),
+                                 .actors        = { system, main },
+                                 .imports       = {},
+                                 .wallet_names  = {},
+                                 .creation_date = 1,
+                                 .modified_date = 1 };
+        static_cast<void>(PrivateProfile::import(old, "password", node.get()));
+        const auto merged = PrivateProfile::load(system.id(), "password", node.get());
+        TEST_REQUIRE_EQ(merged.actors().size(), std::size_t(3));
+        TEST_REQUIRE(merged.get_actor(wallet.id()).has_value());
+
+        static_cast<void>(PrivateProfile::import(old, "another password", node.get()));
+        std::size_t kept = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(Profiles::folder)) {
+            kept += entry.path().filename().string().find(".before-import-") != std::string::npos ? 1 : 0;
+        }
+        TEST_REQUIRE_EQ(kept, std::size_t(1));
+    }
+
     void moved_digit() {
         Home home;
         auto node = std::make_unique<CoreNode>(false, false, 0);
@@ -468,14 +578,26 @@ namespace {
 
 int main(int argc, char* argv[]) {
     const std::map<std::string, std::function<void()>, std::less<>> all {
-        { "account-type", account_type },         { "closed-admission", closed_admission },
-        { "damaged-pack", damaged_pack },         { "encrypted-remove", encrypted_remove },
-        { "endless-start", endless_start },       { "file-name-text", file_name_text },
-        { "foreign-invite", foreign_invite },     { "known-token", known_token },
-        { "long-amount", long_amount },           { "long-name", long_name },
-        { "moved-digit", moved_digit },           { "request-encodings", request_encodings },
-        { "request-text", request_text },         { "second-wallet", second_wallet },
-        { "unasked-accounts", unasked_accounts }, { "unknown-account", unknown_account },
+        { "account-type", account_type },
+        { "closed-admission", closed_admission },
+        { "conflicting-row", conflicting_row },
+        { "damaged-pack", damaged_pack },
+        { "encrypted-remove", encrypted_remove },
+        { "endless-start", endless_start },
+        { "file-name-text", file_name_text },
+        { "foreign-invite", foreign_invite },
+        { "known-token", known_token },
+        { "long-amount", long_amount },
+        { "long-name", long_name },
+        { "moved-digit", moved_digit },
+        { "older-export", older_export },
+        { "owner-of-a-key", owner_of_a_key },
+        { "request-encodings", request_encodings },
+        { "random-ids", random_ids },
+        { "request-text", request_text },
+        { "second-wallet", second_wallet },
+        { "unasked-accounts", unasked_accounts },
+        { "unknown-account", unknown_account },
     };
     TEST_REQUIRE_EQ(argc, 2);
     TEST_REQUIRE(all.contains(std::string_view(argv[1])));
