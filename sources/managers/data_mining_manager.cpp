@@ -104,6 +104,19 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
     std::uint64_t                                                progress_certificates = UINT64_MAX;
     std::uint64_t                                                progress_finalized    = UINT64_MAX;
     std::chrono::steady_clock::time_point                        progress_attempt { };
+    // One pass waits at a time
+    std::atomic_bool                                   progress_posted = false;
+    std::atomic_bool                                   pass_wanted     = false;
+    std::atomic_bool                                   unsaved         = false;
+    std::atomic<std::chrono::steady_clock::time_point> saved_at { std::chrono::steady_clock::time_point {} };
+    // Whether the file of a job is there, looked at once a minute, and the name of its dataset. Guarded by
+    // progress_mutex
+    struct Seen {
+        std::chrono::steady_clock::time_point at;
+        bool                                  present = false;
+        std::string                           identity;
+    };
+    std::map<std::string, Seen>                                  seen;
     std::map<std::string, LocalJob>                              jobs;
     std::string                                                  last_submitted_job;
     // The proof request sent for each open epoch; only advance() touches it.
@@ -123,6 +136,20 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
 
     explicit Work(ExtraChain::Core::ExtraChainNode* value)
         : node(value) {
+    }
+
+    Seen& look(const std::string& key, const LocalJob& job, const ActorId& network) {
+        auto&      entry = seen[key];
+        const auto now   = std::chrono::steady_clock::now();
+        if (entry.at.time_since_epoch().count() == 0 || now - entry.at > std::chrono::seconds(60)) {
+            std::error_code error;
+            const auto      size = std::filesystem::file_size(Dfs::Path::filePath(job.owner, job.file_id), error);
+            entry.present        = !error && size == job.bytes;
+            entry.at             = now;
+        }
+        if (entry.identity.empty() && job.dataset.has_value())
+            entry.identity = storage_dataset_id(network, job.dataset.value()).value_or(std::string {});
+        return entry;
     }
 
     void save() {
@@ -194,6 +221,26 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
         prepare_next();
     }
 
+    // Every stored and every removed file wanted a pass and the whole list written: a burst of them gets one
+    void post_pass(bool consensus_progress) {
+        if (!consensus_progress)
+            pass_wanted = true;
+        if (progress_posted.exchange(true))
+            return;
+        node->post_storage([self = shared_from_this()] {
+            self->progress_posted = false;
+            self->discover();
+            self->prepare_next();
+            self->advance(!self->pass_wanted.exchange(false));
+            const auto now = std::chrono::steady_clock::now();
+            if (self->unsaved && now - self->saved_at.load() > std::chrono::seconds(2)) {
+                self->saved_at = now;
+                self->unsaved  = false;
+                self->save();
+            }
+        });
+    }
+
     void missing(const ActorId& owner, const std::string& file_id) {
         {
             std::lock_guard lock(mutex);
@@ -203,8 +250,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                 if (job.owner == owner && job.file_id == file_id)
                     job.available = false;
         }
-        save();
-        advance();
+        unsaved = true;
+        post_pass(false);
     }
 
     void prepare_next() {
@@ -287,8 +334,8 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                         }
                     }
                 }
-                self->save();
-                self->advance();
+                self->unsaved = true;
+                self->post_pass(false);
                 self->prepare_next();
             });
         });
@@ -331,6 +378,10 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
             return;
         if (!node->account_controller()->has_current_profile() || node->consensus() == nullptr)
             return;
+        // Requests of a node that catches up are dated by heights long gone: every validator refused them, some
+        // two a second for as long as it took
+        if (node->consensus()->behind_network())
+            return;
         const auto metrics = node->consensus()->metrics();
         const auto now     = std::chrono::steady_clock::now();
         if (consensus_progress && metrics.certificates == progress_certificates
@@ -369,17 +420,18 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
         for (auto& [key, job] : local) {
             if (!job.dataset.has_value())
                 continue;
-            const auto identity = storage_dataset_id(work.value().network, job.dataset.value());
-            if (!identity.has_value())
+            const auto& state = look(key, job, work.value().network);
+            if (state.identity.empty())
                 continue;
-            const auto source = Dfs::Path::file_path(job.owner, job.file_id);
-            job.available =
-                job.available && source.has_value() && source.value().file_size().value_or(0) == job.bytes;
-            const auto found = datasets.find(identity.value());
+            job.available    = job.available && state.present;
+            const auto found = datasets.find(state.identity);
             if (found == datasets.end() || (!found->second.second.available && job.available)
                 || (job.available && job.indexed && !found->second.second.indexed))
-                datasets.insert_or_assign(identity.value(), std::pair { key, job });
+                datasets.insert_or_assign(state.identity, std::pair { key, job });
         }
+        std::erase_if(seen, [&local](const auto& entry) {
+            return !local.contains(entry.first);
+        });
         std::vector<std::string> retired;
         for (const auto& [key, job] : local) {
             if (job.available)
@@ -474,10 +526,10 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
             auto& [key, job] = *cursor++;
             if (!job.dataset.has_value())
                 continue;
-            const auto identity = storage_dataset_id(work.value().network, job.dataset.value());
-            if (!identity.has_value())
+            const std::string identity = look(key, job, work.value().network).identity;
+            if (identity.empty())
                 continue;
-            const auto registration = work.value().registrations.find(identity.value());
+            const auto registration = work.value().registrations.find(identity);
             const bool registered   = registration != work.value().registrations.end()
                                       && registration->second.providers.contains(provider.id().to_string());
             if (!job.pending.empty()) {
@@ -490,7 +542,7 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                     if (epoch == work.value().epochs.end())
                         reflected = true;
                     else {
-                        const auto dataset = epoch->second.datasets.find(identity.value());
+                        const auto dataset = epoch->second.datasets.find(identity);
                         reflected          = dataset != epoch->second.datasets.end()
                                              && dataset->second.accepted.contains(job.provider.to_string());
                     }
@@ -500,14 +552,18 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                                          || receipt.value().value().status == IntentStatus::Certified);
                 if (!reflected && pending)
                     continue;
+                {
+                    // Kept, the request was looked up again on each pass for good
+                    std::lock_guard lock(mutex);
+                    const auto      found = jobs.find(key);
+                    if (found != jobs.end() && found->second.pending == job.pending)
+                        found->second.pending.clear();
+                }
                 job.pending.clear();
             }
-            const auto path = Dfs::Path::file_path(job.owner, job.file_id);
-            const bool present =
-                job.available && path.has_value() && path.value().file_size().value_or(0) == job.bytes;
-            if (!present) {
+            if (!job.available) {
                 if (registered)
-                    submit(key, job, IntentOperation::StorageUnregister, identity.value());
+                    submit(key, job, IntentOperation::StorageUnregister, identity);
                 continue;
             }
             if (job.indexed && !registered)
@@ -517,7 +573,7 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
         }
         prove(work.value(), provider, datasets, admission_blocked);
         if (submissions != 0)
-            save();
+            unsaved = true;
     }
 
     // One proof per open epoch covers every dataset this provider holds in it, read from their indexes.
@@ -669,9 +725,9 @@ void DataMiningManager::request_reward() {
     });
 }
 void DataMiningManager::consensus_progress() {
-    work_->discover();
-    work_->prepare_next();
-    work_->advance(true);
+    // Consensus calls this with its lock held, on the way to a vote. A pass looks at every stored file: with 900
+    // of them it took a third of the time of the node, and its votes came after the others had closed the view
+    work_->post_pass(true);
 }
 void DataMiningManager::set_enabled(bool enabled) {
     {
@@ -701,6 +757,8 @@ bool DataMiningManager::proven_elsewhere() const {
 }
 
 void DataMiningManager::prepare_shutdown() {
+    if (work_->unsaved.exchange(false))
+        work_->save();
     std::lock_guard lock(work_->mutex);
     work_->stopped = true;
     work_->connections.clear();

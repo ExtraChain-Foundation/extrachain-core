@@ -201,6 +201,8 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] bool controls_section(std::uint64_t section) const;
         // No honest history ends above this section
         [[nodiscard]] std::optional<std::uint64_t> latest_possible_section() const;
+        // The last final block is older than a moment: this node catches up
+        [[nodiscard]] bool behind_network() const;
         [[nodiscard]] bool requires_intent_v2() const noexcept;
         bool               repair_section(std::uint64_t section);
         [[nodiscard]] std::expected<std::optional<TransactionInclusionProofV1>, ConsensusError>

@@ -1977,6 +1977,19 @@ namespace ExtraChain::Consensus {
               nonce.value());
     }
 
+    bool ConsensusService::behind_network() const {
+        std::lock_guard lock(mutex_);
+        if (!consensus_) {
+            return false;
+        }
+        constexpr std::uint64_t BehindMs = 30'000;
+        // Blocks that are numbered and not dated tell nothing about the clock
+        constexpr std::uint64_t MillisecondTime = 1'000'000'000'000ULL;
+        const auto final = consensus_->engine().proposal_for(consensus_->engine().safety_state().finalized_hash);
+        return final.has_value() && final->header.logical_time > MillisecondTime
+               && final->header.logical_time + BehindMs < Utils::current_date_ms();
+    }
+
     void ConsensusService::resend_local_intents() {
         std::vector<IntentEnvelope> pending;
         {
@@ -1986,10 +1999,7 @@ namespace ExtraChain::Consensus {
                 return;
             // A phone back from a stop sent the requests of its account that the network took meanwhile: its
             // committed nonces were still those of the stop, and every validator refused them as InvalidNonce
-            constexpr std::uint64_t behind_ms = 30'000;
-            const auto              final =
-                consensus_->engine().proposal_for(consensus_->engine().safety_state().finalized_hash);
-            if (final.has_value() && final->header.logical_time + behind_ms < Utils::current_date_ms()) {
+            if (behind_network()) {
                 return;
             }
             for (auto& envelope : intent_pool_.ready(committed_nonces_, intent_height(), 64, 4 * 1024 * 1024)) {

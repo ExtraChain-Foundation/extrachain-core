@@ -1054,8 +1054,13 @@ int main() {
     TEST_REQUIRE(service.ready_intents(10, 1024 * 1024).empty());
     TEST_REQUIRE(std::filesystem::remove(alias_path.native()));
     node->dfs()->notify_local_removed(provider.id(), alias_row.file_id);
-    node->data_mining_manager()->consensus_progress();
-    const auto withdrawal = service.ready_intents(10, 1024 * 1024);
+    // The pass runs apart from consensus
+    std::vector<IntentEnvelope> withdrawal;
+    for (int attempt = 0; attempt < 500 && withdrawal.empty(); ++attempt) {
+        node->data_mining_manager()->consensus_progress();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        withdrawal = service.ready_intents(10, 1024 * 1024);
+    }
     TEST_REQUIRE(withdrawal.size() == 1
                  && withdrawal.front().intent.operation == IntentOperation::StorageUnregister);
     node->data_mining_manager()->set_enabled(false);
