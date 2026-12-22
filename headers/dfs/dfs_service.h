@@ -772,6 +772,12 @@ private:
     std::set<std::pair<ActorId, std::string>>    files_waiting_;
     std::mutex                                   files_waiting_mutex_;
 
+    // The root of the rows here goes to the catalog; the row as it is stored now
+    std::optional<Dfs::DirRow> store_vector_state(DfsVector         &vector,
+                                                  const ActorId     &owner_id,
+                                                  const std::string &file_id,
+                                                  std::uint64_t      timestamp);
+
     void                 check_all_files(std::string identifier);
     bool                 requires_update(const std::string &identifier) const;
     std::vector<ActorId> startup_sync_actors() const;

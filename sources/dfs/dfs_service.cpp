@@ -1083,6 +1083,28 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_vector_impl(
     return dir_row;
 }
 
+// The root is read and stored under the lock of the rows: of two threads that write a row each, the slower one
+// must not put back the root of before the other row
+std::optional<Dfs::DirRow> DfsService::store_vector_state(DfsVector         &vector,
+                                                          const ActorId     &owner_id,
+                                                          const std::string &file_id,
+                                                          std::uint64_t      timestamp) {
+    const auto lock     = load_manager_.lock_file({ .owner_id = owner_id, .file_id = file_id });
+    const auto root     = vector.data_hash_size();
+    const auto database = dirs_manager_.get_db_instance();
+    auto       dir_row  = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(database, owner_id, file_id);
+    if (!root.has_value() || !dir_row.has_value() || dir_row.value().state == Dfs::FileState::Removed) {
+        return std::nullopt;
+    }
+    dir_row.value().hash          = root.value().first;
+    dir_row.value().size          = root.value().second;
+    dir_row.value().last_modified = std::max(dir_row.value().last_modified, timestamp);
+    if (!Dfs::Tables::DirsFile::ActorSpace::update_file_metadata(database, owner_id, dir_row.value(), false)) {
+        return std::nullopt;
+    }
+    return std::move(dir_row.value());
+}
+
 bool DfsService::add_vector_row(const ActorId               &owner_id,
                                 const std::string           &file_id,
                                 DbRow                        row,
@@ -1104,15 +1126,9 @@ bool DfsService::add_vector_row(const ActorId               &owner_id,
     }
     // get and exists check id?
 
-    auto hash_size = dfs_vector.data_hash_size();
-    if (hash_size.has_value()) {
-        dir_row.hash          = hash_size.value().first;
-        dir_row.size          = hash_size.value().second;
-        dir_row.last_modified = std::stoull(row.at("timestamp")); // try catch
-        Dfs::Tables::DirsFile::ActorSpace::update_file_metadata(dirs_manager_.get_db_instance(),
-                                                                owner_id,
-                                                                dir_row,
-                                                                false);
+    if (auto stored = store_vector_state(dfs_vector, owner_id, file_id, std::stoull(row.at("timestamp")));
+        stored.has_value()) {
+        dir_row = std::move(stored.value());
     }
 
     if (row.at("status") == "1") {
@@ -1205,15 +1221,9 @@ bool DfsService::remove_vector_row(const ActorId     &owner_id,
         return false;
     }
 
-    auto hash_size = dfs_vector.data_hash_size();
-    if (hash_size.has_value()) {
-        dir_row.hash          = hash_size.value().first;
-        dir_row.size          = hash_size.value().second;
-        dir_row.last_modified = std::stoull(row->at("timestamp")); // try catch
-        Dfs::Tables::DirsFile::ActorSpace::update_file_metadata(dirs_manager_.get_db_instance(),
-                                                                owner_id,
-                                                                dir_row,
-                                                                false);
+    if (auto stored = store_vector_state(dfs_vector, owner_id, file_id, std::stoull(row->at("timestamp")));
+        stored.has_value()) {
+        dir_row = std::move(stored.value());
     }
 
     auto package = Dfs::Packets::VectorRowAdd { .owner_id = owner_id, .file_id = file_id, .row = row.value() };
@@ -2253,13 +2263,15 @@ void DfsService::network_response_content_vector(
                 Dfs::Tables::DirsFile::ActorSpace::calculate_collection_hash_size(dfs_vector_content.owner_id,
                                                                                   dfs_vector_content.file_id);
             // A row of the old network carries the hash of the template its owner signed, not of the rows
-            if (!dir_row.hash.empty() && !Dfs::legacy_catalog_row(dir_row) && content_hash != dir_row.hash) {
+            if (!Dfs::legacy_catalog_row(dir_row) && content_hash != dir_row.hash) {
                 // A source can be publishing while this snapshot is transferred.
                 // Back off when a new snapshot adds no rows.
                 const Dfs::FileLink  link { .owner_id = dfs_vector_content.owner_id,
                                             .file_id  = dfs_vector_content.file_id };
                 const auto           rows  = index_now.has_value() ? index_now.value().tree.rows : 0;
-                bool                 retry = false;
+                constexpr int        RoundsWithoutRows = 3;
+                bool                 retry             = false;
+                bool                 whole             = false;
                 std::chrono::seconds delay { 5 };
                 {
                     std::lock_guard lock(vector_repair_mutex_);
@@ -2269,19 +2281,27 @@ void DfsService::network_response_content_vector(
                         state.idle_rounds = 0;
                         delay             = std::chrono::seconds(5);
                     } else {
-                        // No progress: back off rather than give up. The peer may be
-                        // mid-publication and complete a minute from now; a copy that
-                        // stopped asking stays short for the life of the process.
-                        // Rows that a row here stands against never come: up to half an hour then
-                        state.idle_rounds = std::min(state.idle_rounds + 1, 10);
-                        delay             = std::chrono::seconds(state.idle_rounds <= 5 ? 15 * state.idle_rounds
-                                                                            : 75 << (state.idle_rounds - 5));
+                        // No progress: back off, the peer may be mid-publication and complete a minute from now
+                        ++state.idle_rounds;
+                        delay = std::chrono::seconds(15 * state.idle_rounds);
                     }
                     state.last_rows = rows;
                     const auto now  = std::chrono::steady_clock::now();
-                    if (now >= state.next_attempt) {
+                    if (state.idle_rounds > RoundsWithoutRows) {
+                        whole = true;
+                        vector_repair_.erase(link);
+                    } else if (now >= state.next_attempt) {
                         state.next_attempt = now + delay;
                         retry              = true;
+                    }
+                }
+                // No peer has more, so the hash of the catalog is the older one: rows that came with a sync left
+                // it behind, and the scan of missing files asked for this vector every 30 s for good. A peer that
+                // gets more differs in its digest
+                if (whole) {
+                    if (auto stored = store_vector_state(dfs_vector, link.owner_id, link.file_id, 0);
+                        stored.has_value()) {
+                        dir_row = std::move(stored.value());
                     }
                 }
                 if (retry) {
@@ -2401,17 +2421,10 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         const auto result = dfs_vector.local_add(row, true);
         if (!result.has_value() || !result.value())
             return;
-        const auto hash_size = dfs_vector.data_hash_size();
-        if (!hash_size.has_value())
+        auto stored = store_vector_state(dfs_vector, owner_id, file_id, timestamp);
+        if (!stored.has_value())
             return;
-        dir_row.hash          = hash_size.value().first;
-        dir_row.size          = hash_size.value().second;
-        dir_row.last_modified = std::max(dir_row.last_modified, timestamp);
-        if (!Dfs::Tables::DirsFile::ActorSpace::update_file_metadata(dirs_manager_.get_db_instance(),
-                                                                     owner_id,
-                                                                     dir_row,
-                                                                     false))
-            return;
+        dir_row = std::move(stored.value());
         if (row.at("status") == "1")
             notify_vector_row_added(owner_id, dir_row, row);
         else
@@ -3284,8 +3297,7 @@ std::vector<std::pair<ActorId, Dfs::DirRow>> DfsService::missing_files() {
     auto db_instance = dirs_manager_.get_db_instance();
 
     for (const auto &owner_id : Dfs::Tables::DirsFile::ActorSpace::get_owners(db_instance)) {
-        const bool is_full   = mode() == DfsMode::Full;
-        const bool need_load = is_full || is_priority(owner_id);
+        const bool owner_needed = mode() == DfsMode::Full || is_priority(owner_id);
 
         const auto dir_rows = Dfs::Tables::DirsFile::ActorSpace::get_dir_rows(db_instance, owner_id);
         if (!dir_rows.has_value()) {
@@ -3296,11 +3308,13 @@ std::vector<std::pair<ActorId, Dfs::DirRow>> DfsService::missing_files() {
             if (row.state == Dfs::FileState::Removed || row.type == Dfs::FileType::Folder) {
                 continue;
             }
+            const bool need_load =
+                owner_needed || contains_priority_file_link({ .owner_id = owner_id, .file_id = row.file_id });
 
             if (row.state == Dfs::FileState::Ready) {
                 // A Ready row is a promise this node kept once. If the payload is gone
-                // (disk loss) or stale (a vector that missed rows), fetch it again in
-                // every mode. The catalog digest (#75) cannot notice this: both catalogs
+                // (disk loss) or stale (a vector that missed rows), fetch it again. The
+                // catalog digest (#75) cannot notice this: both catalogs
                 // agree, so no rows travel and the row handler that used to re-queue
                 // such payloads on every full dump is never reached.
                 auto file_path = Dfs::Path::file_path(owner_id, row.file_id);
@@ -3321,6 +3335,11 @@ std::vector<std::pair<ActorId, Dfs::DirRow>> DfsService::missing_files() {
                             // sync asked the neighbours for 254 such vectors again
                             intact = root.has_value()
                                      && (root.value().first == row.hash || Dfs::legacy_catalog_row(row));
+                            // The queue refuses what this mode does not pull, so the rows here are all there is
+                            if (!intact && !need_load && root.has_value()) {
+                                store_vector_state(vector.value().second, owner_id, row.file_id, 0);
+                                intact = true;
+                            }
                         }
                     } else {
                         const auto [hash, size] =
@@ -3330,6 +3349,15 @@ std::vector<std::pair<ActorId, Dfs::DirRow>> DfsService::missing_files() {
                     }
                 }
                 if (intact) {
+                    continue;
+                }
+                // The queue refuses it here, and a peer was asked about it at each sync for good: the file is not
+                // held until someone opens it. A collection goes past the queue
+                if (!need_load && row.type != Dfs::FileType::Collection) {
+                    Dfs::Tables::DirsFile::ActorSpace::update_file_state(db_instance,
+                                                                         owner_id,
+                                                                         row.file_id,
+                                                                         Dfs::FileState::Known);
                     continue;
                 }
             } else if (!need_load) {

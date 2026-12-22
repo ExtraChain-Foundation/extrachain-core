@@ -384,6 +384,50 @@ namespace {
         TEST_REQUIRE_EQ(peer->fragments.load(), 4U);
     }
 
+    // The payload of a file that a light node took once is gone from the disk
+    void lost_copy() {
+        Stand stand;
+        // Another account: its files are not ours to keep
+        stand.owner.create(ActorType::User);
+        const auto file = content(2, 'l');
+        const auto peer = stand.peer('a', file);
+        const auto row  = stand.row('1', file);
+        stand.load(row, peer->identifier());
+        TEST_REQUIRE(within(10s, [&] {
+            return stand.state(row) == Dfs::FileState::Ready;
+        }));
+        stand.node->dfs()->set_mode(DfsMode::Light);
+        const auto path = std::filesystem::path(Dfs::Path::filePath(stand.owner.id(), row.file_id));
+        TEST_REQUIRE(std::filesystem::remove(path));
+        stand.node->dfs()->sync(peer->identifier());
+        TEST_REQUIRE_MESSAGE(within(10s,
+                                    [&] {
+                                        return stand.state(row) == Dfs::FileState::Known;
+                                    }),
+                             "a file that is not here and is not pulled must not look held");
+        TEST_REQUIRE(!std::filesystem::exists(path));
+        // Someone opens it
+        stand.node->dfs()->request_file(stand.owner.id(), row.file_id);
+        TEST_REQUIRE(within(10s, [&] {
+            return stand.state(row) == Dfs::FileState::Ready && std::filesystem::exists(path);
+        }));
+    }
+
+    // A light node lost the queue with a file that the app keeps by its link
+    void wanted_link() {
+        Stand stand;
+        stand.owner.create(ActorType::User);
+        const auto file = content(2, 'w');
+        const auto peer = stand.peer('a', file);
+        const auto row  = stand.row('1', file);
+        stand.node->dfs()->set_mode(DfsMode::Light);
+        stand.node->dfs()->add_priority_file_link({ stand.owner.id(), row.file_id });
+        stand.node->dfs()->sync(peer->identifier());
+        TEST_REQUIRE(within(10s, [&] {
+            return stand.state(row) == Dfs::FileState::Ready;
+        }));
+    }
+
     void absent_vectors() {
         Stand      stand;
         auto&      manager = stand.node->dfs()->download_manager();
@@ -406,6 +450,8 @@ int main(int argc, char* argv[]) {
         { "early-holder", early_holder },
         { "absent-vectors", absent_vectors },
         { "damaged-copy", damaged_copy },
+        { "lost-copy", lost_copy },
+        { "wanted-link", wanted_link },
     };
     TEST_REQUIRE_EQ(argc, 2);
     TEST_REQUIRE(all.contains(std::string_view(argv[1])));

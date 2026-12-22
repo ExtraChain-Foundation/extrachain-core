@@ -12,6 +12,8 @@
 //               arrives, and must keep asking until then.
 //   bounded   — the peer never has more than the node does; the node must stop
 //               asking instead of looping forever.
+//   stale     — the copy is whole and only the hash in the catalog is old: the
+//               catalog takes the hash of the rows once the peer has no more.
 
 #include <algorithm>
 #include <atomic>
@@ -336,7 +338,10 @@ int main(int argc, char **argv) {
     // Now make the local copy partial: keep the first half, drop the rest, and
     // leave the catalog row claiming the complete content (that is what a node
     // that missed gossiped rows looks like).
-    const std::size_t kept = mode == "large" ? 0 : (mode == "delta" ? TOTAL_ROWS - 1 : TOTAL_ROWS / 2);
+    const std::size_t kept = mode == "large"   ? 0
+                             : mode == "delta" ? TOTAL_ROWS - 1
+                             : mode == "stale" ? TOTAL_ROWS
+                                               : TOTAL_ROWS / 2;
     {
         DbConnector db(vector_path->native());
         TEST_REQUIRE(db.open(false));
@@ -350,7 +355,7 @@ int main(int argc, char **argv) {
     TEST_REQUIRE_EQ(rows_now(), kept);
     TEST_REQUIRE(catalog_hash() == complete_hash);
     // A partial copy must not look complete to the completeness check.
-    TEST_REQUIRE(!node->dfs()->is_file_already_downloaded(owner_id, file_id, complete_hash));
+    TEST_REQUIRE_EQ(node->dfs()->is_file_already_downloaded(owner_id, file_id, complete_hash), mode == "stale");
 
     auto served = all_rows.value();
     if (mode == "rows") {
@@ -503,6 +508,26 @@ int main(int argc, char **argv) {
             peer->requests.load(),
             peer->transferred_rows.load(),
             elapsed);
+    } else if (mode == "stale") {
+        TEST_REQUIRE(node->dfs()->get_db_instance()->update(Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                                            { { "hash", std::string(64, '0') }, { "size", "1" } },
+                                                            { { "owner_id", owner_id.to_string() },
+                                                              { "file_id", file_id } }));
+        peer->served_rows = TOTAL_ROWS;
+        for (int round = 0; round < 8 && catalog_hash() != complete_hash; ++round) {
+            const auto released = peer->releases.load();
+            node->dfs()->request_vector_content(owner_id, file_id, true);
+            TEST_REQUIRE(wait_for([&] {
+                return peer->releases.load() > released;
+            }));
+            wait_for(
+                [&] {
+                    return catalog_hash() == complete_hash;
+                },
+                1s);
+        }
+        TEST_REQUIRE_MESSAGE(catalog_hash() == complete_hash, "the catalog must follow the rows of a whole copy");
+        TEST_REQUIRE_EQ(rows_now(), TOTAL_ROWS);
     } else if (mode == "staged") {
         // The peer is itself short at first, exactly like a node that is still
         // publishing. The copy must keep asking and converge once the peer is full.
