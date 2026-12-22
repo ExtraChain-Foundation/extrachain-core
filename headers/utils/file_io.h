@@ -37,6 +37,11 @@ namespace FileIo {
     EXTRACHAIN_EXPORT std::expected<void, Error> write_atomic(const std::filesystem::path& path,
                                                               std::string_view             data);
 
+    // Whole or not at all while the system runs, but a power loss can leave it empty: for what the network gives
+    // again
+    EXTRACHAIN_EXPORT std::expected<void, Error> write_unsynced(const std::filesystem::path& path,
+                                                                std::string_view             data);
+
     EXTRACHAIN_EXPORT std::expected<void, Error> write_private_atomic(const std::filesystem::path& path,
                                                                       std::string_view             data);
 

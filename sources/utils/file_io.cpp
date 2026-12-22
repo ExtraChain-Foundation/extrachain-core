@@ -140,7 +140,8 @@ namespace FileIo {
 
     static std::expected<void, Error> write_atomic_impl(const std::filesystem::path&           path,
                                                         const std::function<bool(std::FILE*)>& writer,
-                                                        bool                                   private_file) {
+                                                        bool                                   private_file,
+                                                        bool                                   synced = true) {
         const auto temporary = temporary_path(path);
         FILE*      file      = open_write(temporary, private_file);
         if (file == nullptr) {
@@ -159,7 +160,7 @@ namespace FileIo {
             std::filesystem::remove(temporary, error);
             return std::unexpected(Error::WriteFailed);
         }
-        if (!durable_flush(file)) {
+        if (!(synced ? durable_flush(file) : std::fflush(file) == 0)) {
             std::fclose(file);
             std::error_code error;
             std::filesystem::remove(temporary, error);
@@ -175,7 +176,7 @@ namespace FileIo {
             std::filesystem::remove(temporary, error);
             return std::unexpected(Error::ReplaceFailed);
         }
-        if (!sync_parent_directory(path)) {
+        if (synced && !sync_parent_directory(path)) {
             return std::unexpected(Error::DirectorySyncFailed);
         }
         return {};
@@ -187,6 +188,16 @@ namespace FileIo {
             [data](std::FILE* file) {
                 return data.empty() || std::fwrite(data.data(), 1, data.size(), file) == data.size();
             },
+            false);
+    }
+
+    std::expected<void, Error> write_unsynced(const std::filesystem::path& path, std::string_view data) {
+        return write_atomic_impl(
+            path,
+            [data](std::FILE* file) {
+                return data.empty() || std::fwrite(data.data(), 1, data.size(), file) == data.size();
+            },
+            false,
             false);
     }
 

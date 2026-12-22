@@ -122,7 +122,7 @@ private:
      * @param data
      * @return
      */
-    std::expected<void, ActorSaveError> add(const ActorId &id, std::string_view data);
+    std::expected<void, ActorSaveError> add(const ActorId &id, std::string_view data, bool synced = true);
     void                                send_get_actor_message(const ActorId &actorId);
     bool                                save_actor_index(const Actor<KeyPublic> &actor);
 

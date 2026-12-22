@@ -447,7 +447,7 @@ std::size_t ActorIndex::records() const {
     return records_;
 }
 
-std::expected<void, ActorSaveError> ActorIndex::add(const ActorId &id, std::string_view data) {
+std::expected<void, ActorSaveError> ActorIndex::add(const ActorId &id, std::string_view data, bool synced) {
     const auto      path = build_file_path(id);
     std::error_code error;
     if (std::filesystem::exists(path, error)
@@ -456,7 +456,7 @@ std::expected<void, ActorSaveError> ActorIndex::add(const ActorId &id, std::stri
         return std::unexpected(ActorSaveError::AlreadyExists);
     }
 
-    if (!FileIo::write_atomic(path, data).has_value()) {
+    if (!(synced ? FileIo::write_atomic(path, data) : FileIo::write_unsynced(path, data)).has_value()) {
         eLog("[ActorIndex] Can't save file {}: not opened", path);
         return std::unexpected(ActorSaveError::NotOpened);
     }
@@ -543,7 +543,9 @@ std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const st
         if (!actor.has_valid_id()) {
             continue;
         }
-        const auto written = this->add(actor.id(), actor.toJson());
+        // Two waits for the disk per account made the first sync of 41 thousand take nine minutes, on the thread
+        // of every message. An account that a power loss leaves empty is asked for again
+        const auto written = this->add(actor.id(), actor.toJson(), false);
         if (!written.has_value() && written.error() != ActorSaveError::AlreadyExists) {
             continue;
         }
