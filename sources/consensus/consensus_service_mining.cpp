@@ -11,7 +11,8 @@
 
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::size_t      MaximumMiningSnapshotBytes = 16 * 1024 * 1024;
+        // Every state within the limits of its entries has to fit: one too large could not be read after a restart
+        constexpr std::size_t      MaximumMiningSnapshotBytes = 64 * 1024 * 1024;
         constexpr std::size_t      MaximumCachedMiningStates  = 8;
         constexpr std::uint64_t    MaximumPendingMiningNonces = 8;
         // The second format carries the stake state.

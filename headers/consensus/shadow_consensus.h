@@ -36,6 +36,8 @@ namespace ExtraChain::Consensus {
         bool                 ends_epoch = false;
         // The certified block the batch and its state were built on
         std::string          parent_hash;
+        // The requests in the batch, for a leader that cannot prove it
+        std::vector<std::string> requests;
     };
 
     // The start document that Core contains for a network.

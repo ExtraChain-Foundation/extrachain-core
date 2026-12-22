@@ -343,6 +343,9 @@ namespace ExtraChain::Consensus {
                        latest_finalized_header_hash)
     };
 
+    // A request may ask to stay for longer, but no pool keeps it: a day or so at a height every two seconds
+    inline constexpr std::uint64_t MaximumPooledLifetime = 50'000;
+
     struct IntentPoolLimits {
         std::size_t   maximum_intents        = 16'384;
         std::size_t   maximum_bytes          = 64ULL * 1024ULL * 1024ULL;

@@ -229,6 +229,17 @@ namespace ExtraChain::Consensus {
         // and an idle network does not advance heights at all.
         constexpr std::uint64_t LocalIntentLifetimeHeights = 10'000;
 
+        std::vector<std::string> request_hashes(const std::vector<IntentEnvelope>& requests) {
+            std::vector<std::string> hashes;
+            hashes.reserve(requests.size());
+            for (const auto& request : requests)
+                hashes.push_back(hash_intent(request.intent));
+            return hashes;
+        }
+
+        // More than any leader puts in a block
+        constexpr std::size_t MaximumBatchTransactions = 2 * 20 * 256;
+
         // A light client asks for a snapshot every few seconds; one older than this may predate the window.
         constexpr std::chrono::minutes LightIntentSnapshotAge { 10 };
     } // namespace
@@ -267,6 +278,7 @@ namespace ExtraChain::Consensus {
         // them: it takes no later sections without proofs and sends no legacy transactions.
         if (configuration.mode == ShadowMode::Finality) {
             pending_activation_section_ = configuration.activation_dag_section;
+            node_.dag()->close_legacy_admission();
         }
         if (configuration.mode == ShadowMode::Finality
             && safety.finalized_height < configuration.activation_height) {
@@ -494,6 +506,9 @@ namespace ExtraChain::Consensus {
         intent_store_.reset();
         intent_pool_ = IntentPool {};
         deferred_contract_intents_.clear();
+        failing_requests_.clear();
+        proposals_of_view_.clear();
+        asked_work_.clear();
         pending_intents_restored_ = false;
         committed_nonces_.clear();
         nonce_frontier_.reset();
@@ -804,6 +819,19 @@ namespace ExtraChain::Consensus {
                    peer_identifier.substr(0, 8));
             return;
         }
+        // Each differing block of a view is stored, fetched and checked in full. An honest validator makes one,
+        // and the second proves the fault: a faulty one held the others with hundreds
+        if (proposal.batch.transaction_hashes.size() > MaximumBatchTransactions) {
+            return;
+        }
+        auto& made = proposals_of_view_[{ proposal.header.view, proposal.proposer_id }];
+        if (!made.contains(hash_header(proposal.header)) && made.size() >= 2) {
+            return;
+        }
+        made.insert(hash_header(proposal.header));
+        while (proposals_of_view_.size() > 1024) {
+            proposals_of_view_.erase(proposals_of_view_.begin());
+        }
         // A proposal carries its parent quorum certificate. Applying it before
         // judging the child lets a node that missed the certificate broadcast
         // advance along the certified branch (and unlock from a competing one):
@@ -1037,7 +1065,8 @@ namespace ExtraChain::Consensus {
                 && (!peer_meta.has_value() || !peer_meta.value().supports_shadow_consensus()))
             || request.protocol_version != ProtocolVersion
             || request.network_id != consensus_->engine().validators().document().network_id
-            || request.epoch != consensus_->engine().validators().document().epoch) {
+            || request.epoch != consensus_->engine().validators().document().epoch
+            || !may_ask(peer_identifier, 1)) {
             return;
         }
         // Observers need these public payloads to verify certificates. They have no validator identity.
@@ -1301,11 +1330,40 @@ namespace ExtraChain::Consensus {
         return response;
     }
 
+    // The answers are read, checked and built on the strand of the votes: one peer that repeated a small request
+    // took the time of every view. A validator is not counted; the others share what the node can spare
+    bool ConsensusService::may_ask(std::string_view peer, unsigned cost) {
+        if (authenticated_sender(peer).has_value())
+            return true;
+        const auto now    = std::chrono::steady_clock::now();
+        const auto refill = [now](AskedWork& work, double rate, double burst) {
+            const auto passed = std::chrono::duration<double>(now - work.at).count();
+            work.left         = std::min(burst, work.left + passed * rate);
+            work.at           = now;
+        };
+        if (asked_work_.size() > 2048)
+            std::erase_if(asked_work_, [now](const auto& entry) {
+                return now - entry.second.at > std::chrono::minutes(1);
+            });
+        if (asked_work_.size() > 4096)
+            asked_work_.clear();
+        auto& own = asked_work_.try_emplace(std::string(peer), AskedWork { now, 160.0 }).first->second;
+        refill(own, 80.0, 160.0);
+        refill(all_asked_work_, 400.0, 800.0);
+        if (own.left < cost || all_asked_work_.left < cost)
+            return false;
+        own.left -= cost;
+        all_asked_work_.left -= cost;
+        return true;
+    }
+
     void ConsensusService::receive_sync_request(const ShadowSyncRequest& request,
                                                 const Responder&         responder,
                                                 std::string_view         peer_identifier) {
         std::lock_guard lock(mutex_);
-        const auto      response = make_sync_response(request);
+        if (!may_ask(peer_identifier, 8))
+            return;
+        const auto response = make_sync_response(request);
         if (!response.has_value()) {
             return;
         }
@@ -1482,32 +1540,6 @@ namespace ExtraChain::Consensus {
                           std::string_view lowest_seen_rank) {
         return !candidate_header.empty() && vote_header == candidate_header
                && !lower_rank(lowest_seen_rank, candidate_rank);
-    }
-
-    const std::vector<ActorId>& actor_ids_with(const std::vector<ActorId>& index,
-                                               std::vector<ActorId>&       added,
-                                               std::vector<ActorId>&       merged) {
-        std::sort(added.begin(), added.end());
-        added.erase(std::unique(added.begin(), added.end()), added.end());
-        // The database gives the ids in order: an index out of it is sorted with the rest
-        if (!std::is_sorted(index.begin(), index.end())
-            || std::adjacent_find(index.begin(), index.end()) != index.end()) {
-            merged = index;
-            merged.insert(merged.end(), added.begin(), added.end());
-            std::sort(merged.begin(), merged.end());
-            merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
-            return merged;
-        }
-        std::erase_if(added, [&index](const ActorId& actor) {
-            return std::binary_search(index.begin(), index.end(), actor);
-        });
-        if (added.empty()) {
-            return index;
-        }
-        merged.clear();
-        merged.reserve(index.size() + added.size());
-        std::merge(index.begin(), index.end(), added.begin(), added.end(), std::back_inserter(merged));
-        return merged;
     }
 
     // Two heights of a new epoch take some 5 s: an early proof is in its window by then, a late one is refused
@@ -1720,9 +1752,8 @@ namespace ExtraChain::Consensus {
     void ConsensusService::receive_bootstrap_request(const ShadowBootstrapRequest& request,
                                                      const Responder&              responder,
                                                      std::string_view              peer_identifier) {
-        (void)peer_identifier;
         std::lock_guard lock(mutex_);
-        if (!consensus_ || request.protocol_version != ProtocolVersion
+        if (!may_ask(peer_identifier, 4) || !consensus_ || request.protocol_version != ProtocolVersion
             || request.network_id != consensus_->engine().validators().document().network_id
             || request.start_document_hash != hash_start_document(consensus_->start())
             || request.maximum_entries == 0 || request.maximum_entries > MaximumBootstrapEntries) {
@@ -2001,6 +2032,14 @@ namespace ExtraChain::Consensus {
     // a request from an empty account came for free
     std::expected<void, ConsensusError> ConsensusService::admit_request(const IntentEnvelope& envelope) const {
         const auto& intent = envelope.intent;
+        // No block can hold these: each of them cost every leader a proposal, and its sender nothing
+        if (intent.operation == IntentOperation::Transfer) {
+            const auto amount = BigNumberFloat::create(intent.amount);
+            if (!amount.has_value() || amount.value().to_string() != intent.amount
+                || intent.sender == intent.receiver) {
+                return std::unexpected(ConsensusError::InvalidIntent);
+            }
+        }
         if (intent.operation == IntentOperation::Transfer && node_.dag()->state_projection_ready()) {
             const auto amount = BigNumberFloat::create(intent.amount);
             if (!amount.has_value())
@@ -2783,8 +2822,10 @@ namespace ExtraChain::Consensus {
         if (!network.has_value())
             return;
         const auto loaded = ShadowConsensus::load(directory_, network.value());
-        if (loaded.has_value() && loaded.value()->configuration().mode == ShadowMode::Finality)
+        if (loaded.has_value() && loaded.value()->configuration().mode == ShadowMode::Finality) {
             pending_activation_section_ = loaded.value()->configuration().activation_dag_section;
+            node_.dag()->close_legacy_admission();
+        }
     }
 
     std::optional<std::uint64_t> ConsensusService::pending_activation_boundary() const noexcept {
@@ -3240,6 +3281,7 @@ namespace ExtraChain::Consensus {
                     eWarning("[Shadow] Leader could not materialize the next intent batch: {}",
                              std::to_underlying(batch.error()));
                 }
+                set_aside_failing_requests(request_hashes(intents), batch.error());
                 return;
             }
             if (batch.value().manifest.transaction_hashes.empty() && !intents.empty() && !flush_pipeline
@@ -3252,6 +3294,7 @@ namespace ExtraChain::Consensus {
             const auto section_root = node_.dag()->shadow_batch_section_root(batch.value());
             if (!section_root.has_value()) {
                 eWarning("[Shadow] Leader could not calculate the intent batch root");
+                set_aside_failing_requests(request_hashes(intents), section_root.error());
                 return;
             }
             const auto state =
@@ -3299,6 +3342,7 @@ namespace ExtraChain::Consensus {
                 }
                 eWarning("[Shadow] Leader could not calculate the state commitment: {}",
                          std::to_underlying(state.error()));
+                set_aside_failing_requests(request_hashes(intents), state.error());
                 return;
             }
             // The block time decides the end of the epoch.
@@ -3307,6 +3351,7 @@ namespace ExtraChain::Consensus {
                                                       .batch       = batch.value().manifest,
                                                       .state       = state.value(),
                                                       .parent_hash = highest.header_hash,
+                                                      .requests    = request_hashes(intents),
                                                   });
             pending_batches_.insert_or_assign(target, std::move(batch.value()));
             propose_checkpoint();
@@ -3424,6 +3469,17 @@ namespace ExtraChain::Consensus {
         }
         auto batch        = stored_batch->second;
         batch.header_hash = hash_header(proposal_value.header);
+        // The batch and its checkpoint go away with the requests set aside, so the next one is built without them
+        const auto set_aside = [&, section = proposal_value.batch.last_section](ConsensusError error) {
+            const auto checkpoint = pending_checkpoints_.find(section);
+            if (checkpoint == pending_checkpoints_.end())
+                return;
+            const auto requests = std::move(checkpoint->second.requests);
+            pending_checkpoints_.erase(checkpoint);
+            pending_batches_.erase(section);
+            set_aside_failing_requests(requests, error);
+        };
+        bool ancestors_known = true;
         if (hash_batch_manifest(batch.manifest) != proposal_value.header.batch_root) {
             eWarning("[Shadow] Stored batch for section {} does not match the checkpoint root; not proposing",
                      proposal_value.batch.last_section);
@@ -3434,6 +3490,7 @@ namespace ExtraChain::Consensus {
             try {
                 auto ancestors = staged_ancestors_for(proposal_value);
                 if (!ancestors.has_value()) {
+                    ancestors_known = false;
                     return std::unexpected(ancestors.error());
                 }
                 return node_.dag()->validate_shadow_batch(proposal_value,
@@ -3447,14 +3504,16 @@ namespace ExtraChain::Consensus {
         }();
         if (!valid.has_value()) {
             eWarning("[Shadow] Leader batch validation failed: {}", std::to_underlying(valid.error()));
-            if (valid.error() == ConsensusError::InvalidRoot) {
-                evict_unprovable_intents(proposal_value, batch);
-            }
+            if (ancestors_known
+                && (valid.error() != ConsensusError::InvalidRoot
+                    || !evict_unprovable_intents(proposal_value, batch)))
+                set_aside(valid.error());
             return;
         }
         const auto admitted = admit_batch_intents(proposal_value, batch);
         if (!admitted.has_value()) {
             eWarning("[Shadow] Leader intent admission failed: {}", std::to_underlying(admitted.error()));
+            set_aside(admitted.error());
             return;
         }
         const auto staged = consensus_->engine().stage_batch_for_vote(batch);
@@ -4274,15 +4333,14 @@ namespace ExtraChain::Consensus {
         }
         // The batch and the chain it extends decide the state; the local state a node reads it with is in the key
         // too, so that a node that catches up meanwhile builds it again
-        const auto key = fmt::format("{}|{}|{}|{}|{}|{}|{}|{}",
+        const auto key = fmt::format("{}|{}|{}|{}|{}|{}|{}",
                                      hash_batch_manifest(batch.manifest),
                                      section_root,
                                      height,
                                      parent.header_hash,
                                      consensus_->engine().validators().document().epoch,
                                      consensus_->engine().safety_state().finalized_height,
-                                     node_.dag()->cache().section().to_string(),
-                                     node_.actor_index()->sorted_actor_ids()->size());
+                                     node_.dag()->cache().section().to_string());
         {
             std::lock_guard lock(kept_states_mutex_);
             const auto      kept = std::ranges::find(kept_states_, key, &KeptStateCommitment::key);
@@ -4330,34 +4388,16 @@ namespace ExtraChain::Consensus {
         }
 
         std::vector<Transaction> transactions = std::move(ancestry.value());
-        const auto               index = node_.actor_index()->sorted_actor_ids();
-        std::vector<ActorId>     actors;
-        for (const auto& transaction : transactions) {
-            if (!transaction.sender().is_zero()) {
-                actors.push_back(transaction.sender());
-            }
-            if (!transaction.receiver().is_zero()) {
-                actors.push_back(transaction.receiver());
-            }
-        }
         for (const auto& [section, bytes] : batch.sections) {
             auto decoded = Json::deserialize<Section>(bytes);
-            if (!decoded.has_value()) {
+            if (!decoded.has_value() || section < batch.manifest.first_section
+                || section > batch.manifest.last_section) {
                 return std::unexpected(ConsensusError::InvalidRoot);
             }
             auto& decoded_transactions = decoded.value().transactions;
             while (!decoded_transactions.empty()) {
-                auto transaction = decoded_transactions.extract(decoded_transactions.begin());
-                if (!transaction.value().sender().is_zero()) {
-                    actors.push_back(transaction.value().sender());
-                }
-                if (!transaction.value().receiver().is_zero()) {
-                    actors.push_back(transaction.value().receiver());
-                }
-                transactions.push_back(std::move(transaction.value()));
-            }
-            if (section < batch.manifest.first_section || section > batch.manifest.last_section) {
-                return std::unexpected(ConsensusError::InvalidRoot);
+                transactions.push_back(
+                    std::move(decoded_transactions.extract(decoded_transactions.begin()).value()));
             }
         }
         for (const auto& transaction : transactions) {
@@ -4365,19 +4405,12 @@ namespace ExtraChain::Consensus {
                 const auto deltas = mining_settlement_deltas(transaction);
                 if (!deltas.has_value())
                     return std::unexpected(deltas.error());
-                for (const auto& [provider, _] : *deltas.value())
-                    actors.push_back(provider);
             } else if (transaction.type() == TransactionType::StakeRelease) {
                 const auto deltas = stake_release_deltas(transaction);
                 if (!deltas.has_value())
                     return std::unexpected(deltas.error());
-                for (const auto& [account, _] : deltas.value())
-                    actors.push_back(account);
             }
         }
-        // Twice a view on the thread of every message: a copy of the index and a sort of it took ~40 ms of 100
-        std::vector<ActorId> merged;
-        const auto&          requested = actor_ids_with(*index, actors, merged);
 
         Balances balances;
         if (batch.manifest.first_section != 0) {
@@ -4389,8 +4422,9 @@ namespace ExtraChain::Consensus {
                        > node_.dag()->first_saved_section() + LongestUncachedWalk) {
                 return std::unexpected(ConsensusError::DataUnavailable);
             }
-            balances =
-                node_.dag()->calculate_actors_balance(requested, SectionId(batch.manifest.first_section - 1));
+            // Of every account, not of those in the index of this node: a transfer to an account that half of the
+            // validators had not heard of split their roots, and the chain stood until they met
+            balances = node_.dag()->calculate_every_balance(SectionId(batch.manifest.first_section - 1));
         }
         // Replay the certified-but-unfinalized ancestors first: their spends are not
         // in the canonical balances above, and our own batch is only valid relative
@@ -4866,12 +4900,45 @@ namespace ExtraChain::Consensus {
         return result;
     }
 
-    void ConsensusService::evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch) {
+    // A batch that this leader can neither build nor prove names no culprit, and every leader holds the same
+    // requests: the network made no more heights, so the request never expired. Half of them wait each time, until
+    // one is left alone. A lasting failure refuses it here; for a missing dependency it waits longer each time
+    void ConsensusService::set_aside_failing_requests(const std::vector<std::string>& requests,
+                                                      ConsensusError                  error) {
+        const bool own_failure = error == ConsensusError::InvalidRoot || error == ConsensusError::InvalidIntent
+                                 || error == ConsensusError::InvalidProof || error == ConsensusError::InvalidNonce
+                                 || error == ConsensusError::InvalidSignature
+                                 || error == ConsensusError::DataTooLarge;
+        if (requests.empty() || catching_up() || (!own_failure && error != ConsensusError::DataUnavailable))
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (requests.size() > 1) {
+            for (std::size_t index = requests.size() / 2; index < requests.size(); ++index)
+                deferred_contract_intents_.insert_or_assign(requests[index], now + std::chrono::seconds(3));
+        } else if (own_failure && intent_store_ && intent_store_->reject(requests, error).has_value()) {
+            eWarning("[Shadow] Request {} stops every batch with it ({}): refused",
+                     requests.front(),
+                     std::to_underlying(error));
+            intent_pool_.erase(requests);
+            failing_requests_.erase(requests.front());
+        } else {
+            if (failing_requests_.size() > MaximumRefusedRequests)
+                failing_requests_.clear();
+            const auto waits = std::min(++failing_requests_[requests.front()], 6U);
+            deferred_contract_intents_.insert_or_assign(requests.front(),
+                                                        now + std::chrono::seconds(10U << waits));
+            eInfo("[Shadow] Request {} waits for what it depends on", requests.front());
+        }
+        if (intent_batch_task_)
+            intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
+    }
+
+    bool ConsensusService::evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch) {
         const auto ancestors = staged_ancestors_for(proposal);
         if (!ancestors.has_value()) {
             // A broken ancestor chain is a consensus problem; blaming intents for it
             // would evict valid work.
-            return;
+            return true;
         }
         std::vector<Transaction> refused;
         const auto               unprovable =
@@ -4906,19 +4973,19 @@ namespace ExtraChain::Consensus {
         }
         if (rejected.empty()) {
             if (!rebuild)
-                return;
+                return false;
             pending_checkpoints_.erase(proposal.batch.last_section);
             pending_batches_.erase(proposal.batch.last_section);
             eInfo("[Shadow] {} transfers beyond the balance go in as refused; batch for section {} will be rebuilt",
                   refused.size(),
                   proposal.batch.last_section);
             queue_next_checkpoint();
-            return;
+            return true;
         }
         if (!intent_store_) {
             eCritical("[Shadow] Cannot persist rejection receipts because the intent store is unavailable");
             halt_voting();
-            return;
+            return true;
         }
         const auto stored = intent_store_->reject(rejected, ConsensusError::InvalidIntent);
         if (!stored.has_value()) {
@@ -4926,7 +4993,7 @@ namespace ExtraChain::Consensus {
                       rejected.size(),
                       std::to_underlying(stored.error()));
             halt_voting();
-            return;
+            return true;
         }
         intent_pool_.erase(rejected);
         // The staged batch would keep re-proposing the same rejected intents; drop it
@@ -4937,6 +5004,7 @@ namespace ExtraChain::Consensus {
                  rejected.size(),
                  proposal.batch.last_section);
         queue_next_checkpoint();
+        return true;
     }
 
     std::expected<void, ConsensusError> ConsensusService::admit_batch_intents(const Proposal&         proposal,

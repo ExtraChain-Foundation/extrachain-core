@@ -51,8 +51,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::InvalidHeight);
         BalanceSnapshotV2 result {
             .balances =
-                node_.dag()->calculate_actors_balance(node_.actor_index()->read_all_actors_ids(),
-                                                      SectionId(proof.finalized_proposal.header.dag_section)),
+                node_.dag()->calculate_every_balance(SectionId(proof.finalized_proposal.header.dag_section)),
             .proof  = proof,
             .nonces = committed_nonces_,
         };

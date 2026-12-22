@@ -212,6 +212,11 @@ namespace ExtraChain::Consensus {
         if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
+        // The hash of a set leaves its duration out, and a client that took another one never left the epoch again
+        if (start_.has_value()
+            && (start.validators.epoch_duration_ms != start_.value().stake.epoch_duration_ms
+                || start.next_validators.epoch_duration_ms != start_.value().stake.epoch_duration_ms))
+            return std::unexpected(ConsensusError::InvalidEpoch);
         const auto& end  = start.previous_end.value();
         const auto& last = end.finalized_proposal;
         const auto  set  = ValidatorSetView::create(start.validators);

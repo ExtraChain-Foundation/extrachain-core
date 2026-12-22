@@ -53,15 +53,26 @@ namespace ExtraChain::Consensus {
                 entry->second.active_time = std::max(entry->second.active_time, time);
         }
 
+        // A set holds no key twice, be it for votes or for the VRF: such a record stopped the next epoch for good
+        bool shares_key(const ValidatorRecord& left, const ValidatorRecord& right) {
+            const auto same = [](const std::string& one, const std::string& other) {
+                return !one.empty() && one == other;
+            };
+            return same(left.consensus_public_key, right.consensus_public_key)
+                   || same(left.vrf_public_key, right.vrf_public_key)
+                   || same(left.consensus_public_key, right.vrf_public_key)
+                   || same(left.vrf_public_key, right.consensus_public_key);
+        }
+
         // The other entries must not use the keys or the node of the new record: one participant has one
         // record in a set.
         bool unique_record(const MiningState& state, const std::string& actor, const ValidatorRecord& record) {
+            if (record.consensus_public_key == record.vrf_public_key)
+                return false;
             return std::ranges::none_of(state.stakes, [&](const auto& item) {
                 const auto& other = item.second.record;
                 return item.first != actor
-                       && (other.validator_id == record.validator_id
-                           || other.consensus_public_key == record.consensus_public_key
-                           || other.vrf_public_key == record.vrf_public_key
+                       && (other.validator_id == record.validator_id || shares_key(other, record)
                            || other.node_identifier == record.node_identifier);
             });
         }
@@ -136,6 +147,10 @@ namespace ExtraChain::Consensus {
         const auto actor = intent.sender.to_string();
         if (!unique_record(state, actor, record.value()))
             return std::unexpected(ConsensusError::InvalidValidator);
+        // An entry below the minimum takes no part and stays in the state of every node for good
+        const auto known = state.stakes.find(actor);
+        if (known == state.stakes.end() && units.value() < state.stake.minimum_stake_units)
+            return std::unexpected(ConsensusError::InvalidIntent);
         auto& entry = state.stakes[actor];
         if (entry.release_time != 0 || entry.units > std::numeric_limits<std::uint64_t>::max() - units.value())
             return std::unexpected(ConsensusError::InvalidIntent);
@@ -278,11 +293,21 @@ namespace ExtraChain::Consensus {
                                                     std::uint64_t      epoch,
                                                     std::uint64_t      time) {
         std::vector<ValidatorRecord> records;
+        std::set<std::string>        keys;
         for (const auto& [actor, entry] : state.stakes) {
             const auto weight = stake_weight(state, entry, epoch, time);
             if (weight == 0)
                 continue;
-            auto record   = entry.record;
+            auto record = entry.record;
+            // Deposits refuse such a record; one that is in the state already takes no part instead of the epoch
+            const auto& vote = record.consensus_public_key;
+            const auto& vrf  = record.vrf_public_key;
+            if (!vote.empty() && !vrf.empty()) {
+                if (vote == vrf || keys.contains(vote) || keys.contains(vrf))
+                    continue;
+                keys.insert(vote);
+                keys.insert(vrf);
+            }
             record.weight = std::min<std::uint64_t>(weight, std::numeric_limits<std::uint32_t>::max());
             records.push_back(std::move(record));
         }

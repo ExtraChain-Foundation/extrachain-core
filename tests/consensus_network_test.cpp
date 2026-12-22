@@ -993,7 +993,7 @@ int main() {
                                                         sets.value().second,
                                                         first_end.finalized_proposal),
                                               start.sortition,
-                                              1ULL << 40);
+                                              EpochDurationMs);
     const auto  bootstrap = make_epoch_bootstrap(first_end, sets.value().second);
     check("epoch handover starts from the last block of the old epoch",
           bootstrap.has_value()
@@ -1017,6 +1017,10 @@ int main() {
     without_end.previous_end.reset();
     check("light client refuses an epoch without the final end of the previous one",
           !light_client.value().start_epoch(without_end).has_value());
+    auto longer                              = second_start;
+    longer.next_validators.epoch_duration_ms = std::numeric_limits<std::uint64_t>::max();
+    check("light client refuses an epoch of another duration",
+          !light_client.value().start_epoch(longer).has_value());
     check("light client starts the second epoch from the final last block",
           light_client.value().start_epoch(second_start).has_value()
               && light_client.value().active_validators().document().epoch == 2);
@@ -1176,7 +1180,7 @@ int main() {
                            OpenConsensus::records_of(third_committee.participants),
                            next_seed(hash_start_document(start), third_set, second_end.finalized_proposal),
                            start.sortition,
-                           1ULL << 40);
+                           EpochDurationMs);
     const auto  third_bootstrap = make_epoch_bootstrap(second_end, third_set);
     const auto  third_view      = ValidatorSetView::create(third_set);
     check("second handover has a valid bootstrap and validator set",

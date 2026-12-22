@@ -165,6 +165,9 @@ namespace ExtraChain::Consensus {
                                           std::uint64_t          view,
                                           Sortition::Step        step,
                                           std::string_view       proof) const {
+        // The key of the cache holds the proof: anybody could send megabytes of one, kept until the epoch changed
+        if (proof.size() != Vrf::ProofBytes)
+            return 0;
         auto cache_key = validator.validator_id;
         cache_key.append(1, ':').append(std::to_string(view)).append(1, ':');
         cache_key.append(std::to_string(static_cast<int>(step))).append(1, ':').append(proof);

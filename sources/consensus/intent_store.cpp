@@ -573,8 +573,9 @@ namespace ExtraChain::Consensus {
                 database_->query("ROLLBACK");
                 return std::unexpected(request.error());
             }
-            const auto hash    = hash_intent(envelope.intent);
-            const auto pending = database_->select("SELECT payload FROM consensus_intents WHERE hash = ?",
+            const auto hash = hash_intent(envelope.intent);
+            // The hash names the request without its signature, so the copy here may carry another signature
+            const auto pending = database_->select("SELECT hash FROM consensus_intents WHERE hash = ?",
                                                    "consensus_intents",
                                                    { { "hash", hash } });
             if (envelope.intent.account_nonce <= committed_nonces[envelope.intent.sender]) {
@@ -593,8 +594,6 @@ namespace ExtraChain::Consensus {
                 || receipt.intent_hash != hash
                 || envelope.intent.account_nonce != committed_nonces[envelope.intent.sender] + 1
                 || pending.size() > 1
-                || (!pending.empty()
-                    && (!pending.front().contains("payload") || pending.front().at("payload") != request.value()))
                 || !database_->replace("consensus_intent_receipts",
                                        { { "hash", hash }, { "payload", encode(receipt) } })
                 || !database_->replace("consensus_intent_nonces",

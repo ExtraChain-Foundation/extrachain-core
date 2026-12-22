@@ -59,12 +59,6 @@ namespace ExtraChain::Consensus {
                                             std::string_view candidate_header,
                                             std::string_view candidate_rank,
                                             std::string_view lowest_seen_rank);
-    // The accounts of a state commitment in order and without repeats: the sorted index of actors with the
-    // accounts it lacks merged into `merged`, or the index itself when it has them all. A copy of its 41 thousand
-    // ids and a merge took 13 of the 38 ms of each commitment
-    EXTRACHAIN_EXPORT const std::vector<ActorId>& actor_ids_with(const std::vector<ActorId>& index,
-                                                                 std::vector<ActorId>&       added,
-                                                                 std::vector<ActorId>&       merged);
     // A mining request that the state of a leader refused with `error`: true while it waits instead of being refused
     EXTRACHAIN_EXPORT bool mining_request_waits(
         std::map<std::string, std::chrono::steady_clock::time_point>& first_refusals,
@@ -369,7 +363,9 @@ namespace ExtraChain::Consensus {
         finalized_intents(const Proposal& proposal, const SectionBatchData& batch) const;
         [[nodiscard]] std::expected<void, ConsensusError> admit_batch_intents(const Proposal&         proposal,
                                                                               const SectionBatchData& batch);
-        void evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch);
+        // Returns false when no request of the batch is to blame by itself
+        bool evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch);
+        void set_aside_failing_requests(const std::vector<std::string>& requests, ConsensusError error);
         // The participants of the epoch after next, from the stake state of the last block of the epoch.
         // False, with the reason in the log, when the epoch runs rules newer than this build: the node then
         // follows without voting. Called with the service mutex held
@@ -487,6 +483,16 @@ namespace ExtraChain::Consensus {
         std::map<std::string, std::chrono::steady_clock::time_point>  waiting_mining_requests_;
         // The requests that this leader writes as refused: the balance or the mining state did not take them
         static constexpr std::size_t                                  MaximumRefusedRequests = 4096;
+        struct AskedWork {
+            std::chrono::steady_clock::time_point at;
+            double                                left = 0;
+        };
+        std::map<std::string, AskedWork, std::less<>> asked_work_;
+        AskedWork                                     all_asked_work_ { {}, 800.0 };
+        [[nodiscard]] bool                            may_ask(std::string_view peer, unsigned cost);
+        std::map<std::pair<std::uint64_t, std::string>, std::set<std::string>> proposals_of_view_;
+        // How often a request waited alone because a batch with it could not be built
+        std::map<std::string, unsigned>                               failing_requests_;
         std::set<std::string>                                         refused_requests_;
         // The requests that the pool refused lately: a copy sent again is refused at once, and the log counts them
         static constexpr std::size_t                                  MaximumRefusedAdmissions = 16384;

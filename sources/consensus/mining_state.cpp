@@ -281,7 +281,11 @@ namespace ExtraChain::Consensus {
     }
 
     bool verify_mining_epoch_witness(const MiningEpochWitness& witness, std::string_view state_root) {
-        if (!bounded_epoch(witness.epoch) || witness.membership.leaf_count > MaximumMiningDatasets + 9)
+        // One leaf for the parameters, and one for each stake, dataset and epoch: with the stakes left out, a few
+        // of them beside a full list of datasets stopped every settlement, and the chain with it
+        constexpr std::size_t MaximumStateLeaves =
+            1 + MaximumStakeEntries + MaximumMiningDatasets + MaximumMiningEpochs;
+        if (!bounded_epoch(witness.epoch) || witness.membership.leaf_count > MaximumStateLeaves)
             return false;
         return verify_merkle_proof(entry_value(epoch_key(witness.epoch.epoch),
                                                MessagePack::serialize(witness.epoch)),

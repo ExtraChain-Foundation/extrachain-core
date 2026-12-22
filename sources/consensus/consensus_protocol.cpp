@@ -276,6 +276,14 @@ namespace ExtraChain::Consensus {
         return intent;
     }
 
+    // The hash of a request leaves its signature out, and base64 has several spellings of the same bytes: a copy
+    // of a request spelled differently was another request for the store of a validator
+    static bool canonical_signature(const std::string& signature) {
+        const auto decoded = Utils::from_base64(signature);
+        return decoded.has_value() && decoded.value().size() == crypto_sign_BYTES
+               && Utils::to_base64(decoded.value()) == signature;
+    }
+
     static bool verify_intent_of(const IntentEnvelope& envelope,
                                  std::string_view      sender_public_key,
                                  bool                  earlier_protocols) {
@@ -288,14 +296,17 @@ namespace ExtraChain::Consensus {
         const bool operation = valid_operation(intent.operation)
                                || (earlier_protocols && intent.operation == IntentOperation::EpochChange);
         return version && !intent.network_id.is_zero() && key_names_actor(sender_public_key, intent.sender)
-               && valid_stake_shape(intent) && valid_amount(intent.amount)
-               && operation && valid_cancel(intent, envelope.metadata)
-               && ((intent.operation != IntentOperation::Transfer && intent.operation != IntentOperation::StakeDeposit)
+               && valid_stake_shape(intent) && valid_amount(intent.amount) && operation
+               && valid_cancel(intent, envelope.metadata)
+               && ((intent.operation != IntentOperation::Transfer
+                    && intent.operation != IntentOperation::StakeDeposit)
                    || positive_amount(intent.amount))
                && intent.account_nonce != 0 && intent.expires_after_height > intent.valid_after_height
                && intent.account_nonce <= MaximumStoredHeight && intent.valid_after_height <= MaximumStoredHeight
                && intent.expires_after_height <= MaximumStoredHeight && !intent.metadata_hash.empty()
                && intent.metadata_hash == intent_metadata_hash(envelope.metadata, intent.operation)
+               && (earlier_protocols
+                   || (canonical_signature(intent.signature) && Utils::is_utf8(envelope.metadata)))
                && verify_payload(std::string(sender_public_key), intent_signing_payload(intent), intent.signature);
     }
 
@@ -423,6 +434,20 @@ namespace ExtraChain::Consensus {
         const auto hash = hash_intent(intent);
         if (entries_.contains(hash)) {
             return std::unexpected(ConsensusError::DuplicateIntent);
+        }
+        // Free requests that never expire, or wait for a nonce that never comes, filled every pool for good
+        if (intent.expires_after_height - current_height > MaximumPooledLifetime
+            && intent.expires_after_height > current_height) {
+            return std::unexpected(ConsensusError::InvalidIntent);
+        }
+        if (entries_.size() >= limits_.maximum_intents - limits_.maximum_intents / 4) {
+            std::uint64_t before = 0;
+            for (const auto& [_, entry] : entries_)
+                before += entry.envelope.intent.sender == intent.sender
+                          && entry.envelope.intent.account_nonce > committed_nonce
+                          && entry.envelope.intent.account_nonce < intent.account_nonce;
+            if (before < intent.account_nonce - committed_nonce - 1)
+                return std::unexpected(ConsensusError::PoolFull);
         }
         const auto bytes        = MessagePack::serialize(envelope).size();
         const auto sender_count = sender_counts_.contains(intent.sender) ? sender_counts_.at(intent.sender) : 0;
