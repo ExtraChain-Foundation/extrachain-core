@@ -498,6 +498,8 @@ add_core_test_executable(extrachain-mining-restart mining_restart.cpp)
 add_test(NAME mining-restart COMMAND extrachain-mining-restart)
 set_tests_properties(mining-restart PROPERTIES TIMEOUT 60)
 
+add_core_test_executable(extrachain-actor-buckets actor_buckets.cpp)
+add_test(NAME actor-buckets COMMAND extrachain-actor-buckets)
 add_core_test_executable(extrachain-actor-sync actor_sync.cpp)
 add_test(NAME actor-sync COMMAND extrachain-actor-sync)
 set_tests_properties(actor-sync PROPERTIES TIMEOUT 60)

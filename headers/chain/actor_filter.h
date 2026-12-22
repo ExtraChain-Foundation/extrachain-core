@@ -26,7 +26,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
-#include <set>
+#include <string_view>
 #include <utility>
 
 #include "chain/actor_id.h"
@@ -43,7 +43,38 @@ class ActorSynchronizer {
 private:
     /// Number of buckets (256 = 1 byte for bucket index)
     static constexpr size_t BUCKET_COUNT = 256;
-    std::array<std::set<ActorId>, BUCKET_COUNT> actors_by_bucket_;
+    // The bytes of an id. Their order is the order of the ids: an id is always 40 lowercase hex characters
+    using CompactId = std::array<std::uint8_t, ActorId::SIZE / 2>;
+    // Sorted and unique. Each node, a phone too, keeps the ids of all accounts of the network here: a set of
+    // ActorId took 105 bytes for each of them
+    std::array<std::vector<CompactId>, BUCKET_COUNT> actors_by_bucket_;
+
+    static constexpr std::string_view HexDigits = "0123456789abcdef";
+
+    static CompactId compact(const ActorId& actor) {
+        const auto value = [](char digit) {
+            return static_cast<std::uint8_t>(digit <= '9' ? digit - '0' : digit - 'a' + 10);
+        };
+        const auto& text = actor.to_string();
+        CompactId   result;
+        for (std::size_t index = 0; index < result.size(); ++index) {
+            result[index] = static_cast<std::uint8_t>(value(text[2 * index]) << 4 | value(text[2 * index + 1]));
+        }
+        return result;
+    }
+
+    static ActorId expand(const CompactId& id) {
+        std::string text;
+        text.reserve(ActorId::SIZE);
+        for (const auto byte : id) {
+            text += HexDigits[byte >> 4];
+            text += HexDigits[byte & 15];
+        }
+        return ActorId(text);
+    }
+
+    static constexpr uint64_t FNV_PRIME        = 1099511628211ULL;
+    static constexpr uint64_t FNV_OFFSET_BASIS = 14695981039346656037ULL;
 
     /**
      * @brief Computes hash for an actor string using FNV-1a 64-bit algorithm
@@ -51,9 +82,6 @@ private:
      * @return 64-bit hash value
      */
     static uint64_t hash_actor(const std::string& str) {
-        const uint64_t FNV_PRIME        = 1099511628211ULL;
-        const uint64_t FNV_OFFSET_BASIS = 14695981039346656037ULL;
-
         uint64_t hash = FNV_OFFSET_BASIS;
         for (char c : str) {
             hash ^= static_cast<uint64_t>(c);
@@ -74,36 +102,21 @@ private:
 
     /**
      * @brief Calculates a hash for the contents of a bucket
-     * @param bucketItems Vector of actor strings in the bucket
-     * @return 64-bit hash representing the bucket contents
-     *
-     * The function produces a deterministic hash by:
-     * 1. Sorting items for consistent ordering
-     * 2. Removing duplicates
-     * 3. Concatenating and hashing the combined string
-     * Returns 0 for empty buckets.
+     * @param bucket Sorted unique ids of the bucket
+     * @return FNV-1a hash of the ids in hex, one after another; 0 for an empty bucket
      */
-    static uint64_t compute_bucket_hash(const std::vector<std::string>& bucket_items) {
-        // If bucket is empty
-        if (bucket_items.empty()) {
+    static uint64_t compute_bucket_hash(const std::vector<CompactId>& bucket) {
+        if (bucket.empty()) {
             return 0;
         }
-
-        // Sort for stable hashing
-        std::vector<std::string> sorted_items = bucket_items;
-        std::sort(sorted_items.begin(), sorted_items.end());
-
-        // Remove duplicates
-        auto last = std::unique(sorted_items.begin(), sorted_items.end());
-        sorted_items.erase(last, sorted_items.end());
-
-        // Combine all elements and hash
-        std::string combined;
-        for (const auto& item : sorted_items) {
-            combined += item;
+        uint64_t hash = FNV_OFFSET_BASIS;
+        for (const auto& id : bucket) {
+            for (const auto byte : id) {
+                hash = (hash ^ static_cast<uint64_t>(HexDigits[byte >> 4])) * FNV_PRIME;
+                hash = (hash ^ static_cast<uint64_t>(HexDigits[byte & 15])) * FNV_PRIME;
+            }
         }
-
-        return hash_actor(combined);
+        return hash;
     }
 
     /**
@@ -135,12 +148,7 @@ private:
             if (!dirty_buckets_.test(i)) {
                 continue;
             }
-            std::vector<std::string> actors;
-            actors.reserve(actors_by_bucket_[i].size());
-            for (const auto& actor : actors_by_bucket_[i]) {
-                actors.push_back(actor.to_string());
-            }
-            cached_hashes_.hashes[i] = compute_bucket_hash(actors);
+            cached_hashes_.hashes[i] = compute_bucket_hash(actors_by_bucket_[i]);
             dirty_buckets_.reset(i);
         }
         return cached_hashes_;
@@ -198,7 +206,7 @@ private:
      * while ensuring that no duplicates are included in the result.
      */
     std::vector<ActorId> get_actors_from_buckets(const std::vector<uint8_t>& bucket_indices) const {
-        std::vector<const ActorId*> selected;
+        std::vector<CompactId>    selected;
         std::bitset<BUCKET_COUNT> added_buckets;
         for (uint8_t index : bucket_indices) {
             if (added_buckets.test(index)) {
@@ -206,18 +214,13 @@ private:
             }
             added_buckets.set(index);
             const auto& actors = actors_by_bucket_[index];
-            for (const auto& actor : actors) {
-                selected.push_back(&actor);
-            }
+            selected.insert(selected.end(), actors.begin(), actors.end());
         }
-        // Sort references: moving ActorId values revalidates and reallocates their strings.
-        std::sort(selected.begin(), selected.end(), [](const ActorId* left, const ActorId* right) {
-            return *left < *right;
-        });
+        std::sort(selected.begin(), selected.end());
         std::vector<ActorId> result;
         result.reserve(selected.size());
-        for (const auto* actor : selected) {
-            result.push_back(*actor);
+        for (const auto& id : selected) {
+            result.push_back(expand(id));
         }
         return result;
     }
@@ -236,6 +239,9 @@ public:
     void set_actors(const std::vector<ActorId>& actors) {
         ActorSynchronizer replacement;
         replacement.apply_received_ids(actors);
+        for (auto& bucket : replacement.actors_by_bucket_) {
+            bucket.shrink_to_fit();
+        }
         *this = std::move(replacement);
     }
 
@@ -285,11 +291,28 @@ public:
      * ensuring that no duplicates are added.
      */
     void apply_received_ids(const std::vector<ActorId>& received_ids) {
+        std::array<std::vector<CompactId>, BUCKET_COUNT> received;
         for (const auto& actor : received_ids) {
-            const auto bucket = get_bucket_index(actor.to_string());
-            if (actors_by_bucket_[bucket].insert(actor).second) {
-                dirty_buckets_.set(bucket);
+            received[get_bucket_index(actor.to_string())].push_back(compact(actor));
+        }
+        for (std::size_t index = 0; index < BUCKET_COUNT; ++index) {
+            auto& added = received[index];
+            if (added.empty()) {
+                continue;
             }
+            auto& bucket = actors_by_bucket_[index];
+            std::sort(added.begin(), added.end());
+            added.erase(std::unique(added.begin(), added.end()), added.end());
+            std::erase_if(added, [&bucket](const CompactId& id) {
+                return std::binary_search(bucket.begin(), bucket.end(), id);
+            });
+            if (added.empty()) {
+                continue;
+            }
+            const auto known = static_cast<std::ptrdiff_t>(bucket.size());
+            bucket.insert(bucket.end(), added.begin(), added.end());
+            std::inplace_merge(bucket.begin(), bucket.begin() + known, bucket.end());
+            dirty_buckets_.set(index);
         }
     }
 };
