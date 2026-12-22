@@ -45,6 +45,11 @@ include("${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake")
 add_library(extrachain-wamr STATIC ${WAMR_RUNTIME_LIB_SOURCE})
 # Wasm cells and linear memory do not guarantee host scalar alignment.
 target_compile_definitions(extrachain-wamr PRIVATE WASM_CPU_SUPPORTS_UNALIGNED_ADDR_ACCESS=0)
+# The stack check compares the address of a local variable with the end of the stack, and AddressSanitizer can keep
+# that variable in a stack of its own: each contract failed then with "native stack overflow"
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND CMAKE_C_FLAGS MATCHES "-fsanitize=[a-z,]*address")
+    target_compile_options(extrachain-wamr PRIVATE -fsanitize-address-use-after-return=never)
+endif()
 target_include_directories(extrachain-wamr PUBLIC "${WAMR_ROOT_DIR}/core/iwasm/include")
 set_target_properties(extrachain-wamr PROPERTIES
     C_STANDARD 99
