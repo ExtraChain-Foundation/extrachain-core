@@ -1098,6 +1098,8 @@ private:
     mutable std::atomic<std::uint64_t> network_start_time_ { 0 };
     // Set while an incident of an earlier replay is checked again
     std::atomic<bool> reverifying_replay_ { false };
+    // The source of the sync has until then to go on
+    std::atomic<std::uint64_t> sync_alive_until_ { 0 };
     bool              legacy_time_valid(const Transaction           &transaction,
                                         std::optional<std::uint64_t> start = std::nullopt) const;
 
@@ -1294,6 +1296,7 @@ private:
      * @brief timer_tick
      */
     void timer_tick();
+    void keep_sync_alive(int milliseconds);
 
     /**
      * @brief calculate_section_diff

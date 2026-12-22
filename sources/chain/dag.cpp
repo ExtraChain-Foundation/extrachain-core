@@ -624,6 +624,12 @@ void Dag::watchdog_tick() {
         stalled_sync_rounds_   = 0;
         return;
     }
+    // Packs move the tip only when all of them are in: a first sync that was doing well began again every half
+    // minute, and threw away what it had of the pack
+    if (Utils::current_date_ms() < sync_alive_until_) {
+        stalled_sync_rounds_ = 0;
+        return;
+    }
     if (++stalled_sync_rounds_ < 2) {
         return;
     }
@@ -1800,6 +1806,11 @@ void Dag::invalidate_control_chain_from(const SectionId &section_id) {
         return;
     }
     clear_controls(section_id);
+}
+
+void Dag::keep_sync_alive(int milliseconds) {
+    sync_alive_until_.store(Utils::current_date_ms() + static_cast<std::uint64_t>(milliseconds));
+    timer_start_event_.publish(milliseconds);
 }
 
 void Dag::timer_tick() {
@@ -4107,6 +4118,7 @@ void Dag::start_sync() {
         }
         status_ = DagStatus::Sync;
     }
+    sync_alive_until_ = 0;
     clear_pending_sync_responses();
     status_event_.publish(DagStatus::Sync);
 
@@ -6308,7 +6320,7 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
 
     // A chunk shows the source is alive. The sync watchdog counted only from the start of the sync, so it
     // restarted a sync that was doing well; a whole pack is also verified here, which takes its own time
-    timer_start_event_.publish(complete ? 180000 : 30000);
+    keep_sync_alive(complete ? 180000 : 30000);
     if (!complete) {
         issue_pack_window(responder);
         return;
@@ -6356,7 +6368,7 @@ void Dag::network_pack_data_response(const PackData &data, const Responder &resp
     eLog("[Dag] Pack {} installed ({} bytes)", data.pack_id, data.total_size);
     drop_hot_copies_under_pack(data.pack_id);
     sync_progress_event_.publish(SectionId((data.pack_id + 1) * Pack::SECTIONS_PER_PACK - 1));
-    timer_start_event_.publish(30000);
+    keep_sync_alive(30000);
 
     issue_next_pack_request(responder);
 }
