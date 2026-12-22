@@ -126,6 +126,11 @@ add_test(NAME transaction-results COMMAND extrachain-transaction-results)
 set_tests_properties(transaction-results PROPERTIES TIMEOUT 30)
 add_test(NAME audit-admission COMMAND extrachain-audit-admission)
 set_tests_properties(audit-admission PROPERTIES TIMEOUT 30)
+add_core_test_executable(extrachain-dfs-downloads dfs_downloads.cpp)
+foreach(case IN ITEMS slow-peer wrong-content only-wrong-content refused-write absent-vectors damaged-copy)
+    add_test(NAME dfs-downloads-${case} COMMAND extrachain-dfs-downloads ${case})
+    set_tests_properties(dfs-downloads-${case} PROPERTIES TIMEOUT 120)
+endforeach()
 add_core_test_executable(extrachain-hostile-input hostile_input.cpp)
 foreach(case IN ITEMS
         account-type closed-admission conflicting-row damaged-pack encrypted-remove endless-start file-name-text foreign-invite

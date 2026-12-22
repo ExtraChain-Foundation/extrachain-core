@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <boost/signals2/connection.hpp>
 #include <boost/icl/interval_set.hpp>
+#include "runtime/work_budget.h"
 #include "dfs/dfs_utils.h"
 #include "chain/actor_id.h"
 #include "utils/safeptr.h"
@@ -82,6 +83,11 @@ struct LoadInfo {
 
     std::set<std::string>                         identifier_storage_checker {};
     std::vector<std::pair<std::string, Attempts>> identifier_list {};
+    // Who gave the fragments that are here: a file with a wrong hash is asked of the others
+    std::set<std::string> contributors {};
+    // Whole files with a wrong hash, and writes the disk refused
+    int validation_failures { 0 };
+    int write_failures { 0 };
     // The peer the last fragment request went to: only its refusal frees the window.
     std::string last_source {};
     // std::chrono::system_clock::time_point last_segment_time {}; // Time of last received segment
@@ -205,6 +211,29 @@ private:
         std::string                           message_id;
     };
     SafePtr<std::map<Dfs::FileLinkFragment, FragmentRequest>> m_amount_file_fragments_requests;
+
+    // Every request of the last minutes by its id. A fragment of a slow peer comes after its place in the window
+    // is free again, and it is as good as one in time
+    struct AskedFragments {
+        std::chrono::steady_clock::time_point sent;
+        std::string                           peer;
+        Dfs::FileLinkFragment                 fragments;
+    };
+    SafePtr<std::map<std::string, AskedFragments>> m_asked_fragments;
+
+    // How a peer delivers: a place in the window is free again after twice the time between its fragments
+    struct PeerPace {
+        std::chrono::steady_clock::time_point last;
+        std::chrono::steady_clock::duration   interval {};
+    };
+    SafePtr<std::unordered_map<std::string, PeerPace>> m_peer_pace;
+    std::chrono::steady_clock::duration                fragment_timeout(const std::string& peer);
+    void                                               note_fragment(const std::string& peer);
+    // Leaves room for the history and the databases: a full disk stopped the whole node
+    bool                                  room_for(std::uint64_t size);
+    std::chrono::steady_clock::time_point room_checked_ {};
+    std::uint64_t                         room_ = 0;
+    ExtraChain::Core::WorkBudget          upload_budget_ { { 512, 512, 64, 64 } };
 
     struct ReadStorage {
         // uint64_t current_size;

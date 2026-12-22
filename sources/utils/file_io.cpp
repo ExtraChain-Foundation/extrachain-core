@@ -115,12 +115,11 @@ namespace FileIo {
         return data;
     }
 
-    std::expected<void, Error> move_durably(const std::filesystem::path& source,
-                                            const std::filesystem::path& destination) {
+    std::expected<void, Error> sync(const std::filesystem::path& path) {
 #ifdef _WIN32
-        FILE* file = _wfopen(source.c_str(), L"r+b");
+        FILE* file = _wfopen(path.c_str(), L"r+b");
 #else
-        FILE* file = std::fopen(source.c_str(), "r+b");
+        FILE* file = std::fopen(path.c_str(), "r+b");
 #endif
         if (file == nullptr) {
             return std::unexpected(Error::OpenFailed);
@@ -128,6 +127,17 @@ namespace FileIo {
         const bool flushed = durable_flush(file);
         if (std::fclose(file) != 0 || !flushed) {
             return std::unexpected(Error::FlushFailed);
+        }
+        if (!sync_parent_directory(path)) {
+            return std::unexpected(Error::DirectorySyncFailed);
+        }
+        return {};
+    }
+
+    std::expected<void, Error> move_durably(const std::filesystem::path& source,
+                                            const std::filesystem::path& destination) {
+        if (const auto synced = sync(source); !synced.has_value()) {
+            return synced;
         }
         if (!replace(source, destination)) {
             return std::unexpected(Error::ReplaceFailed);

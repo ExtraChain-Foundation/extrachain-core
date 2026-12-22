@@ -17,6 +17,7 @@
  * Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
  */
 
+#include "utils/file_io.h"
 #include "dfs/dfs_service.h"
 #include "dfs/catalog_metadata.h"
 #include "dfs/legacy_catalog.h"
@@ -503,7 +504,9 @@ std::expected<Dfs::DirRow, Dfs::DfsError> DfsService::store_file(const ActorId  
     auto [visual_name_new, visual_folder_new] = names_result.value();
 
     const auto file_hash_result = Utils::calculate_hash_file(dfs_path);
-    if (!file_hash_result.has_value()) {
+    if (!file_hash_result.has_value() || !FileIo::sync(dfs_path.native()).has_value()) {
+        std::error_code error;
+        std::filesystem::remove(dfs_path.native(), error);
         return std::unexpected(Dfs::DfsError::NotReadable);
     }
     std::string file_hash     = file_hash_result.value();
@@ -3435,6 +3438,58 @@ void DfsService::ensure_periodic_reconcile() {
     });
 }
 
+// A disk loses bytes, and a power loss used to leave files of zeros: such a copy says Ready and is served to
+// everyone. A node that keeps files for others reads one of them again in each round, and takes a new copy of a
+// broken one
+void DfsService::check_stored_file() {
+    if (node->runtime_profile() != RuntimeProfile::FullNode) {
+        return;
+    }
+    node->post_storage([this] {
+        const auto rows =
+            dirs_manager_.get_db_instance()->select(fmt::format("SELECT rowid AS position, owner_id, file_id, "
+                                                                "hash FROM {} WHERE type = {} AND state = {} AND "
+                                                                "rowid > {} ORDER BY rowid LIMIT 1",
+                                                                Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                                                std::to_underlying(Dfs::FileType::File),
+                                                                std::to_underlying(Dfs::FileState::Ready),
+                                                                stored_check_position_.load()));
+        if (rows.empty()) {
+            stored_check_position_ = 0;
+            return;
+        }
+        const auto &row        = rows.front();
+        stored_check_position_ = std::stoll(row.at("position"));
+        const auto owner       = ActorId::create(row.at("owner_id"));
+        if (!owner.has_value()) {
+            return;
+        }
+        const auto &file_id = row.at("file_id");
+        const auto  path    = Dfs::Path::file_path(owner.value(), file_id);
+        if (!path.has_value() || !path->exists()) {
+            // The scan of the missing files asks for it
+            return;
+        }
+        const auto hash = Utils::calculate_hash_file(path.value());
+        if (!hash.has_value() || hash.value() == row.at("hash")) {
+            return;
+        }
+        const auto now = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(dirs_manager_.get_db_instance(),
+                                                                        owner.value(),
+                                                                        file_id);
+        if (!now.has_value() || now.value().state != Dfs::FileState::Ready || now.value().hash != row.at("hash")) {
+            return;
+        }
+        eWarning("[Dfs] The copy of {} / {} is damaged: it is taken again", owner.value(), file_id);
+        // Not deleted: it can be the only one there is, and a sound copy is written over it
+        Dfs::Tables::DirsFile::ActorSpace::update_file_state(dirs_manager_.get_db_instance(),
+                                                             owner.value(),
+                                                             file_id,
+                                                             Dfs::FileState::Known);
+        request_file(owner.value(), file_id);
+    });
+}
+
 // The catalog row of an old vector names its template, not its rows: two copies with different rows look the same,
 // and a message sent while a phone was off never reached it. A few of them are compared with a peer in each round
 void DfsService::check_legacy_vectors() {
@@ -3488,6 +3543,7 @@ void DfsService::reconcile_tick() {
         eLog("[Dfs] Periodic catalog reconcile: identifier={}, peers={}", pick, identifiers.size());
         sync(pick);
         check_legacy_vectors();
+        check_stored_file();
     } else {
         eLog("[Dfs] Periodic catalog reconcile: no eligible peer");
     }

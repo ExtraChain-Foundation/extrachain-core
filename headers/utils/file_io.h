@@ -31,6 +31,8 @@ namespace FileIo {
     };
 
     EXTRACHAIN_EXPORT std::expected<std::string, Error> read_all(const std::filesystem::path& path);
+    // Waits until a file written elsewhere is on the disk
+    EXTRACHAIN_EXPORT std::expected<void, Error> sync(const std::filesystem::path& path);
     // Moves a file written elsewhere into its place; both survive a power loss once this returns
     EXTRACHAIN_EXPORT std::expected<void, Error> move_durably(const std::filesystem::path& source,
                                                               const std::filesystem::path& destination);

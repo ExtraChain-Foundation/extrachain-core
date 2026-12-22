@@ -26,6 +26,7 @@
 #include "utils/exc_logs.h"
 #include "dfs/dfs_utils.h"
 #include "dfs/legacy_catalog.h"
+#include "utils/file_io.h"
 
 #include "runtime/deadline_task.h"
 
@@ -59,6 +60,12 @@ std::chrono::seconds LoadManager::exhausted_wait(int& rounds, bool forced, std::
     }
     // Up to a quarter longer, by file: files queued together no longer come back together
     return wait + wait * static_cast<long long>(spread % 256) / 1024;
+}
+
+// A wrong file or a refused write: 30 s, then twice as long each time, up to 8.5 hours
+static std::chrono::seconds failure_wait(int& failures) {
+    failures = std::min(failures + 1, BACKGROUND_COOLDOWN_ROUNDS);
+    return std::chrono::seconds(30LL << (failures - 1));
 }
 
 // Waits of content that no peer had outlive a restart: each restart asked the peers for 2538 such files of one node
@@ -207,11 +214,54 @@ void LoadManager::stop() {
     if (stopping_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    upload_budget_.stop();
     activity_connection_.disconnect();
     // Keep the timer alive while queued scheduler callbacks drain.
     boost::asio::dispatch(node->serial_executor(), [watchdog = watchdog_] {
         watchdog->cancel();
     });
+}
+
+std::chrono::steady_clock::duration LoadManager::fragment_timeout(const std::string& peer) {
+    constexpr std::chrono::steady_clock::duration Shortest = std::chrono::seconds(4);
+    constexpr std::chrono::steady_clock::duration Longest  = std::chrono::seconds(30);
+    const auto                                    paces    = *m_peer_pace;
+    const auto                                    found    = paces->find(peer);
+    return found == paces->end() ? Shortest : std::clamp(found->second.interval * 2, Shortest, Longest);
+}
+
+void LoadManager::note_fragment(const std::string& peer) {
+    const auto now   = std::chrono::steady_clock::now();
+    auto       paces = *m_peer_pace;
+    if (paces->size() > 1024) {
+        paces->clear();
+    }
+    auto&      pace    = (*paces)[peer];
+    const auto elapsed = now - pace.last;
+    // A pause between two files says nothing about the connection
+    if (pace.last.time_since_epoch().count() != 0 && elapsed < std::chrono::seconds(30)) {
+        pace.interval = (pace.interval * 3 + elapsed) / 4;
+    }
+    pace.last = now;
+}
+
+bool LoadManager::room_for(std::uint64_t size) {
+    constexpr std::uint64_t MaximumReserve = 2ULL * 1024 * 1024 * 1024;
+    const auto              now            = std::chrono::steady_clock::now();
+    if (room_checked_.time_since_epoch().count() == 0 || now - room_checked_ > std::chrono::seconds(10)) {
+        room_checked_ = now;
+        std::error_code error;
+        const auto      space   = std::filesystem::space(Dfs::Basic::DFS_FOLDER, error);
+        const auto      reserve = std::min<std::uint64_t>(space.capacity / 20, MaximumReserve);
+        const auto      before  = std::exchange(room_,
+                                          error ? std::numeric_limits<std::uint64_t>::max()
+                                                : space.available > reserve ? space.available - reserve
+                                                                            : 0);
+        if (room_ == 0 && before != 0) {
+            eWarning("[Load] The disk is almost full: files wait, only what the user asks for is loaded");
+        }
+    }
+    return size <= room_;
 }
 
 std::size_t LoadManager::max_concurrent_downloads() const {
@@ -323,6 +373,10 @@ bool LoadManager::compute_vectors_waiting() {
             if (completed_once.contains(link)) {
                 continue;
             }
+            // Nor one that no peer has: after each start the files waited a minute for vectors that wait for hours
+            if (info.cooldown_until > now) {
+                continue;
+            }
             if (now - info.queued < std::chrono::seconds(60)
                 || now - info.last_fragment_received < std::chrono::seconds(15)) {
                 return true;
@@ -352,7 +406,7 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
             auto duration = now - it->second.sent;
             // 4s (was 10s): a dead request held the slot, and with slots full the
             // scheduler stalled entirely — one dead peer used to cost 10s.
-            if (duration > std::chrono::seconds(4))
+            if (duration > fragment_timeout(it->second.peer))
                 it = amount_file_fragments_requests_locked->erase(it);
             else
                 ++it;
@@ -402,35 +456,23 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                 }
                 // fall through with a possibly empty order — nothing else to do here
             } else {
-                download_order.reserve(active_downloads_locked->size());
-                for (const auto& item : *active_downloads_locked) {
-                    download_order.emplace_back(item.first);
-                }
-
                 // Order: network vectors, application files, account vectors, other vectors, files.
-                // Forced downloads come first within one rank.
-                auto rank_of = [&](const Dfs::FileLink& link) {
-                    const auto it = active_downloads_locked->find(link);
-                    return it != active_downloads_locked->end()
-                               ? node->dfs()->download_rank(link.owner_id, it->second.dir_row)
-                               : 5;
-                };
-                std::stable_sort(download_order.begin(),
-                                 download_order.end(),
-                                 [&](const Dfs::FileLink& lhs, const Dfs::FileLink& rhs) {
-                                     const int lhs_rank = rank_of(lhs);
-                                     const int rhs_rank = rank_of(rhs);
-                                     if (lhs_rank != rhs_rank) {
-                                         return lhs_rank < rhs_rank;
-                                     }
-                                     const auto lhs_it = active_downloads_locked->find(lhs);
-                                     const auto rhs_it = active_downloads_locked->find(rhs);
-                                     const bool lhs_forced =
-                                         lhs_it != active_downloads_locked->end() && lhs_it->second.forced;
-                                     const bool rhs_forced =
-                                         rhs_it != active_downloads_locked->end() && rhs_it->second.forced;
-                                     return lhs_forced && !rhs_forced;
-                                 });
+                // Forced downloads come first within one rank. The rank is asked once per file, not per
+                // comparison: some thousand files wait, and each finished one starts a pass
+                std::vector<std::tuple<int, bool, Dfs::FileLink>> ranked;
+                ranked.reserve(active_downloads_locked->size());
+                for (const auto& [link, info] : *active_downloads_locked) {
+                    ranked.emplace_back(node->dfs()->download_rank(link.owner_id, info.dir_row),
+                                        !info.forced,
+                                        link);
+                }
+                std::ranges::stable_sort(ranked, {}, [](const auto& entry) {
+                    return std::pair { std::get<0>(entry), std::get<1>(entry) };
+                });
+                download_order.reserve(ranked.size());
+                for (auto& entry : ranked) {
+                    download_order.push_back(std::move(std::get<2>(entry)));
+                }
             }
 
             for (const auto& file_link : download_order) {
@@ -463,6 +505,10 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                     && node->dfs()->download_rank(file_link.owner_id, load_info.dir_row)
                            > DfsService::RANK_OTHER_VECTORS
                     && vectors_waiting) {
+                    continue;
+                }
+                if (!load_info.forced && load_info.dir_row.type == Dfs::FileType::File
+                    && !room_for(load_info.dir_row.size)) {
                     continue;
                 }
                 bool         ignore_timeout = file_link_to_proceed == file_link;
@@ -617,6 +663,17 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                                 || load_info.dir_row.type == Dfs::FileType::Dictionary) {
                                 node->dfs()->vector_sync().request(file_link, identifier.first);
                             } else {
+                                {
+                                    const auto asked_at = std::chrono::steady_clock::now();
+                                    auto       asked    = *m_asked_fragments;
+                                    std::erase_if(*asked, [&](const auto& entry) {
+                                        return asked_at - entry.second.sent > std::chrono::minutes(2);
+                                    });
+                                    asked->insert_or_assign(responder.message_id(),
+                                                            AskedFragments { .sent      = asked_at,
+                                                                             .peer      = identifier.first,
+                                                                             .fragments = output });
+                                }
                                 node->network()->send_message(output,
                                                               MessageType::DfsFileRequest,
                                                               SendMode::Focused,
@@ -1189,9 +1246,15 @@ void LoadManager::share_stored_file(const Dfs::FileLinkFragment& file_link_fragm
            file_link_fragment.file_link.file_id.substr(0, 12),
            file_link_fragment.fragment_numbers.size(),
            identifier.substr(0, 8));
+    // Each request reads up to 64 MB, and a peer could start thousands of them
+    auto reservation = upload_budget_.reserve(identifier, 1);
+    if (!reservation) {
+        return;
+    }
     boost::asio::co_spawn(
         node->storage_executor(),
         [this,
+         reservation = std::move(reservation),
          identifier,
          message_id = responder.message_id(),
          max_offsets,
@@ -1376,13 +1439,19 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                 return false;
             }
             {
-                auto       pending = *m_amount_file_fragments_requests;
-                const auto request = pending->find(file_link_fragment);
-                if (request == pending->end() || request->second.peer != identifier
-                    || request->second.message_id != message_id
-                    || std::chrono::steady_clock::now() - request->second.sent > std::chrono::seconds(4)) {
+                // Only what this peer was asked for. On a slow connection the fragments of one request take longer
+                // than their places in the window are held: each late one was thrown away and asked for again, and
+                // the new ones came later still
+                auto       asked = *m_asked_fragments;
+                const auto found = asked->find(message_id);
+                if (found == asked->end() || found->second.peer != identifier
+                    || found->second.fragments.file_link != file_link_fragment.file_link
+                    || !found->second.fragments.fragment_numbers.contains(file_content.fragment_number)) {
                     return false;
                 }
+            }
+            {
+                auto pending = *m_amount_file_fragments_requests;
                 if (!fragment_write_slots_.try_acquire()) {
                     return false;
                 }
@@ -1390,9 +1459,12 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                     std::shared_ptr<std::counting_semaphore<128>>(&fragment_write_slots_, [](auto* slots) {
                         slots->release();
                     });
-                pending->erase(request);
+                pending->erase(file_link_fragment);
             }
-            download_started = res->second.queued;
+            note_fragment(identifier);
+            res->second.contributors.insert(identifier);
+            res->second.cooldown_until = {};
+            download_started           = res->second.queued;
             res->second.fragments_left.subtract(file_content.fragment_number);
             res->second.last_fragment_received = std::chrono::system_clock::now();
             eDebug("[Load] GOT {}/{} fragment {}/{} from {} left={}",
@@ -1497,9 +1569,20 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                     auto it     = locked->find(file_link);
                     if (it != locked->end()) {
                         it->second.fragments_left.add(file_content.fragment_number);
+                        if (it->second.cooldown_until > std::chrono::system_clock::now()) {
+                            continue;
+                        }
+                        // Asked for again at once, the same fragment came and was refused as fast as the network
+                        // goes
+                        const auto wait            = failure_wait(it->second.write_failures);
+                        it->second.cooldown_until  = std::chrono::system_clock::now() + wait;
+                        it->second.content_refused = true;
+                        eWarning("[Load] The disk took no part of {} / {}: next try in {} s",
+                                 file_link.owner_id,
+                                 file_link.file_id,
+                                 wait.count());
                     }
                 }
-                kick(file_link);
                 return;
             }
 
@@ -1556,10 +1639,11 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
 
         std::error_code resize_error;
         std::filesystem::resize_file(path.value().native(), completed_row.size, resize_error);
+        // The row says Ready for good, so the content is on the disk before it: after a power loss a file of the
+        // right size and full of zeros was served to everyone
         if (resize_error
-            || !node->dfs()->is_file_already_downloaded(file_link.owner_id,
-                                                        file_link.file_id,
-                                                        completed_row.hash)) {
+            || !node->dfs()->is_file_already_downloaded(file_link.owner_id, file_link.file_id, completed_row.hash)
+            || !FileIo::sync(path.value().native()).has_value()) {
             eWarning("[Fragment] File validation failed, retrying all fragments: {}", file_link);
             {
                 auto reads_locked = *m_active_reads;
@@ -1579,8 +1663,23 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                 item->second.fragments_left.clear();
                 item->second.fragments_left.add(
                     LoadInfo::FragmentSet::interval_type::closed(1, item->second.amount_fragments));
-                for (auto& source : item->second.identifier_list) {
-                    source.second = {};
+                // The same peer gave the same file again and again, and no other was asked
+                bool other = false;
+                for (auto& [source, attempts] : item->second.identifier_list) {
+                    attempts = {};
+                    if (item->second.contributors.contains(source)) {
+                        attempts.counter      = 3;
+                        attempts.refused      = true;
+                        attempts.last_attempt = std::chrono::system_clock::now();
+                    } else {
+                        other = true;
+                    }
+                }
+                item->second.contributors.clear();
+                if (!other) {
+                    item->second.cooldown_until =
+                        std::chrono::system_clock::now() + failure_wait(item->second.validation_failures);
+                    item->second.content_refused = true;
                 }
                 return true;
             };
