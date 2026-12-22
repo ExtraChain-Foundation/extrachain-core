@@ -280,9 +280,9 @@ namespace ExtraChain::Core {
 #endif
         }
 #if defined(__linux__) && !defined(__ANDROID__) && defined(__GLIBC__)
-        // Before the runtime starts its threads; an embedding application keeps its own policy.
-        if (runtime_profile_ == RuntimeProfile::FullNode)
-            limit_allocator_arenas();
+        // Before the runtime starts its threads. A light client needs it too: 10 of its 69 MB were free blocks
+        // of the arenas
+        limit_allocator_arenas();
 #endif
         const auto limits = runtime_limits();
         runtime_          = std::make_unique<NetworkRuntime>(RuntimeConfig {

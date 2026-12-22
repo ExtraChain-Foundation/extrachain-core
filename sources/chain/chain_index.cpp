@@ -383,8 +383,8 @@ struct ChainIndex::Impl {
         exec("PRAGMA journal_mode = WAL");
         exec("PRAGMA synchronous = NORMAL");
         exec("PRAGMA temp_store = MEMORY");
-        exec("PRAGMA cache_size = -32000");
         const auto full_node = node == nullptr || node->runtime_profile() == RuntimeProfile::FullNode;
+        exec(full_node ? "PRAGMA cache_size = -32000" : "PRAGMA cache_size = -4000");
         sqlite3_wal_autocheckpoint(db, full_node ? 4096 : 1024);
         exec(full_node ? "PRAGMA journal_size_limit = 67108864" : "PRAGMA journal_size_limit = 16777216");
 
