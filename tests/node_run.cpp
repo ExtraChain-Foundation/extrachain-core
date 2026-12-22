@@ -508,7 +508,7 @@ int main(int argc, char* argv[]) {
             if (node_index == 0) {
                 const auto&              funder      = node->account_controller()->system_actor();
                 const char*              amount_env  = std::getenv("EXC_FUND_AMOUNT");
-                const std::string        fund_amount = amount_env != nullptr ? amount_env : "1.0";
+                const std::string        fund_amount = amount_env != nullptr ? amount_env : "1";
                 std::vector<std::string> funding_hashes;
                 for (const auto target : fund_targets) {
                     if (target == 0) {
@@ -537,7 +537,7 @@ int main(int argc, char* argv[]) {
                               .operation            = IntentOperation::Transfer,
                               .account_nonce        = ++funding_nonces,
                               .valid_after_height   = 0,
-                              .expires_after_height = 1'000'000,
+                              .expires_after_height = MaximumPooledLifetime,
                         },
                         metadata,
                         funder);
@@ -641,7 +641,7 @@ int main(int argc, char* argv[]) {
                     .operation            = IntentOperation::Transfer,
                     .account_nonce        = nonce,
                     .valid_after_height   = 0,
-                    .expires_after_height = 1'000'000,
+                    .expires_after_height = MaximumPooledLifetime,
                 },
                 metadata,
                 sender);
@@ -1111,7 +1111,7 @@ int main(int argc, char* argv[]) {
                     .amount               = "0.0001",
                     .operation            = IntentOperation::Transfer,
                     .valid_after_height   = 0,
-                    .expires_after_height = 1'000'000,
+                    .expires_after_height = MaximumPooledLifetime,
                 },
                 metadata,
                 sender);
