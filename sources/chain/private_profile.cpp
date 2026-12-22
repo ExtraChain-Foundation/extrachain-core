@@ -89,6 +89,35 @@ PrivateProfile PrivateProfile::import(const ImportedUser               &imported
     private_profile.system_  = imported_user.system;
     private_profile.main_    = imported_user.main;
     private_profile.current_ = imported_user.system;
+    private_profile.node     = node;
+
+    // The profile can be here already and hold a wallet that is younger than the export
+    std::error_code error;
+    if (const auto file = private_profile.path(); std::filesystem::exists(file, error)) {
+        const auto here = read(imported_user.system, hash, node);
+        if (here.has_value()) {
+            const auto add = [](auto &list, const Actor<KeyPrivate> &actor) {
+                if (std::ranges::find(list, actor.id(), &Actor<KeyPrivate>::id) == list.end()) {
+                    list.push_back(actor);
+                }
+            };
+            for (const auto &actor : here.value().actors_) {
+                add(private_profile.actors_, actor);
+            }
+            for (const auto &actor : here.value().imports_) {
+                add(private_profile.imports_, actor);
+            }
+            private_profile.wallet_names_.insert(here.value().wallet_names_.begin(),
+                                                 here.value().wallet_names_.end());
+        } else {
+            // Another password guards it: it stays beside the new one
+            auto kept = file;
+            kept += ".before-import-" + std::to_string(Utils::current_date_ms());
+            std::filesystem::rename(file, kept, error);
+            eWarning("[PrivateProfile] The profile that was here does not open with this password and stays as {}",
+                     kept.filename().string());
+        }
+    }
 
     private_profile.save();
     return private_profile;
