@@ -110,6 +110,7 @@ namespace {
             requests.fetch_add(1);
             boost::asio::post(node_.serial_executor(),
                               [this,
+                               self       = shared_from_this(),
                                node       = &node_,
                                link       = request.value().file_link,
                                source     = identifier_,

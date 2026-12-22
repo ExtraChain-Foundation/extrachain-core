@@ -65,6 +65,15 @@ int main() {
                                                              ++accepted;
                                                          }));
         }
+        // The rest of the places of this peer
+        for (unsigned index = 8; index < 256; ++index)
+            TEST_REQUIRE(node->dfs()->network_vector_add(owner.id(),
+                                                         file.file_id,
+                                                         rows.back(),
+                                                         std::string(64, char('a' + peer)),
+                                                         [&] {
+                                                             ++accepted;
+                                                         }));
         TEST_REQUIRE(
             !node->dfs()->network_vector_add(owner.id(), file.file_id, sample, std::string(64, char('a' + peer))));
     }

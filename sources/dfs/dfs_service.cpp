@@ -71,7 +71,9 @@ struct DfsService::VectorWriteBudget {
         : strand(boost::asio::make_strand(executor)) {
     }
     boost::asio::strand<boost::asio::any_io_executor> strand;
-    ExtraChain::Core::WorkBudget                      budget { { 8 * 1024 * 1024, 32, 8 * 1024 * 1024, 8 } };
+    // Counted by size: with eight rows a peer a burst of files or messages lost the rest, and the catalog brought
+    // them back half a minute later
+    ExtraChain::Core::WorkBudget budget { { 32 * 1024 * 1024, 1024, 8 * 1024 * 1024, 256 } };
 };
 
 DfsService::DfsService(ExtraChain::Core::ExtraChainNode *node)
@@ -2359,8 +2361,13 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         bytes += value.size();
     }
     const auto ticket = vector_write_budget_->budget.reserve(peer, bytes);
-    if (!ticket)
+    if (!ticket) {
+        // The row is lost here, so the vector is compared with a peer once the burst is over
+        schedule_after(std::chrono::seconds(5), [this, owner_id, file_id] {
+            request_vector_content(owner_id, file_id);
+        });
         return false;
+    }
     auto work = [this, owner_id, file_id, row, timestamp, ticket, on_accepted = std::move(on_accepted)]() mutable {
         if (ticket->stopped())
             return;
@@ -2495,7 +2502,11 @@ void DfsService::network_response_file_state(const Dfs::Packets::FileState &data
     auto dir_row = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(dirs_manager_.get_db_instance(),
                                                                   data.owner_id,
                                                                   data.file_id);
-    if (!dir_row.has_value() || dir_row.value().state == Dfs::FileState::Removed) {
+    if (!dir_row.has_value()) {
+        load_manager_.remember_holder(file_link, source);
+        return;
+    }
+    if (dir_row.value().state == Dfs::FileState::Removed) {
         return;
     }
 

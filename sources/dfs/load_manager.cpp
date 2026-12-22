@@ -441,6 +441,7 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
     // request_file reaches add_to_queue, which takes the file write lock, and writers
     // take that lock before the pool, so asking under the pool lock deadlocks.
     std::vector<Dfs::FileLink> reprobe;
+    std::vector<Dfs::FileLink> again;
 
     auto process_func = [&](SafePtr<std::unordered_map<Dfs::FileLink, LoadInfo>>& active_downloads) -> bool {
         if (!active_downloads->empty()) {
@@ -710,6 +711,20 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                     const bool all_refused = std::ranges::all_of(load_info.identifier_list, [](const auto& entry) {
                         return entry.second.refused;
                     });
+                    // The peer that brought the row is asked first, and often it has only the row: the file waited
+                    // half a minute with its holder connected
+                    bool untried = false;
+                    for (auto& peer : node->network()->active_data_peer_identifiers()) {
+                        if (load_info.identifier_storage_checker.insert(peer).second) {
+                            load_info.identifier_list.emplace_back(std::move(peer),
+                                                                   LoadInfo::Attempts { .counter = 0 });
+                            untried = true;
+                        }
+                    }
+                    if (untried) {
+                        again.push_back(file_link);
+                        continue;
+                    }
                     if (all_refused || ++load_info.source_refresh_cycles > EXHAUSTED_REFRESH_CYCLES) {
                         // Sources exhausted, but this is rarely terminal (the hub may not
                         // have fetched the content yet): back off exponentially and retry.
@@ -737,6 +752,9 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
         process_func(m_active_downloads);
     for (const auto& file_link : reprobe) {
         node->dfs()->probe_file(file_link.owner_id, file_link.file_id);
+    }
+    for (const auto& file_link : again) {
+        kick(file_link);
     }
 
     // Idle: nothing queued in either pool — stop the periodic tick so an idle
@@ -871,6 +889,28 @@ void LoadManager::drop_source(const Dfs::FileLink& file_link, const std::string&
         });
     }
     kick(file_link);
+}
+
+void LoadManager::remember_holder(const Dfs::FileLink& file_link, const std::string& identifier) {
+    const auto now     = std::chrono::steady_clock::now();
+    auto       holders = *m_early_holders;
+    std::erase_if(*holders, [now](const auto& entry) {
+        return now - entry.second.second > std::chrono::minutes(2);
+    });
+    if (holders->size() < 4096) {
+        holders->insert_or_assign(file_link, std::pair { identifier, now });
+    }
+}
+
+std::string LoadManager::take_holder(const Dfs::FileLink& file_link) {
+    auto       holders = *m_early_holders;
+    const auto found   = holders->find(file_link);
+    if (found == holders->end()) {
+        return {};
+    }
+    auto identifier = std::move(found->second.first);
+    holders->erase(found);
+    return identifier;
 }
 
 bool LoadManager::add_node_identifier(const Dfs::FileLink& file_link, std::string identifier) {
@@ -1056,6 +1096,15 @@ void LoadManager::add_to_queue(const ActorId&     owner_id,
     if (!identifier.empty()) {
         load_info.identifier_storage_checker.emplace(identifier);
         load_info.identifier_list.emplace_back(identifier, attempts);
+    }
+
+    if (const auto holder = take_holder(file_link); !holder.empty()) {
+        load_info.identifier_storage_checker.insert(holder);
+        std::erase_if(load_info.identifier_list, [&holder](const auto& source) {
+            return source.first == holder;
+        });
+        load_info.identifier_list.insert(load_info.identifier_list.begin(), { holder, attempts });
+        load_info.cooldown_until = {};
     }
 
     if (is_forced) {

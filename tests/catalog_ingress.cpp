@@ -75,6 +75,15 @@ int main() {
                                                 [&] {
                                                     ++accepted;
                                                 }));
+        // The rest of the places of this peer
+        for (unsigned index = 8; index < 256; ++index)
+            TEST_REQUIRE(dfs.network_store_file(owner.id(),
+                                                make(peer * 8),
+                                                Dfs::NetworkStoreFile::Sync,
+                                                std::string(64, char('a' + peer)),
+                                                [&] {
+                                                    ++accepted;
+                                                }));
         TEST_REQUIRE(!dfs.network_store_file(owner.id(),
                                              make(40),
                                              Dfs::NetworkStoreFile::Sync,

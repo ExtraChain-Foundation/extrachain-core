@@ -120,6 +120,8 @@ public:
     bool add_node_identifier(const Dfs::FileLink& file_link, std::string identifier);
     /// A peer answered Ready for this file: ask it first, ahead of the guessed sources.
     void prefer_source(const Dfs::FileLink& file_link, const std::string& identifier);
+    /// A peer has a file whose catalog row is still on its way: it is asked first once the row is here.
+    void remember_holder(const Dfs::FileLink& file_link, const std::string& identifier);
     /// A peer cannot serve this file: exhaust its attempts and free its request window.
     void drop_source(const Dfs::FileLink& file_link, const std::string& identifier);
     /// Our catalog refuses what the peers serve for this vector: it waits until then.
@@ -220,6 +222,10 @@ private:
         Dfs::FileLinkFragment                 fragments;
     };
     SafePtr<std::map<std::string, AskedFragments>> m_asked_fragments;
+
+    SafePtr<std::unordered_map<Dfs::FileLink, std::pair<std::string, std::chrono::steady_clock::time_point>>>
+                m_early_holders;
+    std::string take_holder(const Dfs::FileLink& file_link);
 
     // How a peer delivers: a place in the window is free again after twice the time between its fragments
     struct PeerPace {

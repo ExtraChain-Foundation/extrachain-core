@@ -59,6 +59,7 @@ namespace {
         std::chrono::milliseconds delay { 0 };
         std::atomic_uint          requests { 0 };
         std::atomic_uint          fragments { 0 };
+        std::atomic_bool          refuses { false };
 
         std::string protocol_string() const override {
             return "test";
@@ -87,6 +88,17 @@ namespace {
             const auto request = MessagePack::deserialize<Dfs::FileLinkFragment>(message.value().data);
             TEST_REQUIRE(request.has_value());
             requests.fetch_add(1);
+            if (refuses) {
+                boost::asio::post(node_.serial_executor(), [this, self = shared_from_this(), link = request.value().file_link] {
+                    Responder responder;
+                    responder.add_identifier(identifier_);
+                    node_.dfs()->network_response_file_state({ .owner_id = link.owner_id,
+                                                               .file_id  = link.file_id,
+                                                               .state    = Dfs::FileState::Known },
+                                                             responder);
+                });
+                return;
+            }
             // One after another, as over one connection
             std::lock_guard lock(mutex_);
             for (const auto number : request.value().fragment_numbers) {
@@ -266,6 +278,41 @@ namespace {
             > 10s);
     }
 
+    // The peer that brought the row has no content, another connected one has
+    void holder_elsewhere() {
+        Stand      stand;
+        const auto file  = content(1, 'x');
+        const auto light = stand.peer('a', {});
+        const auto full  = stand.peer('b', file);
+        const auto row   = stand.row('1', file);
+        light->refuses   = true;
+        stand.load(row, light->identifier());
+        TEST_REQUIRE(within(5s, [&] {
+            return stand.state(row) == Dfs::FileState::Ready;
+        }));
+    }
+
+    // Its holder told of the file before the row came
+    void early_holder() {
+        Stand      stand;
+        const auto file  = content(1, 'x');
+        const auto light = stand.peer('a', {});
+        const auto full  = stand.peer('b', file);
+        light->refuses   = true;
+        Responder responder;
+        responder.add_identifier(full->identifier());
+        stand.node->dfs()->network_response_file_state({ .owner_id = stand.owner.id(),
+                                                         .file_id  = std::string(64, '1'),
+                                                         .state    = Dfs::FileState::Ready },
+                                                       responder);
+        const auto row = stand.row('1', file);
+        stand.load(row, light->identifier());
+        TEST_REQUIRE(within(5s, [&] {
+            return stand.state(row) == Dfs::FileState::Ready;
+        }));
+        TEST_REQUIRE_EQ(light->requests.load(), 0U);
+    }
+
     void refused_write() {
         Stand      stand;
         const auto file = content(3, 'x');
@@ -324,6 +371,8 @@ int main(int argc, char* argv[]) {
         { "wrong-content", wrong_content },
         { "only-wrong-content", only_wrong_content },
         { "refused-write", refused_write },
+        { "holder-elsewhere", holder_elsewhere },
+        { "early-holder", early_holder },
         { "absent-vectors", absent_vectors },
         { "damaged-copy", damaged_copy },
     };
