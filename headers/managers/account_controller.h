@@ -73,6 +73,8 @@ public:
     // Derive an actor from seed+label without storing it in the profile or broadcasting it.
     Actor<KeyPrivate> derive_local_actor(const std::string &seed_label, ActorType type);
     // Actor<KeyPrivate> create_dapp_master
+    // A new service key, not yet in the profile
+    Actor<KeyPrivate> make_service_actor();
     Actor<KeyPrivate> create_service(const ActorId                   &profileActor     = ActorId(),
                                      std::optional<Actor<KeyPrivate>> predefined_actor = std::nullopt);
 
@@ -105,7 +107,7 @@ public:
     void change_current_profile(const ActorId &actorId);
 
     // const std::vector<Actor<KeyPrivate>> &accounts() const;
-    const std::vector<Actor<KeyPrivate>> &accounts() const; // temp
+    std::vector<Actor<KeyPrivate>>        accounts() const;
     const std::vector<ActorId>            accounts_ids() const;
     const Actor<KeyPrivate>              &current_wallet() const; // temp
     void                                  clear();

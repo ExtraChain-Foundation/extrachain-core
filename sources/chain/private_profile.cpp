@@ -73,7 +73,7 @@ PrivateProfile PrivateProfile::import(const ImportedUser               &imported
                                       ExtraChain::Core::ExtraChainNode *node) {
     PrivateProfile private_profile;
     private_profile.hash_         = hash;
-    private_profile.actors_       = imported_user.actors;
+    private_profile.actors_.assign(imported_user.actors.begin(), imported_user.actors.end());
     private_profile.imports_      = imported_user.imports;
     private_profile.wallet_names_ = imported_user.wallet_names;
 
@@ -117,8 +117,9 @@ const Actor<KeyPrivate> &PrivateProfile::current() const {
     return current_actor.value().get();
 }
 
-const std::vector<Actor<KeyPrivate>> &PrivateProfile::actors() const {
-    return actors_;
+std::vector<Actor<KeyPrivate>> PrivateProfile::actors() const {
+    std::shared_lock lock(actors_mutex_.value);
+    return { actors_.begin(), actors_.end() };
 }
 
 const std::vector<Actor<KeyPrivate>> &PrivateProfile::imports() const {
@@ -143,7 +144,10 @@ bool PrivateProfile::change_current(const ActorId &actorId) {
 }
 
 void PrivateProfile::add_wallet(const Actor<KeyPrivate> &actor, bool is_save) {
-    actors_.push_back(actor);
+    {
+        std::unique_lock lock(actors_mutex_.value);
+        actors_.push_back(actor);
+    }
 
     if (is_save) {
         save();
@@ -179,6 +183,7 @@ std::expected<std::reference_wrapper<const Actor<KeyPrivate>>, PrivateProfileErr
         return std::unexpected(PrivateProfileError::ZeroActor);
     }
 
+    std::shared_lock lock(actors_mutex_.value);
     for (const auto &actor : std::as_const(actors_)) {
         if (actorId == actor.id()) {
             return std::ref(actor);
@@ -197,6 +202,10 @@ const std::string &PrivateProfile::hash() const {
 }
 
 void PrivateProfile::save(uint64_t modified_date) {
+    // The file of a seed profile holds the master seed: written over by this object, the seed was gone
+    if (seed_backed_) {
+        return;
+    }
     if (modified_date == 0) {
         modified_date = Utils::current_date_ms();
     }
@@ -311,6 +320,10 @@ void PrivateProfile::add_imported_actor(const Actor<KeyPrivate> &imported_actor)
     imports_.push_back(imported_actor);
 }
 
+namespace {
+    const std::string ServiceKeysSuffix = ".keys";
+}
+
 std::expected<void, bool> SeedProfile::save(const std::string &password) {
     if (password.empty() || actors_.empty()) {
         return std::unexpected(false);
@@ -324,6 +337,20 @@ std::expected<void, bool> SeedProfile::save(const std::string &password) {
         return std::unexpected(false);
     }
     filename_ = filename;
+    if (service_keys_.empty()) {
+        return {};
+    }
+    std::vector<std::string> keys;
+    for (const auto &actor : service_keys_) {
+        keys.push_back(actor.toJson());
+    }
+    const auto json   = Json::serialize(keys);
+    const auto sealed = Cryptography::symmetric_encrypt_password(Bytes(json.begin(), json.end()), password);
+    if (!sealed.has_value()
+        || !FileIo::write_private_atomic(filename + ServiceKeysSuffix, ByteArray(sealed.value()).toString())
+                .has_value()) {
+        return std::unexpected(false);
+    }
     return {};
 }
 
@@ -371,8 +398,26 @@ std::expected<SeedProfile, PrivateProfileReadError> SeedProfile::load(const std:
     if (profile.actors().front().id() != expected_actor.value()) {
         return std::unexpected(PrivateProfileReadError::Decrypt);
     }
+    const auto sealed = FileIo::read_all(profile.filename_ + ServiceKeysSuffix);
+    if (sealed.has_value()) {
+        const auto json =
+            Cryptography::symmetric_decrypt_password(ByteArray(sealed.value()).toBytes(), password, false);
+        const auto keys = json.has_value()
+                              ? Json::deserialize<std::vector<std::string>>(ByteArray(json.value()).toString())
+                              : std::unexpected(std::string("wrong password"));
+        if (!keys.has_value()) {
+            eWarning("[Accounts] The service keys beside the seed cannot be read: {}", keys.error());
+        } else {
+            for (const auto &key : keys.value()) {
+                if (const auto actor = Actor<KeyPrivate>::fromJson(key); !actor.empty()) {
+                    profile.add_service_key(actor);
+                }
+            }
+        }
+    }
+    // The old file opened, so the profile opens: a full disk only leaves it in the old format
     if (legacy && !profile.save(password).has_value()) {
-        return std::unexpected(PrivateProfileReadError::File);
+        eWarning("[Accounts] The seed profile stays in its old format: the file cannot be written");
     }
     return profile;
 }
@@ -389,29 +434,70 @@ void SeedProfile::generate() {
     actors_.push_back(chat);
 }
 
+namespace {
+    // Earlier builds left holes in the numbers of the wallets: the scan goes on past this many missing ones
+    constexpr int WalletGap = 20;
+
+    std::string service_label(int index) {
+        return "service-" + std::to_string(index);
+    }
+} // namespace
+
 std::vector<Actor<KeyPrivate>> SeedProfile::generate_other(ExtraChain::Core::ExtraChainNode *node) {
-    std::vector<Actor<KeyPrivate>> actor_ids;
-
-    for (int i = 2;; i++) {
-        Actor<KeyPrivate> actor;
-        actor.generate_from_seed(seed_, i, ActorType::User);
-
-        bool exists = node->actor_index()->exists(actor.id());
-        if (exists) {
-            auto actor_id   = actor.id();
-            bool vec_exists = std::any_of(actors_.begin(), actors_.end(), [actor_id](const auto &actor) {
-                return actor.id() == actor_id;
-            });
-            if (vec_exists) {
+    std::vector<Actor<KeyPrivate>> found;
+    const auto                     scan = [&](int first, const auto &derive) {
+        for (int index = first, missing = 0; missing < WalletGap; ++index) {
+            const auto actor = derive(index);
+            if (!node->actor_index()->exists(actor.id())) {
+                ++missing;
                 continue;
             }
+            missing = 0;
+            if (std::ranges::find(actors_, actor.id(), &Actor<KeyPrivate>::id) == actors_.end()) {
+                found.push_back(actor);
+                actors_.push_back(actor);
+            }
+        }
+    };
+    scan(2, [&](int index) {
+        Actor<KeyPrivate> actor;
+        actor.generate_from_seed(seed_, index, ActorType::User);
+        return actor;
+    });
+    scan(0, [&](int index) {
+        Actor<KeyPrivate> actor;
+        actor.generate_from_seed(seed_, service_label(index), ActorType::Service);
+        return actor;
+    });
+    return found;
+}
 
-            actor_ids.push_back(actor);
+// The number of a wallet is its place among the wallets, not among all actors: counted with the chat actor, the
+// first wallet took number 3, the second repeated it, and none was found again after a restart
+Actor<KeyPrivate> SeedProfile::next_wallet() {
+    for (int index = 2;; ++index) {
+        Actor<KeyPrivate> actor;
+        actor.generate_from_seed(seed_, index, ActorType::User);
+        if (std::ranges::find(actors_, actor.id(), &Actor<KeyPrivate>::id) == actors_.end()) {
             actors_.push_back(actor);
-        } else {
-            break;
+            return actor;
         }
     }
+}
 
-    return actor_ids;
+Actor<KeyPrivate> SeedProfile::next_service() {
+    for (int index = 0;; ++index) {
+        Actor<KeyPrivate> actor;
+        actor.generate_from_seed(seed_, service_label(index), ActorType::Service);
+        if (std::ranges::find(actors_, actor.id(), &Actor<KeyPrivate>::id) == actors_.end()) {
+            actors_.push_back(actor);
+            return actor;
+        }
+    }
+}
+
+void SeedProfile::add_service_key(const Actor<KeyPrivate> &actor) {
+    if (std::ranges::find(service_keys_, actor.id(), &Actor<KeyPrivate>::id) == service_keys_.end()) {
+        service_keys_.push_back(actor);
+    }
 }

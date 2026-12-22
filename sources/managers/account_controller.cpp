@@ -73,6 +73,7 @@ SeedProfile AccountController::create_profile(const std::string               &h
         eCritical("[Accounts] Cannot save seed profile {}", system_actor.id());
     }
     this->profile_seed = profile_seed;
+    this->profile(current_profile_).keep_seed_file();
 
     // chat_main is in seed_profile.actors()[2]; add to profile.actors_ for DFS lookup.
     if (profile_seed.actors().size() > 2) {
@@ -97,7 +98,7 @@ Actor<KeyPrivate> AccountController::create_wallet(const ActorId &profileActor, 
     if (profile_type_ == ProfileType::Old) {
         actor.create(ActorType::User);
     } else {
-        actor.generate_from_seed(profile_seed.seed(), profile_seed.actors().size(), ActorType::User);
+        actor = profile_seed.next_wallet();
     }
 
     auto &profile = this->profile(profileActor.is_zero() ? current_profile_ : profileActor);
@@ -112,14 +113,28 @@ Actor<KeyPrivate> AccountController::create_wallet(const ActorId &profileActor, 
     return actor;
 }
 
+Actor<KeyPrivate> AccountController::make_service_actor() {
+    // A key from the seed comes back with the phrase
+    if (profile_type_ == ProfileType::New && has_current_profile()) {
+        return profile_seed.next_service();
+    }
+    Actor<KeyPrivate> actor;
+    actor.create(ActorType::Service);
+    return actor;
+}
+
 Actor<KeyPrivate> AccountController::create_service(const ActorId                   &profileActor,
                                                     std::optional<Actor<KeyPrivate>> predefined_actor) {
-    Actor<KeyPrivate> actor;
-    if (predefined_actor.has_value())
-        actor = predefined_actor.value();
-    else
-        actor.create(ActorType::Service);
-    auto &profile = this->profile(profileActor.is_zero() ? current_profile_ : profileActor);
+    const auto actor   = predefined_actor.has_value() ? predefined_actor.value() : make_service_actor();
+    auto      &profile = this->profile(profileActor.is_zero() ? current_profile_ : profileActor);
+    if (profile_type_ == ProfileType::New
+        && std::ranges::find(profile_seed.actors(), actor.id(), &Actor<KeyPrivate>::id)
+               == profile_seed.actors().end()) {
+        profile_seed.add_service_key(actor);
+        if (!profile_seed.save(profile.hash()).has_value()) {
+            eCritical("[Accounts] The key of service {} is not stored", actor.id());
+        }
+    }
     profile.add_wallet(actor);
     log_actor_save_failure(node->actor_index()->store_new_actor(actor.to_public()), actor.id());
     return actor;
@@ -313,6 +328,7 @@ bool AccountController::load_profile(const ActorId                &actor_id,
         if (try_new.has_value()) {
 
             auto profile = PrivateProfile::create(try_new->actors()[0], try_new->actors()[1], hash, node, false);
+            profile.keep_seed_file();
 
             // chat_main lives at seed_profile.actors()[2]; needs to be in profile.actors_ for DFS.
             if (try_new->actors().size() > 2) {
@@ -330,6 +346,9 @@ bool AccountController::load_profile(const ActorId                &actor_id,
                 for (const auto &actor : actors) {
                     profile.add_wallet(actor, false);
                 }
+            }
+            for (const auto &actor : try_new->service_keys()) {
+                profile.add_wallet(actor, false);
             }
 
             profiles_.push_back(profile);
@@ -431,12 +450,12 @@ void AccountController::change_current_profile(const ActorId &actorId) {
     }
 }
 
-const std::vector<Actor<KeyPrivate>> &AccountController::accounts() const {
+std::vector<Actor<KeyPrivate>> AccountController::accounts() const {
     return current_profile().actors();
 }
 
 const std::vector<ActorId> AccountController::accounts_ids() const {
-    const auto          &actors = current_profile().actors();
+    const auto           actors = current_profile().actors();
     std::vector<ActorId> ids;
     ids.reserve(actors.size());
     for (const auto &actor : actors) {

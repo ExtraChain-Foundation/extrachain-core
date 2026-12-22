@@ -19,6 +19,9 @@
 
 #pragma once
 
+#include <deque>
+#include <shared_mutex>
+
 #include "chain/actor.h"
 
 enum class PrivateProfileError {
@@ -61,6 +64,17 @@ namespace ExtraChain::Core {
 }
 
 class EXTRACHAIN_EXPORT PrivateProfile {
+    // A copy of a profile has a mutex of its own
+    struct CopiedMutex {
+        CopiedMutex() = default;
+        CopiedMutex(const CopiedMutex &) {
+        }
+        CopiedMutex &operator=(const CopiedMutex &) {
+            return *this;
+        }
+        std::shared_mutex value;
+    };
+
 public:
     PrivateProfile() = default; // only for json
     static PrivateProfile                                         create(const Actor<KeyPrivate>          &system_actor,
@@ -83,7 +97,7 @@ public:
 
     const Actor<KeyPrivate>              &system() const;
     const Actor<KeyPrivate>              &current() const;
-    const std::vector<Actor<KeyPrivate>> &actors() const;
+    std::vector<Actor<KeyPrivate>>        actors() const;
     const std::vector<Actor<KeyPrivate>> &imports() const;
 
     std::expected<std::reference_wrapper<const Actor<KeyPrivate>>, PrivateProfileError> main() const;
@@ -124,6 +138,11 @@ public:
         return modified_date_;
     }
 
+    // The seed profile owns the file of this profile
+    void keep_seed_file() {
+        seed_backed_ = true;
+    }
+
     std::expected<std::string, ImportError> export_actor(const ActorId &actor_id);
     void                                    add_imported_actor(const Actor<KeyPrivate> &imported_actor);
 
@@ -137,7 +156,11 @@ private:
     ActorId                                  main_;
     ActorId                                  current_;
     std::string                              hash_;
-    std::vector<Actor<KeyPrivate>>           actors_;
+    bool                                     seed_backed_ = false;
+    // The chats restore their accounts while the storage threads sign with the ones that are here: an account
+    // keeps its place for as long as the profile lives
+    std::deque<Actor<KeyPrivate>>            actors_;
+    mutable CopiedMutex                      actors_mutex_;
     std::vector<Actor<KeyPrivate>>           imports_;
     std::unordered_map<ActorId, std::string> wallet_names_;
     std::uint64_t                            creation_date_ = 0;
@@ -160,6 +183,13 @@ public:
 
     void                           generate();
     std::vector<Actor<KeyPrivate>> generate_other(ExtraChain::Core::ExtraChainNode *node);
+    Actor<KeyPrivate>              next_wallet();
+    Actor<KeyPrivate>              next_service();
+    // Keys that do not come from the seed: kept beside it, under the same password
+    void                                  add_service_key(const Actor<KeyPrivate> &actor);
+    const std::vector<Actor<KeyPrivate>> &service_keys() const {
+        return service_keys_;
+    }
 
     MasterSeed seed() {
         return seed_;
@@ -183,4 +213,5 @@ private:
     MasterSeed                     seed_ = MasterSeed();
     std::string                    filename_;
     std::vector<Actor<KeyPrivate>> actors_;
+    std::vector<Actor<KeyPrivate>> service_keys_;
 };
