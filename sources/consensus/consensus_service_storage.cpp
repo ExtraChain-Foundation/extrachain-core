@@ -623,8 +623,9 @@ namespace ExtraChain::Consensus {
             // It also says the highest consensus rules that this build knows; version 1 is the empty metadata
             const auto signal = RulesVersion > 1 ? std::to_string(RulesVersion) : std::string();
             const auto sent = submit_storage_request(IntentOperation::StakeActive, signal);
-            // A node behind has the state of an old height: the next try after its catch-up goes through
-            if (!sent.has_value() && catching_up()) {
+            // A node behind has the state of an old height, and the first second of an epoch has no state yet:
+            // the next try goes through
+            if (!sent.has_value() && (catching_up() || sent.error() == ConsensusError::NotReady)) {
                 eLog("[Stake] StakeActive was not sent: {}", std::to_underlying(sent.error()));
             } else if (!sent.has_value()) {
                 eWarning("[Stake] StakeActive was not sent: {}", std::to_underlying(sent.error()));
