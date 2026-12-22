@@ -1275,6 +1275,10 @@ bool DagCache::init_db() {
 
         return false;
     }
+    // Everything here is summed from the sections: a power loss may cost the last heights, and the next pass sums
+    // them again. With a rollback journal each height waited for the disk several times
+    static_cast<void>(cache_db_->select("PRAGMA journal_mode=WAL"));
+    static_cast<void>(cache_db_->query("PRAGMA synchronous=NORMAL"));
 
     // Create table if it doesn't exist
     bool success = cache_db_->query(Config::DataStorage::DagCacheCreate) && ensure_balance_cache_schema()

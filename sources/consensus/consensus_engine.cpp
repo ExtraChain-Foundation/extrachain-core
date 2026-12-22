@@ -96,6 +96,9 @@ namespace ExtraChain::Consensus {
         if (!opened.has_value()) {
             return std::unexpected(opened.error());
         }
+        if (!identity_.has_value()) {
+            store_->keep_no_votes();
+        }
         const auto stored = store_->load_state();
         if (!stored.has_value()) {
             return std::unexpected(stored.error());

@@ -2186,7 +2186,10 @@ namespace ExtraChain::Consensus {
                 next_nonces[envelope.intent.sender] = envelope.intent.account_nonce;
             }
         }
-        const auto committed = intent_store_->commit_finalized(ordered, checkpoint);
+        const auto committed =
+            intent_store_->commit_finalized(ordered,
+                                            checkpoint,
+                                            consensus_ && consensus_->engine().identity().has_value());
         if (!committed.has_value()) {
             return std::unexpected(committed.error());
         }

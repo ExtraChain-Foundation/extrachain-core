@@ -501,7 +501,8 @@ namespace ExtraChain::Consensus {
 
     std::expected<void, ConsensusError> IntentStore::commit_finalized(
         const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
-        std::optional<AppliedCheckpoint>                             checkpoint) {
+        std::optional<AppliedCheckpoint>                             checkpoint,
+        bool                                                         synced) {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {
             return std::unexpected(ConsensusError::StorageUnavailable);
@@ -563,6 +564,16 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::StorageFailure);
             }
             committed_nonces.emplace(sender.value(), nonce);
+        }
+        // The requests of this node wait for the disk as before
+        const auto full =
+            std::unique_ptr<DbConnector, void (*)(DbConnector*)>(synced ? nullptr : database_.get(),
+                                                                 [](DbConnector* database) {
+                                                                     static_cast<void>(database->query(
+                                                                         "PRAGMA synchronous=FULL"));
+                                                                 });
+        if (!synced) {
+            static_cast<void>(database_->query("PRAGMA synchronous=NORMAL"));
         }
         if (!database_->query("BEGIN IMMEDIATE TRANSACTION")) {
             return std::unexpected(ConsensusError::StorageFailure);

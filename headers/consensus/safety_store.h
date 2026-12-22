@@ -33,6 +33,9 @@ namespace ExtraChain::Consensus {
         SafetyStore& operator=(const SafetyStore&) = delete;
 
         std::expected<void, ConsensusError> open();
+        // An observer promised nothing with a vote: what a power loss costs it, its peers give again. Each block
+        // waits for the disk no more
+        void keep_no_votes();
         // A past epoch's store, without the checks of a live one: it was checked while live, and checking each one
         // read every epoch file on each start (2.5 GB on a phone after two days) and on each sync answer
         std::expected<void, ConsensusError>                       open_past();

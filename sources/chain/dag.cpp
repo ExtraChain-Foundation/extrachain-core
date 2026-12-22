@@ -5682,7 +5682,9 @@ void Dag::clear_dag_folder() {
                 std::filesystem::remove_all(remove_path, remove_error);
             });
         }
-        std::filesystem::remove(ChainConst::BALANCE_CACHE, error);
+        for (const auto *suffix : { "", "-wal", "-shm" }) {
+            std::filesystem::remove(ChainConst::BALANCE_CACHE + suffix, error);
+        }
         std::filesystem::remove(ChainConst::DAG_RANGE_PATH, error);
 
         current_section_     = SectionId(-1);

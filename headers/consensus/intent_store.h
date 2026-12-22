@@ -68,9 +68,10 @@ namespace ExtraChain::Consensus {
         std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> load_committed_nonces();
         std::expected<std::optional<AppliedCheckpoint>, ConsensusError> load_applied_checkpoint();
         // Call only after consensus validation. Finality can include requests never held in the local pool.
-        std::expected<void, ConsensusError>                             commit_finalized(
-                                        const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
-                                        std::optional<AppliedCheckpoint>                             checkpoint = std::nullopt);
+        std::expected<void, ConsensusError> commit_finalized(
+            const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
+            std::optional<AppliedCheckpoint>                             checkpoint = std::nullopt,
+            bool                                                         synced     = true);
         std::expected<std::optional<IntentReceipt>, ConsensusError> receipt(std::string_view intent_hash);
         // The request that took over from this one in the end, or the request itself
         std::expected<std::string, ConsensusError> resolve(std::string_view intent_hash);

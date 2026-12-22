@@ -216,6 +216,13 @@ namespace ExtraChain::Consensus {
 
     SafetyStore::~SafetyStore() = default;
 
+    void SafetyStore::keep_no_votes() {
+        std::lock_guard lock(mutex_);
+        if (database_ && database_->is_open()) {
+            static_cast<void>(database_->query("PRAGMA synchronous=NORMAL"));
+        }
+    }
+
     std::expected<void, ConsensusError> SafetyStore::open() {
         std::lock_guard lock(mutex_);
         if (database_ && database_->is_open()) {
