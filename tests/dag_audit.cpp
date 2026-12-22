@@ -106,6 +106,9 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     node->dag()->set_mode(DagMode::Full);
+    // The start posts the activation to the runtime, which is stopped here
+    if (!node->consensus()->activate(node->network_id()).has_value())
+        std::printf("consensus did not activate\n");
     node->dag()->stop();
     auto *dag = node->dag();
 
