@@ -126,6 +126,7 @@ int main(int argc, char *argv[]) {
     long long                  rejected = 0;
     std::chrono::nanoseconds   sign_time { };
     std::optional<Transaction> last_transaction;
+    const auto                 first_moment = Utils::current_date_ms();
     for (long long i = 0; i < target; ++i) {
         Transaction tx;
         tx.set_sender(bank.id());
@@ -134,7 +135,8 @@ int main(int argc, char *argv[]) {
         tx.set_type(TransactionType::Regular);
         tx.set_token(token);
         tx.set_section(dag->current_section() + 1);
-        tx.set_timestamp(static_cast<std::uint64_t>(i + 1));
+        // A transaction lies within the life of its network
+        tx.set_timestamp(first_moment + static_cast<std::uint64_t>(i));
         const auto sign_started = std::chrono::steady_clock::now();
         const auto signed_ok    = tx.sign(bank);
         sign_time += std::chrono::steady_clock::now() - sign_started;

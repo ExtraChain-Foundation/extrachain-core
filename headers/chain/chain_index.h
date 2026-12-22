@@ -35,6 +35,7 @@ namespace ExtraChain::Core {
     class ExtraChainNode;
 }
 struct Section;
+class Dag;
 class Transaction;
 
 /**
@@ -142,7 +143,7 @@ public:
 
     // Write the rows of newly packed sections again and move the sealed position.
     // Sections are read without the index lock, so live writers do not wait.
-    void index_sealed(std::stop_token stop = {});
+    void index_sealed(const Dag &dag, std::stop_token stop = {});
 
     // Drop all rows. Used by wipe flows.
     void clear();

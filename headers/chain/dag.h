@@ -346,6 +346,31 @@ struct LegacyDagControlRangeResponse {
 };
 BOOST_DESCRIBE_STRUCT(LegacyDagControlRangeResponse, (), (from, to, controls))
 
+// The tip of the chain. Timers, workers and the network read it while the admission moves it, and the number
+// behind a section is no single word
+class SharedSection {
+public:
+    explicit SharedSection(const SectionId &section)
+        : value_(narrow(section)) {
+    }
+
+    SharedSection &operator=(const SectionId &section) {
+        value_.store(narrow(section));
+        return *this;
+    }
+
+    [[nodiscard]] SectionId load() const {
+        return SectionId(static_cast<long long>(value_.load()));
+    }
+
+private:
+    static std::int64_t narrow(const SectionId &section) {
+        return section.data().convert_to<std::int64_t>();
+    }
+
+    std::atomic<std::int64_t> value_;
+};
+
 /**
  * @brief Directed Acyclic Chain implementation
  *
@@ -530,6 +555,10 @@ public:
      */
     std::expected<void, TransactionProveError> network_transaction(const Transaction &transaction,
                                                                    const Responder   &responder);
+    // Consensus documents govern this node: transactions of the old network change its ledger no more. The
+    // admission reads this before it asks consensus, whose mutex the finality holds while it waits for admission
+    void                                       close_legacy_admission() noexcept;
+    [[nodiscard]] bool                         legacy_admission_closed() const noexcept;
     bool                                       submit_network_transaction(const Transaction  &transaction,
                                                                           const Responder    &responder,
                                                                           AdmissionCompletion completion);
@@ -561,6 +590,7 @@ public:
      */
     Balances calculate_actors_balance(const std::vector<ActorId> &actor_ids,
                                       std::optional<SectionId>    to_section = std::nullopt);
+    Balances calculate_every_balance(const SectionId &to_section);
 
     /**
      * @brief Add a transaction to the sent transactions list
@@ -610,6 +640,8 @@ public:
     // passes a range below the first saved section, and such a range has no pack.
     // Always -1 without the hot database, because a write then changes other files.
     [[nodiscard]] SectionId last_packed_section() const;
+    // A packed section that cannot be read: without this it looked like an empty one
+    [[nodiscard]] bool      is_unreadable(const SectionId &section) const;
     [[nodiscard]] bool      has_pack(const SectionId &section) const;
     // Last section of the packs that follow each other without a gap from section 0, or -1.
     [[nodiscard]] SectionId packed_through() const;
@@ -905,13 +937,13 @@ private:
     mutable std::mutex           range_mutex_;   //
     std::optional<SectionRange>  persisted_range_;
 
-    SectionId current_section_     = SectionId(-1);      // Current (latest) section ID
-    SectionId first_saved_section_ = SectionId(-1);      // First section ID saved in the chain
-    DagMode   mode_                = DagMode::Full;      // Current operation mode
-    DagStatus status_              = DagStatus::Started; // Current operational status
+    SharedSection          current_section_ { SectionId(-1) };        // Current (latest) section ID
+    SectionId              first_saved_section_ = SectionId(-1);      // First section ID saved in the chain
+    std::atomic<DagMode>   mode_                = DagMode::Full;      // Current operation mode
+    std::atomic<DagStatus> status_              = DagStatus::Started; // Current operational status
 
-    DagSyncStatus                                sync_status_  = DagSyncStatus::None; // Current sync status
-    DagSyncStatus                                check_status_ = DagSyncStatus::None; // Current check status
+    std::atomic<DagSyncStatus>                   sync_status_  = DagSyncStatus::None; // Current sync status
+    std::atomic<DagSyncStatus>                   check_status_ = DagSyncStatus::None; // Current check status
     SectionId                                    sync_last_index_;                    // Last section index to sync
     int                                          requests_count_ = 0; // Number of outstanding requests
     int                                          min_req_count_  = 5;
@@ -969,6 +1001,8 @@ private:
     std::atomic_uint64_t                           history_revision_    = 0;
     std::mutex                                     file_sync_response_mutex_;
     ExtraChain::Core::WorkBudget file_sync_budget_ { { 384 * 1024 * 1024, 3, 320 * 1024 * 1024, 1 } };
+    // Sections read for others, counted in answers
+    ExtraChain::Core::WorkBudget section_serving_budget_ { { 16, 16, 4, 4 } };
     // Serving file sections: a range whose response the requester would reject for its size
     // is refused for a while instead of being read again (see network_request_file_sections).
     std::optional<std::size_t>                                                       file_sync_response_budget_;
@@ -1060,6 +1094,12 @@ private:
     std::atomic<bool> started_ { false };
     std::atomic<bool> accepting_messages_ { false };
     std::atomic<bool> shadow_transition_sealed_ { false };
+    std::atomic<bool>                  legacy_admission_closed_ { false };
+    mutable std::atomic<std::uint64_t> network_start_time_ { 0 };
+    // Set while an incident of an earlier replay is checked again
+    std::atomic<bool> reverifying_replay_ { false };
+    bool              legacy_time_valid(const Transaction           &transaction,
+                                        std::optional<std::uint64_t> start = std::nullopt) const;
 
     //
     void add_to_cached_tx(const Transaction &transaction, const Responder &responder);
@@ -1151,6 +1191,7 @@ private:
     std::unordered_set<std::uint64_t> pack_sync_outstanding_offsets_;
     std::unordered_set<std::uint64_t> pack_sync_received_offsets_;
     std::string                       pack_sync_peer_;
+    std::string                       pack_list_asked_;
     std::optional<SectionId>          pack_sync_fallback_from_;
     // The first pack that failed its check, the consensus epoch then and the time: it and later packs wait
     struct FailedPack {

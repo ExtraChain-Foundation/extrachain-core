@@ -66,6 +66,8 @@ namespace Pack {
 
         // Returns pack_id that contains given section, if any (requires rescan first).
         std::optional<PackId> find_pack_for_section(const SectionId &id) const;
+        // Whether a file is there for the pack of this section, also one that does not open
+        bool has_file_for_section(const SectionId &id) const;
 
         // Read one section. Opens pack lazily.
         std::optional<std::string> read_section(const SectionId &id);

@@ -140,7 +140,9 @@ public:
 
     // An actor made before 2025-01-06 keeps the SHA3-512 id it was created with
     bool has_valid_id() const {
-        if (id_.is_zero()) {
+        // The type comes from the wire as a bare number, and the stored record with another one cannot be read
+        // back
+        if (id_.is_zero() || type_ < ActorType::User || type_ > ActorType::Service) {
             return false;
         }
         const auto key = ByteArray(key_.public_key()).toString();

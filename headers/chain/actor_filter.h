@@ -164,7 +164,9 @@ private:
      */
     static BucketHashes deserialize_bucket_hashes(const std::vector<uint8_t>& data) {
         BucketHashes result;
-        memcpy(result.hashes, data.data(), std::min(sizeof(result.hashes), data.size()));
+        if (!data.empty()) {
+            memcpy(result.hashes, data.data(), std::min(sizeof(result.hashes), data.size()));
+        }
         return result;
     }
 

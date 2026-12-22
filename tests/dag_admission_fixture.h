@@ -1,5 +1,6 @@
 #pragma once
 
+#include "network/responder.h"
 #include "chain/dag.h"
 
 class DagAdmissionTestFixture {
@@ -156,6 +157,14 @@ public:
     }
 
     // The pack in flight, if any, and the packs after it
+    // A pack list counts only as the answer to a request to that peer
+    static void answer_packs(Dag& dag, const PackList& list, const Responder& peer) {
+        {
+            std::lock_guard lock(dag.pack_sync_mutex_);
+            dag.pack_list_asked_ = *peer.identifiers().begin();
+        }
+        dag.network_pack_list_response(list, peer);
+    }
     static std::pair<std::optional<Pack::PackId>, std::vector<Pack::PackId>> pack_queue(Dag& dag) {
         std::lock_guard lock(dag.pack_sync_mutex_);
         return { dag.pack_sync_in_flight_ ? std::optional(dag.pack_sync_current_id_) : std::nullopt,

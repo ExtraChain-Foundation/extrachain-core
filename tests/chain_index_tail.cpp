@@ -147,13 +147,11 @@ int main(int argc, char* argv[]) {
     }
     if (phase == "seal-crash") {
         store_sealable_history(dag);
-        // A Light index is not complete, so its position must not move.
+        // A Light chain holds no history: it seals nothing, and the position of its index must not move
         dag.set_mode(DagMode::Light);
         DagAdmissionTestFixture::schedule_packing(dag);
-        TEST_REQUIRE(wait_for([&] {
-            return dag.last_packed_section() == SectionId(PackLast)
-                   && !DagAdmissionTestFixture::packing_scheduled(dag);
-        }));
+        TEST_REQUIRE(!DagAdmissionTestFixture::packing_scheduled(dag));
+        TEST_REQUIRE(!dag.has_pack(SectionId(0)));
         TEST_REQUIRE_EQ(index->row_count(), std::uint64_t(0));
         dag.set_mode(DagMode::Full);
         DagAdmissionTestFixture::schedule_packing(dag);
@@ -214,10 +212,10 @@ int main(int argc, char* argv[]) {
         // The hot copy is older than the rows of its last writer.
         TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(dag, transfers(5, { 2 })));
         index->on_section_written(transfers(5, { 4 }));
-        index->index_sealed();
+        index->index_sealed(dag);
     } else if (phase == "reseal-race") {
         std::thread sealing([&] {
-            index->index_sealed();
+            index->index_sealed(dag);
         });
         std::this_thread::sleep_for(5ms);
         TEST_REQUIRE(index->invalidate_derived_index());
@@ -227,7 +225,7 @@ int main(int argc, char* argv[]) {
         TEST_REQUIRE_EQ(index->row_count(), rows);
     } else if (phase == "late") {
         index->rebuild_from_disk();
-        index->index_sealed();
+        index->index_sealed(dag);
     } else {
         TEST_REQUIRE_EQ(phase, std::string_view("run"));
     }

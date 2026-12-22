@@ -68,11 +68,19 @@ private:
     const int16_t     SECTION_NAME_SIZE = 2;
 
     std::uint64_t records_ = 0;
+    std::mutex    network_id_mutex_;
     ActorId       network_id_;
 
     ActorSynchronizer synch_;
     std::uint64_t     synch_count_     = 0;
     bool              sync_first_done_ = false;
+    // The peers this node asked for their actors, and the peers that take a list from it now
+    std::map<std::string, std::chrono::steady_clock::time_point> asked_peers_;
+    struct Transfers {
+        std::mutex            mutex;
+        std::set<std::string> peers;
+    };
+    std::shared_ptr<Transfers> transfers_ = std::make_shared<Transfers>();
 
     // One peer feeds the sync at a time: it stays the source while its batches keep coming
     std::recursive_mutex                  sync_mutex_;
@@ -166,7 +174,8 @@ public:
     bool                                        is_prepare();
 
     void network_actors_request(const std::set<ActorId> &actors, const Responder &responder);
-    void network_actors_response(const std::vector<Actor<KeyPublic>> &actors);
+    // Returns whether the list was an answer to this node and is stored
+    bool network_actors_response(const std::vector<Actor<KeyPublic>> &actors, const std::string &peer);
 
     void send_system_actor(const Responder &responder);
 

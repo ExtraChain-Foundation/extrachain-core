@@ -151,6 +151,12 @@ public:
                                 const SectionId&            first_saved_section,
                                 std::optional<SectionId>    to_section = std::nullopt);
 
+    // The balances of every account that has any, known to this node or not: two nodes with different lists of
+    // accounts answer the same
+    Balances calculate_every_balance(const SectionId&         current_section,
+                                     const SectionId&         first_saved_section,
+                                     std::optional<SectionId> to_section);
+
     // Derived live view. It avoids reading the mutable section tail for each
     // transaction from an active actor.
     void apply_live_transaction(const Transaction& transaction);
@@ -284,6 +290,13 @@ private:
     // The stored balances as a read of their rows gives them: each state commitment read and parsed the whole
     // table on the thread of every message. Dropped with pass_balances_, a pass takes its own changes into it
     std::optional<std::pair<SectionId, Balances>> table_balances_;
+
+    bool                              load_table_balances();
+    std::optional<Balances>           every_cached_balance();
+    Balances                          calculate(const std::vector<ActorId>* actors,
+                                                const SectionId&            current_section,
+                                                const SectionId&            first_saved_section,
+                                                std::optional<SectionId>    to_section);
     bool                              db_initialized_           = false; // Whether DB is initialized
     bool                              contract_catalog_scanned_ = false;
     mutable std::recursive_mutex      mutex_;

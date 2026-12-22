@@ -24,6 +24,7 @@
 #include <system_error>
 
 #include "utils/exc_logs.h"
+#include "utils/file_io.h"
 
 namespace Pack {
 
@@ -433,9 +434,9 @@ namespace Pack {
                 frame_cache_ = { };
         }
 
+        // The hot copies of these sections go once the pack is in: it has to be on the disk by then
         std::error_code ec;
-        std::filesystem::rename(tmp, pack_path(id), ec);
-        if (ec) {
+        if (!FileIo::move_durably(tmp, pack_path(id)).has_value()) {
             std::filesystem::remove(tmp, ec);
             return std::unexpected(Error::WriteFailed);
         }
@@ -459,6 +460,15 @@ namespace Pack {
             });
         }
         return {};
+    }
+
+    bool Registry::has_file_for_section(const SectionId &id) const {
+        const auto section = id.to_int();
+        if (!section.has_value() || section.value() < 0) {
+            return false;
+        }
+        std::error_code error;
+        return std::filesystem::exists(pack_path(static_cast<PackId>(section.value()) / SECTIONS_PER_PACK), error);
     }
 
     std::optional<std::uint64_t> Registry::pack_byte_size(PackId id) const {

@@ -1122,22 +1122,18 @@ void ChainIndex::rebuild_from_disk(std::stop_token stop) {
     impl_->token_cache.map.clear();
 }
 
-void ChainIndex::index_sealed(std::stop_token stop) {
-    if (!impl_->db || !impl_->node)
+void ChainIndex::index_sealed(const Dag &dag, std::stop_token stop) {
+    if (!impl_->db)
         return;
 
-    auto *dag = impl_->node->dag();
-    if (!dag)
-        return;
-
-    const SectionId packed = dag->last_packed_section();
+    const SectionId packed = dag.last_packed_section();
     while (!stop.stop_requested()) {
         const long long position = impl_->sealed_through;
         const SectionId first(position + 1);
-        if (position == NO_SEALED_POSITION || first > packed || !dag->has_pack(first))
+        if (position == NO_SEALED_POSITION || first > packed || !dag.has_pack(first))
             return;
         const SectionId last     = std::min(packed, first + Pack::SECTIONS_PER_FRAME - 1);
-        const auto      sections = dag->read_section_batch(first, last);
+        const auto      sections = dag.read_section_batch(first, last);
         if (SectionId(sections.size()) != last - first + 1)
             return;
 
@@ -1146,7 +1142,7 @@ void ChainIndex::index_sealed(std::stop_token stop) {
             continue;
         // A hot copy can be newer than the copy that was read without the lock.
         // Its writer adds its rows, and recovery replaces them.
-        const auto hot = dag->hot_section_ids(first, last);
+        const auto hot = dag.hot_section_ids(first, last);
         if (!hot.has_value() || !impl_->flush_write_batch() || !impl_->begin_write_batch())
             return;
         for (const auto &[id, section] : sections) {

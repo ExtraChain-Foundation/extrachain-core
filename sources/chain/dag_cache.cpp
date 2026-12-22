@@ -307,6 +307,37 @@ std::optional<std::pair<SectionId, Balances>> DagCache::read_cached_balances(
     return std::pair { cache_section, balances };
 }
 
+bool DagCache::load_table_balances() {
+    if (table_balances_.has_value() && table_balances_->first == cached_section_) {
+        return true;
+    }
+    Balances table;
+    for (const auto& row : cache_db_->select("SELECT * FROM balance_cache", "balance_cache")) {
+        auto actor_id = ActorId::create(row.at("actor_id"));
+        auto token_id = TokenId::create(row.at("token_id"));
+        auto balance  = BigNumberFloat::create(row.at("balance"));
+        if (!actor_id.has_value() || !token_id.has_value() || !balance.has_value()) {
+            continue;
+        }
+        table[{ actor_id.value(), token_id.value() }] = balance.value();
+    }
+    // A failed read gives no rows as well: an empty table is read again next time
+    if (table.empty()) {
+        return false;
+    }
+    table_balances_.emplace(cached_section_, std::move(table));
+    return true;
+}
+
+std::optional<Balances> DagCache::every_cached_balance() {
+    std::lock_guard lock(mutex_);
+    if (!init_db()) {
+        eLog("[DagCache] Failed to initialize db for every_cached_balance");
+        return std::nullopt;
+    }
+    return load_table_balances() ? table_balances_->second : Balances {};
+}
+
 std::optional<Balances> DagCache::get_cached_balances_for_actors(const std::vector<ActorId>& actor_ids) {
     std::lock_guard lock(mutex_);
     if (!init_db()) {
@@ -330,22 +361,8 @@ std::optional<Balances> DagCache::get_cached_balances_for_actors(const std::vect
             std::sort(reordered.begin(), reordered.end());
         }
         const auto& requested = in_order ? actor_ids : reordered;
-        if (!table_balances_.has_value() || table_balances_->first != cached_section_) {
-            Balances table;
-            for (const auto& row : cache_db_->select("SELECT * FROM balance_cache", "balance_cache")) {
-                auto actor_id = ActorId::create(row.at("actor_id"));
-                auto token_id = TokenId::create(row.at("token_id"));
-                auto balance  = BigNumberFloat::create(row.at("balance"));
-                if (!actor_id.has_value() || !token_id.has_value() || !balance.has_value()) {
-                    continue;
-                }
-                table[{ actor_id.value(), token_id.value() }] = balance.value();
-            }
-            // A failed read gives no rows as well: an empty table is read again next time
-            if (table.empty()) {
-                return balances;
-            }
-            table_balances_.emplace(cached_section_, std::move(table));
+        if (!load_table_balances()) {
+            return balances;
         }
         for (const auto& [key, balance] : table_balances_->second) {
             if (std::binary_search(requested.begin(), requested.end(), key.first)) {
@@ -485,15 +502,32 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
                                       const SectionId&            current_section,
                                       const SectionId&            first_saved_section,
                                       std::optional<SectionId>    to_section) {
-    // eLog("[DagCache] Calculating balances for {} actors...", actor_ids.size());
+    if (actor_ids.empty()) {
+        return {};
+    }
+    return calculate(&actor_ids, current_section, first_saved_section, to_section);
+}
+
+Balances DagCache::calculate_every_balance(const SectionId&         current_section,
+                                           const SectionId&         first_saved_section,
+                                           std::optional<SectionId> to_section) {
+    return calculate(nullptr, current_section, first_saved_section, to_section);
+}
+
+Balances DagCache::calculate(const std::vector<ActorId>* actors,
+                             const SectionId&            current_section,
+                             const SectionId&            first_saved_section,
+                             std::optional<SectionId>    to_section) {
     Balances balances;
 
-    if (current_section == BigNumber(-1) || actor_ids.empty()) {
+    if (current_section == BigNumber(-1)) {
         return balances;
     }
+    const bool                  everyone = actors == nullptr;
+    const std::vector<ActorId>  nobody;
+    const std::vector<ActorId>& actor_ids = everyone ? nobody : *actors;
 
-    // A state commitment asks for all 41 thousand accounts at every height: a scan of the list per transaction and
-    // per balance took most of its ~190 ms. Its list comes in order, and a copy of it took 9 ms more
+    // A scan of a long list per transaction and per balance took most of the time of the sum
     std::vector<ActorId> reordered;
     const bool           in_order = std::is_sorted(actor_ids.begin(), actor_ids.end())
                           && std::adjacent_find(actor_ids.begin(), actor_ids.end()) == actor_ids.end();
@@ -503,15 +537,15 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
         reordered.erase(std::unique(reordered.begin(), reordered.end()), reordered.end());
     }
     const auto& requested    = in_order ? actor_ids : reordered;
-    const auto  is_requested = [&requested](const ActorId& actor) {
-        return std::binary_search(requested.begin(), requested.end(), actor);
+    const auto  is_requested = [&requested, everyone](const ActorId& actor) {
+        return everyone || std::binary_search(requested.begin(), requested.end(), actor);
     };
 
     const auto target_section = to_section.value_or(current_section);
     // Not for a state commitment: checking its 41 thousand accounts against the kept set, and filling the set
     // again after each new section, took 34-48 ms on half of them. The stored rows and the sections give it in ~5
     constexpr std::size_t LiveActors = 1000;
-    const bool            live_request = dag != nullptr && dag->status() == DagStatus::Ready
+    const bool            live_request = !everyone && dag != nullptr && dag->status() == DagStatus::Ready
                               && target_section >= current_section && requested.size() <= LiveActors;
     if (live_request) {
         std::lock_guard lock(live_balance_mutex_);
@@ -545,7 +579,8 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
             // We have some cache, which may be at an earlier point than the genesis_section
             balance_start_section = cached_section_ + 1;
 
-            auto cached_balances_opt = get_cached_balances_for_actors(requested);
+            auto cached_balances_opt =
+                everyone ? every_cached_balance() : get_cached_balances_for_actors(requested);
             if (cached_balances_opt.has_value()) {
                 balances = cached_balances_opt.value();
             }
@@ -557,7 +592,8 @@ Balances DagCache::calculate_balances(const std::vector<ActorId>& actor_ids,
             // froze a validator for the rest of a run. Every delta is additive, so
             // seeding from the cache and undoing the sections past the target gives
             // the same answer the forward replay would, at the cost of the distance.
-            auto cached_balances_opt = get_cached_balances_for_actors(requested);
+            auto cached_balances_opt =
+                everyone ? every_cached_balance() : get_cached_balances_for_actors(requested);
             if (cached_balances_opt.has_value()) {
                 balances    = cached_balances_opt.value();
                 rewind_from = cached_section_;
@@ -954,6 +990,13 @@ std::pair<bool, SectionId> DagCache::update_to_genesis_section(
         auto stored  = sections.find(i);
         auto section = stored != sections.end() ? std::optional<Section>(std::move(stored->second))
                                                 : read_section_callback(i);
+        if (!section.has_value() && dag->is_unreadable(i)) {
+            static_cast<void>(cache_db_->query("ROLLBACK"));
+            eCritical("[DagCache] Section {} is in a pack that cannot be read: the balances stay at section {}",
+                      i,
+                      cached_section_);
+            return { false, start_section };
+        }
         if (!section.has_value()) {
             continue;
         }

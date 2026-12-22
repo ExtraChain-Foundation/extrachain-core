@@ -297,19 +297,19 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     if (const auto committed = hot_section_store_->committed_range(); committed.has_value()) {
         if (first_saved_section_ == SectionId(-1) || committed->first < first_saved_section_)
             first_saved_section_ = committed->first;
-        if (committed->second > current_section_)
+        if (committed->second > current_section_.load())
             current_section_ = committed->second;
     }
     if (const auto bounds = hot_section_store_->bounds(); bounds.has_value()) {
         if (first_saved_section_ == SectionId(-1) || bounds->first < first_saved_section_)
             first_saved_section_ = bounds->first;
-        if (bounds->second > current_section_)
+        if (bounds->second > current_section_.load())
             current_section_ = bounds->second;
     }
     if (const auto coverage = pack_registry_->coverage(); coverage.has_value()) {
         if (first_saved_section_ == SectionId(-1) || coverage->first < first_saved_section_)
             first_saved_section_ = coverage->first;
-        if (coverage->last > current_section_)
+        if (coverage->last > current_section_.load())
             current_section_ = coverage->last;
     }
     if (!persisted_range_.has_value()) {
@@ -322,7 +322,7 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
                 continue;
             if (first_saved_section_ == SectionId(-1) || *section < first_saved_section_)
                 first_saved_section_ = *section;
-            if (*section > current_section_)
+            if (*section > current_section_.load())
                 current_section_ = *section;
         }
     }
@@ -353,7 +353,10 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
         }
     }
     update_range(true);
-    eLog("[Dag] Loaded: {}, first: {}, last cached: {}", current_section_, first_saved_section_, cache_.section());
+    eLog("[Dag] Loaded: {}, first: {}, last cached: {}",
+         current_section_.load(),
+         first_saved_section_,
+         cache_.section());
 
     const auto incidents = recovery_journal_->pending();
     if (!recovery_journal_->available()) {
@@ -529,7 +532,7 @@ void Dag::start() {
     });
 #endif
 
-    eLog("[Dag] start: mode {}, current {}", mode_, current_section_);
+    eLog("[Dag] start: mode {}, current {}", mode_, current_section_.load());
 }
 
 void Dag::stop() {
@@ -540,6 +543,7 @@ void Dag::stop() {
     accepting_messages_.store(false);
     set_admission_accepting(false);
     file_sync_budget_.stop();
+    section_serving_budget_.stop();
 
     // Before anything else it might touch: the watchdog calls start_check().
     if (watchdog_.joinable()) {
@@ -603,8 +607,8 @@ void Dag::watchdog_tick() {
     resume_state_recovery();
     if (status_ == DagStatus::Ready) {
         stalled_sync_rounds_ = 0;
-        if (current_section_ != last_watchdog_section_) {
-            last_watchdog_section_ = current_section_;
+        if (current_section_.load() != last_watchdog_section_) {
+            last_watchdog_section_ = current_section_.load();
             return;
         }
         schedule_progressive_audit();
@@ -615,8 +619,8 @@ void Dag::watchdog_tick() {
         stalled_sync_rounds_ = 0;
         return;
     }
-    if (current_section_ != last_watchdog_section_) {
-        last_watchdog_section_ = current_section_;
+    if (current_section_.load() != last_watchdog_section_) {
+        last_watchdog_section_ = current_section_.load();
         stalled_sync_rounds_   = 0;
         return;
     }
@@ -625,7 +629,7 @@ void Dag::watchdog_tick() {
     }
 
     eWarning("[Dag] Sync stalled at section {} for {} rounds — restarting the sync attempt",
-             current_section_.to_string(),
+             current_section_.load().to_string(),
              stalled_sync_rounds_);
     stalled_sync_rounds_ = 0;
     timer_tick();
@@ -744,11 +748,11 @@ bool Dag::is_accepting_messages() const {
 }
 
 SectionId Dag::current_section() const {
-    return current_section_;
+    return current_section_.load();
 }
 
 void Dag::set_current_section(const SectionId &new_current_section) {
-    if (current_section_ < new_current_section) {
+    if (current_section_.load() < new_current_section) {
         current_section_ = new_current_section;
     }
 }
@@ -811,6 +815,15 @@ void Dag::set_status(DagStatus status) {
 
 TransactionCache &Dag::transaction_cache() {
     return transaction_cache_;
+}
+
+void Dag::close_legacy_admission() noexcept {
+    legacy_admission_closed_.store(true, std::memory_order_release);
+}
+
+bool Dag::legacy_admission_closed() const noexcept {
+    return legacy_admission_closed_.load(std::memory_order_acquire)
+           || shadow_transition_sealed_.load(std::memory_order_acquire);
 }
 
 bool Dag::should_queue_network_transaction() {
@@ -877,7 +890,7 @@ std::expected<Transaction, TransactionError> Dag::prepare_transaction(const Tran
         return std::unexpected(TransactionError::NotReady);
     }
     auto tx = transaction;
-    tx.set_section(current_section_ + 1);
+    tx.set_section(current_section_.load() + 1);
 
     if (tx.section() == 0 && !ignore_zero) {
         return std::unexpected(TransactionError::NoLastSection);
@@ -918,10 +931,10 @@ std::expected<Transaction, TransactionError> Dag::send_transaction(const Transac
     if (status_ != DagStatus::Ready) {
         eWarning("[Dag] Refusing to send a transaction while {}: our section {} is stale",
                  status_,
-                 current_section_.to_string());
+                 current_section_.load().to_string());
         return std::unexpected(TransactionError::NotReady);
     }
-    if (mode_ == DagMode::Light || shadow_transition_sealed_.load(std::memory_order_acquire)
+    if (mode_ == DagMode::Light || legacy_admission_closed()
         || (node->consensus() != nullptr
             && (node->consensus()->requires_intent_v2() || node->consensus()->activation_pending()))) {
         return std::unexpected(TransactionError::IntentRequired);
@@ -955,10 +968,14 @@ std::expected<void, TransactionProveError> Dag::network_transaction_immediate(co
     if (!state_projection_ready()) {
         return std::unexpected(TransactionProveError::StateUnavailable);
     }
-    if (mode_ == DagMode::Light || shadow_transition_sealed_.load(std::memory_order_acquire)
+    if (mode_ == DagMode::Light || legacy_admission_closed()
         || (node->consensus() != nullptr
             && (node->consensus()->requires_intent_v2() || node->consensus()->activation_pending()))) {
         return std::unexpected(TransactionProveError::IntentRequired);
+    }
+    // Tokens are contracts now. The old record names no unused token, so it minted any existing one
+    if (transaction.type() == TransactionType::InitContract) {
+        return std::unexpected(TransactionProveError::InvalidTokenCount);
     }
     if (status_ != DagStatus::Final) {
         /*
@@ -988,7 +1005,7 @@ std::expected<void, TransactionProveError> Dag::network_transaction_immediate(co
             if (transaction.section() > sync_last_index_
                 && transaction.section() <= sync_last_index_ + SectionId(CACHE_LAG_SECTIONS)) {
                 sync_last_index_ = transaction.section();
-                sync_start_event_.publish(current_section_, sync_last_index_);
+                sync_start_event_.publish(current_section_.load(), sync_last_index_);
             }
             return {};
         }
@@ -1187,7 +1204,15 @@ Balances Dag::calculate_actors_balance(const std::vector<ActorId> &actor_ids,
         eWarning("[Dag] Balance request rejected: state projection is not ready");
         return {};
     }
-    return cache_.calculate_balances(actor_ids, current_section_, first_saved_section_, to_section);
+    return cache_.calculate_balances(actor_ids, current_section_.load(), first_saved_section_, to_section);
+}
+
+Balances Dag::calculate_every_balance(const SectionId &to_section) {
+    if (!state_projection_ready()) {
+        eWarning("[Dag] Balance request rejected: state projection is not ready");
+        return {};
+    }
+    return cache_.calculate_every_balance(current_section_.load(), first_saved_section_, to_section);
 }
 
 void Dag::process_cached_transactions(bool not_ready) {
@@ -1202,7 +1227,7 @@ void Dag::process_cached_transactions(bool not_ready) {
         }
     }
 
-    auto current_status = status_;
+    const auto current_status = status_.load();
     status_             = DagStatus::Final;
 
     timestamp_bigger_sync_start_ = 0;
@@ -1412,8 +1437,8 @@ std::expected<SectionId, ExtraChain::Consensus::ConsensusError> Dag::prepare_sha
     };
 
     flush_admission();
-    const auto boundary = requested_boundary.value_or(current_section_);
-    if (first_saved_section_ < SectionId(0) || boundary <= SectionId(0) || boundary > current_section_
+    const auto boundary = requested_boundary.value_or(current_section_.load());
+    if (first_saved_section_ < SectionId(0) || boundary <= SectionId(0) || boundary > current_section_.load()
         || !is_aligned20(boundary)) {
         return fail(ConsensusError::InvalidHeight);
     }
@@ -1515,6 +1540,10 @@ SectionId Dag::last_packed_section() const {
     return SectionId(next_pack_index_.load()) * Config::DataStorage::SECTION_SIZE - 1;
 }
 
+bool Dag::is_unreadable(const SectionId &section) const {
+    return pack_registry_ && pack_registry_->has_file_for_section(section) && !read_section(section).has_value();
+}
+
 bool Dag::has_pack(const SectionId &section) const {
     return pack_registry_ && pack_registry_->find_pack_for_section(section).has_value();
 }
@@ -1599,7 +1628,7 @@ std::optional<bool> Dag::write_section(const Section &section) {
                 std::optional<std::pair<SectionId, SectionId>> committed_range;
                 if (first_saved_section_ >= SectionId(0) && section.id >= SectionId(0)) {
                     committed_range = std::pair { std::min(first_saved_section_, section.id),
-                                                  std::max(current_section_, section.id) };
+                                                  std::max(current_section_.load(), section.id) };
                 }
                 if (!hot_section_store_->commit_batch({ { section.id, serialized } }, committed_range)) {
                     return std::nullopt;
@@ -1666,7 +1695,7 @@ std::optional<std::pair<WriteResult, std::optional<SectionDiff>>> Dag::write_sec
         section_diff = std::move(diff);
     }
 
-    const bool changes_existing_history = existing_section.has_value() || section.id <= current_section_;
+    const bool changes_existing_history = existing_section.has_value() || section.id <= current_section_.load();
     auto       write_result             = write_section(section);
     if (!write_result.has_value()) {
         return std::nullopt;
@@ -1767,7 +1796,7 @@ std::optional<WriteResult> Dag::remove_control(const SectionId &section_id) {
 }
 
 void Dag::invalidate_control_chain_from(const SectionId &section_id) {
-    if (section_id < SectionId(0) || section_id > current_section_) {
+    if (section_id < SectionId(0) || section_id > current_section_.load()) {
         return;
     }
     clear_controls(section_id);
@@ -1848,7 +1877,7 @@ bool Dag::save_transaction(const Transaction &transaction) {
     auto section = this->read_section(transaction.section());
 
     if (!section.has_value()) {
-        const bool changes_existing_history = transaction.section() <= current_section_;
+        const bool changes_existing_history = transaction.section() <= current_section_.load();
         // Create new section
         Section section { .id = transaction.section(), .transactions = { transaction } };
 
@@ -1863,7 +1892,7 @@ bool Dag::save_transaction(const Transaction &transaction) {
         if (first_saved_section_ == SectionId(-1) && transaction.section() >= SectionId(0)) {
             if (mode_ == DagMode::Light && transaction.section() == SectionId(0)) {
                 const bool written       = write_section(section).has_value();
-                const auto cache_section = current_section_;
+                const auto cache_section = current_section_.load();
                 save_lock.unlock();
                 if (written)
                     cache_.check_and_update_cache_thread(cache_section);
@@ -1878,7 +1907,7 @@ bool Dag::save_transaction(const Transaction &transaction) {
         if (written && changes_existing_history) {
             invalidate_control_chain_from(section.id);
         }
-        const auto cache_section = current_section_;
+        const auto cache_section = current_section_.load();
         save_lock.unlock();
         if (written) {
             cache_.apply_live_transaction(transaction);
@@ -1916,7 +1945,7 @@ bool Dag::save_transaction(const Transaction &transaction) {
     }
 
     const bool written       = write_section(section.value()).has_value();
-    const auto cache_section = current_section_;
+    const auto cache_section = current_section_.load();
     save_lock.unlock();
     if (written) {
         cache_.apply_live_transaction(transaction);
@@ -1985,7 +2014,8 @@ void Dag::report_state_inconsistency(const SectionId   &section,
     const auto snapshot = state_projection();
     const auto verified_section =
         cache_.section() >= section ? (section == SectionId(0) ? SectionId(-1) : section - 1) : cache_.section();
-    if (snapshot.status == StateProjectionStatus::Replaying || snapshot.status == StateProjectionStatus::Failed) {
+    if ((snapshot.status == StateProjectionStatus::Replaying && !reverifying_replay_.load())
+        || snapshot.status == StateProjectionStatus::Failed) {
         static_cast<void>(recovery_journal_->advance(incident.value(), DagRecoveryStage::Failed));
         set_state_projection(StateProjectionStatus::Failed, verified_section, reason);
         eCritical("[Dag] Finalized state replay failed at section {}", section);
@@ -2022,14 +2052,14 @@ bool Dag::replay_repaired_state(const SectionId   &first,
         set_state_projection(StateProjectionStatus::Failed, SectionId(-1), "balance-cache-open-failed");
         return false;
     }
-    cache_.check_and_update_cache_thread(current_section_);
+    cache_.check_and_update_cache_thread(current_section_.load());
     if (state_projection().status == StateProjectionStatus::Failed) {
         for (const auto &incident : incidents) {
             static_cast<void>(recovery_journal_->advance(incident.id, DagRecoveryStage::Failed));
         }
         return false;
     }
-    const auto violation = cache_.validate_state_to(current_section_);
+    const auto violation = cache_.validate_state_to(current_section_.load());
     if (violation.has_value()) {
         for (const auto &incident : incidents) {
             static_cast<void>(recovery_journal_->advance(incident.id, DagRecoveryStage::Failed));
@@ -2046,8 +2076,8 @@ bool Dag::replay_repaired_state(const SectionId   &first,
         static_cast<void>(
             recovery_journal_->advance(incident.id, DagRecoveryStage::Resolved, expected_root, proof_hash));
     }
-    set_state_projection(StateProjectionStatus::Ready, current_section_);
-    eInfo("[Dag] State projection recovered through section {}", current_section_);
+    set_state_projection(StateProjectionStatus::Ready, current_section_.load());
+    eInfo("[Dag] State projection recovered through section {}", current_section_.load());
     return true;
 }
 
@@ -2076,12 +2106,15 @@ bool Dag::reverify_replay_incidents() {
         set_state_projection(StateProjectionStatus::RepairPending, SectionId(-1), incidents.front().reason);
         return false;
     }
-    cache_.check_and_update_cache_thread(current_section_);
+    // A violation found again asks for a repair: counted as a failed repair, it closed the ledger for good
+    reverifying_replay_.store(true);
+    cache_.check_and_update_cache_thread(current_section_.load());
+    reverifying_replay_.store(false);
     if (state_projection().status != StateProjectionStatus::Replaying) {
         // The replay found the violation again and reported it: the repair goes on
         return false;
     }
-    if (const auto violation = cache_.validate_state_to(current_section_); violation.has_value()) {
+    if (const auto violation = cache_.validate_state_to(current_section_.load()); violation.has_value()) {
         set_state_projection(StateProjectionStatus::RepairPending, cache_.section(), incidents.front().reason);
         return false;
     }
@@ -2095,8 +2128,8 @@ bool Dag::reverify_replay_incidents() {
         set_state_projection(StateProjectionStatus::RepairPending, cache_.section(), remaining.front().reason);
         return false;
     }
-    set_state_projection(StateProjectionStatus::Ready, current_section_);
-    eInfo("[Dag] Balance replay incidents resolved locally through section {}", current_section_);
+    set_state_projection(StateProjectionStatus::Ready, current_section_.load());
+    eInfo("[Dag] Balance replay incidents resolved locally through section {}", current_section_.load());
     return true;
 }
 
@@ -2155,7 +2188,7 @@ void Dag::schedule_section_repair(const SectionId &section_id) {
             return;
         }
         const auto  from        = section_id > CONTROL_INTERVAL ? section_id - CONTROL_INTERVAL : SectionId(0);
-        const auto  to          = std::min(current_section_, section_id + CONTROL_INTERVAL);
+        const auto  to          = std::min(current_section_.load(), section_id + CONTROL_INTERVAL);
         std::size_t requested   = 0;
         const auto  identifiers = node->network()->active_connection_identifiers();
         for (const auto &identifier : identifiers) {
@@ -2183,7 +2216,7 @@ void Dag::schedule_progressive_audit() {
     static constexpr std::uint64_t AUDIT_INTERVAL_MS = 60'000;
     static constexpr std::uint64_t SEARCH_TIMEOUT_MS = 30'000;
     const auto                     now               = Utils::current_date_ms();
-    if (mode_ != DagMode::Full || current_section_ < SectionId(0)) {
+    if (mode_ != DagMode::Full || current_section_.load() < SectionId(0)) {
         return;
     }
     if (search_control_) {
@@ -2201,7 +2234,7 @@ void Dag::schedule_progressive_audit() {
         return;
     }
 
-    const auto closed_tip = std::min(current_section_, cache_.section());
+    const auto closed_tip = std::min(current_section_.load(), cache_.section());
     if (closed_tip < SectionId(0)) {
         return;
     }
@@ -2261,7 +2294,7 @@ void Dag::clear_pending_progressive_audit() {
 }
 
 void Dag::reset_progressive_audit() {
-    historical_control_cursor_    = align_down20(current_section_);
+    historical_control_cursor_    = align_down20(current_section_.load());
     latest_audited_control_       = SectionId(-1);
     historical_audit_started_ms_  = 0;
     historical_recent_audit_done_ = false;
@@ -2629,10 +2662,10 @@ std::optional<std::map<SectionId, std::string>> Dag::validated_sync_candidate(
             continue;
         }
         if (local.has_value()
-            && (!transaction_section_is_open(current_section_, section_id)
+            && (!transaction_section_is_open(current_section_.load(), section_id)
                 || !std::ranges::includes(candidate.value().transactions,
                                           local.value().transactions,
-                                          std::less<Transaction> { }))) {
+                                          std::less<Transaction> {}))) {
             return std::nullopt;
         }
         // Each transaction is proven with the rest of its moment applied
@@ -3254,7 +3287,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
             return std::unexpected(contracts_committed.error());
         }
         if (cache_.section() < SectionId(batch.manifest.last_section)) {
-            cache_.check_and_update_cache_thread(current_section_);
+            cache_.check_and_update_cache_thread(current_section_.load());
         }
         return {};
     }
@@ -3319,12 +3352,12 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         first_saved_section_ < SectionId(0) ? first : std::min(first_saved_section_, first);
     // Local sections above a final one are another branch when the history under the cache differs from it: a
     // validator back from light mode rebuilt its balance cache over 3000 of them for 2.5 min on each final block
-    const bool other_branch   = cached_history_changed && current_section_ > last;
-    const auto committed_last = other_branch ? last : std::max(current_section_, last);
+    const bool other_branch   = cached_history_changed && current_section_.load() > last;
+    const auto committed_last = other_branch ? last : std::max(current_section_.load(), last);
     if (other_branch) {
         eInfo("[Dag] Sections {}..{} are of another branch than the final section {}: the current section is {}",
               (last + SectionId(1)).to_string(),
-              current_section_.to_string(),
+              current_section_.load().to_string(),
               last.to_string(),
               last.to_string());
     }
@@ -3355,7 +3388,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
         save_lock.unlock();
         cache_.reset_db();
         cache_.init_db();
-        cache_.check_and_update_cache_thread(current_section_);
+        cache_.check_and_update_cache_thread(current_section_.load());
         save_lock.lock();
     }
     if (chain_index_enabled_ && chain_index_) {
@@ -3385,7 +3418,7 @@ std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::install_shadow_b
     if (recovery_incidents.empty() && first > cache_.section()) {
         // Same lock-order inversion as above.
         save_lock.unlock();
-        cache_.check_and_update_cache_thread(current_section_);
+        cache_.check_and_update_cache_thread(current_section_.load());
     }
     if (save_lock.owns_lock()) {
         save_lock.unlock();
@@ -3484,7 +3517,7 @@ std::optional<std::pair<SectionId, SectionId>> Dag::save_transactions(const std:
         const bool changed = (new_size != old_size);
         if (changed) {
             has_changes = true;
-            if (section_id <= current_section_
+            if (section_id <= current_section_.load()
                 && (!invalid_controls_from.has_value() || section_id < invalid_controls_from.value())) {
                 invalid_controls_from = section_id;
             }
@@ -3536,7 +3569,7 @@ std::optional<std::pair<SectionId, SectionId>> Dag::save_transactions(const std:
         invalidate_control_chain_from(invalid_controls_from.value());
     }
 
-    const auto cache_section = current_section_;
+    const auto cache_section = current_section_.load();
     save_lock.unlock();
 
     if (!all_saved)
@@ -3582,7 +3615,7 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     }
 
     // Keep the same bounded admission window for the stored or staged frontier.
-    const auto current = validation_frontier != nullptr ? *validation_frontier : current_section_;
+    const auto current = validation_frontier != nullptr ? *validation_frontier : current_section_.load();
     if (!transaction_section_is_open(current, tx.section())) {
         return TransactionProveError::TooSectionDiff;
     }
@@ -3623,6 +3656,10 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
         facts != nullptr ? facts->hash_valid
                           : transaction_hash == tx.calculate_hash() || transaction_hash == tx.calculate_hash_hex();
     if (!hash_valid) {
+        return TransactionProveError::WrongHash;
+    }
+
+    if (!legacy_time_valid(tx)) {
         return TransactionProveError::WrongHash;
     }
 
@@ -3866,7 +3903,9 @@ TransactionProveError Dag::prove_transaction_with_facts(const Transaction       
     // Validate InitContract transactions
     if (tx.type() == TransactionType::InitContract) {
         auto count = tx.amount();
-        if (count < 0 || count >= ChainConst::MAX_TOKEN_COUNT) {
+        // The coin of the network has no creator: anybody could "create" it again and receive the amount
+        if (count < 0 || count >= ChainConst::MAX_TOKEN_COUNT
+            || tx.token() == TokenId(ChainConst::ROCC_TOKEN_ID)) {
             return TransactionProveError::InvalidTokenCount;
         }
         return TransactionProveError::NoError;
@@ -3948,7 +3987,7 @@ void Dag::update_range(bool allow_lower_first) {
         const bool force = allow_lower_first;
 
         auto new_first = first_saved_section_;
-        auto new_last  = current_section_;
+        auto new_last  = current_section_.load();
 
         if (persisted_range_.has_value()) {
             auto existing_first = SectionId::create(persisted_range_->first);
@@ -4016,7 +4055,7 @@ std::optional<std::pair<SectionId, std::string>> Dag::search_duplicate_by_sender
 
     std::uint64_t threshold = latest_timestamp - time;
 
-    for (SectionId i = current_section_ + 1; i >= first_saved_section_; i--) {
+    for (SectionId i = current_section_.load() + 1; i >= first_saved_section_; i--) {
         auto section = this->read_section(i);
         if (!section.has_value()) {
             continue;
@@ -4132,7 +4171,7 @@ void Dag::start_check() {
             // "Not need sync" and goes straight back to Ready, which is the same
             // outcome this early return produced, only now it is a decision rather than
             // an assumption. See docs/TODO.md 1.1 and 0.75.
-            eLog("[Dag] start_check: at section {}, asking peers whether we are behind", current_section_);
+            eLog("[Dag] start_check: at section {}, asking peers whether we are behind", current_section_.load());
         } else {
             eLog("[Dag] start_check: no genesis section yet — running initial sync");
         }
@@ -4161,7 +4200,7 @@ void Dag::network_status_sync_request(const Responder &responder) {
     return;
 #endif
 
-    eLog("[Dag] Peer asked for our height; we are at {}", current_section_.to_string());
+    eLog("[Dag] Peer asked for our height; we are at {}", current_section_.load().to_string());
 
     if (mode_ == DagMode::Light) {
         // A Light node is the only up-to-date peer of a Full node that fell behind
@@ -4171,7 +4210,7 @@ void Dag::network_status_sync_request(const Responder &responder) {
         if (status_ != DagStatus::Ready || first_saved_section_ < SectionId(0)) {
             return;
         }
-        auto section = this->read_section(current_section_);
+        auto section = this->read_section(current_section_.load());
         if (!section.has_value()) {
             return;
         }
@@ -4192,7 +4231,7 @@ void Dag::network_status_sync_request(const Responder &responder) {
     //     return;
     // }
 
-    auto      section      = this->read_section(current_section_);
+    auto      section      = this->read_section(current_section_.load());
     SectionId section_id   = section.has_value() ? section->id : SectionId(-1);
     auto      hashs        = section.has_value() ? section->hashs() : std::set<std::string> {};
     auto      zero_section = this->read_section(SectionId(0));
@@ -4291,7 +4330,7 @@ void Dag::continue_with_collected_peer_info() {
 }
 
 void Dag::network_request_file_sections(const SectionId &from, const SectionId &to, const Responder &responder) {
-    if (from < 0 || to < from || to > current_section_ || to - from >= SYNC_SECTIONS_MAX_REQ) {
+    if (from < 0 || to < from || to > current_section_.load() || to - from >= SYNC_SECTIONS_MAX_REQ) {
         return;
     }
     if (from < first_saved_section_) {
@@ -4306,7 +4345,16 @@ void Dag::network_request_file_sections(const SectionId &from, const SectionId &
     auto meta        = node->network()->peer_meta_for(peer_id);
     bool peer_legacy = !meta.has_value() || meta->is_legacy_dag();
 
-    node->post_storage([this, from, to, responder, peer_legacy]() {
+    // A request is a few bytes and its answer reads thousands of sections: a peer with a loop of them took the
+    // storage threads from the packing and the snapshots
+    auto reservation = section_serving_budget_.reserve(peer_id, 1);
+    if (!reservation) {
+        return;
+    }
+    node->post_storage([this, from, to, responder, peer_legacy, reservation = std::move(reservation)]() {
+        if (reservation->stopped()) {
+            return;
+        }
         // The requester rejects a response above FILE_SYNC_MAX_UNCOMPRESSED_BYTES whole and
         // asks the next peer for the same range. Mining proofs made 2100 sections 400+ MB, so
         // each validator a lagging peer turned to built such a response and threw it away
@@ -4355,7 +4403,7 @@ void Dag::network_request_file_sections(const SectionId &from, const SectionId &
             {
                 const auto file_sync = FileSectionsSync { .to           = to,
                                                           .sections     = std::move(sections),
-                                                          .last_section = current_section_ };
+                                                          .last_section = current_section_.load() };
                 msgpack::pack(serialized, file_sync);
             }
             return LegacyCompression::compress(std::string_view(serialized.data(), serialized.size()));
@@ -4541,7 +4589,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                    return section.section_id >= hot_gap_request_->first
                           && section.section_id <= hot_gap_request_->second;
                });
-        if (file_sync->to <= current_section_ && !valid_hot_gap_response && !repair_response) {
+        if (file_sync->to <= current_section_.load() && !valid_hot_gap_response && !repair_response) {
             return;
         }
 
@@ -4579,7 +4627,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                     return;
                 }
 
-                if (!repair_response && section_data.section_id <= current_section_) {
+                if (!repair_response && section_data.section_id <= current_section_.load()) {
                     const auto local = read_section(section_data.section_id);
                     if (!local.has_value() || local->transactions != section->transactions) {
                         if (!invalid_controls_from.has_value()
@@ -4624,6 +4672,10 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
             }
         }
 
+        // The first final block fixed the root of the old history: from then on two connections could still vote a
+        // transfer out of it. Only a section this node knows to be damaged is repaired
+        const bool closed_history = repair_response && legacy_admission_closed() && node->consensus() != nullptr
+                                    && node->consensus()->requires_intent_v2();
         flush_admission();
         std::unique_lock<std::recursive_mutex> save_lock(save_mutex_);
         if (!repair_response) {
@@ -4689,6 +4741,13 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                     changed_sections.emplace(section_id, bytes);
                 }
             }
+            if (closed_history && recovery_incidents.empty() && !changed_sections.empty()) {
+                eWarning("[Dag] Repair range {}..{} would change {} sections of closed history: refused",
+                         expected_range.value().first,
+                         expected_range.value().second,
+                         changed_sections.size());
+                return;
+            }
             if (changed_sections.empty() && recovery_incidents.empty()) {
                 eLog("[Dag] Repair range {}..{} matches the local sections; rebuilding controls",
                      expected_range.value().first,
@@ -4721,7 +4780,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
             const auto                            committed_first = first_saved_section_ < SectionId(0)
                                                                         ? received_first
                                                                         : std::min(first_saved_section_, received_first);
-            const auto                            committed_last  = std::max(current_section_, received_last);
+            const auto committed_last = std::max(current_section_.load(), received_last);
             if (chain_index_enabled_ && chain_index_ && !chain_index_->invalidate_derived_index_from(received_first)) {
                 eWarning("[Dag] Cannot retain pending index reconstruction before section sync");
                 return;
@@ -4777,7 +4836,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
             if (recovery_incidents.empty() && invalid_from <= cache_.section()) {
                 cache_.reset_db();
                 cache_.init_db();
-                cache_.check_and_update_cache_thread(current_section_);
+                cache_.check_and_update_cache_thread(current_section_.load());
             }
             if (chain_index_enabled_ && chain_index_) {
                 chain_index_->rebuild_from_disk(index_rebuild_stop_.get_token());
@@ -4802,7 +4861,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                 first_saved_section_ = section_data.section_id;
             }
 
-            if (section_data.section_id > current_section_) {
+            if (section_data.section_id > current_section_.load()) {
                 this->set_current_section(section_data.section_id);
             }
 
@@ -4815,7 +4874,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
 
         if (file_sync->last_section > sync_last_index_) {
             sync_last_index_ = file_sync->last_section;
-            sync_start_event_.publish(current_section_, sync_last_index_);
+            sync_start_event_.publish(current_section_.load(), sync_last_index_);
         }
 
         if (file_sync->to >= sync_last_index_ - 1) {
@@ -4851,7 +4910,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                     clear_pack_history_dirty();
                 }
                 cache_.init_db();
-                cache_.check_and_update_cache_thread(current_section_);
+                cache_.check_and_update_cache_thread(current_section_.load());
                 repair_control_chain();
             } else {
                 std::lock_guard pack_sync_lock(pack_sync_mutex_);
@@ -4997,7 +5056,7 @@ void Dag::network_request_legacy_light(const Responder &responder) {
             package.txs.insert(section->transactions.begin(), section->transactions.end());
         };
         collect(SectionId(0));
-        for (auto section_id = cache_section; section_id <= current_section_; section_id++) {
+        for (auto section_id = cache_section; section_id <= current_section_.load(); section_id++) {
             collect(section_id);
         }
         if (const auto before = read_section(cache_section - CONTROL_INTERVAL);
@@ -5102,7 +5161,8 @@ void Dag::network_response_light(const std::string &serialized, const Responder 
 }
 
 void Dag::network_hash_interval(const HashInterval &hash_interval, const Responder &responder) {
-    if (hash_interval.from < 0 || hash_interval.from > hash_interval.to || hash_interval.to > current_section_
+    if (hash_interval.from < 0 || hash_interval.from > hash_interval.to
+        || hash_interval.to > current_section_.load()
         || hash_interval.to - hash_interval.from >= SYNC_SECTIONS_MAX_REQ || !is_aligned20(hash_interval.to)
         || hash_interval.hash.size() != 64 || !std::ranges::all_of(hash_interval.hash, [](char c) {
                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
@@ -5118,12 +5178,12 @@ void Dag::network_hash_interval(const HashInterval &hash_interval, const Respond
         return;
     }
 
-    if (hash_interval.to > current_section_) {
+    if (hash_interval.to > current_section_.load()) {
         eLog("[Dag] Hash interval check: ignore #2");
         return;
     }
 
-    if (hash_interval.to + 100 < current_section_) {
+    if (hash_interval.to + 100 < current_section_.load()) {
         eLog("[Dag] Hash interval check: ignore #3");
         return;
     }
@@ -5232,7 +5292,7 @@ void Dag::handle_sync_request() {
     //     return;
     // }
 
-    auto section = this->read_section(current_section_);
+    auto section = this->read_section(current_section_.load());
 
     if (last_info_.empty()) {
         eLog("BC 5");
@@ -5247,13 +5307,13 @@ void Dag::handle_sync_request() {
     // eLog("[Dag] current: {}; send_sync_request, last_info_: {}", current_section_, last_info_);
 
     auto last_control = this->find_last_control();
-    if (mode_ == DagMode::Full && current_section_ >= SectionId(0)) {
-        const auto hot_floor = current_section_ >= SectionId(HOT_PACK_LAG - 1)
-                                   ? current_section_ - SectionId(HOT_PACK_LAG - 1)
+    if (mode_ == DagMode::Full && current_section_.load() >= SectionId(0)) {
+        const auto hot_floor = current_section_.load() >= SectionId(HOT_PACK_LAG - 1)
+                                   ? current_section_.load() - SectionId(HOT_PACK_LAG - 1)
                                    : SectionId(0);
         const auto scan_from =
             first_saved_section_ == SectionId(-1) ? hot_floor : std::max(hot_floor, first_saved_section_);
-        for (auto id = scan_from; id <= current_section_; id += SectionId(1)) {
+        for (auto id = scan_from; id <= current_section_.load(); id += SectionId(1)) {
             if (!read_section(id).has_value()) {
                 hot_gap_from = id;
                 need_sync    = true;
@@ -5268,10 +5328,10 @@ void Dag::handle_sync_request() {
             return hot_gap_from.value();
         }
         const auto zero = this->read_section(SectionId(0));
-        if (!zero.has_value() || zero->transactions.empty() || current_section_ < SectionId(0)) {
+        if (!zero.has_value() || zero->transactions.empty() || current_section_.load() < SectionId(0)) {
             return SectionId(0);
         }
-        return current_section_ + SectionId(1);
+        return current_section_.load() + SectionId(1);
     }();
     // A Full peer can send any range. A Light peer keeps only its recent sections and has no
     // snapshot to give, so it is a source only for a Full node whose gap starts in that range.
@@ -5339,7 +5399,7 @@ void Dag::handle_sync_request() {
                  info.last_control_hash);
 
             if (last_control.value().section_id < info.last_control_section_id
-                && info.last_control_section_id <= current_section_) {
+                && info.last_control_section_id <= current_section_.load()) {
                 // Build the missing controls from local sections before a peer request.
                 // The local result must still match the control reported by the peer.
                 this->start_control(Force::Active);
@@ -5378,7 +5438,7 @@ void Dag::handle_sync_request() {
             peers += fmt::format("{}={} ", id.substr(0, 6), info.last_section_id.to_string());
         }
         eLog("[Dag] Sync decision: nothing to do at section {} (peers: {})",
-             current_section_.to_string(),
+             current_section_.load().to_string(),
              peers.empty() ? "none" : peers);
         this->set_sync_status(DagSyncStatus::None);
         check_status_ = DagSyncStatus::None;
@@ -5493,7 +5553,7 @@ void Dag::handle_sync_request() {
     }
     sync_source_identifier_ = nodes_by_block.front().first;
 
-    auto last_block = this->read_section(current_section_);
+    auto last_block = this->read_section(current_section_.load());
     auto sync_index = hot_gap_from.value_or(last_block.has_value() ? last_block->id + 1 : SectionId(0));
     // Section 0 is the sync base (genesis tx carries the network id). If we never
     // received it — even though live traffic already advanced current_section_ —
@@ -5518,16 +5578,16 @@ void Dag::handle_sync_request() {
     // the gap and leave this node unable to reproduce the control hash.
     if (need_recontrol && !need_sync && !hot_gap_from.has_value() && mode_ == DagMode::Full) {
         if (!last_control.has_value()) {
-            last_control = this->find_last_control(current_section_, true);
+            last_control = this->find_last_control(current_section_.load(), true);
         }
         if (!last_control.has_value()) {
-            if (current_section_ != SectionId(-1)) {
+            if (current_section_.load() != SectionId(-1)) {
                 eCritical("[Dag] Sync fatal error");
                 return;
             }
         }
 
-        if (current_section_ != SectionId(-1)) {
+        if (current_section_.load() != SectionId(-1)) {
             this->request_control_section(last_control->section_id, responder);
             return;
         } else {
@@ -5535,7 +5595,7 @@ void Dag::handle_sync_request() {
         }
     }
 
-    if (!hot_gap_from.has_value() && current_section_exists && current_section_ >= sync_last_index_) {
+    if (!hot_gap_from.has_value() && current_section_exists && current_section_.load() >= sync_last_index_) {
         eLog("[Dag] Not need sync");
 
         // Drain any transactions parked while we were deciding whether to sync,
@@ -5550,7 +5610,7 @@ void Dag::handle_sync_request() {
     eLog("[Dag] sync_last_index: {} sections", sync_last_index_.to_string());
     // sync(sync_index, responder);
     if (mode_ == DagMode::Full) {
-        if (sync_index == SectionId(0) && current_section_ >= SectionId(0)) {
+        if (sync_index == SectionId(0) && current_section_.load() >= SectionId(0)) {
             request_file_sections(SectionId(0),
                                   std::min(sync_last_index_, SectionId(file_sync_batch())),
                                   responder);
@@ -5625,7 +5685,7 @@ void Dag::clear_dag() {
     eLog("[Dag] Clearing...");
     pack_hot_generation_.fetch_add(1);
     std::lock_guard pack_lock(pack_mutex_);
-    auto            max_section = file_section(current_section_);
+    auto            max_section = file_section(current_section_.load());
 
     // The balance cache is emptied by reset_db below: its file removed under the open connection turns read-only
     std::error_code error;
@@ -5778,6 +5838,10 @@ void Dag::network_pack_request(const PackRequest &req, const Responder &responde
 }
 
 void Dag::start_pack_sync(const Responder &responder) {
+    {
+        std::lock_guard lock(pack_sync_mutex_);
+        pack_list_asked_ = responder.identifiers().empty() ? std::string() : *responder.identifiers().begin();
+    }
     // Fresh message id: the core dedups Requests by message_id, so reusing the shared sync responder's id gets
     // dropped.
     node->network()->send_message(PackList {},
@@ -5797,6 +5861,14 @@ void Dag::network_pack_list_response(const PackList &list, const Responder &resp
     if (!meta.has_value() || !meta->supports_pack_sync() || list.packs.size() > PACK_SYNC_MAX_PACKS) {
         eWarning("[Dag] Reject invalid or unnegotiated pack list");
         return;
+    }
+    {
+        std::lock_guard lock(pack_sync_mutex_);
+        if (peer_id.empty() || pack_list_asked_ != peer_id) {
+            eWarning("[Dag] Reject a pack list that was not asked for");
+            return;
+        }
+        pack_list_asked_.clear();
     }
 
     auto local_ids = pack_registry_->known_packs();
@@ -5878,7 +5950,7 @@ void Dag::issue_next_pack_request(const Responder &responder) {
 
     if (finished) {
         // Installed packs extend history backwards, so pull first_saved_section_ down to their coverage.
-        SectionId tail_from = current_section_ + 1;
+        SectionId tail_from = current_section_.load() + 1;
         if (pack_registry_) {
             auto known_packs = pack_registry_->known_packs();
             std::sort(known_packs.begin(), known_packs.end());
@@ -5893,7 +5965,7 @@ void Dag::issue_next_pack_request(const Responder &responder) {
                 if (first_saved_section_ == SectionId(-1) || SectionId(0) < first_saved_section_) {
                     first_saved_section_ = SectionId(0);
                 }
-                if (!fallback_from.has_value() && packed_last > current_section_) {
+                if (!fallback_from.has_value() && packed_last > current_section_.load()) {
                     set_current_section(packed_last);
                 }
                 // Only a contiguous prefix can move file sync past cold history.
@@ -5934,7 +6006,7 @@ void Dag::issue_next_pack_request(const Responder &responder) {
             } else {
                 clear_pack_history_dirty();
             }
-            cache_.check_and_update_cache_thread(current_section_);
+            cache_.check_and_update_cache_thread(current_section_.load());
             repair_control_chain();
             try_pack_hot();
 
@@ -6056,7 +6128,7 @@ bool Dag::accept_received_pack(Pack::PackId id, const Pack::Reader &reader) {
         return true;
     }
     // A pack that only adds sections past the local tip leaves every balance summed so far as it was
-    return mark_pack_history_dirty(changed.value(), current_section_ < changed.value());
+    return mark_pack_history_dirty(changed.value(), current_section_.load() < changed.value());
 }
 
 namespace {
@@ -6340,6 +6412,35 @@ bool Dag::validate_pack_controls(Pack::PackId                                   
     return true;
 }
 
+// The old hash joins the amount and the time without a mark between them: 100 at 1733456789012 and 1001 at
+// 733456789012 share one hash and one signature. A digit moved over takes the time out of the life of the network
+bool Dag::legacy_time_valid(const Transaction &transaction, std::optional<std::uint64_t> start) const {
+    static constexpr std::uint64_t MillisecondTime = 1'000'000'000'000ULL;
+    static constexpr std::uint64_t ClockTolerance  = 24ULL * 60 * 60 * 1000;
+    if (transaction.consensus_intent().has_value() || transaction.type() == TransactionType::Genesis
+        || transaction.type() == TransactionType::Balance || is_system_record(transaction.type())) {
+        return true;
+    }
+    if (!start.has_value()) {
+        start = network_start_time_.load(std::memory_order_acquire);
+        if (start.value() == 0) {
+            const auto genesis = read_section(SectionId(0));
+            if (!genesis.has_value()) {
+                return true;
+            }
+            for (const auto &first : genesis.value().transactions) {
+                if (first.type() == TransactionType::Genesis) {
+                    start = first.timestamp();
+                }
+            }
+            network_start_time_.store(start.value(), std::memory_order_release);
+        }
+    }
+    return start.value() < MillisecondTime
+           || (transaction.timestamp() >= start.value()
+               && transaction.timestamp() <= Utils::current_date_ms() + ClockTolerance);
+}
+
 bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) const {
     const auto reject = [id](std::string_view reason) {
         eWarning("[Dag] Reject pack {}: {}", id, reason);
@@ -6357,6 +6458,7 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
 
     std::unordered_map<std::string, Actor<KeyPublic>> actor_cache;
     const auto                                        activation = shadow_activation();
+    std::optional<std::uint64_t>                      network_start;
 
     const auto valid_control = [](const std::optional<std::string> &control) {
         if (!control.has_value())
@@ -6392,8 +6494,12 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                     if (validate_initial_transaction(tx) != TransactionProveError::NoError) {
                         return reject("invalid network initialization transaction");
                     }
+                    if (tx.type() == TransactionType::Genesis)
+                        network_start = tx.timestamp();
                     continue;
                 }
+                if (!legacy_time_valid(tx, network_start))
+                    return reject("transaction outside the life of the network");
                 if (is_system_record(tx.type())) {
                     if ((node->consensus() == nullptr || !node->consensus()->verify_mining_transaction(tx))
                         && !legacy_settlement(tx, activation)) {
@@ -6500,10 +6606,10 @@ void Dag::try_pack_hot() {
     // We pack [N*size .. N*size+size-1] only after `current` is HOT_PACK_LAG
     // sections past pack_last, so reorgs and out-of-order delivery can still
     // mutate the trailing window without rewriting an immutable pack.
-    if (current_section_ < section_size + lag)
+    if (current_section_.load() < section_size + lag)
         return;
 
-    SectionId max_pack_idx = ((current_section_ - lag) / section_size) - SectionId(1);
+    SectionId max_pack_idx = ((current_section_.load() - lag) / section_size) - SectionId(1);
     if (max_pack_idx < SectionId(0))
         return;
 
@@ -6544,7 +6650,7 @@ void Dag::try_pack_hot() {
             try {
                 pack_hot_sections(max_pack_idx, first_saved, generation);
                 if (chain_index_ && mode_ == DagMode::Full)
-                    chain_index_->index_sealed(stop);
+                    chain_index_->index_sealed(*this, stop);
                 if (control_index_)
                     control_index_->index_sealed(*this, stop);
             } catch (const std::exception &error) {
@@ -6788,7 +6894,7 @@ void Dag::remove_sections(const SectionId &from) {
     std::lock_guard pack_lock(pack_mutex_);
 
     cache_.reset_db();
-    auto to           = current_section_;
+    auto to           = current_section_.load();
     auto correct_from = std::max(SectionId(0), from);
     current_section_  = correct_from;
     this->update_range(true);
@@ -6826,7 +6932,7 @@ void Dag::tx_list_log(const ActorId &actor_id, bool ignore_reward) {
     Balances                 balances;
     std::vector<std::string> logs;
 
-    for (SectionId i = SectionId(1); i <= current_section_; i++) {
+    for (SectionId i = SectionId(1); i <= current_section_.load(); i++) {
         auto section = read_section(i);
         if (!section.has_value()) {
             continue;
@@ -6836,7 +6942,7 @@ void Dag::tx_list_log(const ActorId &actor_id, bool ignore_reward) {
         }
 
         if (i % SectionId(10000) == 0) {
-            eLog("tx_list_log on {} / {}", i.to_printable_string(), current_section_.to_printable_string());
+            eLog("tx_list_log on {} / {}", i.to_printable_string(), current_section_.load().to_printable_string());
         }
 
         // Process each transaction
@@ -6926,7 +7032,7 @@ std::set<ActorId> Dag::last_month() {
     auto now       = Utils::current_date_ms();
     auto month_ago = now - (30LL * 24 * 60 * 60 * 1000);
 
-    for (SectionId i = current_section_; i >= SectionId(0); i--) {
+    for (SectionId i = current_section_.load(); i >= SectionId(0); i--) {
         auto section = read_section(i);
         if (!section.has_value()) {
             continue;
@@ -6971,14 +7077,14 @@ BigNumberFloat Dag::sum_all_rewards() {
     eLog("Start summing all rewards...");
     BigNumberFloat total_rewards = BigNumberFloat(0);
 
-    for (SectionId i = SectionId(1); i <= current_section_; i++) {
+    for (SectionId i = SectionId(1); i <= current_section_.load(); i++) {
         auto section = read_section(i);
         if (!section.has_value()) {
             continue;
         }
 
         if (i % SectionId(1000) == 0) {
-            eLog("Processing section {} from {}", i.to_string(), current_section_);
+            eLog("Processing section {} from {}", i.to_string(), current_section_.load());
         }
 
         for (const auto &tx : section->transactions) {
@@ -7001,7 +7107,7 @@ void Dag::ensure_control_index() {
     }
     // Nothing to populate yet (chain not loaded) — do NOT latch ready, so a later
     // call still rebuilds once the chain is present.
-    if (current_section_ <= SectionId(0)) {
+    if (current_section_.load() <= SectionId(0)) {
         return;
     }
     // First control lookup with a chain present: populate the index once from disk
@@ -7017,7 +7123,7 @@ void Dag::repair_control_chain() {
         return;
     }
 
-    const auto closed_tip = align_down20(std::min(current_section_, cache_.section()));
+    const auto closed_tip = align_down20(std::min(current_section_.load(), cache_.section()));
     if (closed_tip < SectionId(0)) {
         return;
     }
@@ -7077,7 +7183,7 @@ std::optional<DagControl> Dag::find_last_control(const SectionId from, bool disa
     // semantics handled by the scan below. The result must be within the kept
     // range; otherwise fall through to the authoritative scan.
     if (!disable_break && control_index_) {
-        SectionId top = from < SectionId(0) ? current_section_ : from;
+        SectionId top = from < SectionId(0) ? current_section_.load() : from;
         if (auto hit = control_index_->last_at_or_below(top); hit.has_value()) {
             if (hit->first >= first_saved_section_ && hit->first <= top) {
                 return DagControl { .section_id = hit->first, .control = hit->second };
@@ -7094,7 +7200,7 @@ std::optional<DagControl> Dag::find_last_control(const SectionId from, bool disa
         }
     }
 
-    for (SectionId i = from < 0 ? current_section_ : from; i >= SectionId(0); i--) {
+    for (SectionId i = from < 0 ? current_section_.load() : from; i >= SectionId(0); i--) {
         if (i < first_saved_section_) {
             eCritical("[Dag] Try to find section < current first");
             break;
@@ -7163,7 +7269,7 @@ std::optional<DagControl> Dag::read_control_prev(const SectionId &section_id) {
 }
 
 std::optional<DagControl> Dag::read_control_next(const SectionId &section_id) {
-    for (SectionId i = section_id; i <= current_section_; i++) {
+    for (SectionId i = section_id; i <= current_section_.load(); i++) {
         if (i % CONTROL_INTERVAL_MOD == 0) {
             return read_control(i);
         }
@@ -7175,7 +7281,7 @@ std::optional<DagControl> Dag::read_control_next(const SectionId &section_id) {
 std::optional<std::string> Dag::generate_hash_for_interval(const SectionId &start, std::string &last_hash) {
     const SectionId interval_end = control_interval_end(start);
 
-    if (!control_interval_is_closed(start, current_section_, cache_.section())) {
+    if (!control_interval_is_closed(start, current_section_.load(), cache_.section())) {
         return std::nullopt;
     }
 
@@ -7265,7 +7371,7 @@ std::optional<std::string> Dag::generate_hash_from_section(const SectionId &star
         current_start = SectionId(1);
     }
 
-    for (; control_interval_is_closed(current_start, current_section_, cache_.section());
+    for (; control_interval_is_closed(current_start, current_section_.load(), cache_.section());
          current_start += CONTROL_INTERVAL) {
         if (!this->generate_hash_for_interval(current_start, last_hash).has_value()) {
             return std::nullopt;
@@ -7292,7 +7398,7 @@ bool Dag::generate_hash(const SectionId &start_section, Force qt_signals) {
 
     eTemp("[Dag] Generate hash from {}", start_section);
 
-    if (start_section == BigNumber(0) && current_section_ > 20 && mode_ == DagMode::Light) {
+    if (start_section == BigNumber(0) && current_section_.load() > 20 && mode_ == DagMode::Light) {
         return false;
     }
 
@@ -7315,7 +7421,7 @@ bool Dag::generate_hash(const SectionId &start_section, Force qt_signals) {
 }
 
 std::optional<std::string> Dag::hash_interval(const SectionId &from, const SectionId &to) {
-    if (from < 0 || to < from || to > current_section_) {
+    if (from < 0 || to < from || to > current_section_.load()) {
         return std::nullopt;
     }
     std::string section_hashs;
@@ -7327,8 +7433,8 @@ std::optional<std::string> Dag::hash_interval(const SectionId &from, const Secti
     }
 
     // current or to?
-    if (to > current_section_) {
-        eCritical("[Dag] Section to ({}) > current ({})", to.to_string(), current_section_.to_string());
+    if (to > current_section_.load()) {
+        eCritical("[Dag] Section to ({}) > current ({})", to.to_string(), current_section_.load().to_string());
         return std::nullopt;
     }
 
@@ -7389,7 +7495,7 @@ void Dag::start_control(Force force, Force qt_signals) {
         }
     }
 
-    auto find_result_full = this->find_last_control(current_section_, true);
+    auto find_result_full = this->find_last_control(current_section_.load(), true);
 
     SectionId start_from = SectionId(0);
     if (find_result_full) {
@@ -7410,7 +7516,7 @@ void Dag::clear_controls(const SectionId &from) {
     if (remainder != SectionId(0)) {
         section_id += CONTROL_INTERVAL - remainder;
     }
-    for (; section_id <= current_section_; section_id += CONTROL_INTERVAL) {
+    for (; section_id <= current_section_.load(); section_id += CONTROL_INTERVAL) {
         auto section = read_section(section_id);
         if (!section.has_value()) {
             continue;
@@ -7441,7 +7547,7 @@ void Dag::request_control_section(const SectionId &from_top, const Responder &re
         search_control_message_id_.clear();
     }
 
-    SectionId hi = align_down20(from_top < current_section_ ? from_top : current_section_);
+    SectionId hi = align_down20(from_top < current_section_.load() ? from_top : current_section_.load());
 
     const int       COUNT = 16;                             // temp?
     const SectionId TOTAL = CONTROL_INTERVAL * (COUNT - 1); // 15*20
@@ -7456,7 +7562,7 @@ void Dag::request_control_section(const SectionId &from_top, const Responder &re
     search_control_            = true;
     search_control_started_ms_ = now;
     control_search_started_event_.publish();
-    sync_start_event_.publish(current_section_, current_section_);
+    sync_start_event_.publish(current_section_.load(), current_section_.load());
 
     DagControlRangeRequest req { .from = lo, .to = hi };
     auto                   responder_new = responder.with_new_message_id();
@@ -7477,7 +7583,7 @@ void Dag::network_request_control_section(const DagControlRangeRequest &control_
 
     // TODO: to thread? with status generated controls
     if (!is_aligned20(control_request.from) || !is_aligned20(control_request.to) || control_request.from < 0
-        || control_request.to < control_request.from || control_request.to > current_section_
+        || control_request.to < control_request.from || control_request.to > current_section_.load()
         || control_request.to - control_request.from >= SYNC_SECTIONS_MAX_REQ) {
         eLog("[Dag] network_request_control_section Can't send control from {} to {}",
              control_request.to,
@@ -7630,7 +7736,7 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
     if (sync_from == SectionId(-1) && !force_next) {
         // eFatal("[Dag] Sync complete!");
 
-        if (sync_last_index_ <= current_section_) {
+        if (sync_last_index_ <= current_section_.load()) {
             node->luminance_manager()->increment(responder.node_id());
             commit_progressive_audit();
             search_control_            = false;
@@ -7640,7 +7746,7 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
             this->process_cached_transactions();
             return;
         } else {
-            sync_from = current_section_;
+            sync_from = current_section_.load();
         }
     }
 

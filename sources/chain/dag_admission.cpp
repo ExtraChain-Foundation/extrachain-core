@@ -190,13 +190,13 @@ private:
     }
 
     bool can_batch(const Request &request) const {
-        return !owner->shadow_transition_sealed_.load(std::memory_order_acquire)
-               && owner->status_ == DagStatus::Ready && owner->mode_ == DagMode::Full
-               && !is_contract_transaction(request.transaction.type())
+        return !owner->legacy_admission_closed() && owner->status_ == DagStatus::Ready
+               && owner->mode_ == DagMode::Full && !is_contract_transaction(request.transaction.type())
                && !is_token_migration_transaction(request.transaction.type())
                && request.transaction.type() != TransactionType::Genesis
                && request.transaction.type() != TransactionType::Balance
-               && request.transaction.section() > owner->current_section_;
+               && request.transaction.type() != TransactionType::InitContract
+               && request.transaction.section() > owner->current_section_.load();
     }
 
     void finish(const std::vector<std::shared_ptr<Request>> &requests) {
@@ -230,13 +230,14 @@ private:
                       const TransactionValidationFacts &facts,
                       TransactionProveError             result) {
         const auto &transaction = request->transaction;
-        if (result != TransactionProveError::TooSectionDiff || transaction.section() <= owner->current_section_) {
+        if (result != TransactionProveError::TooSectionDiff
+            || transaction.section() <= owner->current_section_.load()) {
             return false;
         }
 
-        const bool catching_up = owner->status_ != DagStatus::Ready || owner->current_section_ < SectionId(0)
-                                 || owner->sync_status_ != DagSyncStatus::None
-                                 || owner->check_status_ != DagSyncStatus::None;
+        const bool catching_up =
+            owner->status_ != DagStatus::Ready || owner->current_section_.load() < SectionId(0)
+            || owner->sync_status_ != DagSyncStatus::None || owner->check_status_ != DagSyncStatus::None;
         const bool verified_source =
             facts.hash_valid && facts.sender_exists.value_or(false) && facts.signature_valid.value_or(false);
         if (!catching_up && !verified_source) {
@@ -257,7 +258,7 @@ private:
         eWarning("[Dag] Admission deferred future transaction {}: section={}, current={}, status={}",
                  transaction.hash(),
                  transaction.section(),
-                 owner->current_section_,
+                 owner->current_section_.load(),
                  owner->status_);
         complete(request->completion, {}, false);
         return true;
@@ -273,10 +274,10 @@ private:
                  request->transaction.hash(),
                  result,
                  request->transaction.section(),
-                 owner->current_section_,
+                 owner->current_section_.load(),
                  owner->status_);
         if (result == TransactionProveError::TooSectionDiff
-            && request->transaction.section() > owner->current_section_) {
+            && request->transaction.section() > owner->current_section_.load()) {
             owner->schedule_sync_check();
         }
         send_result(*request, result);
@@ -418,7 +419,7 @@ private:
         std::unordered_set<std::string>           pending_hashes;
         std::unordered_map<NodeId, std::uint64_t> reservations;
         std::vector<std::shared_ptr<Request>>     accepted;
-        auto                                      validation_frontier = owner->current_section_;
+        auto                                      validation_frontier = owner->current_section_.load();
         pending_hashes.reserve(requests.size());
         reservations.reserve(requests.size());
         accepted.reserve(requests.size());
@@ -480,7 +481,7 @@ private:
 
         auto first = owner->first_saved_section_;
         first      = first == SectionId(-1) ? payloads.begin()->first : std::min(first, payloads.begin()->first);
-        const auto last   = std::max(owner->current_section_, payloads.rbegin()->first);
+        const auto last   = std::max(owner->current_section_.load(), payloads.rbegin()->first);
         const bool stored = owner->hot_section_store_ && owner->hot_section_store_->is_open()
                             && owner->hot_section_store_->commit_batch(payloads, std::pair { first, last });
         if (!stored) {
@@ -606,7 +607,7 @@ private:
                     processing            = true;
                     lock.unlock();
                     try {
-                        owner->cache_.check_and_update_cache_thread(owner->current_section_);
+                        owner->cache_.check_and_update_cache_thread(owner->current_section_.load());
                     } catch (const std::exception &error) {
                         eWarning("[Dag] Admission cache catch-up failed: {}", error.what());
                     } catch (...) {

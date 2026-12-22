@@ -28,6 +28,7 @@
 #include "utils/file_io.h"
 
 ActorId ActorIndex::network_id() {
+    std::lock_guard lock(network_id_mutex_);
     return network_id_;
 }
 
@@ -94,8 +95,9 @@ std::expected<Actor<KeyPublic>, ActorIndexError> ActorIndex::read_actor(const Ac
     }
 
     std::string serialized_actor = this->read_by_id(id);
-    if (!serialized_actor.empty()) {
-        auto actor = Actor<KeyPublic>::fromJson(serialized_actor);
+    auto actor = serialized_actor.empty() ? Actor<KeyPublic>() : Actor<KeyPublic>::fromJson(serialized_actor);
+    // A record that cannot be read is no actor: returned as an empty one, it failed every signature of the account
+    if (!actor.empty()) {
         return actor;
     } else {
         if (get_type == ActorGetType::Request) {
@@ -154,6 +156,10 @@ namespace {
     constexpr std::size_t ActorSendQueueLimit = 32;
     constexpr std::size_t ActorBatchSize      = 100;
     constexpr auto        ActorSendDeadline   = std::chrono::minutes(10);
+    // More than a peer sends in one answer: each actor costs a synced file on the strand of the network
+    constexpr std::size_t MaximumActorAnswer = 2 * ActorBatchSize;
+    // One list a peer at a time: each holds a copy of all ids while the peer's queue is full
+    constexpr std::size_t MaximumActorTransfers = 16;
 } // namespace
 
 struct ActorIndex::ActorBatches {
@@ -161,28 +167,31 @@ struct ActorIndex::ActorBatches {
     std::vector<ActorId>                  ids;
     std::size_t                           next = 0;
     std::chrono::steady_clock::time_point deadline;
+    std::shared_ptr<void>                 slot;
 };
 
 // The first sync kept the received actors in memory and wrote them only once the whole list was in: a lost batch
 // left a client short for good, and a restart lost the rest. A phone stayed at half of the list. Each batch is
 // written as it comes now.
-void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &actors) {
+bool ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &actors, const std::string &peer) {
     std::lock_guard lock(sync_mutex_);
-    sync_quiet_after_ = std::chrono::steady_clock::now() + ActorSyncQuiet;
+    const auto      now   = std::chrono::steady_clock::now();
+    const auto      asked = asked_peers_.find(peer);
+    // A list that nobody asked for: one frame could name a million accounts and hold the network for hours
+    if (asked == asked_peers_.end() || now - asked->second > ActorSendDeadline
+        || actors.size() > MaximumActorAnswer) {
+        eLog("[ActorIndex] A list of {} actors from {} was not asked for: ignored",
+             actors.size(),
+             peer.substr(0, 8));
+        return false;
+    }
+    sync_quiet_after_ = now + ActorSyncQuiet;
     if (sync_first_done_) {
-        for (const auto &actor : actors) {
-            auto save_result = save_actor(actor);
-            if (!save_result.has_value() && save_result.error() != ActorSaveError::AlreadyExists) {
-                eWarning("[ActorIndex] Cannot save actor {}: error {}",
-                         actor.id(),
-                         static_cast<int>(save_result.error()));
-            }
-
-            if (!node_enabled.load()) {
-                return;
-            }
+        const auto saved = save_actor_batch(actors);
+        if (!saved.has_value()) {
+            eWarning("[ActorIndex] Cannot save an actor batch: error {}", static_cast<int>(saved.error()));
         }
-        return;
+        return saved.has_value();
     }
     // A node with no more actors than this one answers with nothing: the first sync is over unless a peer told of
     // more, and then the next node is asked. Counted as a batch, it ended the sync of a client behind the network
@@ -193,12 +202,12 @@ void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
             node->account_controller()->dogenerate();
             first_sync_ended_event_.publish();
         }
-        return;
+        return true;
     }
     const auto saved = save_actor_batch(actors);
     if (!saved.has_value()) {
         eWarning("[ActorIndex] Cannot save an actor batch: error {}", static_cast<int>(saved.error()));
-        return;
+        return false;
     }
     ++round_batches_;
     round_saved_ += saved.value();
@@ -208,6 +217,7 @@ void ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
         node->account_controller()->dogenerate();
         first_sync_ended_event_.publish();
     }
+    return true;
 }
 
 void ActorIndex::send_system_actor(const Responder &responder) {
@@ -225,6 +235,13 @@ void ActorIndex::request_actors_hash(const Responder &responder) {
         std::lock_guard lock(sync_mutex_);
         sync_request = synch_.create_sync_request();
         records      = records_;
+        const auto now = std::chrono::steady_clock::now();
+        std::erase_if(asked_peers_, [now](const auto &asked) {
+            return now - asked.second > ActorSendDeadline;
+        });
+        for (const auto &identifier : responder.identifiers()) {
+            asked_peers_.insert_or_assign(identifier, now);
+        }
         if (!sync_first_done_) {
             first_sync_started_event_.publish();
         }
@@ -290,10 +307,24 @@ void ActorIndex::note_network_count(std::uint64_t count) {
 void ActorIndex::network_actors_hash_request(std::uint64_t               count,
                                              const std::vector<uint8_t> &bits,
                                              const Responder            &responder) {
-    std::vector<ActorId> actor_ids;
-    bool                 holds_all = false;
+    std::vector<ActorId>  actor_ids;
+    bool                  holds_all = false;
+    std::shared_ptr<void> slot;
     {
         std::lock_guard lock(sync_mutex_);
+        if (!responder.identifiers().empty()) {
+            const auto peer = *responder.identifiers().begin();
+            {
+                std::lock_guard transfers(transfers_->mutex);
+                if (transfers_->peers.size() >= MaximumActorTransfers || !transfers_->peers.insert(peer).second) {
+                    return;
+                }
+            }
+            slot = std::shared_ptr<void>(nullptr, [transfers = transfers_, peer](void *) {
+                std::lock_guard lock(transfers->mutex);
+                transfers->peers.erase(peer);
+            });
+        }
         synch_count_ = std::max(synch_count_, count);
         if (records_ + 1 >= count) {
             if (!sync_first_done_) {
@@ -333,6 +364,7 @@ void ActorIndex::network_actors_hash_request(std::uint64_t               count,
         .ids       = std::move(actor_ids),
         .next      = 0,
         .deadline  = std::chrono::steady_clock::now() + ActorSendDeadline,
+        .slot      = std::move(slot),
     }));
 }
 
@@ -399,9 +431,10 @@ std::string ActorIndex::build_actor_path(const ActorId &id) const {
 }
 
 void ActorIndex::set_network_id(const ActorId &value) {
+    std::lock_guard lock(network_id_mutex_);
     if (!network_id_.is_zero()) {
-        if (network_id() != value) {
-            eFatal("Another network id: {} != {}", network_id(), value);
+        if (network_id_ != value) {
+            eFatal("Another network id: {} != {}", network_id_, value);
         }
         return;
     }
@@ -417,7 +450,8 @@ std::size_t ActorIndex::records() const {
 std::expected<void, ActorSaveError> ActorIndex::add(const ActorId &id, std::string_view data) {
     const auto      path = build_file_path(id);
     std::error_code error;
-    if (std::filesystem::exists(path, error)) {
+    if (std::filesystem::exists(path, error)
+        && !Actor<KeyPublic>::fromJson(FileIo::read_all(path).value_or(std::string {})).empty()) {
         // eLog("[ActorIndex] Can't save file {}: already exist", path);
         return std::unexpected(ActorSaveError::AlreadyExists);
     }
@@ -530,15 +564,18 @@ std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const st
 }
 
 bool ActorIndex::save_actor_index(const Actor<KeyPublic> &actor) {
-    this->records_++;
-
     DbConnector db(folder_path_ + "actors");
     if (!db.open()) {
         return false;
     }
+    if (db.select("SELECT id FROM Actors WHERE id = ?", "Actors", { { "id", actor.id().to_string() } }).empty()) {
+        this->records_++;
+    }
 
-    bool dbInsert = db.insert(Config::DataStorage::actorsTable,
-                              { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
+    // A record that could not be read is written again over its row
+    bool dbInsert =
+        db.replace(Config::DataStorage::actorsTable,
+                   { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
     forget_all_ids();
     if (!dbInsert) {
         eCritical("db actor insert error");

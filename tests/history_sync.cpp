@@ -291,7 +291,10 @@ int main(int argc, char** argv) {
                               .last_section  = SectionId((id + 1) * Pack::SECTIONS_PER_PACK - 1) };
         };
         const PackList list { .packs = { info(7), info(8), info(9) } };
+        // Nobody asked this peer for its packs
         dag.network_pack_list_response(list, response);
+        TEST_REQUIRE(!DagAdmissionTestFixture::pack_queue(dag).first.has_value());
+        DagAdmissionTestFixture::answer_packs(dag, list, response);
         auto queue = DagAdmissionTestFixture::pack_queue(dag);
         TEST_REQUIRE(queue.first == std::optional<Pack::PackId>(7));
         TEST_REQUIRE_EQ(queue.second.size(), std::size_t(2));
@@ -299,11 +302,11 @@ int main(int argc, char** argv) {
                                        response);
         queue = DagAdmissionTestFixture::pack_queue(dag);
         TEST_REQUIRE(!queue.first.has_value() && queue.second.empty());
-        dag.network_pack_list_response(list, response);
+        DagAdmissionTestFixture::answer_packs(dag, list, response);
         queue = DagAdmissionTestFixture::pack_queue(dag);
         TEST_REQUIRE(!queue.first.has_value() && queue.second.empty());
         // An earlier pack is still asked for
-        dag.network_pack_list_response(PackList { .packs = { info(6), info(7) } }, response);
+        DagAdmissionTestFixture::answer_packs(dag, PackList { .packs = { info(6), info(7) } }, response);
         TEST_REQUIRE(DagAdmissionTestFixture::pack_queue(dag).first == std::optional<Pack::PackId>(6));
         node->cleanUp();
         peer.reset();
@@ -530,24 +533,24 @@ int main(int argc, char** argv) {
     const auto version_before = data_version();
     peer->enable_pack_sync();
     for (int repeat = 0; repeat < 3; ++repeat) {
-        dag.network_pack_list_response(PackList { }, peer_response);
+        DagAdmissionTestFixture::answer_packs(dag, PackList {}, peer_response);
         TEST_REQUIRE_EQ(dag.status(), DagStatus::Ready);
         TEST_REQUIRE_EQ(dag.cache().read_cached_balances(), cached_before);
         TEST_REQUIRE_EQ(data_version(), version_before);
     }
     TEST_REQUIRE(DagAdmissionTestFixture::installed_pack(dag, dag.current_section() + 20));
-    dag.network_pack_list_response(PackList { }, peer_response);
+    DagAdmissionTestFixture::answer_packs(dag, PackList {}, peer_response);
     TEST_REQUIRE(DagAdmissionTestFixture::pack_history_dirty(dag));
     TEST_REQUIRE(std::filesystem::exists(ChainConst::PACK_REPLAY_REQUIRED));
     TEST_REQUIRE_EQ(data_version(), version_before);
     dag.set_current_section(dag.current_section() + 20);
-    dag.network_pack_list_response(PackList { }, peer_response);
+    DagAdmissionTestFixture::answer_packs(dag, PackList {}, peer_response);
     TEST_REQUIRE(!DagAdmissionTestFixture::pack_history_dirty(dag));
     TEST_REQUIRE(!std::filesystem::exists(ChainConst::PACK_REPLAY_REQUIRED));
     TEST_REQUIRE(data_version() != version_before);
     TEST_REQUIRE_EQ(dag.cache().read_cached_balances().second, cached_before.second);
     const auto version_after = data_version();
-    dag.network_pack_list_response(PackList { }, peer_response);
+    DagAdmissionTestFixture::answer_packs(dag, PackList {}, peer_response);
     TEST_REQUIRE_EQ(data_version(), version_after);
     cache_probe.close();
     TEST_REQUIRE(DagAdmissionTestFixture::installed_pack(dag, dag.current_section()));

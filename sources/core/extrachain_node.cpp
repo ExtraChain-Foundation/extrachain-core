@@ -2130,8 +2130,7 @@ namespace ExtraChain::Core {
             });
         }
         auto              block = contract_section() + 1;
-        Actor<KeyPrivate> contract_actor;
-        contract_actor.create(ActorType::Service);
+        const auto        contract_actor = account_controller_->make_service_actor();
         auto change = contract_manager_->prepare_deploy(contract_actor.id().to_string(),
                                                         signer.id().to_string(),
                                                         std::move(kind),
@@ -3038,8 +3037,8 @@ namespace ExtraChain::Core {
 #endif
 
         // A light DAG keeps no sections: its current section comes from the balance snapshot
-        if (dag_->mode() == DagMode::Full && dag_->current_section_ >= 0 && dag_->status() == DagStatus::Ready
-            && !dag_->read_section(dag_->current_section()).has_value()) {
+        if (dag_->mode() == DagMode::Full && dag_->current_section() >= SectionId(0)
+            && dag_->status() == DagStatus::Ready && !dag_->read_section(dag_->current_section()).has_value()) {
             eCritical("[Dag] No physical section");
         }
     }
