@@ -3251,9 +3251,9 @@ size_t DfsService::load_manager_downloads_size() {
 void DfsService::check_all_files(std::string identifier) {
     // Peers that connect together share one scan: it hashes every vector of the catalog, and four clients at once
     // ran four that took every storage thread for ~3 s, so the catalog digest of one went unanswered
-    constexpr auto                               FileScanReuse = std::chrono::seconds(10);
-    std::vector<std::pair<ActorId, Dfs::DirRow>> missing;
-    bool                                         scanning = false;
+    constexpr auto                                                      FileScanReuse = std::chrono::seconds(10);
+    std::shared_ptr<const std::vector<std::pair<ActorId, Dfs::DirRow>>> missing;
+    bool                                                                scanning = false;
     {
         std::lock_guard lock(file_scan_.mutex);
         if (file_scan_.running) {
@@ -3261,7 +3261,7 @@ void DfsService::check_all_files(std::string identifier) {
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (file_scan_.at.has_value() && now - file_scan_.at.value() < FileScanReuse) {
+        if (file_scan_.missing && file_scan_.at.has_value() && now - file_scan_.at.value() < FileScanReuse) {
             missing = file_scan_.missing;
         } else {
             file_scan_.running = true;
@@ -3270,7 +3270,7 @@ void DfsService::check_all_files(std::string identifier) {
     }
     if (scanning) {
         try {
-            missing = missing_files();
+            missing = std::make_shared<const std::vector<std::pair<ActorId, Dfs::DirRow>>>(missing_files());
         } catch (...) {
             std::lock_guard lock(file_scan_.mutex);
             file_scan_.running = false;
@@ -3285,11 +3285,17 @@ void DfsService::check_all_files(std::string identifier) {
             file_scan_.running = false;
             waiting.swap(file_scan_.waiting);
         }
+        schedule_delayed(FileScanReuse, [this, shared = std::weak_ptr(missing)] {
+            std::lock_guard lock(file_scan_.mutex);
+            if (file_scan_.missing == shared.lock()) {
+                file_scan_.missing.reset();
+            }
+        });
         for (const auto &peer : waiting) {
-            request_files(missing, peer);
+            request_files(*missing, peer);
         }
     }
-    request_files(missing, identifier);
+    request_files(*missing, identifier);
 }
 
 std::vector<std::pair<ActorId, Dfs::DirRow>> DfsService::missing_files() {

@@ -170,7 +170,8 @@ private:
         std::mutex                                           mutex;
         bool                                                 running = false;
         std::optional<std::chrono::steady_clock::time_point> at;
-        std::vector<std::pair<ActorId, Dfs::DirRow>>         missing;
+        // Only while a scan can be shared: a client kept 2 MB of rows here for good
+        std::shared_ptr<const std::vector<std::pair<ActorId, Dfs::DirRow>>> missing;
         std::vector<std::string>                             waiting;
     };
     FileScan file_scan_;
