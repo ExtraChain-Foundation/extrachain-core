@@ -106,6 +106,7 @@ public:
     std::expected<Chat::Message, ChatError> read_last_message(const ActorId &owner_id, const std::string &file_id);
 
     std::expected<Dfs::DirRow, ChatError> read_my_chats_row();
+    std::vector<Dfs::DirRow>              my_chats_rows();
 
     std::expected<bool, ChatError> add_new_message(const ActorId       &owner_id,
                                                    const std::string   &file_id,

@@ -190,9 +190,21 @@ std::expected<std::string, ChatProfileError> ChatProfile::read_entry(const Actor
         return std::unexpected(ChatProfileError::NoProfile);
     }
     for (const auto& row : rows) {
-        auto value = owner_->node->dfs()->read_dictionary(chat_main_id, row.file_id, key);
-        if (value.has_value()) {
-            return value.value();
+        const auto entries =
+            owner_->node->dfs()->read_vector_rows(chat_main_id, row.file_id, "", {}, Dfs::FileType::Dictionary);
+        if (!entries.has_value()) {
+            continue;
+        }
+        // Anybody may add a key to a public dictionary: a name or a picture counts from the account it is about,
+        // and for a channel from the one who made its profile
+        const auto found = std::ranges::find_if(entries.value(), [&](const DbRow& entry) {
+            const auto id     = entry.find("id");
+            const auto author = entry.find("actor");
+            return id != entry.end() && id->second == key && author != entry.end() && entry.contains("value")
+                   && (author->second == chat_main_id.to_string() || author->second == row.actor_id.to_string());
+        });
+        if (found != entries.value().end()) {
+            return found->at("value");
         }
     }
     return std::unexpected(ChatProfileError::NoEntry);
