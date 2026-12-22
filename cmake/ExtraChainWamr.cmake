@@ -17,6 +17,10 @@ else()
     set(WAMR_BUILD_PLATFORM linux)
 endif()
 
+# For its stack guard pages WAMR touches each page of the stack of a thread that runs a contract: 8 MB for each
+# such thread. The interpreter checks the stack in software then, with the same error
+set(WAMR_DISABLE_STACK_HW_BOUND_CHECK 1)
+
 set(WAMR_BUILD_INTERP 1)
 set(WAMR_BUILD_FAST_INTERP 0)
 set(WAMR_BUILD_INSTRUCTION_METERING 1)

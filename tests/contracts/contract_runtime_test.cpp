@@ -30,8 +30,15 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__linux__) && defined(__GLIBC__)
+    #include <pthread.h>
+    #include <sys/mman.h>
+    #include <unistd.h>
+#endif
 
 namespace {
 
@@ -958,6 +965,34 @@ namespace {
         require(invocation.get().ok, "Repeated WAMR execution failed on a worker thread");
     }
 
+#if defined(__linux__) && defined(__GLIBC__)
+    // Each node and client held a whole thread stack of 8 MB after its first contract
+    void test_worker_stack(ExtraChain::Contracts::WasmRuntime &runtime, const Bytes &module) {
+        bool        ran      = false;
+        std::size_t size     = 0;
+        std::size_t resident = 0;
+        std::thread worker([&] {
+            Bytes state;
+            ran = invoke(runtime, module, "alice", "init", empty_arguments(), state).ok;
+            pthread_attr_t attributes;
+            void          *stack = nullptr;
+            if (pthread_getattr_np(pthread_self(), &attributes) != 0)
+                return;
+            pthread_attr_getstack(&attributes, &stack, &size);
+            pthread_attr_destroy(&attributes);
+            const auto                 page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+            std::vector<unsigned char> pages(size / page);
+            if (mincore(stack, size, pages.data()) == 0)
+                resident = page * static_cast<std::size_t>(std::ranges::count_if(pages, [](unsigned char state) {
+                               return (state & 1) != 0;
+                           }));
+        });
+        worker.join();
+        std::cout << "WORKER_STACK {\"size\":" << size << ",\"resident\":" << resident << "}\n";
+        require(ran && resident != 0 && resident < size / 4, "A contract took the whole stack of its thread");
+    }
+#endif
+
     void test_parallel_worker_threads(ExtraChain::Contracts::WasmRuntime &runtime, const Bytes &module) {
         constexpr int                  WorkerCount    = 4;
         constexpr int                  CallsPerWorker = 20;
@@ -1812,6 +1847,9 @@ int main(int argc, char **argv) {
                 "AssemblyScript NFT language marker is invalid");
         test_runtime_limits(runtime, rust_fungible_module);
         test_worker_thread(runtime, message_module);
+#if defined(__linux__) && defined(__GLIBC__)
+        test_worker_stack(runtime, message_module);
+#endif
         test_parallel_worker_threads(runtime, message_module);
         test_contract_hash();
         test_contract_state_format();
