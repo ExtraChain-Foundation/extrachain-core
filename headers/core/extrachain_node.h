@@ -211,6 +211,7 @@ namespace ExtraChain::Core {
         std::string                                   node_nonce_;
         ActorId                                       node_identity_actor_;
         std::mutex                                    node_identity_mutex_;
+        void                                          keep_node_identity();
         std::string                                   application_version_;
         std::string                                   bind_address_;
         RuntimeProfile                                runtime_profile_;

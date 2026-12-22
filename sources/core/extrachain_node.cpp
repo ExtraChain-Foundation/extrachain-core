@@ -3063,17 +3063,27 @@ namespace ExtraChain::Core {
         return node_identifier();
     }
 
+    // Each start wrote the same values again, and one on a full disk ended there: the application stood on its
+    // first screen, and a node ran in a circle
+    void ExtraChainNode::keep_node_identity() {
+        auto settings = Utils::read_settings();
+        if (settings.node_nonce == node_nonce_ && settings.node_identifier == node_identifier_) {
+            return;
+        }
+        settings.node_nonce      = node_nonce_;
+        settings.node_identifier = node_identifier_;
+        if (!Utils::write_settings(settings)) {
+            eCritical("[Node] The identity of this node was not written: it lasts until the restart");
+        }
+    }
+
     std::string ExtraChainNode::node_identifier() {
         std::scoped_lock lock(node_identity_mutex_);
         if (node_nonce_.empty()) {
-            auto settings            = Utils::read_settings();
-            node_nonce_              = settings.node_nonce.value_or(Utils::generate_random_hex(64));
-            node_identifier_         = settings.node_identifier.value_or(node_nonce_);
-            settings.node_nonce      = node_nonce_;
-            settings.node_identifier = node_identifier_;
-            if (!Utils::write_settings(settings)) {
-                throw std::runtime_error("Cannot persist the node identity");
-            }
+            const auto settings = Utils::read_settings();
+            node_nonce_         = settings.node_nonce.value_or(Utils::generate_random_hex(64));
+            node_identifier_    = settings.node_identifier.value_or(node_nonce_);
+            keep_node_identity();
         }
         if (account_controller_ && !account_controller_->empty()) {
             const auto& actor = account_controller_->system_actor();
@@ -3082,14 +3092,9 @@ namespace ExtraChain::Core {
                 if (!identifier.has_value()) {
                     throw std::runtime_error("Invalid node identity nonce");
                 }
-                auto settings            = Utils::read_settings();
-                settings.node_identifier = identifier.value();
-                settings.node_nonce      = node_nonce_;
-                if (!Utils::write_settings(settings)) {
-                    throw std::runtime_error("Cannot persist the node identity");
-                }
                 node_identifier_     = identifier.value();
                 node_identity_actor_ = actor.id();
+                keep_node_identity();
             }
         }
         return node_identifier_;
