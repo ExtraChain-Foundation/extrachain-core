@@ -2384,6 +2384,20 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         auto &[dir_row, dfs_vector] = res.value();
         if (dir_row.state == Dfs::FileState::Removed)
             return;
+        // Not loaded yet: the row comes with the rest of them, and there is no table to put it into
+        if (dir_row.state == Dfs::FileState::Known) {
+            if (mode() == DfsMode::Full
+                || is_priority(Dfs::FileLink { .owner_id = owner_id, .file_id = file_id })) {
+                boost::asio::post(node->serial_executor(),
+                                  ExtraChain::Core::Runtime::guard_handler("vector content",
+                                                                           [this, owner_id, file_id, ticket] {
+                                                                               if (!ticket->stopped())
+                                                                                   request_vector_content(owner_id,
+                                                                                                          file_id);
+                                                                           }));
+            }
+            return;
+        }
         const auto result = dfs_vector.local_add(row, true);
         if (!result.has_value() || !result.value())
             return;
