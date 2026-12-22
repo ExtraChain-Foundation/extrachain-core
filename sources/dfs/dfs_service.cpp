@@ -2599,7 +2599,8 @@ std::expected<void, bool> DfsService::remove_local_file(const ActorId &owner_id,
     }
 
     bool removed = false;
-    for (const auto &suffix : { std::string { }, std::string(".vector"), Dfs::Basic::COLLECTION_FILE }) {
+    for (const auto &suffix :
+         { std::string {}, std::string(".parts"), std::string(".vector"), Dfs::Basic::COLLECTION_FILE }) {
         std::error_code error;
         removed =
             std::filesystem::remove(std::filesystem::path(file_path.value().native().string() + suffix), error)

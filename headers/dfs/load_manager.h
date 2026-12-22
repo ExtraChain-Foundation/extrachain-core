@@ -67,6 +67,8 @@ struct LoadInfo {
 
     std::size_t                           amount_fragments = 0;
     FragmentSet                           fragments_left;
+    // Here from before a restart
+    FragmentSet                           resumed;
     std::chrono::system_clock::time_point last_fragment_received {};
     std::chrono::system_clock::time_point queued {};
 
@@ -246,7 +248,16 @@ private:
         std::size_t           amount_fragments = 0;
         LoadInfo::FragmentSet fragments_achieved;
         // std::map<uint64_t, bool> offsets_read_progress;
+        std::size_t unsaved = 0;
     };
+
+    // Which fragments of an unfinished file are on the disk: a restart began a file of hundreds of megabytes again
+    static std::filesystem::path parts_path(const Dfs::FileLink& file_link);
+    static LoadInfo::FragmentSet read_parts(const Dfs::FileLink& file_link, const Dfs::DirRow& dir_row);
+    static void                  write_parts(const Dfs::FileLink& file_link,
+                                             const Dfs::DirRow&   dir_row,
+                                             const ReadStorage&   storage);
+    static void                  forget_parts(const Dfs::FileLink& file_link);
 
     SafePtr<std::unordered_map<Dfs::FileLink, ReadStorage>> m_active_reads;
     static constexpr std::size_t                            WRITE_STRIPES = 64;

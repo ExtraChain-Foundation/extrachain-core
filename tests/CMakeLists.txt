@@ -128,7 +128,7 @@ add_test(NAME audit-admission COMMAND extrachain-audit-admission)
 set_tests_properties(audit-admission PROPERTIES TIMEOUT 30)
 add_core_test_executable(extrachain-dfs-downloads dfs_downloads.cpp)
 foreach(case IN ITEMS slow-peer wrong-content only-wrong-content refused-write absent-vectors damaged-copy
-        holder-elsewhere early-holder)
+        holder-elsewhere early-holder restart)
     add_test(NAME dfs-downloads-${case} COMMAND extrachain-dfs-downloads ${case})
     set_tests_properties(dfs-downloads-${case} PROPERTIES TIMEOUT 120)
 endforeach()

@@ -891,6 +891,53 @@ void LoadManager::drop_source(const Dfs::FileLink& file_link, const std::string&
     kick(file_link);
 }
 
+std::filesystem::path LoadManager::parts_path(const Dfs::FileLink& file_link) {
+    auto path = std::filesystem::path(Dfs::Path::filePath(file_link.owner_id, file_link.file_id));
+    path += ".parts";
+    return path;
+}
+
+LoadInfo::FragmentSet LoadManager::read_parts(const Dfs::FileLink& file_link, const Dfs::DirRow& dir_row) {
+    LoadInfo::FragmentSet result;
+    std::ifstream         file(parts_path(file_link));
+    std::string           hash;
+    std::uint64_t         size = 0;
+    if (!file || !(file >> hash >> size)) {
+        return result;
+    }
+    // The hash of the whole file decides in the end
+    if (hash != dir_row.hash || size != dir_row.size) {
+        file.close();
+        forget_parts(file_link);
+        return result;
+    }
+    const std::size_t count = size == 0 ? 1 : 1 + (size - 1) / Dfs::Basic::FRAGMENT_SIZE;
+    std::size_t       first = 0;
+    std::size_t       last  = 0;
+    while (file >> first >> last) {
+        if (first == 0 || last < first || last > count) {
+            return {};
+        }
+        result.add(LoadInfo::FragmentSet::interval_type::closed(first, last));
+    }
+    return result;
+}
+
+void LoadManager::write_parts(const Dfs::FileLink& file_link,
+                              const Dfs::DirRow&   dir_row,
+                              const ReadStorage&   storage) {
+    auto text = fmt::format("{} {}\n", dir_row.hash, dir_row.size);
+    for (const auto& interval : storage.fragments_achieved) {
+        text += fmt::format("{} {}\n", boost::icl::first(interval), boost::icl::last(interval));
+    }
+    static_cast<void>(FileIo::write_unsynced(parts_path(file_link), text));
+}
+
+void LoadManager::forget_parts(const Dfs::FileLink& file_link) {
+    std::error_code error;
+    std::filesystem::remove(parts_path(file_link), error);
+}
+
 void LoadManager::remember_holder(const Dfs::FileLink& file_link, const std::string& identifier) {
     const auto now     = std::chrono::steady_clock::now();
     auto       holders = *m_early_holders;
@@ -1132,6 +1179,19 @@ void LoadManager::add_to_queue(const ActorId&     owner_id,
     if (dir_row.type == Dfs::FileType::File) {
         load_info.amount_fragments = dir_row.size == 0 ? 1 : 1 + (dir_row.size - 1) / Dfs::Basic::FRAGMENT_SIZE;
         load_info.fragments_left.add(LoadInfo::FragmentSet::interval_type::closed(1, load_info.amount_fragments));
+        load_info.resumed = read_parts(file_link, dir_row);
+        if (boost::icl::contains(load_info.resumed, load_info.fragments_left)) {
+            // The last fragment starts the check of the whole file
+            load_info.resumed.subtract(load_info.amount_fragments);
+        }
+        load_info.fragments_left -= load_info.resumed;
+        if (!load_info.resumed.empty()) {
+            eLog("[Load] RESUME {}/{}: {} of {} fragments are here",
+                 owner_id,
+                 dir_row.file_id,
+                 load_info.resumed.size(),
+                 load_info.amount_fragments);
+        }
     }
 
     load_info.dir_row.state = Dfs::FileState::Known;
@@ -1462,6 +1522,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
         Dfs::FileLink { .owner_id = file_content.owner_id, .file_id = file_content.file_id };
     file_link_fragment.fragment_numbers.emplace(file_content.fragment_number);
     std::chrono::system_clock::time_point         download_started;
+    LoadInfo::FragmentSet                         resumed;
     std::shared_ptr<std::counting_semaphore<128>> write_slot;
 
     // Mark the fragment as received synchronously: the disk write runs on a
@@ -1514,6 +1575,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
             res->second.contributors.insert(identifier);
             res->second.cooldown_until = {};
             download_started           = res->second.queued;
+            resumed                    = res->second.resumed;
             res->second.fragments_left.subtract(file_content.fragment_number);
             res->second.last_fragment_received = std::chrono::system_clock::now();
             eDebug("[Load] GOT {}/{} fragment {}/{} from {} left={}",
@@ -1554,7 +1616,12 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
         }
     }
 
-    node->post_storage([this, file_content, identifier, download_started, write_slot = std::move(write_slot)]() {
+    node->post_storage([this,
+                        file_content,
+                        identifier,
+                        download_started,
+                        resumed    = std::move(resumed),
+                        write_slot = std::move(write_slot)]() {
         const auto file_link =
             Dfs::FileLink { .owner_id = file_content.owner_id, .file_id = file_content.file_id };
         std::lock_guard write_lock(m_write_file_mutexes[file_link.hash() % WRITE_STRIPES]);
@@ -1586,7 +1653,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                 }
             } else {
                 ReadStorage read_storage { .amount_fragments   = file_content.full_amount_fragments,
-                                           .fragments_achieved = {} };
+                                           .fragments_achieved = resumed };
                 // read_storage.offsets_read_progress.emplace(file_content.offset, false);
                 active_reads_locked->emplace(file_link, read_storage);
             }
@@ -1639,6 +1706,11 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
             auto item                = active_reads_locked->find(file_link);
             if (item != active_reads_locked->end()) {
                 item->second.fragments_achieved.add(file_content.fragment_number);
+                // Four megabytes at most come again after a restart
+                if (++item->second.unsaved >= 16) {
+                    item->second.unsaved = 0;
+                    write_parts(file_link, row.value(), item->second);
+                }
             }
         }
 
@@ -1694,6 +1766,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
             || !node->dfs()->is_file_already_downloaded(file_link.owner_id, file_link.file_id, completed_row.hash)
             || !FileIo::sync(path.value().native()).has_value()) {
             eWarning("[Fragment] File validation failed, retrying all fragments: {}", file_link);
+            forget_parts(file_link);
             {
                 auto reads_locked = *m_active_reads;
                 auto item         = reads_locked->find(file_link);
@@ -1709,6 +1782,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                     return false;
                 }
                 item->second.queued = std::chrono::system_clock::now();
+                item->second.resumed.clear();
                 item->second.fragments_left.clear();
                 item->second.fragments_left.add(
                     LoadInfo::FragmentSet::interval_type::closed(1, item->second.amount_fragments));
@@ -1749,6 +1823,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
             auto reads_locked = *m_active_reads;
             reads_locked->erase(file_link);
         }
+        forget_parts(file_link);
         m_active_downloads_priority->erase(file_link);
         m_active_downloads->erase(file_link);
         finish_him(file_link.owner_id, completed_row);

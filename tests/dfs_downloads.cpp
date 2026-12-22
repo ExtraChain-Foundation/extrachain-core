@@ -278,6 +278,36 @@ namespace {
             > 10s);
     }
 
+    // The node starts again in the middle of a file
+    void restart() {
+        Stand      stand;
+        const auto file = content(100, 'x');
+        const auto peer = stand.peer('a', file, 20ms);
+        const auto row  = stand.row('1', file);
+        stand.load(row, peer->identifier());
+        TEST_REQUIRE(within(20s, [&] {
+            return peer->fragments >= 60;
+        }));
+        stand.node->network()->connections()->erase(peer);
+        peer->finish();
+        stand.peers.clear();
+        stand.node->cleanUp();
+        stand.node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
+        stand.node->process();
+        TEST_REQUIRE(stand.node->login("downloads").has_value());
+        stand.node->dfs()->set_mode(DfsMode::Full);
+        const auto other = stand.peer('b', file);
+        stand.load(row, other->identifier());
+        TEST_REQUIRE(within(20s, [&] {
+            return stand.state(row) == Dfs::FileState::Ready;
+        }));
+        std::cout << other->fragments << " of 100 fragments came after the restart" << std::endl;
+        TEST_REQUIRE(other->fragments <= 70);
+        auto parts = std::filesystem::path(Dfs::Path::filePath(stand.owner.id(), row.file_id));
+        parts += ".parts";
+        TEST_REQUIRE(!std::filesystem::exists(parts));
+    }
+
     // The peer that brought the row has no content, another connected one has
     void holder_elsewhere() {
         Stand      stand;
@@ -371,6 +401,7 @@ int main(int argc, char* argv[]) {
         { "wrong-content", wrong_content },
         { "only-wrong-content", only_wrong_content },
         { "refused-write", refused_write },
+        { "restart", restart },
         { "holder-elsewhere", holder_elsewhere },
         { "early-holder", early_holder },
         { "absent-vectors", absent_vectors },
