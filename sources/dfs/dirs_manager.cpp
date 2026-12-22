@@ -224,18 +224,36 @@ void DirsManager::old_dfs_to_new_dfs_converter() {
             "SELECT file_id, prev_file_id, actor_id, hash, folder, name, size, "
             "created, last_modified, type, encryption, state, sign FROM Files;";
 
-        auto old_db_data = db_old->select(select_old_query);
+        auto       old_db_data = db_old->select(select_old_query);
+        const auto counted     = db_old->select("SELECT COUNT(*) AS total FROM Files;");
         db_old->close();
+        // The file goes after the copy: a read that failed looked like an empty one, and the catalog went with it
+        if (counted.size() != 1 || counted.front().at("total") != std::to_string(old_db_data.size())) {
+            return false;
+        }
 
-        db_->query("BEGIN TRANSACTION");
+        if (!db_->query("BEGIN TRANSACTION")) {
+            return false;
+        }
         for (auto &db_row : old_db_data) {
             db_row.emplace("owner_id", owner_id);
             if (auto it = db_row.find("prev_file_id"); it != db_row.end() && it->second.empty()) {
                 db_row.erase(it);
             }
-            db_->insert(Dfs::Tables::DirsFile::TableNameActorsFiles, db_row);
+            const auto actor = ActorId::create(owner_id);
+            // A row can be there from a copy that stopped half way
+            if (!db_->insert(Dfs::Tables::DirsFile::TableNameActorsFiles, db_row)
+                && (!actor.has_value()
+                    || !Dfs::Tables::DirsFile::ActorSpace::get_dir_row(db_, actor.value(), db_row.at("file_id"))
+                            .has_value())) {
+                db_->query("ROLLBACK");
+                return false;
+            }
         }
-        db_->query("COMMIT");
+        if (!db_->query("COMMIT")) {
+            db_->query("ROLLBACK");
+            return false;
+        }
         return true;
     };
     try {

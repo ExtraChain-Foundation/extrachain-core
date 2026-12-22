@@ -41,6 +41,11 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         std::vector<VectorIndexSummary>   todo;
         std::optional<VectorIndexSummary> expected;
         Clock::time_point                 deadline;
+        // The last answer that brought rows, and the start
+        Clock::time_point progress = Clock::now();
+        Clock::time_point started  = Clock::now();
+        bool              checking = false;
+        bool              merged   = false;
     };
     struct Server {
         FileLink                        link;
@@ -111,6 +116,14 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         }
         for (const auto& link : expired)
             finish(link, false, "no reply in 10 s");
+        // A peer that answers every few seconds with branches and no rows held one of the places for hours
+        expired.clear();
+        for (const auto& [link, client] : clients) {
+            if (now - client.progress > std::chrono::minutes(1) || now - client.started > std::chrono::minutes(30))
+                expired.push_back(link);
+        }
+        for (const auto& link : expired)
+            finish(link, false, "no rows in a minute");
         if (!clients.empty() || !servers.empty())
             timer->schedule_after(std::chrono::seconds(1));
     }
@@ -138,7 +151,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                                       target);
         arm();
     }
-    void begin(const FileLink& link, const std::string& preferred) {
+    void begin(const FileLink& link, const std::string& preferred, bool checking = false) {
         if (stopped || clients.contains(link) || clients.size() >= MaxClients)
             return;
         const auto metadata =
@@ -174,6 +187,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         auto& client       = clients[link];
         client.link        = link;
         client.peer        = *source;
+        client.checking    = checking;
         send(client);
     }
     static std::string row_state(const DirRow& row) {
@@ -251,7 +265,11 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
         if (complete) {
             failures.erase(link);
             refusals.erase(link);
-            node->dfs()->network_response_content_vector(client.metadata);
+            // A check that found nothing new is no download
+            if (!client.checking || client.merged)
+                node->dfs()->network_response_content_vector(client.metadata);
+        } else if (client.checking) {
+            // The next round asks another peer
         } else if (++failures[link]
                    >= std::max<std::size_t>(node->network()->active_data_peer_identifiers().size(), 2)) {
             failures.erase(link);
@@ -399,6 +417,8 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                     finish(request.link, false, "rows rejected");
                     return;
                 }
+                client.progress = Clock::now();
+                client.merged   = true;
             }
         }
         client.expected.reset();
@@ -564,6 +584,17 @@ void Dfs::VectorSync::request(const FileLink& link, const std::string& preferred
         });
         std::lock_guard lock(self->gate);
         self->starting.erase(link);
+    });
+}
+
+void Dfs::VectorSync::check(const FileLink& link) {
+    const auto self = state_;
+    if (self->stopped || !valid_link(link))
+        return;
+    boost::asio::post(self->strand, [self, link] {
+        self->run([&] {
+            self->begin(link, {}, true);
+        });
     });
 }
 

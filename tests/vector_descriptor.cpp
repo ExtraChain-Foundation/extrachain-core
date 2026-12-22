@@ -54,7 +54,7 @@ int main() {
     TEST_REQUIRE(receiver.handle_package(package));
     TEST_REQUIRE_EQ(vector.index_root().value().tree.rows, std::uint64_t(2));
     TEST_REQUIRE(std::filesystem::is_directory(companion));
-    const auto root       = vector.index_root().value().hash;
+    auto       root       = vector.index_root().value().hash;
     const auto descriptor = [&] {
         DbConnector database(path);
         TEST_REQUIRE(database.open(false));
@@ -62,9 +62,12 @@ int main() {
     };
     const auto before = descriptor();
     package.content   = { signed_row("three", 3), signed_row("four", 3) };
-    TEST_REQUIRE(!receiver.handle_package(package));
-    TEST_REQUIRE_EQ(vector.index_root().value().hash, root);
+    // Both take one position: the first goes in, and the second stays out without its page
+    TEST_REQUIRE(receiver.handle_package(package));
+    TEST_REQUIRE_EQ(vector.index_root().value().tree.rows, std::uint64_t(3));
+    TEST_REQUIRE(vector.read_row("three").has_value() && !vector.read_row("four").has_value());
     TEST_REQUIRE_EQ(descriptor(), before);
+    root = vector.index_root().value().hash;
     TEST_REQUIRE(!node->dfs()->add_vector_row(owner.id(),
                                               id,
                                               { { "id", "collision" },
@@ -83,7 +86,7 @@ int main() {
     std::filesystem::remove(companion);
     TEST_REQUIRE(receiver.handle_package(package));
     TEST_REQUIRE(std::filesystem::is_regular_file(companion));
-    TEST_REQUIRE_EQ(vector.read_rows().value().size(), std::size_t(2));
+    TEST_REQUIRE_EQ(vector.read_rows().value().size(), std::size_t(3));
     TEST_REQUIRE(!DfsVector::load_network(node.get(), owner, owner.id(), "../escape").has_value());
     std::filesystem::remove(path.native());
     std::filesystem::remove(companion);

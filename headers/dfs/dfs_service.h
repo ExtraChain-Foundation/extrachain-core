@@ -735,6 +735,8 @@ public:
     // up) was never repaired. One peer per tick, round-robin.
     void ensure_periodic_reconcile();
     void reconcile_tick();
+    void                        check_legacy_vectors();
+    std::atomic<std::int64_t>   legacy_check_position_ { 0 };
     static std::chrono::seconds reconcile_period();
     bool refresh_actors(const std::vector<ActorId> &actors);
     bool is_file_already_downloaded(const ActorId &owner_id, const std::string &file_id, const std::string &hash);

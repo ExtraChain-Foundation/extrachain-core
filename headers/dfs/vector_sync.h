@@ -33,6 +33,8 @@ namespace Dfs {
         void stop();
         /// A forced request also ends the wait of a vector whose package our catalog refused
         void request(const FileLink& link, const std::string& preferred_peer = { }, bool force = false);
+        /// Compares a vector we hold with the next peer, and takes the rows it has and we do not
+        void check(const FileLink& link);
         bool receive_request(std::string_view data, const Responder& responder);
         bool receive_reply(std::string_view data, const Responder& responder);
 

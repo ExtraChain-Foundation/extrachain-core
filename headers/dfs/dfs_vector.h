@@ -64,6 +64,7 @@ private:
                                 const Dfs::CollectionTemplate& schema,
                                 std::string_view               companion = { });
     bool may_replace(const DbRow& existing, const DbRow& row) const;
+    [[nodiscard]] bool outranks(const DbRow& existing, const DbRow& row) const;
 
     std::string legacy_row_hash(const DbRow& row) const;
     std::string original_row_hash(const DbRow& row) const;

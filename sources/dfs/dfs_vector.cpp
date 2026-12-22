@@ -594,20 +594,32 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
         return false;
     }
 
+    std::size_t refused = 0;
     for (const auto &db_row : dfs_vector_content.content) {
         auto existing = db.select(fmt::format("SELECT * FROM Vector WHERE {} = ?", primary_field),
                                   "Vector",
                                   { { primary_field, db_row.at(primary_field) } });
+        // One row that another one here stands against took the thousand of its page with it, for good
         if (!existing.empty() && !may_replace(existing.front(), db_row)) {
-            db.query("ROLLBACK");
-            return false;
-        }
-        if (!existing.empty() && compare_row_revisions(db_row, existing.front()) <= 0) {
+            ++refused;
             continue;
         }
-        if (!Dfs::upsert_vector_row(db, primary_field, db_row)) {
+        if (!existing.empty() && !outranks(existing.front(), db_row)
+            && compare_row_revisions(db_row, existing.front()) <= 0) {
+            continue;
+        }
+        if (!db.query("SAVEPOINT vector_page_row")) {
             db.query("ROLLBACK");
             return false;
+        }
+        const bool written = Dfs::upsert_vector_row(db, primary_field, db_row);
+        if ((!written && !db.query("ROLLBACK TO vector_page_row")) || !db.query("RELEASE vector_page_row")) {
+            db.query("ROLLBACK");
+            return false;
+        }
+        if (!written) {
+            ++refused;
+            continue;
         }
         const auto stored = db.select(fmt::format("SELECT * FROM Vector WHERE {} = ?", primary_field),
                                       "Vector",
@@ -622,6 +634,14 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
     if (!db.query("COMMIT")) {
         db.query("ROLLBACK");
         return false;
+    }
+
+    if (refused != 0) {
+        eLog("[DfsVector] {} of {} rows stay out, a row here stands against them: {} / {}",
+             refused,
+             dfs_vector_content.content.size(),
+             file_actor_id_,
+             file_id_);
     }
 
     if (file_type_ != Dfs::FileType::Dictionary) {
@@ -712,7 +732,7 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
         db.query("ROLLBACK");
         return std::unexpected(DfsVectorError::Adding);
     }
-    if (check) {
+    if (check && (existing.empty() || !outranks(existing.front(), row))) {
         if (local && !existing.empty()) {
             const auto previous = row_timestamp(existing.front());
             if (!previous.has_value() || previous.value() >= std::numeric_limits<std::int64_t>::max()) {
@@ -980,6 +1000,14 @@ bool DfsVector::may_replace(const DbRow &existing, const DbRow &row) const {
         return false;
     return author->second == writer->second
            || (file_type_ == Dfs::FileType::Dictionary && writer->second == file_actor_id_.to_string());
+}
+
+// The owner of a dictionary has the last word on its keys: a stranger who wrote one first, dated for the end of
+// time, had it for good
+bool DfsVector::outranks(const DbRow &existing, const DbRow &row) const {
+    const auto owner = file_actor_id_.to_string();
+    return file_type_ == Dfs::FileType::Dictionary && existing.contains("actor") && row.contains("actor")
+           && row.at("actor") == owner && existing.at("actor") != owner;
 }
 
 bool DfsVector::verify(const DbRow &row) {

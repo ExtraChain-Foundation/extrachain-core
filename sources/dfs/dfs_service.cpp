@@ -1165,7 +1165,7 @@ std::optional<std::string> DfsService::add_file_id(const ActorId     &network_id
         return std::nullopt;
     }
 
-    auto files_id_data = Dfs::FileIdData { .id        = Utils::generate_random_hex(6),
+    auto files_id_data = Dfs::FileIdData { .id        = Utils::generate_random_hex(20),
                                            .timestamp = 0,
                                            .actor     = signer_id,
                                            .owner     = owner_id,
@@ -2267,8 +2267,10 @@ void DfsService::network_response_content_vector(
                         // No progress: back off rather than give up. The peer may be
                         // mid-publication and complete a minute from now; a copy that
                         // stopped asking stays short for the life of the process.
-                        state.idle_rounds = std::min(state.idle_rounds + 1, 5);
-                        delay             = std::chrono::seconds(15 * state.idle_rounds);
+                        // Rows that a row here stands against never come: up to half an hour then
+                        state.idle_rounds = std::min(state.idle_rounds + 1, 10);
+                        delay             = std::chrono::seconds(state.idle_rounds <= 5 ? 15 * state.idle_rounds
+                                                                            : 75 << (state.idle_rounds - 5));
                     }
                     state.last_rows = rows;
                     const auto now  = std::chrono::steady_clock::now();
@@ -3433,6 +3435,35 @@ void DfsService::ensure_periodic_reconcile() {
     });
 }
 
+// The catalog row of an old vector names its template, not its rows: two copies with different rows look the same,
+// and a message sent while a phone was off never reached it. A few of them are compared with a peer in each round
+void DfsService::check_legacy_vectors() {
+    node->post_storage([this] {
+        constexpr std::size_t VectorsPerRound = 2;
+        const auto            rows            = dirs_manager_.get_db_instance()->select(
+            fmt::
+                format("SELECT rowid AS position, owner_id, file_id FROM {} WHERE type IN ({}, {}) AND state = {} "
+                                             "AND metadata_revision = 0 AND template_hash = '' AND rowid > {} ORDER BY rowid LIMIT {}",
+                       Dfs::Tables::DirsFile::TableNameActorsFiles,
+                       std::to_underlying(Dfs::FileType::Vector),
+                       std::to_underlying(Dfs::FileType::Dictionary),
+                       std::to_underlying(Dfs::FileState::Ready),
+                       legacy_check_position_.load(),
+                       VectorsPerRound));
+        if (rows.empty()) {
+            legacy_check_position_ = 0;
+            return;
+        }
+        for (const auto &row : rows) {
+            const auto owner = ActorId::create(row.at("owner_id"));
+            if (owner.has_value()) {
+                vector_sync_->check({ .owner_id = owner.value(), .file_id = row.at("file_id") });
+            }
+            legacy_check_position_ = std::stoll(row.at("position"));
+        }
+    });
+}
+
 std::chrono::seconds DfsService::reconcile_period() {
     // Seen on the stand (#75): a 28 s partition during a multi-writer burst lost one
     // gossiped row on a connection that never re-handshook; nothing repaired it.
@@ -3456,6 +3487,7 @@ void DfsService::reconcile_tick() {
         const auto &pick = identifiers[reconcile_round_++ % identifiers.size()];
         eLog("[Dfs] Periodic catalog reconcile: identifier={}, peers={}", pick, identifiers.size());
         sync(pick);
+        check_legacy_vectors();
     } else {
         eLog("[Dfs] Periodic catalog reconcile: no eligible peer");
     }
