@@ -20,6 +20,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -494,7 +495,8 @@ namespace ExtraChain::Consensus {
         std::map<std::string, AskedWork, std::less<>> asked_work_;
         AskedWork                                     all_asked_work_ { {}, 800.0 };
         [[nodiscard]] bool                            may_ask(std::string_view peer, unsigned cost);
-        std::map<std::pair<std::uint64_t, std::string>, std::set<std::string>> proposals_of_view_;
+        // By epoch, view and proposer: the views of each epoch start again
+        std::map<std::tuple<std::uint64_t, std::uint64_t, std::string>, std::set<std::string>> proposals_of_view_;
         // How often a request waited alone because a batch with it could not be built
         std::map<std::string, unsigned>                               failing_requests_;
         std::set<std::string>                                         refused_requests_;

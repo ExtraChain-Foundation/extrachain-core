@@ -824,7 +824,7 @@ namespace ExtraChain::Consensus {
         if (proposal.batch.transaction_hashes.size() > MaximumBatchTransactions) {
             return;
         }
-        auto& made = proposals_of_view_[{ proposal.header.view, proposal.proposer_id }];
+        auto& made = proposals_of_view_[{ proposal.header.epoch, proposal.header.view, proposal.proposer_id }];
         if (!made.contains(hash_header(proposal.header)) && made.size() >= 2) {
             return;
         }
