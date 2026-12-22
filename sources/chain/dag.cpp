@@ -5878,6 +5878,8 @@ void Dag::network_pack_list_response(const PackList &list, const Responder &resp
     missing.reserve(list.packs.size());
     std::unordered_set<Pack::PackId> advertised;
     const auto                       boundary = pending_activation_boundary();
+    // A pack of empty sections far ahead moved the tip there, and each leader then built its block over them
+    const auto latest = node->consensus() == nullptr ? std::nullopt : node->consensus()->latest_possible_section();
     for (const auto &p : list.packs) {
         if (p.pack_id > PACK_SYNC_MAX_ID) {
             eWarning("[Dag] Reject pack list with overflowing id {}", p.pack_id);
@@ -5892,7 +5894,8 @@ void Dag::network_pack_list_response(const PackList &list, const Responder &resp
         }
         // A pending Shadow activation takes no pack past its boundary (see handle_sync_request).
         if (!std::binary_search(local_ids.begin(), local_ids.end(), p.pack_id)
-            && (!boundary.has_value() || expected_last <= boundary.value())) {
+            && (!boundary.has_value() || expected_last <= boundary.value())
+            && (!latest.has_value() || expected_last <= SectionId(latest.value()))) {
             missing.push_back(p.pack_id);
         }
     }
@@ -6512,6 +6515,10 @@ bool Dag::validate_received_pack(Pack::PackId id, const Pack::Reader &reader) co
                      || tx.type() == TransactionType::MiningRejected)
                     && !tx.consensus_intent().has_value())
                     return reject("missing cancellation or rejection intent");
+                // The blocks of the consensus hold requests and system records only
+                if (activation.has_value() && section_id >= SectionId(activation.value())
+                    && !tx.consensus_intent().has_value())
+                    return reject("a transaction of the old network above the activation");
                 if (Utils::is_container_empty(tx.signature()))
                     return reject("missing transaction signature");
 

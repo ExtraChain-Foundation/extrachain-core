@@ -2855,6 +2855,28 @@ namespace ExtraChain::Consensus {
                && section >= consensus_->configuration().activation_dag_section;
     }
 
+    std::optional<std::uint64_t> ConsensusService::latest_possible_section() const {
+        std::lock_guard lock(mutex_);
+        if (!consensus_ || consensus_->configuration().mode != ShadowMode::Finality) {
+            return std::nullopt;
+        }
+        // The last block this node proved, and as many after it as fit into the time since then
+        constexpr std::uint64_t ShortestBlockMs = 1'000;
+        std::uint64_t           section         = consensus_->start().activation_dag_section;
+        std::uint64_t           time            = consensus_->start().start_time_ms;
+        const auto              height          = consensus_->engine().safety_state().finalized_height;
+        if (height != 0) {
+            const auto proofs = consensus_->engine().finality_proofs_after(height - 1, 1);
+            if (proofs.has_value() && !proofs.value().empty()) {
+                const auto& header = proofs.value().front().finalized_proposal.header;
+                section            = header.dag_section;
+                time               = header.logical_time;
+            }
+        }
+        const auto now = Utils::current_date_ms();
+        return section + (now > time ? (now - time) / ShortestBlockMs + 1 : 1) * ShadowSectionInterval;
+    }
+
     bool ConsensusService::requires_intent_v2() const noexcept {
         std::lock_guard lock(mutex_);
         if (node_.dag()->mode() == DagMode::Light)
