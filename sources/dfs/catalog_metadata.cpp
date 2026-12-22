@@ -1,6 +1,7 @@
 #include "dfs/catalog_metadata.h"
 
 #include "dfs/legacy_catalog.h"
+#include "utils/exc_utils_base64.h"
 
 #include <limits>
 
@@ -15,11 +16,18 @@ namespace {
         return row.type == Dfs::FileType::Vector || row.type == Dfs::FileType::Dictionary;
     }
 
+    // JSON carries only UTF-8, and one row it cannot read back stopped the sync of the whole catalog
+    bool valid_catalog_text(const Dfs::DirRow &row) {
+        return Utils::is_utf8(row.name) && Utils::is_utf8(row.folder.value_or(""))
+               && (row.type != Dfs::FileType::Folder || row.hash.empty() || digest(row.hash));
+    }
+
     // The fields every live row carries, whatever its revision says
     bool valid_catalog_fields(const Dfs::DirRow &row) {
         const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
-        return !row.owner_id.is_zero() && digest(row.file_id) && !row.actor_id.is_zero() && !row.name.empty()
-               && row.name.size() <= 4096 && (!row.folder.has_value() || row.folder.value().size() <= 4096)
+        return valid_catalog_text(row) && !row.owner_id.is_zero() && digest(row.file_id) && !row.actor_id.is_zero()
+               && !row.name.empty() && row.name.size() <= 4096
+               && (!row.folder.has_value() || row.folder.value().size() <= 4096)
                && (!row.prev_file_id.has_value() || row.prev_file_id.value().empty()
                    || digest(row.prev_file_id.value()))
                && (row.type == Dfs::FileType::File || row.type == Dfs::FileType::Folder
@@ -73,7 +81,7 @@ bool Dfs::valid_catalog_metadata(const DirRow &row, const Actor<KeyPublic> &sign
         const bool invite = row.type == FileType::File && row.encryption && row.folder == ":DApp:Chat:Invite"
                             && row.size <= 1024 * 1024;
         if (row.actor_id.is_zero() || (signer.id() != row.owner_id && !(invite && signer.id() == row.actor_id))
-            || row.name.empty() || row.name.size() > 4096
+            || !valid_catalog_text(row) || row.name.empty() || row.name.size() > 4096
             || (row.folder.has_value() && row.folder.value().size() > 4096)
             || (row.prev_file_id.has_value() && !row.prev_file_id.value().empty()
                 && !digest(row.prev_file_id.value()))
@@ -166,6 +174,11 @@ std::expected<Dfs::CatalogUpdate, std::string> Dfs::CatalogTransaction::store(co
     CatalogUpdate result { found.has_value() ? std::optional(found.value()) : std::nullopt, row, false };
     if (found.has_value()) {
         const auto &previous = found.value();
+        // An invite is signed by its author: it makes a new file or renews that author's own one, and takes the
+        // place of nothing else. The rows of the old network have no revision and lost their owner this way
+        if (signer.id() != row.owner_id && previous.actor_id != signer.id()) {
+            return std::unexpected("Another account holds this file");
+        }
         // Deletion is terminal for this file ID. Replaying its valid signature
         // cannot resurrect the entry or repeat a state change.
         if (previous.state == FileState::Removed && previous.metadata_revision != 0

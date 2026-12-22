@@ -634,7 +634,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
     return true;
 }
 
-bool DfsVector::store_add(DbRow &row) {
+bool DfsVector::store_add(DbRow &row, bool as_stored) {
     if (collection_template_.primary.has_value()) {
         const auto &primary = collection_template_.primary.value().name();
         if (row.contains(primary))
@@ -645,11 +645,13 @@ bool DfsVector::store_add(DbRow &row) {
     row["status"]    = row.contains("status") && row.at("status") == "0" ? "0" : "1";
     row["actor"] = actor_.id().to_string();
     row["sign"]      = std::string(crypto_sign_BYTES, '\0');
-    auto encrypted   = encrypt_data(row, security_data_);
-    if (!encrypted.has_value())
-        return false;
-    if (!encrypted.value().empty())
-        row = std::move(encrypted.value());
+    if (!as_stored) {
+        auto encrypted = encrypt_data(row, security_data_);
+        if (!encrypted.has_value())
+            return false;
+        if (!encrypted.value().empty())
+            row = std::move(encrypted.value());
+    }
 
     if (!authorized(row))
         return false;
@@ -783,7 +785,9 @@ std::optional<DbRow> DfsVector::remove(const std::string &primary_data) {
     // Retain valid field values so a tombstone still satisfies its schema constraints.
     row["status"] = "0";
 
-    auto res = store_add(row);
+    // Without the key of an encrypted vector its row is read as it is stored, and the tombstone keeps it so: a
+    // message could not be deleted for everyone
+    auto res = store_add(row, is_encrypted_ && std::holds_alternative<std::monostate>(security_data_));
     if (!res) {
         return std::nullopt;
     }

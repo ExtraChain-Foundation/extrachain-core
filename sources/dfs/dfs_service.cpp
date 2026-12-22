@@ -1499,6 +1499,36 @@ ExpectedDirHistoricalRow DfsService::universal_collection_row(const ActorId     
     return std::pair { dir_row, historical_row.value() };
 }
 
+// A small request had the whole file read, on the thread of every message: each answer took seconds of a large one
+std::optional<std::string> DfsService::known_file_hash(const FsPath &path) {
+    const auto      native = path.native();
+    std::error_code error;
+    const auto      size = std::filesystem::file_size(native, error);
+    const auto      changed =
+        error ? std::filesystem::file_time_type {} : std::filesystem::last_write_time(native, error);
+    if (error) {
+        return std::nullopt;
+    }
+    {
+        std::lock_guard lock(file_hashes_mutex_);
+        const auto      known = file_hashes_.find(native.string());
+        if (known != file_hashes_.end() && known->second.size == size && known->second.changed == changed) {
+            return known->second.hash;
+        }
+    }
+    const auto hash = Utils::calculate_hash_file(path);
+    if (!hash.has_value()) {
+        return std::nullopt;
+    }
+    std::lock_guard lock(file_hashes_mutex_);
+    if (file_hashes_.size() >= 4096) {
+        file_hashes_.clear();
+    }
+    file_hashes_.insert_or_assign(native.string(),
+                                  FileHash { .size = size, .changed = changed, .hash = hash.value() });
+    return hash.value();
+}
+
 bool DfsService::is_file_already_downloaded(const ActorId     &owner_id,
                                             const std::string &file_id,
                                             const std::string &hash) {
@@ -1523,10 +1553,8 @@ bool DfsService::is_file_already_downloaded(const ActorId     &owner_id,
 
     bool exists = path->exists();
     if (exists) {
-        // TODO: use cached hash and state from dir row?
         if (dir_row->type == Dfs::FileType::File) {
-            auto existing_hash = Utils::calculate_hash_file(path.value());
-            if (existing_hash.has_value() && existing_hash.value() == hash) {
+            if (known_file_hash(path.value()) == hash) {
                 return true;
             }
             // if (dir_row->hash == hash) {
@@ -3323,7 +3351,13 @@ std::vector<ActorId> DfsService::startup_sync_actors() const {
 
     actors.insert(node->network_id());
     actors.insert(startup_metadata_actors_.begin(), startup_metadata_actors_.end());
-    actors.insert(priority_actors_.begin(), priority_actors_.end());
+    {
+        std::lock_guard lock(priority_mutex_);
+        actors.insert(priority_actors_.begin(), priority_actors_.end());
+        for (const auto &file_link : priority_file_link_) {
+            actors.insert(file_link.owner_id);
+        }
+    }
     {
         std::lock_guard lock(requested_sync_actors_mutex_);
         actors.insert(requested_sync_actors_.begin(), requested_sync_actors_.end());
@@ -3337,10 +3371,6 @@ std::vector<ActorId> DfsService::startup_sync_actors() const {
     // Light-mode filter drops its dirs rows and chats never appear on a clean profile.
     if (auto chat_actor = node->account_controller()->chat_actor(); chat_actor.has_value()) {
         actors.insert(chat_actor->get().id());
-    }
-
-    for (const auto &file_link : priority_file_link_) {
-        actors.insert(file_link.owner_id);
     }
 
     std::erase_if(actors, [](const ActorId &actor_id) {

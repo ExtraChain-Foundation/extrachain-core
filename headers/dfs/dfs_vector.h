@@ -139,7 +139,7 @@ public:
 
     bool handle_package(const Dfs::Packets::DfsVectorContentPackage& dfs_vector_content);
 
-    bool                 store_add(DbRow& row);
+    bool                                store_add(DbRow& row, bool as_stored = false);
     std::expected<bool, DfsVectorError> local_add(const DbRow& row, bool check);
     std::optional<DbRow> remove(const std::string& primary_data);
 

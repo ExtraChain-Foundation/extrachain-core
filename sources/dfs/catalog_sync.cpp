@@ -74,33 +74,52 @@ std::expected<Dfs::CatalogRowsPage, std::string> Dfs::read_catalog_page(
         if (!bind(static_cast<int>(index + 3), request.owners[index].to_string()))
             return std::unexpected("Cannot bind catalog owner");
     CatalogRowsPage page;
+    FileLink        last;
+    std::size_t     read = 0;
     while (true) {
         const auto status = sqlite3_step(raw);
-        if (status == SQLITE_DONE)
+        if (status == SQLITE_DONE) {
+            // A row left out must not end the pages: the next one goes on after the last row read
+            if (!legacy && read > CatalogPageRows)
+                page.next = last;
             return page;
+        }
         if (status != SQLITE_ROW)
             return std::unexpected("Cannot read catalog page");
         if (page.rows.size() == CatalogPageRows) {
-            const auto &last = page.rows.back();
-            page.next        = FileLink { .owner_id = last.owner_id, .file_id = last.file_id };
+            const auto &final_row = page.rows.back();
+            page.next             = FileLink { .owner_id = final_row.owner_id, .file_id = final_row.file_id };
             return page;
         }
         DbRow       fields;
-        std::size_t bytes = 0;
+        std::size_t bytes     = 0;
+        bool        oversized = false;
         for (int column = 0; column < sqlite3_column_count(raw); ++column) {
             if (sqlite3_column_type(raw, column) == SQLITE_NULL)
                 continue;
             const auto *value = sqlite3_column_text(raw, column);
             const auto  size  = sqlite3_column_bytes(raw, column);
-            if (value == nullptr || size < 0 || static_cast<std::size_t>(size) > 16 * 1024 - bytes)
-                return std::unexpected("Catalog row exceeds the field budget");
+            // One bad row is left out: with the page refused, nobody got any row after it
+            if (value == nullptr || size < 0 || static_cast<std::size_t>(size) > 16 * 1024 - bytes) {
+                oversized = true;
+                break;
+            }
             bytes += static_cast<std::size_t>(size);
             fields.emplace(sqlite3_column_name(raw, column),
                            std::string(reinterpret_cast<const char *>(value), size));
         }
-        auto row = Utils::from_dbrow<DirRow>(fields);
-        if (!row.has_value())
-            return std::unexpected("Stored catalog row is malformed");
+        ++read;
+        const auto owner = ActorId::create(fields["owner_id"]);
+        last             = FileLink { .owner_id = owner.value_or(ActorId()), .file_id = fields["file_id"] };
+        std::optional<DirRow> row;
+        if (!oversized) {
+            if (auto parsed = Utils::from_dbrow<DirRow>(fields); parsed.has_value())
+                row = std::move(parsed.value());
+        }
+        if (!row.has_value()) {
+            eLog("[Dfs] A stored catalog row is unreadable and left out: {} / {}", last.owner_id, last.file_id);
+            continue;
+        }
         if (legacy && row.value().metadata_revision == 0 && !legacy(row.value()))
             continue;
         page.rows.push_back(row.value());

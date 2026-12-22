@@ -232,6 +232,16 @@ public:
     // but their entire content must not become an eager download dependency.
     std::set<ActorId>       startup_metadata_actors_ = { ActorId("46710a2d823c23db9fc2ac01e0f84212a8128373") };
     std::set<Dfs::FileLink> priority_file_link_;
+    // The chats add to both while the storage threads ask
+    mutable std::mutex priority_mutex_;
+
+    struct FileHash {
+        std::uintmax_t                  size = 0;
+        std::filesystem::file_time_type changed;
+        std::string                     hash;
+    };
+    std::mutex                                file_hashes_mutex_;
+    std::unordered_map<std::string, FileHash> file_hashes_;
     // Actors whose dirs were explicitly requested via refresh_actors() (e.g. chat owner-actors
     // after read_chats). Feeds startup_sync_actors(): without it the Selective filter in
     // network_response_dir_rows drops the response. Mutex-guarded: written from the node
@@ -242,7 +252,8 @@ public:
 
     std::shared_ptr<DbConnector> get_db_instance();
 
-    const std::set<ActorId> &priority_actors() const {
+    std::set<ActorId> priority_actors() const {
+        std::lock_guard lock(priority_mutex_);
         return priority_actors_;
     }
 
@@ -251,34 +262,42 @@ public:
     }
 
     void add_priority_actor(const ActorId &actor_id) {
+        std::lock_guard lock(priority_mutex_);
         priority_actors_.insert(actor_id);
     }
 
     void remove_priority_actor(const ActorId &actor_id) {
+        std::lock_guard lock(priority_mutex_);
         priority_actors_.erase(actor_id);
     }
 
     void clear_priority_actors() {
+        std::lock_guard lock(priority_mutex_);
         priority_actors_.clear();
     }
 
     bool contains_priority_actor(const ActorId &actor_id) const {
+        std::lock_guard lock(priority_mutex_);
         return priority_actors_.find(actor_id) != priority_actors_.end();
     }
 
     void add_priority_file_link(const Dfs::FileLink &file_link) {
+        std::lock_guard lock(priority_mutex_);
         priority_file_link_.insert(file_link);
     }
 
     void remove_priority_file_link(const Dfs::FileLink &file_link) {
+        std::lock_guard lock(priority_mutex_);
         priority_file_link_.erase(file_link);
     }
 
     void clear_priority_file_link() {
+        std::lock_guard lock(priority_mutex_);
         priority_file_link_.clear();
     }
 
     bool contains_priority_file_link(const Dfs::FileLink &file_link) const {
+        std::lock_guard lock(priority_mutex_);
         return priority_file_link_.find(file_link) != priority_file_link_.end();
     }
 
@@ -719,6 +738,8 @@ public:
     static std::chrono::seconds reconcile_period();
     bool refresh_actors(const std::vector<ActorId> &actors);
     bool is_file_already_downloaded(const ActorId &owner_id, const std::string &file_id, const std::string &hash);
+    // The hash of a file, read again only when its size or its time changes
+    std::optional<std::string> known_file_hash(const FsPath &path);
     void refresh_calculate();
 
     // TODO: use for store files?
