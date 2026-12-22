@@ -25,7 +25,6 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
-#include <random>
 #include <limits>
 
 #include <boost/interprocess/file_mapping.hpp>
@@ -398,16 +397,16 @@ std::string Utils::from_hex(const std::string &data) {
 }
 
 std::string Utils::generate_random_hex(size_t length) {
-    std::random_device              rd;
-    std::mt19937                    gen(rd());
-    std::uniform_int_distribution<> dis(0, 15);
+    // A generator with a 32-bit seed gave four billion different results, of any length: two of 65 thousand met
+    std::string bytes(length / 2 + 1, '\0');
+    randombytes_buf(bytes.data(), bytes.size());
 
-    std::string result;
+    static constexpr std::string_view Hex = "0123456789abcdef";
+    std::string                       result;
     result.reserve(length);
-
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < length; i++) {
-        result += hex[dis(gen)];
+    for (std::size_t index = 0; index < length; ++index) {
+        const auto byte = static_cast<unsigned char>(bytes[index / 2]);
+        result += Hex[index % 2 == 0 ? byte >> 4 : byte & 0x0f];
     }
 
     return result;
