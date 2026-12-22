@@ -35,6 +35,29 @@ enum class Base64Error {
 };
 
 namespace Utils {
+    // Whether the bytes are UTF-8 (RFC 3629). JSON writes other bytes as they are and then refuses to read them
+    inline bool is_utf8(std::string_view text) noexcept {
+        for (std::size_t index = 0; index < text.size();) {
+            const auto        lead   = static_cast<unsigned char>(text[index]);
+            const std::size_t length = lead < 0x80                    ? 1
+                                       : lead >= 0xc2 && lead <= 0xdf ? 2
+                                       : (lead & 0xf0) == 0xe0        ? 3
+                                       : lead >= 0xf0 && lead <= 0xf4 ? 4
+                                                                      : 0;
+            if (length == 0 || length > text.size() - index)
+                return false;
+            for (std::size_t offset = 1; offset < length; ++offset)
+                if ((static_cast<unsigned char>(text[index + offset]) & 0xc0) != 0x80)
+                    return false;
+            const auto second = length > 1 ? static_cast<unsigned char>(text[index + 1]) : 0;
+            if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second > 0x9f)
+                || (lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second > 0x8f))
+                return false;
+            index += length;
+        }
+        return true;
+    }
+
     template <typename Container>
     std::string to_base64(const Container &input) {
         const auto encoded_size =

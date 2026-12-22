@@ -21,7 +21,6 @@
 
 #include <fmt/format.h>
 #include <msgpack/adaptor/define_decl.hpp>
-#include <regex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -67,8 +66,6 @@ public:
 
 private:
     static const std::vector<std::string_view>& get_reserved_words();
-    static const std::regex&                    get_identifier_regex();
-    static const std::regex&                    get_value_regex();
 };
 
 template <typename T>

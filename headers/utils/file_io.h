@@ -31,6 +31,9 @@ namespace FileIo {
     };
 
     EXTRACHAIN_EXPORT std::expected<std::string, Error> read_all(const std::filesystem::path& path);
+    // Moves a file written elsewhere into its place; both survive a power loss once this returns
+    EXTRACHAIN_EXPORT std::expected<void, Error> move_durably(const std::filesystem::path& source,
+                                                              const std::filesystem::path& destination);
     EXTRACHAIN_EXPORT std::expected<void, Error> write_atomic(const std::filesystem::path& path,
                                                               std::string_view             data);
 

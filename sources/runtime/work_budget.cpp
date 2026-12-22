@@ -112,6 +112,16 @@ std::shared_ptr<ExtraChain::Core::WorkBudget::Ticket> ExtraChain::Core::WorkBudg
     return ticket;
 }
 
+bool ExtraChain::Core::WorkBudget::has_share(std::string_view peer, std::size_t bytes) const {
+    if (peer.size() > 64 || bytes > state_->limits.bytes || bytes > state_->limits.peer_bytes)
+        return false;
+    std::lock_guard lock(state_->mutex);
+    const auto      found = state_->peers.find(std::string(peer));
+    return !state_->stopped
+           && (found == state_->peers.end()
+               || (bytes <= state_->limits.peer_bytes - found->second.bytes && found->second.waiting == 0));
+}
+
 void ExtraChain::Core::WorkBudget::stop() {
     state_->stopped.store(true);
 }

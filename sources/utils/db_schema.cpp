@@ -32,14 +32,8 @@ const std::vector<std::string_view>& SqlValidator::get_reserved_words() {
     return reserved_words;
 }
 
-const std::regex& SqlValidator::get_identifier_regex() {
-    static const std::regex identifier_regex { R"(^[a-zA-Z_][a-zA-Z0-9_]*$)" };
-    return identifier_regex;
-}
-
-const std::regex& SqlValidator::get_value_regex() {
-    static const std::regex value_regex { R"(^[^'";]*$)" };
-    return value_regex;
+namespace {
+    constexpr std::size_t MaximumIdentifier = 128;
 }
 
 std::expected<void, SqlCreateError> SqlValidator::validate_identifier(std::string_view identifier) {
@@ -47,7 +41,16 @@ std::expected<void, SqlCreateError> SqlValidator::validate_identifier(std::strin
         return std::unexpected(SqlCreateError::EmptyIdentifier);
     }
 
-    if (!std::regex_match(identifier.begin(), identifier.end(), get_identifier_regex())) {
+    // std::regex recurses on each character, and a long name from the network overflowed the stack
+    const auto word = [](char character, bool first) {
+        return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_'
+               || (!first && character >= '0' && character <= '9');
+    };
+    bool valid = identifier.size() <= MaximumIdentifier && word(identifier.front(), true);
+    for (const char character : identifier.substr(1)) {
+        valid = valid && word(character, false);
+    }
+    if (!valid) {
         return std::unexpected(SqlCreateError::InvalidIdentifierFormat);
     }
 
@@ -64,7 +67,7 @@ std::expected<void, SqlCreateError> SqlValidator::validate_identifier(std::strin
 }
 
 std::expected<void, SqlCreateError> SqlValidator::validate_value(std::string_view value) {
-    if (!std::regex_match(value.begin(), value.end(), get_value_regex())) {
+    if (value.find_first_of("'\";") != std::string_view::npos) {
         return std::unexpected(SqlCreateError::SqlInjectionRisk);
     }
     return {};

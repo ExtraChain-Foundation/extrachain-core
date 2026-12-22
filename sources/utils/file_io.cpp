@@ -115,6 +115,29 @@ namespace FileIo {
         return data;
     }
 
+    std::expected<void, Error> move_durably(const std::filesystem::path& source,
+                                            const std::filesystem::path& destination) {
+#ifdef _WIN32
+        FILE* file = _wfopen(source.c_str(), L"r+b");
+#else
+        FILE* file = std::fopen(source.c_str(), "r+b");
+#endif
+        if (file == nullptr) {
+            return std::unexpected(Error::OpenFailed);
+        }
+        const bool flushed = durable_flush(file);
+        if (std::fclose(file) != 0 || !flushed) {
+            return std::unexpected(Error::FlushFailed);
+        }
+        if (!replace(source, destination)) {
+            return std::unexpected(Error::ReplaceFailed);
+        }
+        if (!sync_parent_directory(destination)) {
+            return std::unexpected(Error::DirectorySyncFailed);
+        }
+        return {};
+    }
+
     static std::expected<void, Error> write_atomic_impl(const std::filesystem::path&           path,
                                                         const std::function<bool(std::FILE*)>& writer,
                                                         bool                                   private_file) {

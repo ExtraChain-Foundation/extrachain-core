@@ -39,6 +39,8 @@ namespace ExtraChain::Core {
         explicit WorkBudget(Limits limits);
         std::shared_ptr<Ticket> reserve(std::string_view peer, std::size_t bytes);
         std::shared_ptr<Ticket> reserve_waiting(std::string_view peer, std::size_t bytes);
+        // Whether the peer stays within its own share: then only the shared budget is full, and it can wait
+        [[nodiscard]] bool      has_share(std::string_view peer, std::size_t bytes) const;
         void                    stop();
 
     private:

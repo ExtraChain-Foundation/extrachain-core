@@ -296,6 +296,11 @@ std::expected<BigNumberFloat, BigNumberError> BigNumberFloat::create(const std::
     if (bigNumberFloat == "inf") {
         return std::unexpected(BigNumberError::Infinity);
     }
+    // The work grows with the square of the digits, and an exponent asks for any number of them
+    if (bigNumberFloat.size() > BigNumber::MAX_INPUT_DIGITS
+        || bigNumberFloat.find_first_of("eE") != std::string::npos) {
+        return std::unexpected(BigNumberError::InvalidNumber);
+    }
 
     try {
         const cpp_dec_float_exc value(bigNumberFloat.empty() ? "0" : bigNumberFloat);
@@ -313,7 +318,7 @@ std::expected<BigNumberFloat, BigNumberError> BigNumberFloat::create(const std::
     if (base == NumeralBase::Dec) {
         return create(bigNumberFloat);
     }
-    if (!is_hex_float(bigNumberFloat)) {
+    if (bigNumberFloat.size() > BigNumber::MAX_INPUT_DIGITS || !is_hex_float(bigNumberFloat)) {
         return std::unexpected(BigNumberError::InvalidNumber);
     }
     return from_hex(bigNumberFloat);
