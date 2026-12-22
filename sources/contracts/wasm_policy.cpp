@@ -12,7 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <algorithm>
 #include <limits>
+#include <string>
+#include <string_view>
 
 namespace ExtraChain::Contracts::Internal {
     namespace {
@@ -133,6 +136,9 @@ namespace ExtraChain::Contracts::Internal {
                     case 6:
                         valid = globals(section);
                         break;
+                    case 7:
+                        valid = exports(section);
+                        break;
                     case 10:
                         valid = code(section);
                         break;
@@ -152,6 +158,41 @@ namespace ExtraChain::Contracts::Internal {
             }
 
         private:
+            // WAMR calls the first of these as it instantiates a module, before the limit of instructions; the
+            // other one is the name under which the runtime itself calls the start function
+            bool exports(Reader &input) {
+                static constexpr std::array<std::string_view, 2> Reserved { "__post_instantiate", "__exc_start" };
+                std::uint32_t                                    count = 0;
+                if (!input.unsigned_leb(count)) {
+                    return fail();
+                }
+                for (std::uint32_t index = 0; index < count; ++index) {
+                    std::uint32_t size = 0;
+                    if (!input.unsigned_leb(size)) {
+                        return fail();
+                    }
+                    std::string name;
+                    for (std::uint32_t position = 0; position < size; ++position) {
+                        std::uint8_t character = 0;
+                        if (!input.byte(character)) {
+                            return fail();
+                        }
+                        if (name.size() <= Reserved[0].size()) {
+                            name.push_back(static_cast<char>(character));
+                        }
+                    }
+                    std::uint8_t  kind   = 0;
+                    std::uint32_t target = 0;
+                    if (!input.byte(kind) || !input.unsigned_leb(target)) {
+                        return fail();
+                    }
+                    if (std::ranges::find(Reserved, name) != Reserved.end()) {
+                        return fail();
+                    }
+                }
+                return true;
+            }
+
             bool value_type(Reader &input) {
                 std::uint8_t type = 0;
                 if (!input.byte(type)) {

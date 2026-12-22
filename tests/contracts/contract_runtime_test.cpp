@@ -748,6 +748,26 @@ namespace {
                     "Runtime accepted an unsafe memory declaration");
         }
 
+        // An endless start function ran while the module was instantiated, before any limit, and held the leaders
+        const Bytes endless_start { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+                                    0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x03,
+                                    0x04, 0x03, 0x00, 0x01, 0x02, 0x05, 0x04, 0x01, 0x01, 0x01, 0x01, 0x07,
+                                    0x1f, 0x02, 0x0a, 'e',  'x',  'c',  '_',  'i',  'n',  'v',  'o',  'k',
+                                    'e',  0x00, 0x01, 0x0e, 'e',  'x',  'c',  '_',  'r',  'e',  's',  'u',
+                                    'l',  't',  '_',  'l',  'e',  'n',  0x00, 0x02, 0x08, 0x01, 0x00, 0x0a,
+                                    0x13, 0x03, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b, 0x04, 0x00,
+                                    0x41, 0x00, 0x0b, 0x04, 0x00, 0x41, 0x00, 0x0b };
+        const auto  endless = runtime.invoke(endless_start, {});
+        require(!endless.has_value(), "Runtime let an endless start function finish");
+        auto harmless_start                        = endless_start;
+        harmless_start[harmless_start.size() - 14] = 0x01; // br 0 -> nop, nop
+        harmless_start[harmless_start.size() - 13] = 0x01;
+        const auto harmless                        = runtime.invoke(harmless_start, {});
+        require(harmless.has_value(),
+                harmless.has_value()
+                    ? ""
+                    : "Runtime refused a module with a start function: " + harmless.error().detail);
+
         ExtraChain::Contracts::ExecutionLimits small_limits;
         small_limits.linear_memory_bytes = 64 * 1024;
         ExtraChain::Contracts::WasmRuntime small_runtime(small_limits);

@@ -18,6 +18,8 @@
 #include <array>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <string_view>
 #include <limits>
 #include <vector>
 
@@ -157,8 +159,98 @@ namespace ExtraChain::Contracts {
             bool ready_ = false;
         };
 
+        bool read_leb(std::span<const std::uint8_t> bytes, std::size_t &at, std::uint32_t &value) {
+            std::uint64_t decoded = 0;
+            for (unsigned shift = 0; shift < 35 && at < bytes.size(); shift += 7) {
+                const auto current = bytes[at++];
+                decoded |= static_cast<std::uint64_t>(current & 0x7f) << shift;
+                if ((current & 0x80) == 0) {
+                    value = static_cast<std::uint32_t>(decoded);
+                    return decoded <= std::numeric_limits<std::uint32_t>::max();
+                }
+            }
+            return false;
+        }
+
+        void write_leb(std::vector<std::uint8_t> &out, std::uint32_t value) {
+            do {
+                const auto low = static_cast<std::uint8_t>(value & 0x7f);
+                value >>= 7;
+                out.push_back(value != 0 ? low | 0x80 : low);
+            } while (value != 0);
+        }
+
+        constexpr std::string_view StartExport = "__exc_start";
+
+        // WAMR runs the start function of a module while it instantiates it, on an environment without a limit of
+        // instructions: an endless one held every leader for good. Here it becomes an export, called under the
+        // limit of the call. A module that cannot be read is left to the loader
+        std::vector<std::uint8_t> start_as_export(std::span<const std::uint8_t> module) {
+            struct Section {
+                std::uint8_t id;
+                std::size_t  whole, body, end;
+            };
+            std::vector<Section>         sections;
+            std::optional<std::uint32_t> start;
+            std::vector<std::uint8_t>    original(module.begin(), module.end());
+            for (std::size_t at = 8; at < module.size();) {
+                Section       section { .id = module[at], .whole = at, .body = 0, .end = 0 };
+                std::uint32_t size = 0;
+                ++at;
+                if (!read_leb(module, at, size) || size > module.size() - at)
+                    return original;
+                section.body = at;
+                section.end  = at + size;
+                at           = section.end;
+                if (section.id == 8) {
+                    std::size_t   position = section.body;
+                    std::uint32_t function = 0;
+                    if (start.has_value() || !read_leb(module, position, function) || position != section.end)
+                        return original;
+                    start = function;
+                }
+                sections.push_back(section);
+            }
+            if (!start.has_value())
+                return original;
+            std::vector<std::uint8_t> entry;
+            write_leb(entry, static_cast<std::uint32_t>(StartExport.size()));
+            entry.insert(entry.end(), StartExport.begin(), StartExport.end());
+            entry.push_back(0);
+            write_leb(entry, start.value());
+            std::vector<std::uint8_t> result(module.begin(), module.begin() + 8);
+            bool                      exported = false;
+            for (const auto &section : sections) {
+                if (section.id == 8)
+                    continue;
+                if (section.id != 7) {
+                    result.insert(result.end(),
+                                  module.begin() + static_cast<std::ptrdiff_t>(section.whole),
+                                  module.begin() + static_cast<std::ptrdiff_t>(section.end));
+                    continue;
+                }
+                std::size_t   position = section.body;
+                std::uint32_t count    = 0;
+                if (exported || !read_leb(module, position, count) || position > section.end)
+                    return original;
+                std::vector<std::uint8_t> body;
+                write_leb(body, count + 1);
+                body.insert(body.end(),
+                            module.begin() + static_cast<std::ptrdiff_t>(position),
+                            module.begin() + static_cast<std::ptrdiff_t>(section.end));
+                body.insert(body.end(), entry.begin(), entry.end());
+                result.push_back(7);
+                write_leb(result, static_cast<std::uint32_t>(body.size()));
+                result.insert(result.end(), body.begin(), body.end());
+                exported = true;
+            }
+            // Without exports there is no entry point either, and the call is refused before anything runs
+            return result;
+        }
+
         struct CachedModule final {
             std::string               hash;
+            std::size_t               source_size = 0;
             std::vector<std::uint8_t> bytes;
             wasm_module_t             module = nullptr;
             std::uint64_t             used   = 0;
@@ -184,7 +276,7 @@ namespace ExtraChain::Contracts {
             wasm_module_t find(std::size_t byte_count, std::string_view hash) {
                 for (auto &entry : entries_) {
                     // WAMR rewrites its backing bytes when it loads a module.
-                    if (entry->hash == hash && entry->bytes.size() == byte_count) {
+                    if (entry->hash == hash && entry->source_size == byte_count) {
                         entry->used = ++clock_;
                         return entry->module;
                     }
@@ -198,7 +290,8 @@ namespace ExtraChain::Contracts {
                                std::size_t                   error_size) {
                 auto entry  = std::make_unique<CachedModule>();
                 entry->hash = std::move(hash);
-                entry->bytes.assign(bytes.begin(), bytes.end());
+                entry->source_size = bytes.size();
+                entry->bytes       = start_as_export(bytes);
                 entry->module = wasm_runtime_load(entry->bytes.data(),
                                                   static_cast<std::uint32_t>(entry->bytes.size()),
                                                   error,
@@ -416,6 +509,22 @@ namespace ExtraChain::Contracts {
             finish();
             return std::unexpected(
                 failure(ExecutionError::InvalidEntryPoint, "Contract entry points must use i32 values"));
+        }
+
+        if (wasm_function_inst_t start_function = wasm_runtime_lookup_function(instance, StartExport.data());
+            start_function != nullptr) {
+            if (wasm_func_get_param_count(start_function, instance) != 0
+                || wasm_func_get_result_count(start_function, instance) != 0) {
+                finish();
+                return std::unexpected(
+                    failure(ExecutionError::InvalidModule, "The start function has an invalid signature"));
+            }
+            if (!wasm_runtime_call_wasm_a(environment, start_function, 0, nullptr, 0, nullptr)) {
+                const char *exception = wasm_runtime_get_exception(instance);
+                auto        error     = failure(execution_error(exception), exception);
+                finish();
+                return std::unexpected(std::move(error));
+            }
         }
 
         wasm_val_t invoke_result {};
