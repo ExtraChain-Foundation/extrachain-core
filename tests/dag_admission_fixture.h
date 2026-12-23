@@ -9,6 +9,10 @@ public:
         return dag.write_control(section, hash).has_value();
     }
 
+    static bool remove_control(Dag& dag, const SectionId& section) {
+        return dag.remove_control(section).has_value();
+    }
+
     static bool expect_repair(Dag& dag, const Responder& responder, const SectionId& from, const SectionId& to) {
         return dag.track_pending_sync_response(responder, from, to, true, true, Dag::SyncRequestPriority::Repair);
     }

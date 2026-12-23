@@ -8,6 +8,7 @@
 #include "utils/db_connector.h"
 #include "utils/legacy_compression.h"
 #include <chrono>
+#include <future>
 #include <thread>
 
 namespace {
@@ -308,6 +309,88 @@ int main(int argc, char** argv) {
         // An earlier pack is still asked for
         DagAdmissionTestFixture::answer_packs(dag, PackList { .packs = { info(6), info(7) } }, response);
         TEST_REQUIRE(DagAdmissionTestFixture::pack_queue(dag).first == std::optional<Pack::PackId>(6));
+        node->cleanUp();
+        peer.reset();
+        node.reset();
+        std::filesystem::current_path(original);
+        std::filesystem::remove_all(home);
+        std::puts("PASS");
+        return 0;
+    }
+    if (scenario == "control-requests") {
+        // The request of a peer for a missing control, or its false claim that a control is wrong, made a node
+        // erase all controls from there to its tip and build them again in the handler of the message
+        for (SectionId id(0); id <= SectionId(200); ++id) {
+            if (!dag.read_section(id).has_value()) {
+                TEST_REQUIRE(DagAdmissionTestFixture::store_raw_section(dag, Section { .id = id }));
+            }
+        }
+        DagAdmissionTestFixture::start_chain_at_genesis(dag);
+        dag.set_current_section(SectionId(200));
+        TEST_REQUIRE(dag.cache().write_cached_balances({ { { owner.id(), owner.id() }, BigNumberFloat(5) } },
+                                                       SectionId(200)));
+        TEST_REQUIRE(dag.generate_hash_from_section(SectionId(0), Force::Active, Force::None).has_value());
+        const auto control = [&](int id) {
+            return dag.read_control(SectionId(id)).value_or(DagControl {}).control;
+        };
+        const auto right = control(100);
+        TEST_REQUIRE_EQ(right.size(), std::size_t(64));
+        // Stays only while nobody builds the controls up to the tip again
+        const std::string mark(64, '0');
+        TEST_REQUIRE(DagAdmissionTestFixture::write_control(dag, SectionId(160), mark));
+        const auto settle = [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            std::promise<void> done;
+            node->post_storage([&] {
+                done.set_value();
+            });
+            done.get_future().wait();
+        };
+        const auto wait_right = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (control(100) != right && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            settle();
+            TEST_REQUIRE_EQ(control(100), right);
+            TEST_REQUIRE_EQ(control(160), mark);
+        };
+        peer->enable_pack_sync();
+        Responder response(node->network());
+        response.add_identifier(peer->identifier());
+
+        // A gap is filled
+        TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(80)));
+        TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(100)));
+        dag.network_request_control_section({ .from = SectionId(40), .to = SectionId(140) }, response);
+        wait_right();
+        TEST_REQUIRE(!control(80).empty());
+
+        // Two peers agree with the local sections: the controls are right, or only the wrong one changes
+        const auto confirm = [&] {
+            TEST_REQUIRE(DagAdmissionTestFixture::expect_repair(dag, response, SectionId(81), SectionId(100)));
+            FileSectionsSync  packet { .to = SectionId(100), .last_section = SectionId(200) };
+            WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+            for (SectionId id(81); id <= SectionId(100); ++id) {
+                packet.sections.push_back({ id, Json::serialize(dag.read_section(id).value()) });
+            }
+            const auto compressed = LegacyCompression::compress(MessagePack::serialize(packet));
+            TEST_REQUIRE(compressed.has_value());
+            dag.network_file_sections_response(compressed.value(), response);
+        };
+        confirm();
+        wait_right();
+        TEST_REQUIRE(DagAdmissionTestFixture::write_control(dag, SectionId(100), mark));
+        confirm();
+        wait_right();
+
+        // The controls of a history that this node does not keep cannot be built
+        TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(40)));
+        DagAdmissionTestFixture::set_first_saved_section(dag, SectionId(61));
+        dag.network_request_control_section({ .from = SectionId(20), .to = SectionId(60) }, response);
+        wait_right();
+        TEST_REQUIRE(control(40).empty());
+
         node->cleanUp();
         peer.reset();
         node.reset();

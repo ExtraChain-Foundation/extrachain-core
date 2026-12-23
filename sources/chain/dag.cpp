@@ -4761,18 +4761,11 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
                 return;
             }
             if (changed_sections.empty() && recovery_incidents.empty()) {
-                eLog("[Dag] Repair range {}..{} matches the local sections; rebuilding controls",
-                     expected_range.value().first,
-                     expected_range.value().second);
-                // Equal transactions do not validate the stored controls or their derived index.
-                // Generation takes the save lock itself; do not wait for it while holding that lock.
-                save_lock.unlock();
-                clear_controls(expected_range.value().first);
-                if (expected_range.value().first == SectionId(0)) {
-                    generate_hash_from_section(SectionId(0), Force::Active, Force::None);
-                } else {
-                    start_control(Force::Active);
-                }
+                // Equal transactions do not validate the stored controls, and right controls mean that the claim
+                // of the peer was false: one peer could make the node rebuild its whole chain of controls
+                const auto [first, last] = expected_range.value();
+                eLog("[Dag] Repair range {}..{} matches the local sections; checking the controls", first, last);
+                schedule_control_rebuild(first, last, true);
                 return;
             }
         }
@@ -7331,22 +7324,11 @@ std::optional<std::string> Dag::generate_hash_for_interval(const SectionId &star
     //     interval_end = start + 19; // => 1..20, 21..40, ...
     // }
 
-    auto interval_hash = this->hash_interval(start, interval_end);
-    if (!interval_hash.has_value()) {
+    const auto control = interval_control(start, last_hash);
+    if (!control.has_value()) {
         return std::nullopt;
     }
-
-    if (start != SectionId(0)) {
-        last_hash = Utils::calculate_hash(last_hash + interval_hash.value());
-        // eTemp("----- {},  {}", last_hash, interval_hash.value());
-    } else {
-        last_hash = interval_hash.value();
-    }
-
-    if (last_hash.empty()) {
-        return std::nullopt;
-    }
-    last_hash = network_control(interval_end, last_hash);
+    last_hash = control.value();
 
     auto res = this->write_control(interval_end, last_hash);
     if (!res.has_value()) {
@@ -7355,6 +7337,86 @@ std::optional<std::string> Dag::generate_hash_for_interval(const SectionId &star
     control_committed_event_.publish(interval_end);
 
     return last_hash;
+}
+
+std::optional<std::string> Dag::interval_control(const SectionId &start, const std::string &previous) {
+    const auto end  = control_interval_end(start);
+    const auto hash = hash_interval(start, end);
+    if (!hash.has_value() || hash.value().empty()) {
+        return std::nullopt;
+    }
+    return network_control(end,
+                           start == SectionId(0) ? hash.value() : Utils::calculate_hash(previous + hash.value()));
+}
+
+std::optional<SectionId> Dag::rebuild_controls(const SectionId &first,
+                                               const SectionId &through,
+                                               bool             replace_wrong) {
+    auto        start = first <= SectionId(0) ? SectionId(0) : align_down20(first - SectionId(1)) + SectionId(1);
+    std::string previous;
+    if (start > SectionId(0)) {
+        auto base = read_control(start - SectionId(1));
+        if (!base.has_value()) {
+            base = find_last_control(start - SectionId(1));
+        }
+        start    = base.has_value() ? base.value().section_id + SectionId(1) : SectionId(0);
+        previous = base.has_value() ? base.value().control : std::string();
+    }
+    if (start < first_saved_section_) {
+        return std::nullopt;
+    }
+
+    for (int interval = 0; interval < CONTROL_REBUILD_BATCH; ++interval) {
+        const auto end    = control_interval_end(start);
+        const auto number = end.to_int();
+        // Consensus certified its controls: one that does not fit means a damaged section, and the audit finds it
+        const bool certified = replace_wrong && number.has_value() && node->consensus() != nullptr
+                               && node->consensus()->controls_section(static_cast<std::uint64_t>(number.value()));
+
+        std::lock_guard generation_lock(controls_generation_mutex_);
+        if (!node_enabled.load()
+            || !control_interval_is_closed(start, current_section_.load(), cache_.section())) {
+            return std::nullopt;
+        }
+        const auto control = interval_control(start, previous);
+        if (!control.has_value()) {
+            return std::nullopt;
+        }
+        const auto stored = read_control(end);
+        if (stored.has_value() && stored.value().control == control.value()) {
+            if (end >= through) {
+                return std::nullopt;
+            }
+        } else if (stored.has_value() && (!replace_wrong || certified)) {
+            eLog("[Dag] Control {} does not fit the sections before it", end);
+            return std::nullopt;
+        } else {
+            const auto written = write_control(end, control.value());
+            if (!written.has_value()) {
+                return std::nullopt;
+            }
+            // The section had the right control and only its row in the index was wrong
+            if (written.value() == WriteResult::NoChanges && control_index_) {
+                control_index_->put(end, control.value());
+            }
+            control_committed_event_.publish(end);
+        }
+        previous = control.value();
+        start    = end + SectionId(1);
+    }
+    return start;
+}
+
+void Dag::schedule_control_rebuild(const SectionId &first, const SectionId &through, bool replace_wrong) {
+    if (control_rebuild_scheduled_.exchange(true)) {
+        return;
+    }
+    node->post_storage([this, first, through, replace_wrong] {
+        control_rebuild_scheduled_ = false;
+        if (const auto next = rebuild_controls(first, through, replace_wrong); next.has_value()) {
+            schedule_control_rebuild(next.value(), through, replace_wrong);
+        }
+    });
 }
 
 std::optional<std::string> Dag::generate_hash_from_section(const SectionId &start,
@@ -7596,13 +7658,11 @@ void Dag::request_control_section(const SectionId &from_top, const Responder &re
 }
 
 void Dag::network_request_control_section(const DagControlRangeRequest &control_request,
-                                          const Responder              &responder,
-                                          int                           regeneration_attempt) {
+                                          const Responder              &responder) {
     if (mode_ == DagMode::Light) {
         return;
     }
 
-    // TODO: to thread? with status generated controls
     if (!is_aligned20(control_request.from) || !is_aligned20(control_request.to) || control_request.from < 0
         || control_request.to < control_request.from || control_request.to > current_section_.load()
         || control_request.to - control_request.from >= SYNC_SECTIONS_MAX_REQ) {
@@ -7631,38 +7691,25 @@ void Dag::network_request_control_section(const DagControlRangeRequest &control_
                                 SendMode::Focused,
                                 MessageStatus::Response);
     };
-    SectionId from = SectionId(-1);
 
     for (SectionId s = control_request.from; s <= control_request.to; s += CONTROL_INTERVAL_MOD) {
         auto dag_control = this->read_control(s);
         if (!dag_control.has_value()) {
-            eLog("[Dag] network_request_control_section Can't send control {}, try to regen...", s);
-
-            if (s % 20 == 0) {
-                from = s;
-            }
-
             control_response.complete = false;
             control_response.missing_controls.push_back(s);
-
             continue;
         }
 
         control_response.controls.emplace_back(dag_control.value());
     }
 
-    if (from != -1) {
-        if (regeneration_attempt >= 1) {
-            send_response();
-            return;
-        }
-        this->clear_controls(from);
-        this->start_control(Force::Active);
-        this->network_request_control_section(control_request, responder, regeneration_attempt + 1);
-        return;
+    // The request of a peer erased every control from the missing one to the tip and built them again right here.
+    // The peer asks again after an incomplete answer, so only the gap is filled, and later
+    const auto &missing = control_response.missing_controls;
+    if (!missing.empty() && missing.front() <= cache_.section() && missing.front() >= first_saved_section_) {
+        eLog("[Dag] The controls from {} to {} are missing for a peer", missing.front(), missing.back());
+        schedule_control_rebuild(missing.front(), missing.back(), false);
     }
-
-    // eTemp("[Dag] Sended control response: {}, {}", control_response.from, control_response.to);
     send_response();
 }
 

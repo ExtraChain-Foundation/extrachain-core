@@ -92,6 +92,8 @@ static inline bool transaction_section_is_open(const SectionId &frontier, const 
 //     entirely (slot at % 20 == 0 but no section file). Hints at a broken chain.
 static constexpr int CONTROL_SEARCH_SKIP_LIMIT = 37;
 static constexpr int CONTROL_SEARCH_MISS_LIMIT = 10;
+// Intervals that one storage task rebuilds before it lets other storage work run
+static constexpr int CONTROL_REBUILD_BATCH = 250;
 
 // helpers
 static inline bool is_aligned20(const SectionId &s) {
@@ -1087,6 +1089,17 @@ private:
     void ensure_control_index();
     void repair_control_chain();
 
+    // The control that the sections of an interval give after the previous control
+    std::optional<std::string> interval_control(const SectionId &start, const std::string &previous);
+    // Fills in the missing controls from the interval of `first` on, and replaces the wrong ones when asked. The
+    // controls above were built on these, so the work ends at the first stored one past `through` that fits.
+    // Returns the section to go on from after a full batch
+    std::optional<SectionId> rebuild_controls(const SectionId &first,
+                                              const SectionId &through,
+                                              bool             replace_wrong);
+    void schedule_control_rebuild(const SectionId &first, const SectionId &through, bool replace_wrong);
+    std::atomic_bool control_rebuild_scheduled_ = false;
+
     // Lifecycle flags:
     //   started_ — set by start(), cleared by stop(). Guards double-start.
     //   accepting_messages_ — true between start() and stop(); network
@@ -1467,8 +1480,7 @@ public:
      */
     // void network_request_control_section(const DagControl &dag_control, const Responder &responder);
     void network_request_control_section(const DagControlRangeRequest &control_request,
-                                         const Responder              &responder,
-                                         int                           regeneration_attempt = 0);
+                                         const Responder              &responder);
 
     void network_control_range_response(const DagControlRangeResponse &control_response,
                                         const Responder               &responder);
