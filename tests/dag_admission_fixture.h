@@ -13,6 +13,10 @@ public:
         return dag.remove_control(section).has_value();
     }
 
+    static void repair_control_chain(Dag& dag) {
+        dag.repair_control_chain();
+    }
+
     static bool expect_repair(Dag& dag, const Responder& responder, const SectionId& from, const SectionId& to) {
         return dag.track_pending_sync_response(responder, from, to, true, true, Dag::SyncRequestPriority::Repair);
     }

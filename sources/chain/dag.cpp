@@ -7152,29 +7152,32 @@ void Dag::repair_control_chain() {
         return;
     }
 
-    std::optional<SectionId> missing_control;
+    std::vector<std::pair<SectionId, SectionId>> gaps;
     for (SectionId section_id(0); section_id <= closed_tip; section_id += CONTROL_INTERVAL) {
         const auto section = read_section(section_id);
-        if (!section.has_value() || !section->control.has_value()) {
-            missing_control = section_id;
-            break;
+        if (section.has_value() && section->control.has_value()) {
+            continue;
+        }
+        if (!gaps.empty() && gaps.back().second + CONTROL_INTERVAL == section_id) {
+            gaps.back().second = section_id;
+        } else {
+            gaps.emplace_back(section_id, section_id);
         }
     }
-    if (!missing_control.has_value()) {
-        control_index_->rebuild_from_dag();
-        control_index_ready_.store(true);
-        return;
-    }
 
-    eWarning("[Dag] Repair control chain from section {}", missing_control.value());
-    clear_controls(missing_control.value());
-    control_index_->clear();
-    control_index_ready_.store(true);
-    const auto generation_start =
-        missing_control.value() == SectionId(0) ? SectionId(0) : missing_control.value() - CONTROL_INTERVAL_DIFF;
-    if (!generate_hash_from_section(generation_start, Force::Active, Force::None).has_value()) {
-        eWarning("[Dag] Control chain repair deferred from section {}", missing_control.value());
+    // The rows of the index may name controls that the sections lost: only the sections count here
+    if (!gaps.empty()) {
+        control_index_->clear();
+        control_index_ready_.store(true);
     }
+    for (const auto &[first, last] : gaps) {
+        eWarning("[Dag] Repair control chain from section {} to {}", first, last);
+        for (std::optional<SectionId> next = first; next.has_value();) {
+            next = rebuild_controls(next.value(), last, true);
+        }
+    }
+    control_index_->rebuild_from_dag();
+    control_index_ready_.store(true);
 }
 
 std::optional<DagControl> Dag::find_last_control(const SectionId from, bool disable_break) {

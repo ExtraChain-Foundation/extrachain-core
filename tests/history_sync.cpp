@@ -384,6 +384,18 @@ int main(int argc, char** argv) {
         confirm();
         wait_right();
 
+        // The start and the end of a sync fill the gaps too, and leave the rest
+        const auto first_gap = control(60);
+        TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(60)));
+        TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(100)));
+        TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(120)));
+        DagAdmissionTestFixture::control_index(dag).put(SectionId(60), mark);
+        DagAdmissionTestFixture::repair_control_chain(dag);
+        TEST_REQUIRE_EQ(control(60), first_gap);
+        TEST_REQUIRE_EQ(dag.read_section(SectionId(60)).value().control.value_or(""), first_gap);
+        TEST_REQUIRE_EQ(DagAdmissionTestFixture::control_index(dag).row_count(), std::uint64_t(11));
+        wait_right();
+
         // The controls of a history that this node does not keep cannot be built
         TEST_REQUIRE(DagAdmissionTestFixture::remove_control(dag, SectionId(40)));
         DagAdmissionTestFixture::set_first_saved_section(dag, SectionId(61));
