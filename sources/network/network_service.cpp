@@ -2632,9 +2632,17 @@ void NetworkService::message_received(const std::string &message,
         if (status != MessageStatus::Request || serialized.size() > 1024 * 1024
             || !MessagePack::has_bounded_structure(serialized, 65536, 8192, 8))
             return;
-        const auto request = MessagePack::deserialize<Dfs::Packets::CatalogDigestRequest>(serialized);
-        if (request.has_value())
-            node->dfs_service()->dirs_manager().network_request_digest(request.value(), responder);
+        auto &dirs    = node->dfs_service()->dirs_manager();
+        auto  request = MessagePack::deserialize<Dfs::Packets::CatalogDigestRequest>(serialized);
+        if (request.has_value()) {
+            dirs.network_request_digest(request.value(), responder);
+        } else if (auto legacy = MessagePack::deserialize<Dfs::Packets::LegacyCatalogDigestRequest>(serialized);
+                   legacy.has_value()) {
+            dirs.network_request_digest({ .owners   = std::move(legacy.value().owners),
+                                          .allowed  = std::move(legacy.value().allowed),
+                                          .complete = legacy.value().complete },
+                                        responder);
+        }
         break;
     }
     case MessageType::DfsSyncDigestReply:

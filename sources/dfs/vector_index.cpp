@@ -2,6 +2,8 @@
 
 #include <sqlite3.h>
 
+#include <atomic>
+
 namespace {
     using Summary                          = Dfs::VectorIndexSummary;
     constexpr std::string_view EmptyDomain = "EXC_DFS_MERKLE_EMPTY_V1";
@@ -193,6 +195,18 @@ Dfs::VectorIndex::VectorIndex(DbConnector& database, std::string primary)
             quoted_primary_ += '"';
     }
     quoted_primary_ += '"';
+}
+
+namespace {
+    std::atomic<std::uint64_t> vector_changes { 0 };
+}
+
+std::uint64_t Dfs::VectorIndex::changes() noexcept {
+    return vector_changes.load(std::memory_order_acquire);
+}
+
+void Dfs::VectorIndex::note_change() noexcept {
+    vector_changes.fetch_add(1, std::memory_order_acq_rel);
 }
 
 std::string Dfs::VectorIndex::key_hash(std::string_view primary) {

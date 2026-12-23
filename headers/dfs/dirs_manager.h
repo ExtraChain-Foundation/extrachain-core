@@ -20,8 +20,10 @@
 #pragma once
 
 #include <string>
+#include <chrono>
 #include <expected>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -59,7 +61,12 @@ public:
     std::shared_ptr<DbConnector> get_db_instance();
 
     // Content-based catalog sync (#75). Storage thread only.
-    std::vector<Dfs::Packets::CatalogDigest> catalog_digests(const std::vector<ActorId>& only = {});
+    std::vector<Dfs::Packets::CatalogDigest> catalog_digests(const std::vector<ActorId> &only    = {},
+                                                             bool                        bounded = true);
+    using CatalogDigests = std::vector<Dfs::Packets::CatalogDigest>;
+    // The digests of the whole catalog, shared by all requests: each used to read every row and open every
+    // vector, which took a fifth of a second for one client
+    std::shared_ptr<const CatalogDigests> current_digests();
     void sync_digest(const std::string& identifier, const std::vector<ActorId>& allowed);
     void network_request_digest(const Dfs::Packets::CatalogDigestRequest& request, const Responder& responder);
     void network_response_digest(std::string_view data, const Responder &responder);
@@ -72,10 +79,21 @@ private:
     void old_dfs_to_new_dfs_converter();
     void                 merge_catalog_rows(const std::vector<Dfs::DirRow> &rows, const Responder &responder);
     std::vector<ActorId> bounded_scope(const std::string &peer, const std::vector<ActorId> &owners);
+    std::string          request_group_digests(const std::vector<ActorId>     &allowed,
+                                               const std::vector<std::string> &remote,
+                                               const Responder                &target);
     struct CatalogWork;
     std::shared_ptr<CatalogWork> work_;
 
     std::shared_ptr<DbConnector> db_;
+
+    std::mutex                              digest_cache_mutex_;
+    std::shared_ptr<const CatalogDigests>   digest_cache_;
+    std::pair<std::uint64_t, std::uint64_t> digest_cache_changes_;
+    std::chrono::steady_clock::time_point   digest_cache_at_;
+    // The time that the digests may still take while the catalog keeps changing
+    std::chrono::duration<double>         digest_allowance_ { 0 };
+    std::chrono::steady_clock::time_point digest_allowance_at_;
 
     std::mutex            digest_mutex_;
     std::set<std::string>             digest_answered_;

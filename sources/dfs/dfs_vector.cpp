@@ -635,6 +635,7 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
         db.query("ROLLBACK");
         return false;
     }
+    Dfs::VectorIndex::note_change();
 
     if (refused != 0) {
         eLog("[DfsVector] {} of {} rows stay out, a row here stands against them: {} / {}",
@@ -786,6 +787,7 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
         db.query("ROLLBACK");
         return std::unexpected(DfsVectorError::Adding);
     }
+    Dfs::VectorIndex::note_change();
     row = std::move(canonical);
     return true;
 }

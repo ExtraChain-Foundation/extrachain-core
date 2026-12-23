@@ -415,8 +415,19 @@ namespace Dfs {
             // A Selective requester narrows the reply to these owners; empty means all.
             std::vector<ActorId> allowed;
             bool                 complete = true;
+            // Set: compare this hash of all digests first. The owners stay empty
+            std::string root;
+            // Set: the owners are those of these groups only (see Dfs::catalog_group)
+            std::vector<std::uint16_t> groups;
         };
-        BOOST_DESCRIBE_STRUCT(CatalogDigestRequest, (), (owners, allowed, complete))
+        BOOST_DESCRIBE_STRUCT(CatalogDigestRequest, (), (owners, allowed, complete, root, groups))
+        // From a node without the last two fields
+        struct LegacyCatalogDigestRequest {
+            std::vector<CatalogDigest> owners;
+            std::vector<ActorId>       allowed;
+            bool                       complete = true;
+        };
+        BOOST_DESCRIBE_STRUCT(LegacyCatalogDigestRequest, (), (owners, allowed, complete))
 
         struct CatalogDigestReply {
             // Each difference starts a separate bounded row request.
@@ -424,8 +435,16 @@ namespace Dfs {
             // Owners the requester listed that the responder has no rows for at all.
             std::vector<ActorId> unknown;
             bool                 full_catalog = false;
+            // The roots differ: the hash of each group of owners
+            std::vector<std::string> groups;
         };
-        BOOST_DESCRIBE_STRUCT(CatalogDigestReply, (), (mismatched, unknown, full_catalog))
+        BOOST_DESCRIBE_STRUCT(CatalogDigestReply, (), (mismatched, unknown, full_catalog, groups))
+        struct LegacyCatalogDigestReply {
+            std::vector<CatalogDigest> mismatched;
+            std::vector<ActorId>       unknown;
+            bool                       full_catalog = false;
+        };
+        BOOST_DESCRIBE_STRUCT(LegacyCatalogDigestReply, (), (mismatched, unknown, full_catalog))
 
         struct VectorRowRemove {
             ActorId     owner_id;

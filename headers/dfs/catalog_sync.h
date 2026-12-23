@@ -7,6 +7,9 @@
 namespace Dfs {
     inline constexpr std::size_t CatalogPageRows   = 128;
     inline constexpr std::size_t CatalogOwnerLimit = 4096;
+    // Two nodes with equal catalogs exchange one hash. When it differs they compare the hashes of the groups, and
+    // then the digests of the owners of the groups that differ
+    inline constexpr std::size_t CatalogGroups     = 256;
     inline constexpr std::size_t CatalogPageBytes  = 4 * 1024 * 1024;
 
     struct CatalogRowsRequest {

@@ -21,8 +21,11 @@
 #include "runtime/work_budget.h"
 #include "runtime/runtime.h"
 #include <boost/asio/post.hpp>
+#include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <map>
 #include <set>
 
@@ -140,6 +143,7 @@ struct DirsManager::CatalogWork {
     std::map<std::string, Pending>                    pending;
     std::map<std::string, std::size_t>                scope_cursor;
     std::map<std::string, Dfs::FileLink>              legacy_cursor;
+    std::size_t                                       group_cursor = 0;
     std::atomic_bool                                  stopped { false };
     bool track(const std::string &id, Kind kind, const std::string &peer, const Dfs::CatalogRowsRequest &request) {
         std::lock_guard lock(mutex);
@@ -334,7 +338,8 @@ std::shared_ptr<DbConnector> DirsManager::get_db_instance() {
 // Content-based catalog sync (#75)
 // ---------------------------------------------------------------------------
 
-std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std::vector<ActorId> &only) {
+std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std::vector<ActorId> &only,
+                                                                      bool                        bounded) {
     std::vector<Dfs::Packets::CatalogDigest> digests;
     Dfs::CatalogRowsRequest                  request { .owners = only };
     std::optional<ActorId>                   current;
@@ -372,7 +377,7 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
                 continue;
             if (current.has_value() && current.value() != row.owner_id) {
                 flush();
-                if (digests.size() > Dfs::CatalogOwnerLimit)
+                if (bounded && digests.size() > Dfs::CatalogOwnerLimit)
                     return digests;
             }
             current   = row.owner_id;
@@ -394,6 +399,38 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
         request.after = page.value().next.value();
     }
     flush();
+    return digests;
+}
+
+std::shared_ptr<const DirsManager::CatalogDigests> DirsManager::current_digests() {
+    // Not everything that a digest reads shows as a change: the actor of an old row, for one
+    constexpr auto MaximumAge  = std::chrono::minutes(2);
+    constexpr auto WorkShare   = 0.1;
+    constexpr auto WorkReserve = std::chrono::duration<double>(2);
+
+    std::lock_guard lock(digest_cache_mutex_);
+    const auto      now     = std::chrono::steady_clock::now();
+    const auto      changes = std::pair { static_cast<std::uint64_t>(sqlite3_total_changes64(db_->getDb())),
+                                     Dfs::VectorIndex::changes() };
+    digest_allowance_ =
+        std::min<std::chrono::duration<double>>(WorkReserve,
+                                                digest_allowance_ + (now - digest_allowance_at_) * WorkShare);
+    digest_allowance_at_ = now;
+    if (digest_cache_ != nullptr) {
+        const bool current = changes == digest_cache_changes_ && now - digest_cache_at_ < MaximumAge;
+        // Hundreds of clients ask while the catalog changes: they get the digests of a moment ago
+        if (current || digest_allowance_.count() <= 0) {
+            return digest_cache_;
+        }
+    }
+    auto digests = std::make_shared<const CatalogDigests>(catalog_digests({}, false));
+    if (work_->stopped.load()) {
+        return digests;
+    }
+    digest_allowance_ -= std::chrono::steady_clock::now() - now;
+    digest_cache_         = digests;
+    digest_cache_changes_ = changes;
+    digest_cache_at_      = now;
     return digests;
 }
 
@@ -480,6 +517,58 @@ namespace {
         return responder.identifiers().size() == 1 && !responder.identifiers().begin()->empty()
                && responder.identifiers().begin()->size() <= 64;
     }
+    using Digests = std::vector<Dfs::Packets::CatalogDigest>;
+
+    std::size_t catalog_group(const ActorId &owner) {
+        static_assert(Dfs::CatalogGroups == 256);
+        const auto &text  = owner.to_string();
+        std::size_t group = 0;
+        const auto  end   = text.data() + std::min<std::size_t>(2, text.size());
+        std::from_chars(text.data(), end, group, 16);
+        return group;
+    }
+
+    // The digests of the owners in scope; an empty scope is the whole catalog
+    std::vector<const Dfs::Packets::CatalogDigest *> scoped(const Digests              &digests,
+                                                            const std::vector<ActorId> &allowed) {
+        const std::set<ActorId>                          scope(allowed.begin(), allowed.end());
+        std::vector<const Dfs::Packets::CatalogDigest *> result;
+        result.reserve(scope.empty() ? digests.size() : scope.size());
+        for (const auto &digest : digests) {
+            if (scope.empty() || scope.contains(digest.owner_id)) {
+                result.push_back(&digest);
+            }
+        }
+        return result;
+    }
+
+    std::vector<std::string> group_hashes(const std::vector<const Dfs::Packets::CatalogDigest *> &digests) {
+        std::vector<std::string> groups(Dfs::CatalogGroups);
+        for (const auto *digest : digests) {
+            auto &text = groups[catalog_group(digest->owner_id)];
+            text += digest->owner_id.to_string();
+            text += digest->digest;
+        }
+        for (auto &group : groups) {
+            group = Utils::calculate_hash(group, Utils::HashAlgorithm::Blake3).substr(0, 16);
+        }
+        return groups;
+    }
+
+    std::string root_hash(const std::vector<std::string> &groups) {
+        std::string text;
+        for (const auto &group : groups) {
+            text += group;
+        }
+        return Utils::calculate_hash(text, Utils::HashAlgorithm::Blake3);
+    }
+
+    bool hex_text(std::string_view text, std::size_t size) {
+        return text.size() == size && std::ranges::all_of(text, [](char c) {
+                   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+               });
+    }
+
     bool valid_digests(const std::vector<Dfs::Packets::CatalogDigest> &digests) {
         if (digests.size() > Dfs::CatalogOwnerLimit)
             return false;
@@ -541,18 +630,79 @@ std::string DirsManager::request_catalog_digest(const std::vector<ActorId> &allo
     const auto responder = target.with_new_message_id();
     if (!work_->track(responder.message_id(), CatalogWork::Kind::Digest, peer, { .owners = owners }))
         return { };
-    auto       digests  = catalog_digests(owners);
-    const bool complete = digests.size() <= Dfs::CatalogOwnerLimit;
-    if (!complete)
-        digests.clear();
-    const Dfs::Packets::CatalogDigestRequest request { .owners   = std::move(digests),
-                                                       .allowed  = owners,
-                                                       .complete = complete };
+    const auto                         catalog = current_digests();
+    const auto                         local   = scoped(*catalog, owners);
+    const auto                         meta    = node->network()->peer_meta_for(peer);
+    Dfs::Packets::CatalogDigestRequest request { .allowed = owners };
+    if (meta.has_value() && meta.value().capabilities.contains(std::string(DFS_CATALOG_ROOT_CAPABILITY))) {
+        request.root = root_hash(group_hashes(local));
+    } else if (local.size() <= Dfs::CatalogOwnerLimit) {
+        for (const auto *digest : local) {
+            request.owners.push_back(*digest);
+        }
+    } else {
+        request.complete = false;
+    }
     WireFormat::Scope                        scope(WireFormat::wire());
     if (responder.send_response(request, MessageType::DfsSyncDigest, SendMode::Focused, MessageStatus::Request)
             .empty()) {
         work_->finish(responder.message_id());
         return { };
+    }
+    return responder.message_id();
+}
+
+std::string DirsManager::request_group_digests(const std::vector<ActorId>     &allowed,
+                                               const std::vector<std::string> &remote,
+                                               const Responder                &target) {
+    const auto                                  catalog = current_digests();
+    const auto                                  local   = scoped(*catalog, allowed);
+    const auto                                  own     = group_hashes(local);
+    std::array<std::size_t, Dfs::CatalogGroups> sizes {};
+    for (const auto *digest : local) {
+        ++sizes[catalog_group(digest->owner_id)];
+    }
+    Dfs::Packets::CatalogDigestRequest request { .allowed = allowed };
+    std::set<std::size_t>              chosen;
+    std::size_t                        total = 0;
+    {
+        // From where the last request stopped: groups that stay different must not hide the others
+        std::lock_guard lock(work_->mutex);
+        const auto      first = work_->group_cursor;
+        for (std::size_t step = 0; step < Dfs::CatalogGroups; ++step) {
+            const auto group = (first + step) % Dfs::CatalogGroups;
+            if (own[group] == remote[group]) {
+                continue;
+            }
+            if (!chosen.empty() && total + sizes[group] > Dfs::CatalogOwnerLimit) {
+                work_->group_cursor = group;
+                break;
+            }
+            chosen.insert(group);
+            total += sizes[group];
+        }
+    }
+    if (chosen.empty()) {
+        return {};
+    }
+    for (const auto group : chosen) {
+        request.groups.push_back(static_cast<std::uint16_t>(group));
+    }
+    for (const auto *digest : local) {
+        if (request.owners.size() < Dfs::CatalogOwnerLimit && chosen.contains(catalog_group(digest->owner_id))) {
+            request.owners.push_back(*digest);
+        }
+    }
+    const auto peer      = *target.identifiers().begin();
+    const auto responder = target.with_new_message_id();
+    if (!work_->track(responder.message_id(), CatalogWork::Kind::Digest, peer, { .owners = allowed })) {
+        return {};
+    }
+    WireFormat::Scope scope(WireFormat::wire());
+    if (responder.send_response(request, MessageType::DfsSyncDigest, SendMode::Focused, MessageStatus::Request)
+            .empty()) {
+        work_->finish(responder.message_id());
+        return {};
     }
     return responder.message_id();
 }
@@ -762,7 +912,15 @@ void DirsManager::network_request_digest(const Dfs::Packets::CatalogDigestReques
                                          const Responder                          &responder) {
     if (!catalog_peer(responder) || !valid_digests(request.owners)
         || !Dfs::valid_catalog_request({ .owners = request.allowed })
-        || (!request.complete && !request.owners.empty()))
+        || (!request.complete && !request.owners.empty())
+        || (!request.root.empty() && (!hex_text(request.root, 64) || !request.owners.empty()))
+        || request.groups.size() > Dfs::CatalogGroups)
+        return;
+    const std::set<std::size_t> groups(request.groups.begin(), request.groups.end());
+    if (!groups.empty()
+        && (*groups.rbegin() >= Dfs::CatalogGroups || std::ranges::any_of(request.owners, [&](const auto &digest) {
+               return !groups.contains(catalog_group(digest.owner_id));
+           })))
         return;
     const std::set<ActorId> allowed(request.allowed.begin(), request.allowed.end());
     for (const auto &digest : request.owners)
@@ -771,12 +929,34 @@ void DirsManager::network_request_digest(const Dfs::Packets::CatalogDigestReques
     const auto ticket = work_->budget.reserve(*responder.identifiers().begin(), 1024 * 1024);
     if (!ticket)
         return;
-    auto work = [this, request, responder, ticket] {
+    auto work = [this, request, groups, responder, ticket] {
         if (ticket->stopped())
             return;
-        const auto                       local = catalog_digests(request.allowed);
+        const auto                       catalog = current_digests();
+        auto                             local   = scoped(*catalog, request.allowed);
         Dfs::Packets::CatalogDigestReply reply;
         std::vector<ActorId>             pull;
+        if (!request.root.empty()) {
+            auto own = group_hashes(local);
+            if (root_hash(own) != request.root) {
+                reply.groups = std::move(own);
+            }
+            WireFormat::Scope scope(WireFormat::wire());
+            responder.send_response(reply,
+                                    MessageType::DfsSyncDigestReply,
+                                    SendMode::Focused,
+                                    MessageStatus::Response);
+            return;
+        }
+        if (!groups.empty()) {
+            std::erase_if(local, [&](const auto *digest) {
+                return !groups.contains(catalog_group(digest->owner_id));
+            });
+            // The next round goes on with the rest
+            if (local.size() > Dfs::CatalogOwnerLimit) {
+                local.resize(Dfs::CatalogOwnerLimit);
+            }
+        }
         const bool                       full_pull = !request.complete || local.size() > Dfs::CatalogOwnerLimit;
         if (local.size() > Dfs::CatalogOwnerLimit) {
             reply.full_catalog = true;
@@ -785,11 +965,11 @@ void DirsManager::network_request_digest(const Dfs::Packets::CatalogDigestReques
             std::map<ActorId, std::string> own;
             for (const auto &digest : request.owners)
                 remote.emplace(digest.owner_id, digest.digest);
-            for (const auto &digest : local) {
-                own.emplace(digest.owner_id, digest.digest);
-                const auto found = remote.find(digest.owner_id);
-                if (found == remote.end() || found->second != digest.digest)
-                    reply.mismatched.push_back(digest);
+            for (const auto *digest : local) {
+                own.emplace(digest->owner_id, digest->digest);
+                const auto found = remote.find(digest->owner_id);
+                if (found == remote.end() || found->second != digest->digest)
+                    reply.mismatched.push_back(*digest);
             }
             for (const auto &digest : request.owners) {
                 const auto found = own.find(digest.owner_id);
@@ -831,12 +1011,24 @@ void DirsManager::network_response_digest(std::string_view data, const Responder
         CatalogWork::Finish finish { *state, responder.message_id() };
         if (ticket->stopped() || !MessagePack::has_bounded_structure(data, 65536, 8192, 8))
             return;
-        const auto decoded = MessagePack::deserialize<Dfs::Packets::CatalogDigestReply>(data);
-        if (!decoded.has_value())
-            return;
+        auto decoded = MessagePack::deserialize<Dfs::Packets::CatalogDigestReply>(data);
+        if (!decoded.has_value()) {
+            auto legacy = MessagePack::deserialize<Dfs::Packets::LegacyCatalogDigestReply>(data);
+            if (!legacy.has_value()) {
+                return;
+            }
+            decoded = Dfs::Packets::CatalogDigestReply { .mismatched   = std::move(legacy.value().mismatched),
+                                                         .unknown      = std::move(legacy.value().unknown),
+                                                         .full_catalog = legacy.value().full_catalog };
+        }
         const auto &reply = decoded.value();
         if (!valid_digests(reply.mismatched) || !Dfs::valid_catalog_request({ .owners = reply.unknown })
-            || (reply.full_catalog && (!reply.mismatched.empty() || !reply.unknown.empty())))
+            || (reply.full_catalog && (!reply.mismatched.empty() || !reply.unknown.empty()))
+            || (!reply.groups.empty()
+                && (reply.groups.size() != Dfs::CatalogGroups || reply.full_catalog || !reply.mismatched.empty()
+                    || !std::ranges::all_of(reply.groups, [](const auto &group) {
+                           return hex_text(group, 16);
+                       }))))
             return;
         const std::set<ActorId> allowed(pending.request.owners.begin(), pending.request.owners.end());
         std::vector<ActorId>    owners;
@@ -852,7 +1044,11 @@ void DirsManager::network_response_digest(std::string_view data, const Responder
             digest_answered_.insert(pending.peer);
         }
         node->dfs()->mark_startup_sync_response();
-        if (reply.full_catalog)
+        if (!reply.groups.empty()) {
+            // The new request is for the same scope: this one must be over
+            state->finish(responder.message_id());
+            request_group_digests(pending.request.owners, reply.groups, responder);
+        } else if (reply.full_catalog)
             request_catalog_rows({ .owners = pending.request.owners }, responder);
         else if (!owners.empty())
             request_catalog_rows({ .owners = std::move(owners) }, responder);

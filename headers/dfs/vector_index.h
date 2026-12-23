@@ -37,6 +37,9 @@ namespace Dfs {
         std::expected<std::vector<DbRow>, std::string>              page(std::string_view prefix,
                                                                          std::string_view after,
                                                                          std::size_t      limit);
+        // Grows with every change of any vector on this node
+        static std::uint64_t                                        changes() noexcept;
+        static void                                                 note_change() noexcept;
         static std::string                                          key_hash(std::string_view primary);
         static std::string                                          row_hash(const DbRow& row);
         static bool                                                 valid_root(const VectorIndexRoot& root);

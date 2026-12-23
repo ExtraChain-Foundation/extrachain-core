@@ -130,6 +130,16 @@ fetch rows above the local watermark via 3.1.
 This is the fallback from §1: when nothing urgent is pending, reconcile in the background,
 at a low rate. It is what makes the design correct rather than hopeful.
 
+Built (`DfsSyncDigest`, every 30 s with one peer in turn). A peer with `dfs_catalog_root_v1`
+compares catalogues in three steps, and most rounds end after the first:
+
+1. one hash of the whole catalogue (or of the asked owners);
+2. when it differs, the hashes of 256 groups, by the first two characters of the owner;
+3. the digests of the owners in the groups that differ, at most 4096 a round.
+
+The digests of a node are computed once for all requests and again only after a change. While the
+catalogue keeps changing they take at most a tenth of a thread, and a client can get those of a moment ago.
+
 ### 3.3 An explicit urgent API for the messenger
 
 Something the client calls, in plain terms: "I need this vector now."

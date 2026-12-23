@@ -332,6 +332,7 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(SHADOW_RELAY_CAPABILITY),
                                                 std::string(WALLET_HISTORY_CAPABILITY),
                                                 std::string(SHADOW_INTENT_OFFER_CAPABILITY),
+                                                std::string(DFS_CATALOG_ROOT_CAPABILITY),
                                                 std::string(CHAIN_MODE_CAPABILITY) },
     };
     set_told_keeps_chain(context_.local_keeps_chain());
