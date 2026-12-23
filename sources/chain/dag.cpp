@@ -786,6 +786,9 @@ void Dag::set_mode(DagMode mode) {
     auto settings     = Utils::read_settings();
     settings.dag_mode = this->mode_;
     Utils::write_settings(settings);
+    if (node->network() != nullptr) {
+        node->network()->announce_chain_mode();
+    }
 }
 
 void Dag::force_full_mode() {

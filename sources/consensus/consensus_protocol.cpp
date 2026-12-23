@@ -637,6 +637,11 @@ namespace ExtraChain::Consensus {
         }
     }
 
+    const IntentEnvelope* IntentPool::find(const std::string& hash) const {
+        const auto found = entries_.find(hash);
+        return found == entries_.end() ? nullptr : &found->second.envelope;
+    }
+
     std::size_t IntentPool::size() const noexcept {
         return entries_.size();
     }

@@ -286,6 +286,24 @@ DfsMode NetworkService::local_dfs_mode() const {
     return node->dfs_service()->mode();
 }
 
+bool NetworkService::local_keeps_chain() const {
+    return node->dag() == nullptr || node->dag()->mode() != DagMode::Light;
+}
+
+void NetworkService::announce_chain_mode() {
+    const bool keeps = local_keeps_chain();
+    for (const auto &connection : connection_snapshot()) {
+        if (!connection->is_active() || connection->told_keeps_chain() == keeps
+            || !connection->peer_meta().supports_chain_mode()) {
+            continue;
+        }
+        connection->set_told_keeps_chain(keeps);
+        Responder responder(nullptr);
+        responder.add_identifier(connection->identifier());
+        send_message(keeps, MessageType::ChainMode, SendMode::Focused, MessageStatus::NoStatus, responder);
+    }
+}
+
 bool NetworkService::has_active_duplicate(std::string_view identifier, const SocketService *candidate) {
     // A peer that vanished without closing its link (a phone changing networks, a killed process) comes back
     // under the same signed identifier, while its old link still looks active until TCP gives up, about fifteen
@@ -637,6 +655,8 @@ void NetworkService::connectWsService(const std::shared_ptr<WebSocketService> &s
                 return;
             }
             check_connections_status();
+            // The mode can change between the handshake and here
+            announce_chain_mode();
             socket_activated_event_.publish(activated->ip(), activated->identifier());
             socket_ready_event_.publish();
 
@@ -1346,7 +1366,9 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         || message_type == MessageType::ConsensusProposal || message_type == MessageType::ConsensusVote
         || message_type == MessageType::ConsensusCertificate || message_type == MessageType::ConsensusTimeoutVote
         || message_type == MessageType::ConsensusTimeoutCertificate
-        || message_type == MessageType::ConsensusBatchRequest || message_type == MessageType::ConsensusSyncRequest;
+        || message_type == MessageType::ConsensusBatchRequest || message_type == MessageType::ConsensusSyncRequest
+        || message_type == MessageType::ConsensusIntentOffer
+        || message_type == MessageType::ConsensusIntentRequest;
     const bool high_priority_shadow_control =
         message_type == MessageType::ConsensusBootstrapRequest || message_type == MessageType::ConsensusRecovery
         || (message_type == MessageType::ConsensusRelay && non_serialized_message.data.size() <= 1024 * 1024);
@@ -1432,6 +1454,12 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         const bool new_actor = message_type == MessageType::NewActor;
         if (service->mode() == SocketMode::Light && send_mode != SendMode::Focused && !restricted_custom
             && !new_actor) {
+            ++skipped_light;
+            continue;
+        }
+        if (!service->keeps_chain() && send_mode != SendMode::Focused
+            && (message_type == MessageType::ConsensusIntent || message_type == MessageType::DagIntervalHash
+                || message_type == MessageType::DagTransaction)) {
             ++skipped_light;
             continue;
         }
@@ -1596,7 +1624,7 @@ void NetworkService::queue_live_dag_transaction_serial(Transaction              
         auto connections_locked = *connections_;
         for (const auto &service : *connections_locked) {
             if (service == nullptr || !service->is_active() || service->mode() == SocketMode::Light
-                || !service->peer_meta().supports_dag_tx_batch()) {
+                || !service->keeps_chain() || !service->peer_meta().supports_dag_tx_batch()) {
                 continue;
             }
             const auto identifier = service->identifier();
@@ -1882,7 +1910,7 @@ std::vector<std::string> NetworkService::active_full_peer_identifiers() const {
     identifiers.reserve(connections_snapshot.size());
     for (const auto &service : connections_snapshot) {
         if (service == nullptr || !service->is_active() || service->mode() != SocketMode::Full
-            || service->identifier().empty()) {
+            || !service->keeps_chain() || service->identifier().empty()) {
             continue;
         }
         identifiers.push_back(service->identifier());
@@ -1908,7 +1936,7 @@ std::vector<std::string> NetworkService::active_full_peers_with_capability(std::
     identifiers.reserve(connections_snapshot.size());
     for (const auto &service : connections_snapshot) {
         if (service == nullptr || !service->is_active() || service->mode() != SocketMode::Full
-            || service->peer_meta().update_required
+            || !service->keeps_chain() || service->peer_meta().update_required
             || !service->peer_meta().capabilities.contains(std::string(capability))) {
             continue;
         }
@@ -2129,6 +2157,10 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::DfsFileRemove:
         payload_limit = 4096;
         break;
+    case MessageType::ConsensusIntentOffer:
+    case MessageType::ConsensusIntentRequest:
+        payload_limit = 8 * 1024;
+        break;
     case MessageType::DfsVectorCreation:
         payload_limit = 256 * 1024;
         break;
@@ -2309,7 +2341,9 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::ConsensusBootstrapResponse:
     case MessageType::ConsensusRecovery:
     case MessageType::ConsensusStorageChallenge:
-    case MessageType::ConsensusStorageAnswer: {
+    case MessageType::ConsensusStorageAnswer:
+    case MessageType::ConsensusIntentOffer:
+    case MessageType::ConsensusIntentRequest: {
         if (node->consensus() != nullptr) {
             node->consensus()->receive_network_message(type, status, serialized, responder, identifier);
         }
@@ -2362,6 +2396,18 @@ void NetworkService::message_received(const std::string &message,
         break;
     }
 
+    case MessageType::ChainMode: {
+        const auto keeps = MessagePack::deserialize<bool>(serialized);
+        if (status != MessageStatus::NoStatus || !keeps.has_value()) {
+            break;
+        }
+        for (const auto &connection : connection_snapshot()) {
+            if (connection->identifier() == identifier) {
+                connection->set_keeps_chain(keeps.value());
+            }
+        }
+        break;
+    }
     case MessageType::ShareConnections: {
         if (status == MessageStatus::Request) {
             eLog("Achieved ShareConnections(Request) {}", message_id);
@@ -3183,9 +3229,10 @@ void NetworkService::message_received(const std::string &message,
     }
 
     default: {
-        eCritical("[NetworkService/messageReceived] Not supported message type: {} ({})",
-                  type,
-                  std::to_underlying(type));
+        // A newer peer may know more types than this node
+        eLog("[NetworkService/messageReceived] Not supported message type: {} ({})",
+             type,
+             std::to_underlying(type));
         break;
     }
     }

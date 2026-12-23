@@ -265,6 +265,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/chat/message.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/wasm_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/relay_service.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/intent_offers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/relay_transport.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_engine.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_protocol.cpp

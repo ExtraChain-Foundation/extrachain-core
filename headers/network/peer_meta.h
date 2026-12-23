@@ -30,6 +30,11 @@ inline constexpr std::string_view TOKEN_MIGRATION_CAPABILITY  = "contract_token_
 inline constexpr std::string_view DAG_REPAIR_CAPABILITY       = "dag_repair_v1";
 inline constexpr std::string_view SHADOW_RELAY_CAPABILITY     = "shadow_relay_v1";
 inline constexpr std::string_view WALLET_HISTORY_CAPABILITY   = "wallet_history_v1";
+inline constexpr std::string_view SHADOW_INTENT_OFFER_CAPABILITY = "shadow_intent_offer_v1";
+// The peer reads ChainMode. LIGHT_CHAIN comes from one that keeps no chain: it can neither use nor answer
+// the traffic of the consensus
+inline constexpr std::string_view CHAIN_MODE_CAPABILITY  = "chain_mode_v1";
+inline constexpr std::string_view LIGHT_CHAIN_CAPABILITY = "light_chain_v1";
 // v5 also shipped a nine-field mining epoch; v6 kept ten fields and counted mining epochs in heights.
 // v7 batches carry their parent block time and mining epochs follow it. v8 votes have a weight and one
 // view number for the whole epoch, and a block is final after three consecutive views. v9 has no
@@ -93,6 +98,10 @@ struct PeerMeta {
 
     bool supports_dag_repair() const {
         return capabilities.contains(std::string(DAG_REPAIR_CAPABILITY));
+    }
+
+    bool supports_chain_mode() const {
+        return capabilities.contains(std::string(CHAIN_MODE_CAPABILITY));
     }
 
     bool supports_shadow_consensus() const {

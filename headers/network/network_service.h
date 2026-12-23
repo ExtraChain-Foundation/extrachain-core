@@ -379,6 +379,8 @@ public:
     // Active peers that answer data requests: a peer awaiting an update only reads
     std::vector<std::string> active_data_peer_identifiers() const;
     std::vector<std::string> active_full_peer_identifiers() const;
+    // Tells each peer once that this node began or stopped to keep the chain
+    void announce_chain_mode();
     // Messages waiting in the outbound queue to this peer, or nothing when it is not connected
     std::optional<std::size_t> queued_messages(std::string_view identifier) const;
     std::vector<std::string> active_full_peers_with_capability(std::string_view capability) const;
@@ -465,6 +467,7 @@ public:
     void                      adopt_network_id(const ActorId& network_id) override;
     [[nodiscard]] std::string local_node_identifier() const override;
     [[nodiscard]] DfsMode     local_dfs_mode() const override;
+    [[nodiscard]] bool                                  local_keeps_chain() const override;
     [[nodiscard]] std::optional<Actor<KeyPublic>>       local_system_actor() const override;
     [[nodiscard]] std::string                           local_node_nonce() const override;
     std::expected<Signature, Cryptography::CryptoError> sign_handshake(const Bytes& transcript) const override;

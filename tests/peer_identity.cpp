@@ -49,6 +49,10 @@ namespace {
         DfsMode local_dfs_mode() const override {
             return DfsMode::Full;
         }
+        bool keeps_chain = true;
+        bool local_keeps_chain() const override {
+            return keeps_chain;
+        }
         bool has_active_duplicate(std::string_view, const SocketService*) override {
             ++duplicate_checks;
             return false;
@@ -112,6 +116,10 @@ namespace {
             peer_meta_.capabilities.insert(std::string(SHADOW_CONSENSUS_CAPABILITY));
             activated_.store(true);
             mode_ = SocketMode::Full;
+        }
+        void join(std::string identifier) {
+            identifier_ = std::move(identifier);
+            activated_.store(true);
         }
         void send_message(std::span<const std::uint8_t> bytes, Priority) override {
             if (bytes.size() < crypto_sign_BYTES)
@@ -215,6 +223,20 @@ int main() {
     TEST_REQUIRE(!Network::peer_identifier(PublicKey { }, bob.nonce).has_value());
     TEST_REQUIRE(!incoming->peer_meta().update_required && incoming->peer_meta().authenticated);
     {
+        // A light client says in its handshake that it keeps no chain
+        TEST_REQUIRE(incoming->keeps_chain() && outgoing->told_keeps_chain());
+        Context server, phone;
+        phone.keeps_chain = false;
+        auto to_phone     = std::make_shared<Socket>(server);
+        auto to_server    = std::make_shared<Socket>(phone);
+        pair(*to_phone, *to_server);
+        TEST_REQUIRE(to_phone->check_first_message(Json::deserialize<SocketService::HandshakeMessage>(
+                                                       ByteArray(to_server->generate_first_message()).toString())
+                                                       .value()));
+        TEST_REQUIRE(!to_phone->keeps_chain() && !to_server->told_keeps_chain());
+        TEST_REQUIRE(to_phone->peer_meta().supports_shadow_consensus());
+    }
+    {
         Context current, old;
         auto    current_socket = std::make_shared<Socket>(current);
         auto    old_socket     = std::make_shared<Socket>(old);
@@ -298,7 +320,7 @@ int main() {
         TEST_REQUIRE(updated->check_first_message(full));
         TEST_REQUIRE(updated->peer_meta().supports_shadow_consensus());
     }
-    for (int type = 120; type <= 135; ++type) {
+    for (int type = 120; type <= 139; ++type) {
         for (const auto status : { MessageStatus::NoStatus, MessageStatus::Request, MessageStatus::Response }) {
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(static_cast<MessageType>(type), status, true));
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(static_cast<MessageType>(type), status, false));
@@ -312,7 +334,8 @@ int main() {
                              MessageType::DfsDictionaryAdd,
                              MessageType::DfsCollectionRowChange,
                              MessageType::TokenMigrationReadiness,
-                             MessageType::ShareConnections }) {
+                             MessageType::ShareConnections,
+                             MessageType::ChainMode }) {
         for (const auto status : { MessageStatus::NoStatus, MessageStatus::Request, MessageStatus::Response }) {
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(type, status, true));
             TEST_REQUIRE(!Network::restricted_peer_message_allowed(type, status, false));
@@ -422,6 +445,39 @@ int main() {
             [&](const NetworkPackageStorage&, const CustomMessage&) {
                 ++delivered;
             });
+        {
+            // The mode of a peer can change while the link lives
+            auto peer = std::make_shared<Socket>(*node->network());
+            peer->join(std::string(64, 'e'));
+            {
+                auto connections = *node->network()->connections();
+                connections->insert(peer);
+            }
+            const auto mode = [&](bool keeps) {
+                const auto body      = make_init_message(MessagePack::serialize(keeps),
+                                                    SendMode::Focused,
+                                                    MessageType::ChainMode,
+                                                    MessageStatus::NoStatus,
+                                                    source.id(),
+                                                    "",
+                                                    peer->identifier());
+                const auto signature = source.key().sign(ByteArray(body.calculate_hash()).toBytes()).value();
+                node->network()->message_received(body.serialize() + ByteArray(signature).toString(),
+                                                  "127.0.0.1",
+                                                  peer->identifier());
+            };
+            const auto listed = [&] {
+                const auto peers = node->network()->active_full_peer_identifiers();
+                return std::ranges::find(peers, peer->identifier()) != peers.end();
+            };
+            TEST_REQUIRE(listed());
+            mode(false);
+            TEST_REQUIRE(!peer->keeps_chain() && !listed());
+            mode(true);
+            TEST_REQUIRE(peer->keeps_chain() && listed());
+            auto connections = *node->network()->connections();
+            connections->erase(peer);
+        }
         const auto packet = [&]() {
             const auto body      = make_init_message(MessagePack::serialize(CustomMessage { source.id(), "test" }),
                                                      SendMode::Focused,

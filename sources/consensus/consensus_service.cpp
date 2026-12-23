@@ -417,6 +417,9 @@ namespace ExtraChain::Consensus {
             }
             queue_next_checkpoint();
         });
+        intent_fetch_task_    = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
+            retry_intent_fetches();
+        });
         start_storage_work();
         connections_.emplace_back(node_.network()->socket_activated_event().subscribe(
             [this](const std::string&, const std::string& identifier) {
@@ -527,6 +530,11 @@ namespace ExtraChain::Consensus {
             intent_batch_task_->cancel();
         }
         intent_batch_task_.reset();
+        if (intent_fetch_task_) {
+            intent_fetch_task_->cancel();
+        }
+        intent_fetch_task_.reset();
+        intent_fetches_.clear();
         consensus_.reset();
         pending_activation_section_.reset();
         applied_checkpoint_.reset();
@@ -697,7 +705,21 @@ namespace ExtraChain::Consensus {
         case MessageType::ConsensusIntent: {
             const auto value = MessagePack::deserialize<IntentEnvelope>(serialized);
             if (status == MessageStatus::NoStatus && value.has_value()) {
-                receive_intent(value.value());
+                receive_intent(value.value(), peer_identifier);
+            }
+            break;
+        }
+        case MessageType::ConsensusIntentOffer: {
+            const auto value = MessagePack::deserialize<std::vector<std::string>>(serialized);
+            if (status == MessageStatus::NoStatus && value.has_value()) {
+                receive_intent_offer(value.value(), peer_identifier);
+            }
+            break;
+        }
+        case MessageType::ConsensusIntentRequest: {
+            const auto value = MessagePack::deserialize<std::vector<std::string>>(serialized);
+            if (status == MessageStatus::Request && value.has_value()) {
+                receive_intent_request(value.value(), peer_identifier);
             }
             break;
         }
@@ -1813,14 +1835,21 @@ namespace ExtraChain::Consensus {
                                 MessageStatus::Response);
     }
 
-    void ConsensusService::receive_intent(const IntentEnvelope& envelope) {
+    void ConsensusService::receive_intent(const IntentEnvelope& envelope, std::string_view peer_identifier) {
         std::lock_guard lock(mutex_);
         if (node_.dag()->mode() == DagMode::Light)
             return;
-        const auto accepted = accept_intent(envelope, !relay_context_.has_value());
-        if (accepted.has_value() || accepted.error() == ConsensusError::DuplicateIntent)
-            return;
         const auto hash = hash_intent(envelope.intent);
+        const bool held = intent_pool_.find(hash) != nullptr;
+        intent_fetches_.erase(hash);
+        const auto accepted = accept_intent(envelope, false);
+        if (accepted.has_value() || accepted.error() == ConsensusError::DuplicateIntent) {
+            // The relay forwards what came through it
+            if (accepted.has_value() && !held && !relay_context_.has_value()) {
+                share_intent(envelope, peer_identifier);
+            }
+            return;
+        }
         // A late copy of a request final or expired here, or one this node cannot check while it catches up: a
         // phone behind took and sent again requests of the last minutes, and each validator warned of each of them
         const auto committed = committed_nonces_.find(envelope.intent.sender);
@@ -2009,14 +2038,7 @@ namespace ExtraChain::Consensus {
         }
         // Receivers ignore an intent that they already hold (DuplicateIntent).
         for (const auto& envelope : pending) {
-            if (!send_relay(MessageType::ConsensusIntent,
-                            MessageStatus::NoStatus,
-                            MessagePack::serialize(envelope))) {
-                node_.network()->send_message(envelope,
-                                              MessageType::ConsensusIntent,
-                                              SendMode::Broadcast,
-                                              MessageStatus::NoStatus);
-            }
+            share_intent(envelope);
         }
     }
 
@@ -2269,14 +2291,8 @@ namespace ExtraChain::Consensus {
             intent_pool_.erase({ hash });
             return std::unexpected(stored.error());
         }
-        if (broadcast
-            && !send_relay(MessageType::ConsensusIntent,
-                           MessageStatus::NoStatus,
-                           MessagePack::serialize(envelope))) {
-            node_.network()->send_message(envelope,
-                                          MessageType::ConsensusIntent,
-                                          SendMode::Broadcast,
-                                          MessageStatus::NoStatus);
+        if (broadcast) {
+            share_intent(envelope);
         }
         if (!light) {
             if (intent_batch_task_)

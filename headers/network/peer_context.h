@@ -44,6 +44,10 @@ public:
     [[nodiscard]] virtual std::string                           local_node_nonce() const                      = 0;
     virtual std::expected<Signature, Cryptography::CryptoError> sign_handshake(const Bytes& transcript) const = 0;
     [[nodiscard]] virtual DfsMode                  local_dfs_mode() const                               = 0;
+    // A light client keeps no chain: its peers send it no consensus traffic
+    [[nodiscard]] virtual bool local_keeps_chain() const {
+        return true;
+    }
     [[nodiscard]] virtual bool                     has_active_duplicate(std::string_view     identifier,
                                                                         const SocketService* candidate) = 0;
     [[nodiscard]] virtual int                      active_peer_count() const                            = 0;

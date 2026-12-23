@@ -113,7 +113,9 @@ namespace ExtraChain::Consensus {
         void receive_bootstrap_request(const ShadowBootstrapRequest& request,
                                        const Responder&              responder,
                                        std::string_view              peer_identifier);
-        void receive_intent(const IntentEnvelope& envelope);
+        void receive_intent(const IntentEnvelope& envelope, std::string_view peer_identifier = {});
+        void receive_intent_offer(const std::vector<std::string>& hashes, std::string_view peer);
+        void receive_intent_request(const std::vector<std::string>& hashes, std::string_view peer);
         void receive_storage_challenge(const PackedChallenge& challenge, const Responder& responder);
         void receive_storage_answer(const PackedAnswer& answer);
 
@@ -357,6 +359,11 @@ namespace ExtraChain::Consensus {
             const IntentEnvelope&                   envelope,
             bool                                    broadcast,
             std::optional<IntentStore::LocalIntent> local = std::nullopt);
+        // To every full peer but \p source, which sent it
+        void               share_intent(const IntentEnvelope& envelope, std::string_view source = {});
+        [[nodiscard]] bool holds_intent(const std::string& hash) const;
+        void               request_intents(const std::vector<std::string>& hashes, const std::string& peer);
+        void               retry_intent_fetches();
         void replace_displaced(const IntentStore::DisplacedIntent&       displaced,
                                const std::optional<Actor<KeyPrivate>>& signer);
         [[nodiscard]] std::expected<void, ConsensusError> admit_request(const IntentEnvelope& envelope) const;
@@ -608,6 +615,14 @@ namespace ExtraChain::Consensus {
         std::optional<SeenRank>                                       lowest_seen_rank_;
         std::shared_ptr<Core::DeadlineTask>                           proposal_window_task_;
         std::shared_ptr<Core::DeadlineTask>                           intent_batch_task_;
+        // The large intents that a peer was asked for, and who else offered them
+        struct IntentFetch {
+            std::string                           peer;
+            std::chrono::steady_clock::time_point sent;
+            std::vector<std::string>              others;
+        };
+        std::map<std::string, IntentFetch>                            intent_fetches_;
+        std::shared_ptr<Core::DeadlineTask>                           intent_fetch_task_;
         std::vector<boost::signals2::scoped_connection>               connections_;
         Core::Event<const FinalizedCheckpoint&>                       finalized_event_;
         Core::Event<const ShadowBootstrapResponse&, std::string_view> bootstrap_event_;

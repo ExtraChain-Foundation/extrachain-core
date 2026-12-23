@@ -101,6 +101,22 @@ bool SocketService::is_closed() const noexcept {
     return closed_.load(std::memory_order_acquire);
 }
 
+bool SocketService::keeps_chain() const noexcept {
+    return keeps_chain_.load(std::memory_order_acquire);
+}
+
+void SocketService::set_keeps_chain(bool value) noexcept {
+    keeps_chain_.store(value, std::memory_order_release);
+}
+
+bool SocketService::told_keeps_chain() const noexcept {
+    return told_keeps_.load(std::memory_order_acquire);
+}
+
+void SocketService::set_told_keeps_chain(bool value) noexcept {
+    told_keeps_.store(value, std::memory_order_release);
+}
+
 std::size_t SocketService::queue_size() const {
     std::scoped_lock lock(queue_mutex_);
     return high_queue_.size() + normal_queue_.size() + low_queue_.size();
@@ -181,6 +197,7 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
                  identifier_,
                  extrachain_node_version);
     }
+    set_keeps_chain(!peer_meta_.capabilities.contains(std::string(LIGHT_CHAIN_CAPABILITY)));
     if (handshake.socket_mode == SocketMode::Light || peer_meta_.update_required) {
         mode_ = SocketMode::Light;
     }
@@ -313,8 +330,14 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(DAG_REPAIR_CAPABILITY),
                                                 std::string(SHADOW_CONSENSUS_CAPABILITY),
                                                 std::string(SHADOW_RELAY_CAPABILITY),
-                                                std::string(WALLET_HISTORY_CAPABILITY) },
+                                                std::string(WALLET_HISTORY_CAPABILITY),
+                                                std::string(SHADOW_INTENT_OFFER_CAPABILITY),
+                                                std::string(CHAIN_MODE_CAPABILITY) },
     };
+    set_told_keeps_chain(context_.local_keeps_chain());
+    if (!told_keeps_chain()) {
+        message.capabilities.value().emplace(LIGHT_CHAIN_CAPABILITY);
+    }
     for (const auto capability : SHADOW_OLD_DATA_CAPABILITIES) {
         message.capabilities.value().emplace(capability);
     }

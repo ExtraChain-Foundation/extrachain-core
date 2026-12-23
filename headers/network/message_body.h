@@ -115,6 +115,7 @@ enum class MessageType {
     RequestListNodes     = 112,
 
     ShareConnections = 113,
+    ChainMode        = 114, // bool: the sender keeps the chain
 
     ConsensusChallenge          = 120,
     ConsensusAuthentication     = 121,
@@ -134,6 +135,8 @@ enum class MessageType {
     ConsensusRelay              = 135,
     ConsensusStorageChallenge   = 136,
     ConsensusStorageAnswer      = 137,
+    ConsensusIntentOffer        = 138, // NoStatus: hashes of the large intents that the sender holds
+    ConsensusIntentRequest      = 139, // Request: those of them that the receiver lacks
 
     Unknown = 250
 };

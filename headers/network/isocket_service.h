@@ -113,6 +113,11 @@ public:
     [[nodiscard]] std::uint64_t             timestamp() const noexcept;
     [[nodiscard]] const PeerMeta&           peer_meta() const noexcept;
     [[nodiscard]] bool                      is_closed() const noexcept;
+    [[nodiscard]] bool                      keeps_chain() const noexcept;
+    void                                    set_keeps_chain(bool value) noexcept;
+    // Whether the peer was last told that this node keeps the chain
+    [[nodiscard]] bool                      told_keeps_chain() const noexcept;
+    void                                    set_told_keeps_chain(bool value) noexcept;
     [[nodiscard]] std::size_t               queue_size() const;
 
     void set_constant(bool constant) noexcept;
@@ -159,6 +164,8 @@ protected:
     std::atomic_bool          disconnected_ = false;
     std::atomic_bool          constant_     = false;
     std::atomic_bool          closed_       = false;
+    std::atomic_bool          keeps_chain_  = true;
+    std::atomic_bool          told_keeps_   = true;
     std::atomic<std::int64_t> bytes_incoming_ { 0 };
     std::atomic<std::int64_t> last_incoming_ms_ { steady_now_ms() };
     std::atomic<std::int64_t> bytes_outgoing_ { 0 };
