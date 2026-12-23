@@ -44,6 +44,9 @@ namespace ExtraChain::Consensus {
         // The time of one unit until the node measured it (i9-13900KF: 6 s fast, 33 s light).
         constexpr std::uint64_t AssumedFastUnitMs  = 15'000;
         constexpr std::uint64_t AssumedLightUnitMs = 90'000;
+        // The checks of a round take a minute of half an hour. Between them RandomX would hold 320 MB for nothing,
+        // and the fast mode is ready again in 5-9 s
+        constexpr auto EngineIdle = std::chrono::minutes(1);
 
         long long elapsed_ms(std::chrono::steady_clock::time_point from) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from)
@@ -203,9 +206,16 @@ namespace ExtraChain::Consensus {
                 std::function<void()> job;
                 {
                     std::unique_lock lock(mutex);
-                    wake.wait(lock, [this] {
+                    const auto       ready = [this] {
                         return stopping || !jobs.empty();
-                    });
+                    };
+                    if (engine && !wake.wait_for(lock, EngineIdle, ready)) {
+                        lock.unlock();
+                        engine.reset();
+                        eLog("[Storage] RandomX is released until the next check");
+                        continue;
+                    }
+                    wake.wait(lock, ready);
                     if (stopping)
                         return;
                     job = std::move(jobs.front());
@@ -325,11 +335,11 @@ namespace ExtraChain::Consensus {
         // Worker only: makes the unit again and compares the blocks of the answer. Without the unit there
         // is no result: a failure would count against an honest participant.
         void verify(const PendingCheck& check, std::vector<std::string> blocks) {
-            const auto started    = std::chrono::steady_clock::now();
-            auto*      engine_ptr = prepare_engine();
+            auto* engine_ptr = prepare_engine();
             if (engine_ptr == nullptr)
                 return;
-            const auto unit = engine_ptr->unit(check.key.lanes,
+            const auto started = std::chrono::steady_clock::now();
+            const auto unit    = engine_ptr->unit(check.key.lanes,
                                                check.key.programs,
                                                check.key.network,
                                                check.key.participant,

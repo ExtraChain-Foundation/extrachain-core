@@ -10,7 +10,8 @@ permission: each node checks the requests by the stake rules.
 - ExC on the system account of the node. The system account signs the deposit, the storage requests,
   and the exit.
 - For the weight after the bootstrap epochs: disk space for the packed units (64 MiB for each unit)
-  and memory for the RandomX dataset (288 MiB in fast mode).
+  and memory for the RandomX dataset (288 MiB in fast mode). The node takes this memory for the checks of a
+  round and gives it back a minute after the last one.
 
 ## Enter
 
