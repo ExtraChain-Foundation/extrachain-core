@@ -120,7 +120,7 @@ namespace ExtraChain::Consensus {
             if (hash.size() != 64 || !included.insert(hash).second)
                 continue;
             auto receipt = consensus_->engine().transaction_inclusion_proof(hash);
-            // A transfer beyond the balance is in its batch as refused
+            // A refused request is in its batch under another leaf
             if (receipt.has_value() && !receipt.value().has_value())
                 receipt = consensus_->engine().transaction_inclusion_proof(rejected_intent_leaf(hash));
             if (receipt.has_value() && receipt.value().has_value())

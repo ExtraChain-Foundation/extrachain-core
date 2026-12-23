@@ -419,6 +419,9 @@ int main() {
     check("only a contract request can become a rejection",
           verify_materialized_intent(rejected_call_tx, Utils::to_base64(contract_sender.key().public_key()))
               && !verify_materialized_intent(rejected_transfer_tx, sender_public_key));
+    check("the batch commits to a refused contract request under another leaf",
+          consensus_transaction_hash(rejected_call_tx) == rejected_intent_leaf(rejected_call_tx.request_hash())
+              && consensus_transaction_hash(pending_call_tx.value()) == pending_call_tx.value().request_hash());
     check("the DAG transaction hash binds the computed result",
           pending_call_tx.has_value() && completed_call_tx.has_value()
               && pending_call_tx.value().hash() != completed_call_tx.value().hash()
@@ -519,6 +522,24 @@ int main() {
                   .has_value());
     }
     {
+        // The proof of the leaf is all that a light client gets: a refused call must not look like a finished one
+        IntentStore light_store(store_root / "light.sqlite");
+        const auto  call_hash = hash_intent(signed_contract_call.value());
+        const auto  proven =
+            light_store.open().has_value()
+            && light_store.put({ .intent = signed_contract_call.value(), .metadata = call_a }).has_value()
+            && light_store
+                   .apply_verified_light_state({ { contract_sender.id(), 1 } },
+                                               { TransactionInclusionProofV1 {
+                                                   .transaction_hash =
+                                                       consensus_transaction_hash(rejected_call_tx) } })
+                   .has_value();
+        const auto light_receipt = light_store.receipt(call_hash);
+        check("a light client sees a refused contract request as refused",
+              proven && light_receipt.has_value() && light_receipt.value().has_value()
+                  && light_receipt.value().value().status == IntentStatus::Rejected
+                  && light_receipt.value().value().error == ConsensusError::InvalidIntent);
+
         IntentStore store(store_path);
         check("intent store opens with a durable WAL", store.open().has_value());
         check("intent store persists an accepted intent", store.put(first_envelope).has_value());

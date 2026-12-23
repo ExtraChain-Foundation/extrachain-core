@@ -852,8 +852,9 @@ namespace ExtraChain::Consensus {
                 .intent_hash      = hash,
                 .status           = refused ? IntentStatus::Rejected : IntentStatus::Finalized,
                 .consensus_height = proof.height,
-                .error            = !refused                               ? ConsensusError::NotReady
+                .error            = !refused                                 ? ConsensusError::NotReady
                                     : operation == IntentOperation::Transfer ? ConsensusError::InsufficientFunds
+                                    : is_contract_operation(operation)       ? ConsensusError::InvalidIntent
                                                                              : ConsensusError::InvalidProof,
             };
             if (!database_->replace("consensus_intent_receipts",

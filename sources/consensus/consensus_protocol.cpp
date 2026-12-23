@@ -396,10 +396,7 @@ namespace ExtraChain::Consensus {
             return transaction.hash();
         }
         const auto hash = hash_intent(envelope.value().intent);
-        return transaction.type() == TransactionType::TransferRejected
-                       || transaction.type() == TransactionType::MiningRejected
-                   ? rejected_intent_leaf(hash)
-                   : hash;
+        return is_rejection(transaction.type()) ? rejected_intent_leaf(hash) : hash;
     }
 
     std::string rejected_intent_leaf(std::string_view intent_hash) {

@@ -73,6 +73,12 @@ constexpr bool is_contract_transaction(TransactionType type) {
            || type == TransactionType::ContractUpgrade;
 }
 
+// An ordered request that failed: it only uses its nonce.
+constexpr bool is_rejection(TransactionType type) {
+    return type == TransactionType::ContractRejected || type == TransactionType::TransferRejected
+           || type == TransactionType::MiningRejected;
+}
+
 constexpr bool is_token_migration_transaction(TransactionType type) {
     return type == TransactionType::TokenMigration;
 }

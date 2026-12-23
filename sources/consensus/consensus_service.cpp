@@ -4914,8 +4914,7 @@ namespace ExtraChain::Consensus {
                 // A failed contract request, a transfer beyond the balance or a request the mining state refused
                 // uses its nonce, so its sender can continue.
                 const bool refused = transaction.type() == TransactionType::TransferRejected;
-                const bool failed  = refused || transaction.type() == TransactionType::ContractRejected
-                                    || transaction.type() == TransactionType::MiningRejected;
+                const bool failed  = is_rejection(transaction.type());
                 result.emplace_back(envelope.value(),
                                     IntentReceipt {
                                         .intent_hash = hash_intent(envelope.value().intent),

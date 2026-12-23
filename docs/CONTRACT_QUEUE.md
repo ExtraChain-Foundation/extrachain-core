@@ -108,8 +108,6 @@ but they also waited for the missing leader.
 - In one run, a validator waited for the module of a new contract that its peers did not send, and
   was five heights behind. A run before the queue has the same type of errors. The cause in the
   file delivery is not known.
-- A Light client has only an inclusion proof of the request. It shows `Finalized` for a rejected
-  request too. A proof of the result needs a change of the transaction commitment.
 - A request for a contract that does not exist waits until it expires, and the next requests of
   its sender wait too.
 
