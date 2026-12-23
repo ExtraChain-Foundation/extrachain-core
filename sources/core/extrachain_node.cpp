@@ -1114,6 +1114,8 @@ namespace ExtraChain::Core {
             ready_timer_ = DeadlineTask::create(serial_executor(), [this] {
                 if (network_service_) {
                     network_service_->start_network();
+                    // The timer had its first turn 5 s after the launch, and 30 s later when no account was in yet
+                    network_service_->connect_network();
                 }
                 eInfo("Your node successfully started");
                 ready_event_.publish();

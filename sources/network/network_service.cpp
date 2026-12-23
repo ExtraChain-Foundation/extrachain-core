@@ -582,7 +582,11 @@ void NetworkService::reconnection() {
 
     if (address_book_.tried_count() + address_book_.new_count() == 0) {
         for (const auto &seed : seed_addresses_) {
-            learn_address(seed, seed);
+            // A seed is this node's own setting: the checks of a peer's word dropped one like 127.0.0.1:17600
+            const auto endpoint = Network::parse_endpoint(seed, ExtraChain::Core::DefaultPeerPort);
+            if (endpoint.has_value()) {
+                address_book_.learned(endpoint.value());
+            }
         }
     }
 
