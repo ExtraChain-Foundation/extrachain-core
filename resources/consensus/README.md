@@ -6,7 +6,6 @@ carries (`cmake/ExtraChainConsensusDocuments.cmake`). A debug build or a build w
 network document. A node of that network then needs no `consensus/start.msgpack` in its profile,
 and a document in the profile cannot replace the built-in one.
 
-The test network document starts protocol 9 at section 603620 after the boundary 603600: four
-first participants of 1 ExC, weight by stake for 10,000 epochs, and the long test emission
-(start document hash `46020412841bf798…`). The main network document needs the values of the
-owner (`docs/OPEN_CONSENSUS.md`).
+The test network document starts protocol 9 at section 2604580 after the boundary 2604560: four
+first participants of 1 ExC, epochs of one hour, and weight by stake alone for the first 24 epochs.
+The main network document needs the values of the owner (`docs/OPEN_CONSENSUS.md`).
