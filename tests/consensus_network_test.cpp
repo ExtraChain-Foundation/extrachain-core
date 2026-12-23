@@ -1021,9 +1021,20 @@ int main() {
     longer.next_validators.epoch_duration_ms = std::numeric_limits<std::uint64_t>::max();
     check("light client refuses an epoch of another duration",
           !light_client.value().start_epoch(longer).has_value());
+    const auto first_epoch = light_client.value().active_validators();
+    check("light client remembers the checked seats of the active epoch", first_epoch.remembered_seats() > 0);
     check("light client starts the second epoch from the final last block",
           light_client.value().start_epoch(second_start).has_value()
               && light_client.value().active_validators().document().epoch == 2);
+    check("light client forgets the seats of the ended epoch", first_epoch.remembered_seats() == 0);
+    const auto old_proofs = engines.front()->finality_proofs_after(0, 10);
+    check("light client checks the proofs of the ended epoch and keeps nothing of them",
+          old_proofs.has_value() && old_proofs.value().size() > 1
+              && std::ranges::all_of(old_proofs.value(),
+                                     [&](const auto& proof) {
+                                         return light_client.value().verify_finality_proof(proof);
+                                     })
+              && first_epoch.remembered_seats() == 0);
     auto                   paged = LightClientVerifier::bootstrap(start);
     BootstrapHistoryPageV1 history { .network_id          = network.id(),
                                      .start_document_hash = hash_start_document(start),

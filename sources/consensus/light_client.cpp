@@ -162,7 +162,11 @@ namespace ExtraChain::Consensus {
             if (proof_cache_->proofs.contains(key))
                 return true;
         }
-        if (!Consensus::verify_finality_proof(proof, validators, bootstrap))
+        const auto valid = Consensus::verify_finality_proof(proof, validators, bootstrap);
+        // Only the active epoch keeps its checked seats: with those of each epoch a node grew by 0.9 MB an hour
+        if (&validators != &active_)
+            validators.forget_seats();
+        if (!valid)
             return false;
         std::lock_guard lock(proof_cache_->mutex);
         if (proof_cache_->proofs.size() >= ProofCache::MaximumEntries)
@@ -243,6 +247,7 @@ namespace ExtraChain::Consensus {
                                                                        last.header.height });
         if (history_ == LightHistory::Recent && historical_validators_.size() > LightKeptEpochs)
             historical_validators_.erase(historical_validators_.begin());
+        active_.forget_seats();
         active_              = set.value();
         active_bootstrap_    = bootstrap.value();
         trusted_epoch_       = active_.document().epoch;

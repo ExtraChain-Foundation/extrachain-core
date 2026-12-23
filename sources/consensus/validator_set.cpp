@@ -201,6 +201,17 @@ namespace ExtraChain::Consensus {
         return Sortition::priority(Vrf::proof_to_hash(proof).value(), count);
     }
 
+    void ValidatorSetView::forget_seats() const {
+        std::lock_guard lock(seat_cache_->mutex);
+        // A clear would keep the buckets
+        seat_cache_->seats = {};
+    }
+
+    std::size_t ValidatorSetView::remembered_seats() const {
+        std::lock_guard lock(seat_cache_->mutex);
+        return seat_cache_->seats.size();
+    }
+
     bool ValidatorSetView::has_quorum(std::uint64_t seats) const noexcept {
         return seats >= quorum_seats_;
     }

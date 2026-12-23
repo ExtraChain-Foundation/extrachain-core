@@ -50,6 +50,9 @@ namespace ExtraChain::Consensus {
                                                 std::string_view       proof) const;
         // Below the expected seats each unit of weight is a seat, so the quorum is the same share of the weight.
         [[nodiscard]] bool        has_quorum(std::uint64_t seats) const noexcept;
+        // Drops the checked proofs of this view and of its copies: the epoch is over
+        void                      forget_seats() const;
+        [[nodiscard]] std::size_t remembered_seats() const;
 
     private:
         struct SeatCache;
