@@ -4141,12 +4141,15 @@ void Dag::start_sync() {
 
 void Dag::start_check() {
     if (mode_ == DagMode::Light) {
-        Responder peers(node->network());
-        for (const auto &identifier : node->network()->active_full_peer_identifiers()) {
-            peers.add_identifier(identifier);
-            if (peers.identifiers().size() == 3) {
-                break;
-            }
+        Responder  peers(node->network());
+        const auto known = node->network()->active_full_peer_identifiers();
+        // Each answer carries every balance of the network. While a transfer waits they come every 3 s, and one
+        // peer at a time is enough: a silent one gives way to the next
+        const bool        recent = node->consensus() != nullptr && node->consensus()->light_snapshot_recent();
+        const std::size_t wanted = std::min<std::size_t>(recent ? 1 : 3, known.size());
+        const auto        first  = recent ? light_peer_turn_.fetch_add(1) : 0;
+        for (std::size_t index = 0; index < wanted; ++index) {
+            peers.add_identifier(known[(first + index) % known.size()]);
         }
         request_light(peers);
         return;

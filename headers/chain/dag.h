@@ -970,6 +970,7 @@ private:
     };
     std::mutex                          light_response_mutex_;
     std::optional<PendingLightResponse> pending_light_response_;
+    std::atomic<std::size_t>            light_peer_turn_ { 0 };
     bool                                matches_light_response(const Responder &responder) const;
 
     rustex::mutex<std::set<Transaction>> cached_txs_; // Transactions cached during synchronization

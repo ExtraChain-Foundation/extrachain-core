@@ -148,6 +148,8 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] std::optional<std::uint64_t> verified_light_section() const;
         // A light client gets no balances pushed: whether it should ask for a snapshot now
         [[nodiscard]] bool light_refresh_due();
+        // A snapshot came within the last minute
+        [[nodiscard]] bool                   light_snapshot_recent() const;
         bool                                 watch_light_contract(const ActorId& contract);
         std::expected<Contracts::ContractRecord, Contracts::ContractFailure> light_contract(
             std::string_view contract_id) const;

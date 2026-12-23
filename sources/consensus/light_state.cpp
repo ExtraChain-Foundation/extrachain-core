@@ -314,6 +314,12 @@ namespace ExtraChain::Consensus {
         return true;
     }
 
+    bool ConsensusService::light_snapshot_recent() const {
+        std::lock_guard lock(mutex_);
+        return light_snapshot_received_.has_value()
+               && std::chrono::steady_clock::now() - light_snapshot_received_.value() < std::chrono::minutes(1);
+    }
+
     LightSnapshotRequestV1 ConsensusService::light_snapshot_request() const {
         std::lock_guard        lock(mutex_);
         LightSnapshotRequestV1 request;

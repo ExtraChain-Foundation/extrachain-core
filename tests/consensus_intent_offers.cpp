@@ -18,6 +18,24 @@
 #include <thread>
 #include <vector>
 
+namespace ExtraChain::Consensus {
+    class ConsensusStateTestFixture {
+    public:
+        static void snapshot_received(ConsensusService& service) {
+            std::lock_guard lock(service.mutex_);
+            service.light_snapshot_received_ = std::chrono::steady_clock::now();
+        }
+    };
+} // namespace ExtraChain::Consensus
+
+class DagAdmissionTestFixture {
+public:
+    static void forget_light_request(Dag& dag) {
+        std::lock_guard lock(dag.light_response_mutex_);
+        dag.pending_light_response_.reset();
+    }
+};
+
 using namespace ExtraChain::Consensus;
 using namespace std::chrono_literals;
 
@@ -245,6 +263,25 @@ int main() {
     TEST_REQUIRE_EQ(told.size(), 1U);
     TEST_REQUIRE(!MessagePack::deserialize<bool>(told.front()).value());
     TEST_REQUIRE(old->take(MessageType::ChainMode).empty());
+
+    // Its snapshot of all balances is asked of three peers, and of one while they come one after another
+    const auto asked_for_snapshot = [&] {
+        DagAdmissionTestFixture::forget_light_request(dag);
+        dag.start_check();
+        std::vector<std::string> peers;
+        for (const auto& peer : { first, second, old, light }) {
+            if (!peer->take(MessageType::DagLightData).empty()) {
+                peers.push_back(peer->identifier());
+            }
+        }
+        return peers;
+    };
+    TEST_REQUIRE_EQ(asked_for_snapshot().size(), 3U);
+    ConsensusStateTestFixture::snapshot_received(service);
+    const auto one     = asked_for_snapshot();
+    const auto another = asked_for_snapshot();
+    TEST_REQUIRE(one.size() == 1 && another.size() == 1 && one != another);
+
     dag.set_mode(DagMode::Full);
     TEST_REQUIRE_EQ(first->take(MessageType::ChainMode).size(), 1U);
 
