@@ -26,6 +26,7 @@
 #include <boost/beast/websocket/stream_base.hpp>
 
 #include "network/network_runtime.h"
+#include "network/packet_compression.h"
 #include "utils/exc_logs.h"
 #include "utils/exc_utils_base64.h"
 #include "utils/serialization.h"
@@ -235,8 +236,8 @@ asio::awaitable<bool> WebSocketService::exchange_keys() {
 asio::awaitable<bool> WebSocketService::exchange_handshake() {
     Data encrypted;
     try {
-        auto first_message = generate_first_message();
-        encrypted          = co_await prepare_send_async(std::move(first_message));
+        Outgoing first_message { .data = generate_first_message() };
+        encrypted = co_await prepare_send_async(std::move(first_message));
     } catch (const std::exception& exception) {
         report_error(Network::SocketServiceError::IncorrectHandshake, exception.what());
         co_return false;
@@ -350,24 +351,25 @@ asio::awaitable<void> WebSocketService::write_loop() {
     }
 
     while (running_.load(std::memory_order_acquire) && websocket_ && websocket_->is_open()) {
-        Data data;
+        Outgoing message;
         {
             std::scoped_lock lock(queue_mutex_);
             if (!high_queue_.empty()) {
-                data = std::move(high_queue_.front());
+                message = std::move(high_queue_.front());
                 high_queue_.pop();
             } else if (!normal_queue_.empty()) {
-                data = std::move(normal_queue_.front());
+                message = std::move(normal_queue_.front());
                 normal_queue_.pop();
             } else if (!low_queue_.empty()) {
-                data = std::move(low_queue_.front());
+                message = std::move(low_queue_.front());
                 low_queue_.pop();
             }
-            in_flight_bytes_.store(static_cast<std::int64_t>(data.size()), std::memory_order_relaxed);
-            queued_bytes_.fetch_sub(static_cast<std::int64_t>(data.size()), std::memory_order_relaxed);
+            const auto size = static_cast<std::int64_t>(message.data.size());
+            in_flight_bytes_.store(size, std::memory_order_relaxed);
+            queued_bytes_.fetch_sub(size, std::memory_order_relaxed);
         }
 
-        if (data.empty()) {
+        if (message.data.empty()) {
             queue_signal_.expires_at(std::chrono::steady_clock::time_point::max());
             boost::system::error_code ignored;
             co_await queue_signal_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
@@ -382,7 +384,7 @@ asio::awaitable<void> WebSocketService::write_loop() {
         } flight { in_flight_bytes_ };
         Data encrypted;
         try {
-            encrypted = co_await prepare_send_async(std::move(data));
+            encrypted = co_await prepare_send_async(std::move(message));
         } catch (const std::exception& exception) {
             report_error(Network::SocketServiceError::CantSend, exception.what());
             break;
@@ -408,30 +410,46 @@ asio::awaitable<void> WebSocketService::write_loop() {
     close_connection();
 }
 
-asio::awaitable<WebSocketService::Data> WebSocketService::prepare_send_async(Data message) {
-    if (message.size() < ASYNC_CRYPTO_THRESHOLD_BYTES) {
-        co_return prepare_send_message(message);
+asio::awaitable<WebSocketService::Data> WebSocketService::prepare_send_async(Outgoing message) {
+    if (message.data.size() < ASYNC_CRYPTO_THRESHOLD_BYTES) {
+        co_return prepare_send(message);
     }
     const auto self = std::static_pointer_cast<WebSocketService>(shared_from_this());
     co_return co_await runtime_.async_blocking([self, message = std::move(message)]() mutable {
-        return self->prepare_send_message(message);
+        return self->prepare_send(message);
     });
 }
 
 asio::awaitable<WebSocketService::Data> WebSocketService::prepare_receive_async(Data message) {
     if (message.size() < ASYNC_CRYPTO_THRESHOLD_BYTES) {
-        co_return prepare_receive_message(message);
+        co_return prepare_receive(message);
     }
     const auto self = std::static_pointer_cast<WebSocketService>(shared_from_this());
     co_return co_await runtime_.async_blocking([self, message = std::move(message)]() mutable {
-        return self->prepare_receive_message(message);
+        return self->prepare_receive(message);
     });
+}
+
+WebSocketService::Data WebSocketService::prepare_send(const Outgoing& message) {
+    return message.packable ? prepare_packable_message(message.data) : prepare_send_message(message.data);
+}
+
+WebSocketService::Data WebSocketService::prepare_receive(const Data& message) {
+    auto received = prepare_receive_message(message);
+    // Only messages may be packed, the handshake before them never is
+    if (!activated_.load(std::memory_order_acquire) || !Network::is_packed_message(received)) {
+        return received;
+    }
+    return Network::unpack_message(received,
+                                   peer_meta_.update_required ? MAX_OUTDATED_MESSAGE_BYTES
+                                                              : MAX_INBOUND_MESSAGE_BYTES)
+        .value_or(Data {});
 }
 
 asio::awaitable<void> WebSocketService::process_binary(std::vector<std::uint8_t> message) {
     auto decrypted = co_await prepare_receive_async(std::move(message));
     if (decrypted.empty()) {
-        report_error(Network::SocketServiceError::EmptyMessage, "message decrypt failed");
+        report_error(Network::SocketServiceError::EmptyMessage, "message decrypt or unpack failed");
         co_return;
     }
     if (!context_.peer_processing_enabled()) {
@@ -476,6 +494,14 @@ std::uint16_t WebSocketService::server_port() const {
 }
 
 void WebSocketService::send_message(std::span<const std::uint8_t> data, Priority priority) {
+    enqueue(data, priority, false);
+}
+
+void WebSocketService::send_packable_message(std::span<const std::uint8_t> data, Priority priority) {
+    enqueue(data, priority, true);
+}
+
+void WebSocketService::enqueue(std::span<const std::uint8_t> data, Priority priority, bool packable) {
     if (data.empty() || data.size() > MaxMessageBytes || !is_active())
         return;
     bool overflow = false;
@@ -492,7 +518,7 @@ void WebSocketService::send_message(std::span<const std::uint8_t> data, Priority
         overflow = bytes > byte_limit || data.size() > byte_limit - bytes || messages >= message_limit;
         if (!overflow) {
             // Bound memory before copying the payload or posting work to the strand.
-            Data payload(data.begin(), data.end());
+            Outgoing payload { .data = Data(data.begin(), data.end()), .packable = packable };
             switch (priority) {
             case Priority::High:
                 high_queue_.push(std::move(payload));

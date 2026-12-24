@@ -77,6 +77,7 @@ public:
     std::uint16_t                   port() const override;
     std::uint16_t                   server_port() const override;
     void send_message(std::span<const std::uint8_t> data, Priority priority = Priority::High) override;
+    void send_packable_message(std::span<const std::uint8_t> data, Priority priority) override;
     void flush() override;
     void close_connection() override;
     [[nodiscard]] bool         wait_closed(std::chrono::milliseconds timeout) override;
@@ -94,8 +95,11 @@ private:
     boost::asio::awaitable<void>                             write_loop();
     boost::asio::awaitable<bool>                             write_text(std::string_view text);
     boost::asio::awaitable<std::optional<std::string>>       read_text();
-    boost::asio::awaitable<Data>                             prepare_send_async(Data message);
+    boost::asio::awaitable<Data>                             prepare_send_async(Outgoing message);
     boost::asio::awaitable<Data>                             prepare_receive_async(Data message);
+    [[nodiscard]] Data                                       prepare_send(const Outgoing& message);
+    [[nodiscard]] Data                                       prepare_receive(const Data& message);
+    void enqueue(std::span<const std::uint8_t> data, Priority priority, bool packable);
     boost::asio::awaitable<void>                             process_binary(std::vector<std::uint8_t> message);
     void report_error(Network::SocketServiceError code, std::string detail = {});
     void finish_close();

@@ -7,9 +7,12 @@
 #include "utils/exc_utils.h"
 #include "test_support.h"
 
+#include <atomic>
 #include <future>
 #include <random>
 #include <thread>
+
+#include <zstd.h>
 
 using namespace std::chrono_literals;
 namespace asio = boost::asio;
@@ -325,6 +328,86 @@ namespace {
         TEST_REQUIRE(retained <= WebSocketService::RetainedReadBufferBytes);
     }
 
+    // Messages that shrink and messages that do not go one after another over a real connection. Then a small
+    // frame that asks for 72 MB closes it
+    void check_packing() {
+        Context        alice, bob;
+        NetworkRuntime runtime({ .io_threads = 2, .storage_threads = 1, .compute_threads = 1 });
+        std::promise<WebSocketService::Service> accepted_promise, connected_promise;
+        auto                                    accepted_future  = accepted_promise.get_future();
+        auto                                    connected_future = connected_promise.get_future();
+        std::promise<void>                      delivered;
+        auto                                    delivered_future = delivered.get_future();
+        std::string                             text, encrypted(300 * 1024, '\0');
+        for (unsigned index = 0; text.size() < 300 * 1024; ++index)
+            text += Utils::generate_random_hex(40) + std::to_string(index);
+        std::mt19937 random(42);
+        for (auto& value : encrypted)
+            value = static_cast<char>(random());
+        const std::vector<std::string> payloads { text, encrypted, text.substr(0, 4096), "short", text };
+        std::atomic_size_t             received { 0 };
+        std::atomic_bool               same { true };
+        auto listen = runtime.listen({ .bind_address = "127.0.0.1", .port = 0 }, [&](auto socket) {
+            auto service = WebSocketService::from_accepted(runtime, std::move(socket), alice);
+            service->on_message =
+                [&](SocketService::Ptr, SocketService::ReceivedMessage& message, std::string, std::string) {
+                    const auto index = received.fetch_add(1);
+                    if (index >= payloads.size() || message.data != payloads[index])
+                        same.store(false);
+                    if (index + 1 == payloads.size())
+                        delivered.set_value();
+                    return true;
+                };
+            accepted_promise.set_value(service);
+            runtime.spawn(service->run(true));
+        });
+        TEST_REQUIRE(listen.has_value());
+        const auto bytes_of = [](const auto& value) {
+            return std::span(reinterpret_cast<const std::uint8_t*>(value.data()), value.size());
+        };
+        auto connect = [&]() -> asio::awaitable<void> {
+            auto result = co_await WebSocketService::connect(runtime, "127.0.0.1", listen.value(), bob);
+            TEST_REQUIRE(result.has_value());
+            auto service          = result.value();
+            service->on_activated = [&](SocketService::Ptr socket) {
+                for (const auto& payload : payloads)
+                    socket->send_packable_message(bytes_of(payload), SocketService::Priority::Normal);
+            };
+            connected_promise.set_value(service);
+            co_await service->run(false);
+        };
+        runtime.spawn(connect());
+        TEST_REQUIRE(accepted_future.wait_for(5s) == std::future_status::ready);
+        TEST_REQUIRE(connected_future.wait_for(5s) == std::future_status::ready);
+        auto       accepted  = accepted_future.get();
+        auto       connected = connected_future.get();
+        const bool arrived   = delivered_future.wait_for(10s) == std::future_status::ready;
+        const auto saved     = connected->bytes_compressed();
+        const auto sent      = connected->bytes_outgoing();
+        const bool alive     = accepted->is_active() && connected->is_active();
+
+        const std::string zeros(72 * 1024 * 1024, '\0');
+        std::string       bomb(ZSTD_compressBound(zeros.size()), '\0');
+        bomb.resize(ZSTD_compress(bomb.data(), bomb.size(), zeros.data(), zeros.size(), 3));
+        connected->send_message(bytes_of(bomb), SocketService::Priority::High);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (accepted->is_active() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        const bool refused = !accepted->is_active() && received.load() == payloads.size();
+        accepted->close_connection();
+        connected->close_connection();
+        TEST_REQUIRE(accepted->wait_closed(5s));
+        TEST_REQUIRE(connected->wait_closed(5s));
+        runtime.stop();
+        std::printf("packing kept %lld bytes off the wire, %lld went\n",
+                    static_cast<long long>(saved),
+                    static_cast<long long>(sent));
+        std::fflush(stdout);
+        TEST_REQUIRE(arrived && same.load() && alive);
+        TEST_REQUIRE(saved > static_cast<std::int64_t>(text.size() / 2));
+        TEST_REQUIRE(refused);
+    }
+
     void check_ingress() {
         const auto original  = std::filesystem::current_path();
         const auto directory = std::filesystem::temp_directory_path()
@@ -415,6 +498,9 @@ int main() {
     });
     runner.run("read buffer returns a large message's memory", [] {
         check_read_buffer_release();
+    });
+    runner.run("packed and plain messages arrive the same, a bomb closes the link", [] {
+        check_packing();
     });
     runner.run("bounded inbound dispatch while the consumer is stalled", [] {
         check_ingress();

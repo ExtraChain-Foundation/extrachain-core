@@ -11,6 +11,7 @@
 #include "network/isocket_service.h"
 
 #include "encryption/box_session.h"
+#include "network/packet_compression.h"
 #include "network/peer_identity.h"
 
 #include "extrachain_version.h"
@@ -333,7 +334,8 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(WALLET_HISTORY_CAPABILITY),
                                                 std::string(SHADOW_INTENT_OFFER_CAPABILITY),
                                                 std::string(DFS_CATALOG_ROOT_CAPABILITY),
-                                                std::string(CHAIN_MODE_CAPABILITY) },
+                                                std::string(CHAIN_MODE_CAPABILITY),
+                                                std::string(PACKET_COMPRESSION_CAPABILITY) },
     };
     set_told_keeps_chain(context_.local_keeps_chain());
     if (!told_keeps_chain()) {
@@ -385,6 +387,16 @@ SocketService::Data SocketService::prepare_send_message(std::span<const std::uin
     }
     bytes_outgoing_.fetch_add(static_cast<std::int64_t>(encrypted.value().size()), std::memory_order_relaxed);
     return std::move(encrypted.value());
+}
+
+SocketService::Data SocketService::prepare_packable_message(const Data& message) {
+    const auto packed = peer_meta_.reads_packed_messages() ? Network::pack_message(message) : std::nullopt;
+    if (!packed.has_value()) {
+        return prepare_send_message(message);
+    }
+    bytes_compressed_.fetch_add(static_cast<std::int64_t>(message.size() - packed.value().size()),
+                                std::memory_order_relaxed);
+    return prepare_send_message(packed.value());
 }
 
 SocketService::Data SocketService::prepare_receive_message(const Data& message) {

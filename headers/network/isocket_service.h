@@ -101,6 +101,7 @@ public:
     [[nodiscard]] virtual std::uint16_t     port() const            = 0;
     [[nodiscard]] virtual std::uint16_t     server_port() const     = 0;
     [[nodiscard]] DfsMode                   dfs_mode_socket() const noexcept;
+    // Bytes that packing kept off this link
     [[nodiscard]] std::int64_t              bytes_compressed() const noexcept;
     [[nodiscard]] std::int64_t              bytes_outgoing() const noexcept;
     [[nodiscard]] std::int64_t              bytes_incoming() const noexcept;
@@ -130,6 +131,10 @@ public:
                                                    data.size()),
                      priority);
     }
+    // For a message that may shrink: it goes packed when the peer reads that and it saves bytes
+    virtual void send_packable_message(std::span<const std::uint8_t> data, Priority priority) {
+        send_message(data, priority);
+    }
     virtual void                       close_connection();
     [[nodiscard]] virtual bool         wait_closed(std::chrono::milliseconds timeout);
     [[nodiscard]] virtual std::int64_t pending_bytes() const noexcept;
@@ -153,8 +158,14 @@ protected:
     Data generate_first_message();
     Data prepare_send_message(const Data& message);
     Data prepare_send_message(std::span<const std::uint8_t> message);
+    Data prepare_packable_message(const Data& message);
     Data prepare_receive_message(const Data& message);
     Data prepare_receive_message(std::span<const std::uint8_t> message);
+
+    struct Outgoing {
+        Data data;
+        bool packable = false;
+    };
 
     PeerContext&              context_;
     std::string               identifier_;
@@ -177,9 +188,9 @@ protected:
     PeerMeta                  peer_meta_;
 
     mutable std::mutex        queue_mutex_;
-    std::queue<Data>          high_queue_;
-    std::queue<Data>          normal_queue_;
-    std::queue<Data>          low_queue_;
+    std::queue<Outgoing>      high_queue_;
+    std::queue<Outgoing>      normal_queue_;
+    std::queue<Outgoing>      low_queue_;
     std::atomic<std::int64_t> queued_bytes_ { 0 };
 
     static constexpr std::int64_t MAX_BUFFER_SIZE       = 1024 * 1024;

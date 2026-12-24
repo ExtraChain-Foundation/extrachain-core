@@ -29,6 +29,7 @@
 #include "core/extrachain_node.h"
 #include "managers/luminance_manager.h"
 #include "network/network_service.h"
+#include "network/packet_compression.h"
 #include "dfs/vector_sync.h"
 #include "network/websocket_service.h"
 #include "utils/exc_logs.h"
@@ -1390,6 +1391,18 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
 
     const auto connections = connection_snapshot();
 
+    const bool packable = Network::can_shrink(non_serialized_message.message_type);
+    const auto deliver  = [&](const SocketService::Ptr &service) {
+        const std::string &payload = payload_for(service);
+        if (!packable) {
+            service->send_message(payload, priority);
+            return;
+        }
+        service->send_packable_message(std::span(reinterpret_cast<const std::uint8_t *>(payload.data()),
+                                                 payload.size()),
+                                       priority);
+    };
+
     if (send_mode == SendMode::NeighboursRandom || send_mode == SendMode::OneNeighbourRandom) {
         std::vector<SocketService::Ptr> active_identifiers;
         const int                       randoms = send_mode == SendMode::NeighboursRandom ? 3 : 1;
@@ -1410,16 +1423,14 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         if (send_mode == SendMode::NeighboursRandom && active_identifiers.size() > 3) {
 
             for (int index : indexes) {
-                const auto &svc = active_identifiers[index];
-                svc->send_message(payload_for(svc), priority);
+                deliver(active_identifiers[index]);
             }
 
             return;
         }
 
         if (send_mode == SendMode::OneNeighbourRandom) {
-            const auto &svc = active_identifiers[indexes[0]];
-            svc->send_message(payload_for(svc), priority);
+            deliver(active_identifiers[indexes[0]]);
         }
     }
 
@@ -1495,9 +1506,8 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
                 continue;
             }
 
-            const std::string &payload = payload_for(service);
-            calculate_traffic_->add_bytes_sent(service->ip(), payload.size());
-            service->send_message(payload, priority);
+            calculate_traffic_->add_bytes_sent(service->ip(), payload_for(service).size());
+            deliver(service);
             ++sent_to;
             if (send_mode == SendMode::Focused) {
                 break;

@@ -123,6 +123,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/responder.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/traffic_meter.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/message_body.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/network/packet_compression.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/isocket_service.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/peer_context.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/network/peer_meta.h
@@ -235,6 +236,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/network_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/network_status.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/responder.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/network/packet_compression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/traffic_meter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/isocket_service.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/network/peer_identity.cpp

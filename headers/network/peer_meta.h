@@ -36,6 +36,8 @@ inline constexpr std::string_view DFS_CATALOG_ROOT_CAPABILITY    = "dfs_catalog_
 // the traffic of the consensus
 inline constexpr std::string_view CHAIN_MODE_CAPABILITY  = "chain_mode_v1";
 inline constexpr std::string_view LIGHT_CHAIN_CAPABILITY = "light_chain_v1";
+// The peer reads messages packed by zstd, see packet_compression.h
+inline constexpr std::string_view PACKET_COMPRESSION_CAPABILITY = "packet_zstd_v1";
 // v5 also shipped a nine-field mining epoch; v6 kept ten fields and counted mining epochs in heights.
 // v7 batches carry their parent block time and mining epochs follow it. v8 votes have a weight and one
 // view number for the whole epoch, and a block is final after three consecutive views. v9 has no
@@ -103,6 +105,10 @@ struct PeerMeta {
 
     bool supports_chain_mode() const {
         return capabilities.contains(std::string(CHAIN_MODE_CAPABILITY));
+    }
+
+    bool reads_packed_messages() const {
+        return capabilities.contains(std::string(PACKET_COMPRESSION_CAPABILITY));
     }
 
     bool supports_shadow_consensus() const {
