@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -243,6 +244,17 @@ public:
     };
     std::mutex                                file_hashes_mutex_;
     std::unordered_map<std::string, FileHash> file_hashes_;
+    // Questions of peers whether this node has a file, answered one after another on a storage thread
+    struct FileStateQuestion {
+        Dfs::FileLink                    link;
+        std::shared_ptr<const Responder> responder;
+    };
+    std::mutex                         state_questions_mutex_;
+    std::deque<FileStateQuestion>      state_questions_;
+    std::map<std::string, std::size_t> state_questions_by_peer_;
+    bool                               state_questions_answered_ = false;
+    void                               answer_file_states();
+    void answer_file_state(const ActorId &owner_id, const std::string &file_id, const Responder &responder);
     // Actors whose dirs were explicitly requested via refresh_actors() (e.g. chat owner-actors
     // after read_chats). Feeds startup_sync_actors(): without it the Selective filter in
     // network_response_dir_rows drops the response. Mutex-guarded: written from the node

@@ -2446,9 +2446,65 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
     return true;
 }
 
+// A new client with all files asks about thousands of them at once, and the first answer about a file reads the
+// whole of it. On the thread of the consensus that stopped all four validators for a second, and a block was lost
 void DfsService::network_request_file_state(const ActorId     &owner_id,
                                             const std::string &file_id,
                                             const Responder   &responder) {
+    constexpr std::size_t MaximumQuestions     = 32'768;
+    constexpr std::size_t MaximumPeerQuestions = 8'192;
+    if (responder.identifiers().size() != 1) {
+        return;
+    }
+    {
+        std::lock_guard lock(state_questions_mutex_);
+        auto           &of_peer = state_questions_by_peer_[*responder.identifiers().begin()];
+        if (state_questions_.size() >= MaximumQuestions || of_peer >= MaximumPeerQuestions) {
+            return;
+        }
+        ++of_peer;
+        state_questions_.push_back(
+            { { .owner_id = owner_id, .file_id = file_id }, std::make_shared<const Responder>(responder) });
+        if (state_questions_answered_) {
+            return;
+        }
+        state_questions_answered_ = true;
+    }
+    node->post_storage([this] {
+        answer_file_states();
+    });
+}
+
+void DfsService::answer_file_states() {
+    // Other work of the storage gets its turn in between
+    constexpr int TurnQuestions = 64;
+    for (int index = 0; index < TurnQuestions; ++index) {
+        std::optional<FileStateQuestion> question;
+        {
+            std::lock_guard lock(state_questions_mutex_);
+            if (state_questions_.empty() || !node_enabled.load()) {
+                state_questions_.clear();
+                state_questions_by_peer_.clear();
+                state_questions_answered_ = false;
+                return;
+            }
+            question = std::move(state_questions_.front());
+            state_questions_.pop_front();
+            const auto of_peer = state_questions_by_peer_.find(*question->responder->identifiers().begin());
+            if (of_peer != state_questions_by_peer_.end() && --of_peer->second == 0) {
+                state_questions_by_peer_.erase(of_peer);
+            }
+        }
+        answer_file_state(question->link.owner_id, question->link.file_id, *question->responder);
+    }
+    node->post_storage([this] {
+        answer_file_states();
+    });
+}
+
+void DfsService::answer_file_state(const ActorId     &owner_id,
+                                   const std::string &file_id,
+                                   const Responder   &responder) {
     auto dir_row =
         Dfs::Tables::DirsFile::ActorSpace::get_dir_row(dirs_manager_.get_db_instance(), owner_id, file_id);
 

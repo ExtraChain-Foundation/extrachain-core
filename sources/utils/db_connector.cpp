@@ -530,6 +530,32 @@ std::vector<DBColumn> DbConnector::table_columns(const std::string &table) {
     return columns;
 }
 
+// From the schema that SQLite keeps in memory. A PRAGMA for each bound row cost more than the row itself
+std::optional<std::string> DbConnector::column_type(const std::string &table, const std::string &column) {
+    const std::unique_lock lock(m_database_mutex);
+    const char            *type = nullptr;
+    if (is_open()
+        && sqlite3_table_column_metadata(db,
+                                         nullptr,
+                                         table.c_str(),
+                                         column.c_str(),
+                                         &type,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr)
+               == SQLITE_OK) {
+        return std::string(type == nullptr ? "" : type);
+    }
+    // Another connection may have changed the schema since
+    for (const auto &known : table_columns(table)) {
+        if (known.name == column) {
+            return known.type;
+        }
+    }
+    return std::nullopt;
+}
+
 bool DbConnector::query(std::string query) {
     return this->query(std::move(query), { }, { });
 }
@@ -600,9 +626,8 @@ sqlite3 *DbConnector::getDb() const {
 }
 
 bool DbConnector::implementation_prepare(const std::string &tableName, const DbRow &data, sqlite3_stmt *stmt) {
-    int  rc;
-    auto columns  = table_columns(tableName);
-    int  position = 0;
+    int rc;
+    int position = 0;
     if (sqlite3_bind_parameter_count(stmt) != static_cast<int>(data.size())) {
         return false;
     }
@@ -622,17 +647,12 @@ bool DbConnector::implementation_prepare(const std::string &tableName, const DbR
             }
             fieldNum = position;
         }
-        std::string toFind = el.first;
-        auto        it     = std::find_if(columns.begin(), columns.end(), [&toFind](const DBColumn &column) {
-            return column.name == toFind;
-        });
-        if (it == columns.end()) {
+        const auto known_type = column_type(tableName, el.first);
+        if (!known_type.has_value()) {
             eWarning("[DbConnector] ImplementationPrepare: Column find error");
             return false;
         }
-
-        int  indx   = std::distance(columns.begin(), it);
-        auto column = columns[indx].type;
+        const auto &column = known_type.value();
 
         // The numeric conversions throw on a value that is not a number. Rows reach
         // this point straight from the network (a DfsVectorAdd row is verified by

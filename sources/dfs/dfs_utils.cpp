@@ -274,11 +274,7 @@ std::expected<Dfs::DirRow, Dfs::DfsError> Dfs::Tables::DirsFile::ActorSpace::get
     const ActorId                     &owner_id,
     const std::string                 &search_value,
     const std::string                 &field) {
-    const auto columns = db->table_columns(TableNameActorsFiles);
-    if (!std::ranges::any_of(columns,
-                             [&](const auto &column) {
-                                 return column.name == field;
-                             })
+    if (!db->column_type(TableNameActorsFiles, field).has_value()
         || (field == "owner_id" && search_value != owner_id.to_string())) {
         return std::unexpected(Dfs::DfsError::DirError);
     }

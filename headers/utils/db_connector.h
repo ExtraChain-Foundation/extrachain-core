@@ -191,6 +191,8 @@ public:
     bool                     is_open() const;
     std::vector<std::string> table_names();
     std::vector<DBColumn>    table_columns(const std::string &table);
+    // Nothing when the table has no such column
+    std::optional<std::string> column_type(const std::string &table, const std::string &column);
 
     std::pair<std::string, uint64_t> hash_size(const std::string &order_by = "rowid");
 
