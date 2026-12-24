@@ -28,6 +28,7 @@
 #include "utils/file_io.h"
 
 #include <charconv>
+#include <set>
 
 namespace {
     constexpr std::size_t MAX_PACKAGE_ROWS  = 100000;
@@ -471,7 +472,41 @@ std::expected<Dfs::Packets::DfsVectorContentPackage, DfsVectorError> DfsVector::
                                                                           : descriptor.value().companion };
 }
 
+bool DfsVector::knows_authors(const std::vector<DbRow> &rows) {
+    constexpr std::size_t MaximumAskedAuthors = 64;
+    std::set<std::string> authors;
+    for (const auto &row : rows) {
+        if (const auto author = row.find("actor"); author != row.end()) {
+            authors.insert(author->second);
+        }
+    }
+    std::vector<ActorId> unknown;
+    for (const auto &author : authors) {
+        const auto id = ActorId::create(author);
+        if (id.has_value() && !id.value().is_zero() && !node->actor_index()->exists(id.value())) {
+            unknown.push_back(id.value());
+            if (unknown.size() == MaximumAskedAuthors) {
+                break;
+            }
+        }
+    }
+    if (unknown.empty()) {
+        return true;
+    }
+    for (const auto &id : unknown) {
+        static_cast<void>(node->actor_index()->read_actor(id, ActorGetType::Request));
+    }
+    waits_for_authors_ = !node->actor_index()->is_prepare();
+    eLog("[DfsVector] handle_package: {} authors are not known here yet, asked for them: {} / {} ({} rows)",
+         unknown.size(),
+         file_actor_id_,
+         file_id_,
+         rows.size());
+    return false;
+}
+
 bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_vector_content) {
+    waits_for_authors_ = false;
     if (dfs_vector_content.owner_id != file_actor_id_ || dfs_vector_content.file_id != file_id_
         || dfs_vector_content.vector_file.size() > Dfs::VectorDescriptorLimit
         || !package_size_is_valid(dfs_vector_content.content)) {
@@ -521,6 +556,11 @@ bool DfsVector::handle_package(const Dfs::Packets::DfsVectorContentPackage &dfs_
         allowed_fields.insert(field.name());
     }
 
+    // All of them at once: with one per try a new phone took the package again for each unknown author, and after
+    // the third the vector waited a minute as if our catalog refused it
+    if (!knows_authors(dfs_vector_content.content)) {
+        return false;
+    }
     for (const auto &row : dfs_vector_content.content) {
         const auto status = row.find("status");
         if (!row.contains(primary_field) || !row.contains("actor") || !row.contains("sign")

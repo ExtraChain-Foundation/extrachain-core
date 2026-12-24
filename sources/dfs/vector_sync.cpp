@@ -411,7 +411,7 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
                 if (!vector.has_value() || !vector.value().second.handle_package(package)) {
                     // Rows our rules refuse wait like a refused template: a light client asked for the old shared
                     // vectors of the network every 2 s for good
-                    if (vector.has_value()) {
+                    if (vector.has_value() && !vector.value().second.waits_for_authors()) {
                         refuse(request.link, client.peer);
                     }
                     finish(request.link, false, "rows rejected");

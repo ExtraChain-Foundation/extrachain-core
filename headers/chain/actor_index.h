@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -73,7 +74,7 @@ private:
 
     ActorSynchronizer synch_;
     std::uint64_t     synch_count_     = 0;
-    bool              sync_first_done_ = false;
+    std::atomic_bool  sync_first_done_ = false;
     // The peers this node asked for their actors, and the peers that take a list from it now
     std::map<std::string, std::chrono::steady_clock::time_point> asked_peers_;
     struct Transfers {

@@ -52,11 +52,14 @@ private:
     Dfs::CollectionTemplate collection_template_;
     Dfs::FileType           file_type_;
     bool                    is_encrypted_;
+    bool                              waits_for_authors_ = false;
 
     DfsVector() = default;
     std::expected<bool, DfsVectorError>                  persist_row(DbRow& row, bool local, bool check);
     bool                                                 authorized(const DbRow& row);
     bool                                                 verify_signature(const DbRow& row);
+    // Asks the network for the authors of the rows that are not known here
+    bool                                                 knows_authors(const std::vector<DbRow>& rows);
     std::string                                          row_key(const std::string& key) const;
     std::expected<Dfs::VectorDescriptor, DfsVectorError> load_descriptor();
 
@@ -139,6 +142,10 @@ public:
     generate_content_package_empty();
 
     bool handle_package(const Dfs::Packets::DfsVectorContentPackage& dfs_vector_content);
+    // The last package was not taken only because the accounts of the network are still on their way here
+    [[nodiscard]] bool waits_for_authors() const noexcept {
+        return waits_for_authors_;
+    }
 
     bool                                store_add(DbRow& row, bool as_stored = false);
     std::expected<bool, DfsVectorError> local_add(const DbRow& row, bool check);
