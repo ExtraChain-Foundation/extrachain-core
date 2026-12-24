@@ -3351,10 +3351,11 @@ namespace ExtraChain::Consensus {
             const auto state =
                 build_state_commitment(batch.value(), section_root.value(), highest.height + 1, highest);
             if (!state.has_value()) {
-                std::string invalid_request;
-                const auto  verifier = mining_verifier();
-                if (verifier.has_value())
-                    static_cast<void>(replay_mining_batch(
+                std::string              invalid_request;
+                std::vector<std::string> early_requests;
+                const auto               verifier = mining_verifier();
+                if (verifier.has_value()) {
+                    const auto replayed = replay_mining_batch(
                         *parent_mining.value(),
                         consensus_->mining_policy(),
                         batch.value(),
@@ -3362,34 +3363,12 @@ namespace ExtraChain::Consensus {
                             return branch_finality(highest, section);
                         },
                         *verifier.value(),
-                        &invalid_request));
-                // A new epoch starts again from its last final block, under the certified blocks that admitted a
-                // proof: every provider's proof came before its window and was refused for good. It waits a little
-                if (!invalid_request.empty() && !refused_requests_.contains(invalid_request)
-                    && mining_request_waits(waiting_mining_requests_, invalid_request, state.error(), now_retry)) {
-                    deferred_contract_intents_.insert_or_assign(invalid_request, now_retry + std::chrono::seconds(1));
-                    if (intent_batch_task_) {
-                        intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
+                        &invalid_request,
+                        &early_requests);
+                    if (!replayed.has_value() && (!invalid_request.empty() || !early_requests.empty())) {
+                        set_aside_mining_requests(early_requests, invalid_request, replayed.error());
+                        return;
                     }
-                    eDebug("[Shadow] The mining state takes request {} not yet: {}",
-                           invalid_request,
-                           std::to_underlying(state.error()));
-                    return;
-                }
-                // A refused request goes in the next batch as refused and uses its nonce, so the next requests
-                // of its sender do not wait for it to expire; one refused before that passes now goes in as it is
-                if (!invalid_request.empty()) {
-                    if (refused_requests_.erase(invalid_request) == 0) {
-                        if (refused_requests_.size() > MaximumRefusedRequests)
-                            refused_requests_.clear();
-                        refused_requests_.insert(invalid_request);
-                    }
-                    eInfo("[Shadow] The mining state refused request {}: {}",
-                          invalid_request,
-                          std::to_underlying(state.error()));
-                    if (intent_batch_task_)
-                        intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
-                    return;
                 }
                 eWarning("[Shadow] Leader could not calculate the state commitment: {}",
                          std::to_underlying(state.error()));
@@ -4948,6 +4927,43 @@ namespace ExtraChain::Consensus {
             }
         }
         return result;
+    }
+
+    void ConsensusService::set_aside_mining_requests(const std::vector<std::string>& early,
+                                                     const std::string&              invalid,
+                                                     ConsensusError                  error) {
+        const auto now    = std::chrono::steady_clock::now();
+        const auto refuse = [&](const std::string& request, ConsensusError reason) {
+            // A refused request goes in the next batch as refused and uses its nonce, so the next requests of its
+            // sender do not wait for it to expire; one refused before that passes now goes in as it is
+            if (refused_requests_.erase(request) == 0) {
+                if (refused_requests_.size() > MaximumRefusedRequests)
+                    refused_requests_.clear();
+                refused_requests_.insert(request);
+            }
+            eInfo("[Shadow] The mining state refused request {}: {}", request, std::to_underlying(reason));
+        };
+        // A new epoch starts again from its last final block, under the certified blocks that admitted a proof:
+        // every provider's proof came before its window and was refused for good. It waits a little. All of them
+        // are set aside at once: with one per try the first block of an epoch came 80 ms later for each provider
+        std::size_t waiting = 0;
+        for (const auto& request : early) {
+            if (mining_request_waits(waiting_mining_requests_, request, ConsensusError::InvalidHeight, now)) {
+                deferred_contract_intents_.insert_or_assign(request, now + std::chrono::seconds(1));
+                ++waiting;
+            } else {
+                refuse(request, ConsensusError::InvalidHeight);
+            }
+        }
+        if (!invalid.empty()) {
+            refuse(invalid, error);
+        }
+        if (waiting != 0) {
+            eDebug("[Shadow] The mining state takes {} requests not yet", waiting);
+        }
+        if (intent_batch_task_) {
+            intent_batch_task_->schedule_earlier(std::chrono::milliseconds(25));
+        }
     }
 
     // A batch that this leader can neither build nor prove names no culprit, and every leader holds the same

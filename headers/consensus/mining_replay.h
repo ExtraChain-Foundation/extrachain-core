@@ -52,12 +52,14 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier);
     // Reports a request that cannot apply at its assigned section. Consensus or missing-data errors leave it
-    // empty.
+    // empty. With `early_requests` the replay goes on past each request that the state takes at another height
+    // only and reports all of them; the batch fails with InvalidHeight then.
     std::expected<MiningState, ConsensusError> replay_mining_batch(
         MiningState                                state,
         const std::optional<MiningEmissionPolicy>& policy,
         const SectionBatchData&                    batch,
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier,
-        std::string*                               invalid_request);
+        std::string*                               invalid_request,
+        std::vector<std::string>*                  early_requests = nullptr);
 } // namespace ExtraChain::Consensus
