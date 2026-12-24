@@ -3351,9 +3351,9 @@ namespace ExtraChain::Consensus {
             const auto state =
                 build_state_commitment(batch.value(), section_root.value(), highest.height + 1, highest);
             if (!state.has_value()) {
-                std::string              invalid_request;
-                std::vector<std::string> early_requests;
-                const auto               verifier = mining_verifier();
+                std::string                           invalid_request;
+                std::map<std::string, ConsensusError> refused;
+                const auto                            verifier = mining_verifier();
                 if (verifier.has_value()) {
                     const auto replayed = replay_mining_batch(
                         *parent_mining.value(),
@@ -3364,9 +3364,12 @@ namespace ExtraChain::Consensus {
                         },
                         *verifier.value(),
                         &invalid_request,
-                        &early_requests);
-                    if (!replayed.has_value() && (!invalid_request.empty() || !early_requests.empty())) {
-                        set_aside_mining_requests(early_requests, invalid_request, replayed.error());
+                        &refused);
+                    if (!replayed.has_value() && !invalid_request.empty()) {
+                        refused.insert_or_assign(invalid_request, replayed.error());
+                    }
+                    if (!refused.empty()) {
+                        set_aside_mining_requests(refused);
                         return;
                     }
                 }
@@ -4929,11 +4932,19 @@ namespace ExtraChain::Consensus {
         return result;
     }
 
-    void ConsensusService::set_aside_mining_requests(const std::vector<std::string>& early,
-                                                     const std::string&              invalid,
-                                                     ConsensusError                  error) {
-        const auto now    = std::chrono::steady_clock::now();
-        const auto refuse = [&](const std::string& request, ConsensusError reason) {
+    // All of them at once: with one per try each provider delayed the first blocks of an epoch by 40 to 80 ms
+    void ConsensusService::set_aside_mining_requests(const std::map<std::string, ConsensusError>& requests) {
+        const auto  now     = std::chrono::steady_clock::now();
+        std::size_t waiting = 0;
+        for (const auto& [request, error] : requests) {
+            // A new epoch starts again from its last final block, under the certified blocks that admitted a
+            // proof: every provider's proof came before its window and was refused for good. It waits a little
+            if (!refused_requests_.contains(request)
+                && mining_request_waits(waiting_mining_requests_, request, error, now)) {
+                deferred_contract_intents_.insert_or_assign(request, now + std::chrono::seconds(1));
+                ++waiting;
+                continue;
+            }
             // A refused request goes in the next batch as refused and uses its nonce, so the next requests of its
             // sender do not wait for it to expire; one refused before that passes now goes in as it is
             if (refused_requests_.erase(request) == 0) {
@@ -4941,22 +4952,7 @@ namespace ExtraChain::Consensus {
                     refused_requests_.clear();
                 refused_requests_.insert(request);
             }
-            eInfo("[Shadow] The mining state refused request {}: {}", request, std::to_underlying(reason));
-        };
-        // A new epoch starts again from its last final block, under the certified blocks that admitted a proof:
-        // every provider's proof came before its window and was refused for good. It waits a little. All of them
-        // are set aside at once: with one per try the first block of an epoch came 80 ms later for each provider
-        std::size_t waiting = 0;
-        for (const auto& request : early) {
-            if (mining_request_waits(waiting_mining_requests_, request, ConsensusError::InvalidHeight, now)) {
-                deferred_contract_intents_.insert_or_assign(request, now + std::chrono::seconds(1));
-                ++waiting;
-            } else {
-                refuse(request, ConsensusError::InvalidHeight);
-            }
-        }
-        if (!invalid.empty()) {
-            refuse(invalid, error);
+            eInfo("[Shadow] The mining state refused request {}: {}", request, std::to_underlying(error));
         }
         if (waiting != 0) {
             eDebug("[Shadow] The mining state takes {} requests not yet", waiting);

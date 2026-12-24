@@ -438,20 +438,26 @@ int main() {
                   && refused_exit.request_hash() == hash_intent(exit_envelope.intent));
     }
     {
-        // At the start of an epoch the proofs of every provider can come before their window. The replay names all
-        // of them at once: a leader that found one per try gave the first block of the epoch late
+        // After the start of an epoch the state refuses the open proofs of every provider: they come before their
+        // window, and then answer an old challenge. The replay names all of them at once: a leader that found one
+        // per try gave the first blocks of the epoch late
         WireFormat::Scope          canonical(WireFormat::Mode::Canonical);
         const auto                 early_epoch = block_times.at(8) / 1000;
         const MiningEmissionPolicy early_policy { early_epoch, { { 1, 10 } }, 1000, 1000 };
         auto                       early_state = configure_mining_state(network.id(), 160, early_policy).value();
         auto                       batch       = settlement_batch(std::nullopt);
         auto                       first       = Json::deserialize<Section>(batch.sections.front().second).value();
-        const auto                 add_request = [&](IntentOperation operation, const std::string& metadata) {
+        const auto                 add_request = [&](IntentOperation operation, std::uint64_t epoch) {
             Actor<KeyPrivate> sender;
             sender.create(ActorType::User);
-            if (operation == IntentOperation::StorageProof)
+            std::string metadata;
+            if (operation == IntentOperation::StorageProof) {
                 check("a provider registers before the epoch",
                       register_storage_provider(early_state, sender.id(), reward_dataset).has_value());
+                MiningProofSubmission submission { .epoch = epoch };
+                submission.proof.samples.push_back(StorageSample { .bytes = "certified storage" });
+                metadata = Utils::to_base64(MessagePack::serialize(submission));
+            }
             const auto intent = make_intent(TransactionIntentV2 { .network_id    = network.id(),
                                                                                   .sender        = sender.id(),
                                                                                   .receiver      = network.id(),
@@ -467,37 +473,29 @@ int main() {
             batch.sections.front().second = Json::serialize(first);
             return hash_intent(intent);
         };
-        MiningProofSubmission submission { .epoch = early_epoch };
-        submission.proof.samples.push_back(StorageSample { .bytes = "certified storage" });
-        const auto               proof = Utils::to_base64(MessagePack::serialize(submission));
-        std::vector<std::string> expected;
-        for (int provider = 0; provider < 3; ++provider)
-            expected.push_back(add_request(IntentOperation::StorageProof, proof));
-        std::ranges::sort(expected);
-        std::string              invalid_request;
-        std::vector<std::string> early_requests;
-        const auto               replay = [&](std::vector<std::string>* early) {
+        // Three proofs come before their window, two are for an epoch that the state does not have
+        std::map<std::string, ConsensusError> expected;
+        for (int provider = 0; provider < 5; ++provider)
+            expected.emplace(add_request(IntentOperation::StorageProof, early_epoch + (provider < 3 ? 0 : 1)),
+                             provider < 3 ? ConsensusError::InvalidHeight : ConsensusError::InvalidEpoch);
+        std::string                           invalid_request;
+        std::map<std::string, ConsensusError> refused;
+        const auto                            replay = [&](std::map<std::string, ConsensusError>* proofs) {
             return replay_mining_batch(early_state,
                                        early_policy,
                                        batch,
                                        mining_finality,
                                        mining_verifier,
                                        &invalid_request,
-                                       early);
+                                       proofs);
         };
-        const auto too_early = replay(&early_requests);
-        std::ranges::sort(early_requests);
-        check("the replay names every proof that came before its window",
-              !too_early.has_value() && too_early.error() == ConsensusError::InvalidHeight
-                  && early_requests == expected && invalid_request.empty());
-        const auto one = replay(nullptr);
+        check("the replay names every refused proof with its error",
+              !replay(&refused).has_value() && refused == expected && invalid_request.empty());
         check("without the list the batch fails at the first of them",
-              !one.has_value() && one.error() == ConsensusError::InvalidHeight
-                  && std::ranges::contains(expected, invalid_request));
-        const auto exit = add_request(IntentOperation::StakeExit, "");
-        const auto both = replay(&early_requests);
-        check("a request that the state never takes is still named among early ones",
-              !both.has_value() && both.error() != ConsensusError::InvalidHeight && invalid_request == exit);
+              !replay(nullptr).has_value() && expected.contains(invalid_request));
+        const auto exit = add_request(IntentOperation::StakeExit, 0);
+        check("another refused request is still named among the proofs",
+              !replay(&refused).has_value() && invalid_request == exit && !refused.contains(exit));
     }
     check("mining batch cannot be applied twice",
           !replay_mining_batch(replayed.value(),

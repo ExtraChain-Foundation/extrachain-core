@@ -142,11 +142,11 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier,
         std::string*                               invalid_request,
-        std::vector<std::string>*                  early_requests) {
+        std::map<std::string, ConsensusError>*     refused_proofs) {
         if (invalid_request != nullptr)
             invalid_request->clear();
-        if (early_requests != nullptr)
-            early_requests->clear();
+        if (refused_proofs != nullptr)
+            refused_proofs->clear();
         if (state.emission_policy_hash != mining_policy_hash(policy) || state.section == UINT64_MAX
             || batch.manifest.first_section != state.section + 1
             || batch.manifest.last_section < batch.manifest.first_section
@@ -210,9 +210,10 @@ namespace ExtraChain::Consensus {
                     auto&      target     = is_refused ? scratch.value() : state;
                     const auto applied =
                         apply_mining_state_request(target, policy, envelope, batch.manifest.parent_time);
-                    if (early_requests != nullptr && !is_refused && !applied.has_value()
-                        && applied.error() == ConsensusError::InvalidHeight) {
-                        early_requests->push_back(hash_intent(envelope.intent));
+                    // A refused proof changes nothing in the state, so the ones after it are still judged right
+                    if (refused_proofs != nullptr && !is_refused && !applied.has_value()
+                        && envelope.intent.operation == IntentOperation::StorageProof) {
+                        refused_proofs->emplace(hash_intent(envelope.intent), applied.error());
                         break; // The later nonces of this account wait for this one
                     }
                     if (applied.has_value() == is_refused) {
@@ -225,8 +226,8 @@ namespace ExtraChain::Consensus {
             if (settled != !payouts.value().empty() || returned != !released.empty())
                 return std::unexpected(ConsensusError::InvalidProof);
         }
-        if (early_requests != nullptr && !early_requests->empty())
-            return std::unexpected(ConsensusError::InvalidHeight);
+        if (refused_proofs != nullptr && !refused_proofs->empty())
+            return std::unexpected(refused_proofs->begin()->second);
         return state;
     }
 } // namespace ExtraChain::Consensus

@@ -379,10 +379,8 @@ namespace ExtraChain::Consensus {
                                                                               const SectionBatchData& batch);
         // Returns false when no request of the batch is to blame by itself
         bool evict_unprovable_intents(const Proposal& proposal, const SectionBatchData& batch);
-        // Requests that the mining state takes at another height only, and the first one that it never takes
-        void set_aside_mining_requests(const std::vector<std::string>& early,
-                                       const std::string&              invalid,
-                                       ConsensusError                  error);
+        // Requests that the mining state refuses, with the error of each
+        void set_aside_mining_requests(const std::map<std::string, ConsensusError>& requests);
         void set_aside_failing_requests(const std::vector<std::string>& requests, ConsensusError error);
         // The participants of the epoch after next, from the stake state of the last block of the epoch.
         // False, with the reason in the log, when the epoch runs rules newer than this build: the node then

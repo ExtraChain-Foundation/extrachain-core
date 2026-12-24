@@ -1,5 +1,8 @@
 #pragma once
 
+#include <map>
+#include <string>
+
 #include "consensus/mining_request.h"
 #include "consensus/mining_transaction.h"
 #include "consensus/stake_state.h"
@@ -52,8 +55,8 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier);
     // Reports a request that cannot apply at its assigned section. Consensus or missing-data errors leave it
-    // empty. With `early_requests` the replay goes on past each request that the state takes at another height
-    // only and reports all of them; the batch fails with InvalidHeight then.
+    // empty. With `refused_proofs` the replay goes on past each storage proof that the state refuses and reports
+    // all of them with their errors; the batch still fails.
     std::expected<MiningState, ConsensusError> replay_mining_batch(
         MiningState                                state,
         const std::optional<MiningEmissionPolicy>& policy,
@@ -61,5 +64,5 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier,
         std::string*                               invalid_request,
-        std::vector<std::string>*                  early_requests = nullptr);
+        std::map<std::string, ConsensusError>*     refused_proofs = nullptr);
 } // namespace ExtraChain::Consensus
