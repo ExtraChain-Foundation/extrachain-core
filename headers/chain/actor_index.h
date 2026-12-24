@@ -83,6 +83,15 @@ private:
     };
     std::shared_ptr<Transfers> transfers_ = std::make_shared<Transfers>();
 
+    // Own accounts that no peer has sent back yet. They stay out of the comparison of the lists, so that a peer
+    // that knows them sends them
+    std::set<ActorId>                                    unseen_own_actors_;
+    std::optional<std::chrono::steady_clock::time_point> own_actors_told_;
+    std::filesystem::path                                unseen_own_actors_path() const;
+    void                                                 save_unseen_own_actors() const;
+    void                                                 see_own_actors(const std::vector<ActorId> &ids);
+    void                                                 tell_unseen_own_actors();
+
     // One peer feeds the sync at a time: it stays the source while its batches keep coming
     std::recursive_mutex                  sync_mutex_;
     std::chrono::steady_clock::time_point sync_quiet_after_ {};
@@ -126,6 +135,7 @@ private:
     std::expected<void, ActorSaveError> add(const ActorId &id, std::string_view data, bool synced = true);
     void                                send_get_actor_message(const ActorId &actorId);
     bool                                save_actor_index(const Actor<KeyPublic> &actor);
+    std::expected<void, ActorSaveError> write_actor(const Actor<KeyPublic> &actor);
 
 public:
     ActorId network_id();
@@ -178,7 +188,9 @@ public:
     // Returns whether the list was an answer to this node and is stored
     bool network_actors_response(const std::vector<Actor<KeyPublic>> &actors, const std::string &peer);
 
-    void send_system_actor(const Responder &responder);
+    // Keeps an account of this client. The network hears of it once: when it is made, or later if the list of a
+    // peer does not have it. Its wallets went to each peer at each connection before
+    std::expected<void, ActorSaveError> keep_own_actor(const Actor<KeyPublic> &actor);
 
     void network_actor_request(const ActorId &actorId, const Responder &responder);
 

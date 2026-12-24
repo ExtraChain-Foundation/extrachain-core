@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <set>
+#include <tuple>
 
 #include "chain/dag.h"
 #include "chain/actor_index.h"
@@ -32,7 +33,7 @@ namespace ExtraChain::Consensus {
         }
     } // namespace
 
-    std::expected<BalanceSnapshotV2, ConsensusError> ConsensusService::balance_snapshot(
+    std::expected<LightAnswer, ConsensusError> ConsensusService::balance_snapshot(
         const LightSnapshotRequestV1& request) const {
         std::lock_guard lock(mutex_);
         if (!consensus_ || node_.dag()->mode() != DagMode::Full)
@@ -146,9 +147,45 @@ namespace ExtraChain::Consensus {
             result.receipts.push_back(receipt.value().value());
             result.holders.push_back(holder.value().value());
         }
-        if (MessagePack::serialize(result).size() > MaximumBalanceSnapshotBytes)
-            return std::unexpected(ConsensusError::DataTooLarge);
-        return result;
+        balance_journal_.advance(height, result.balances, result.nonces);
+        LightAnswer answer { .snapshot = std::move(result) };
+        if (request.format != 0 && request.base_height != 0 && balance_journal_.covers(request.base_height)) {
+            answer.base_height = request.base_height;
+            std::tie(answer.snapshot.balances, answer.snapshot.nonces) =
+                balance_journal_.changes_after(request.base_height);
+        }
+        return answer;
+    }
+
+    std::expected<BalanceSnapshotV2, std::string> ConsensusService::complete_light_answer(LightAnswer answer) {
+        if (answer.base_height == 0)
+            return std::move(answer.snapshot);
+        std::lock_guard lock(mutex_);
+        const auto      lost = [this](std::string reason) {
+            light_base_lost_ = true;
+            return std::unexpected(std::move(reason));
+        };
+        if (!light_snapshot_.has_value())
+            return lost("changes to balances that are not held here");
+        const auto held = light_snapshot_.value().proof.finalized_proposal.header.height;
+        if (answer.base_height > held)
+            return lost(
+                fmt::format("changes after height {}, the balances here are of {}", answer.base_height, held));
+        const auto merge = [](auto rows, const auto& changes) {
+            for (const auto& [key, value] : changes) {
+                if (value == 0)
+                    rows.erase(key);
+                else
+                    rows.insert_or_assign(key, value);
+            }
+            return rows;
+        };
+        answer.snapshot.balances = merge(light_snapshot_.value().balances, answer.snapshot.balances);
+        answer.snapshot.nonces   = merge(light_snapshot_.value().nonces, answer.snapshot.nonces);
+        if (balance_snapshot_root(answer.snapshot.balances, answer.snapshot.nonces)
+            != answer.snapshot.proof.finalized_proposal.state.account_state_root)
+            return lost(fmt::format("the changes after height {} do not give the root", answer.base_height));
+        return std::move(answer.snapshot);
     }
 
     std::expected<void, ConsensusError> ConsensusService::activate_light(const ActorId& expected_network) {
@@ -183,9 +220,9 @@ namespace ExtraChain::Consensus {
         const auto bytes = FileIo::read_all(path);
         if (!bytes.has_value())
             return std::unexpected(ConsensusError::StorageFailure);
-        const auto snapshot = decode_balance_snapshot(bytes.value());
+        const auto stored = decode_light_answer(bytes.value());
         // The stored snapshot only caches the last peer answer; without it the client waits for the next one.
-        if (!snapshot.has_value() || !apply_light_snapshot(snapshot.value(), false).has_value())
+        if (!stored.has_value() || !apply_light_snapshot(stored.value().snapshot, false).has_value())
             eLog("[Shadow] Stored light snapshot cannot be applied; waiting for a peer snapshot");
         return {};
     }
@@ -216,8 +253,8 @@ namespace ExtraChain::Consensus {
                                                std::to_underlying(advanced.error())));
         }
         if (persist) {
-            const auto bytes = MessagePack::serialize(snapshot);
-            if (bytes.size() > MaximumBalanceSnapshotBytes
+            const auto bytes = encode_light_answer(snapshot);
+            if (bytes.empty() || bytes.size() > MaximumBalanceSnapshotBytes
                 || !FileIo::write_atomic(directory_ / "light-state.msgpack", { bytes.data(), bytes.size() })
                         .has_value()
                 || !verifier.save(directory_ / "light-client.msgpack").has_value()) {
@@ -241,6 +278,7 @@ namespace ExtraChain::Consensus {
         committed_nonces_         = snapshot.nonces;
         light_verifier_           = std::move(verifier);
         light_snapshot_           = snapshot;
+        light_base_lost_          = false;
         if (persist)
             light_snapshot_received_ = std::chrono::steady_clock::now();
         pending_intents_restored_ = false;
@@ -327,12 +365,26 @@ namespace ExtraChain::Consensus {
         LightSnapshotRequestV1 request;
         std::set<ActorId>      owners;
         std::set<ActorId>      contracts = watched_light_contracts_;
+        // A peer must not learn from each request which wallets are of one client: the balances come without names
+        const bool names_owners =
+            light_contracts_asked_.has_value()
+            && std::chrono::steady_clock::now() - light_contracts_asked_.value() < std::chrono::minutes(1);
         if (node_.account_controller()->has_current_profile()) {
             for (const auto& actor : node_.account_controller()->current_profile().actors()) {
                 if (actor.type() == ActorType::Service)
                     contracts.insert(actor.id());
-                else
+                else if (names_owners)
                     owners.insert(actor.id());
+            }
+        }
+        request.format = 1;
+        if (light_snapshot_.has_value()) {
+            if (!light_base_lost_)
+                request.base_height = light_snapshot_.value().proof.finalized_proposal.header.height;
+            // The ones found by their owner stay in the list
+            for (const auto& contract : light_snapshot_.value().contracts) {
+                if (const auto id = ActorId::create(contract.contract_id); id.has_value())
+                    contracts.insert(id.value());
             }
         }
         for (const auto& owner : owners) {
@@ -362,6 +414,11 @@ namespace ExtraChain::Consensus {
             }
         }
         return request;
+    }
+
+    void ConsensusService::ask_light_contracts() {
+        std::lock_guard lock(mutex_);
+        light_contracts_asked_ = std::chrono::steady_clock::now();
     }
 
     bool ConsensusService::watch_light_contract(const ActorId& contract) {

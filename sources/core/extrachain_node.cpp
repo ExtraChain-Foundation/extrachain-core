@@ -2417,6 +2417,7 @@ namespace ExtraChain::Core {
             Responder peers(nullptr);
             for (const auto& identifier : network_service_->active_full_peer_identifiers())
                 peers.add_identifier(identifier);
+            consensus_service_->ask_light_contracts();
             dag_->request_light(peers);
             return consensus_service_->light_contracts(filter);
         }
@@ -3162,8 +3163,6 @@ namespace ExtraChain::Core {
 
                 Responder responder(network_service_.get());
                 responder.add_identifier(identifier);
-                actor_index_->send_system_actor(responder);
-
                 actor_index_->request_actors_from(responder);
 
                 if (!actor_index_->is_prepare()) {

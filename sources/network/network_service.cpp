@@ -365,9 +365,6 @@ std::set<PeerConnection> NetworkService::shareable_peers(std::string_view remote
 }
 
 void NetworkService::peer_authenticated(std::string_view identifier, std::string_view public_ip) {
-    Responder responder(this);
-    responder.add_identifier(std::string(identifier));
-    node->actor_index()->send_system_actor(responder);
     set_public_ip(std::string(public_ip), std::string(identifier));
 }
 

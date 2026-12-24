@@ -228,10 +228,10 @@ void AccountController::import_old_profile(const ImportedUser &imported_profile,
     Actor<KeyPrivate> actor   = profile.system();
 
     for (const auto &actor : profile.actors()) {
-        log_actor_save_failure(node->actor_index()->save_actor(actor.to_public()), actor.id());
+        log_actor_save_failure(node->actor_index()->keep_own_actor(actor.to_public()), actor.id());
     }
     for (const auto &actor : profile.imports()) {
-        log_actor_save_failure(node->actor_index()->save_actor(actor.to_public()), actor.id());
+        log_actor_save_failure(node->actor_index()->keep_own_actor(actor.to_public()), actor.id());
     }
 
     insert_to_profile_set(actor.id());
@@ -312,7 +312,7 @@ bool AccountController::load_profile(const ActorId                &actor_id,
         const auto &actors = profile.actors();
         for (auto &actor : actors) {
             if (node->actor_index()->read_by_id(actor.id()).empty()) {
-                log_actor_save_failure(node->actor_index()->save_actor(actor.to_public()), actor.id());
+                log_actor_save_failure(node->actor_index()->keep_own_actor(actor.to_public()), actor.id());
             }
 
             node->dfs()->add_priority_actor(actor.id());

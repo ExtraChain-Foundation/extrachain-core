@@ -141,8 +141,12 @@ namespace ExtraChain::Consensus {
             const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
             std::optional<AppliedCheckpoint>                             checkpoint = std::nullopt);
 
-        std::expected<BalanceSnapshotV2, ConsensusError> balance_snapshot(
+        // The changes after the height that the client holds, or the whole list
+        std::expected<LightAnswer, ConsensusError> balance_snapshot(
             const LightSnapshotRequestV1& request = {}) const;
+        // The balances of an answer with changes, on top of the ones held here. The next request asks for the
+        // whole list when they do not fit
+        std::expected<BalanceSnapshotV2, std::string> complete_light_answer(LightAnswer answer);
         std::expected<void, std::string>           accept_balance_snapshot(const BalanceSnapshotV2& snapshot);
         [[nodiscard]] LightSnapshotRequestV1 light_snapshot_request() const;
         [[nodiscard]] std::optional<std::uint64_t> verified_light_section() const;
@@ -154,6 +158,8 @@ namespace ExtraChain::Consensus {
         std::expected<Contracts::ContractRecord, Contracts::ContractFailure> light_contract(
             std::string_view contract_id) const;
         Contracts::ContractCatalogPage light_contracts(const Contracts::ContractCatalogFilter& filter) const;
+        // The user looks at the contracts: for a minute the requests name the wallets that can own one
+        void ask_light_contracts();
 
         [[nodiscard]] bool                                       native_mining_enabled() const;
         [[nodiscard]] std::expected<MiningState, ConsensusError> finalized_mining_state() const;
@@ -488,6 +494,10 @@ namespace ExtraChain::Consensus {
         std::optional<std::chrono::steady_clock::time_point>          light_refresh_asked_;
         std::optional<std::chrono::steady_clock::time_point>          local_intent_sent_;
         std::set<ActorId>                                             watched_light_contracts_;
+        std::optional<std::chrono::steady_clock::time_point>          light_contracts_asked_;
+        // The changes of a peer did not fit the balances held here
+        bool                                                          light_base_lost_ = false;
+        mutable BalanceJournal                                        balance_journal_;
         std::filesystem::path                                         directory_;
         std::unique_ptr<ShadowConsensus>                              consensus_;
         // Activation DAG section of installed Finality documents that are not active yet.

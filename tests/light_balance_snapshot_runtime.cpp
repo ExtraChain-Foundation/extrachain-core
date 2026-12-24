@@ -47,6 +47,9 @@ namespace {
             if (body.has_value() && body.value().message_type == MessageType::DagLightData) {
                 std::lock_guard lock(mutex_);
                 last_request_ = body.value().message_id;
+                last_light_ =
+                    MessagePack::deserialize<ExtraChain::Consensus::LightSnapshotRequestV1>(body.value().data)
+                        .value_or(ExtraChain::Consensus::LightSnapshotRequestV1 {});
             }
             if (body.has_value() && body.value().message_type == MessageType::ConsensusBootstrapRequest) {
                 const auto request =
@@ -63,6 +66,10 @@ namespace {
             std::lock_guard lock(mutex_);
             return asked_epochs_;
         }
+        ExtraChain::Consensus::LightSnapshotRequestV1 last_light() {
+            std::lock_guard lock(mutex_);
+            return last_light_;
+        }
         std::string last_request() {
             std::lock_guard lock(mutex_);
             return last_request_;
@@ -71,6 +78,7 @@ namespace {
     private:
         std::mutex                 mutex_;
         std::string                last_request_;
+        ExtraChain::Consensus::LightSnapshotRequestV1 last_light_;
         std::vector<std::uint64_t> asked_epochs_;
     };
 } // namespace
@@ -242,15 +250,41 @@ bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         TEST_REQUIRE(finished_entered->load());
         TEST_REQUIRE(request_again());
-        dag.network_response_light(MessagePack::serialize(newer), response);
+        // The request names the height held here, and none of the wallets
+        const auto held = snapshot.proof.finalized_proposal.header.height;
+        TEST_REQUIRE(peer->last_light().format == 1 && peer->last_light().base_height == held
+                     && peer->last_light().owners.empty());
         release_finished.set_value();
+        // Changes that do not give the root: the whole list is asked for at once
+        const auto changes = [&](std::uint64_t base, const Balances &rows) {
+            auto answer     = newer;
+            answer.balances = rows;
+            return encode_light_answer(answer, base);
+        };
+        const auto wrong_request = peer->last_request();
+        dag.network_response_light(changes(held, { { { account.id(), ActorId {} }, BigNumberFloat(3) } }),
+                                   response);
+        const auto wrong_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (peer->last_request() == wrong_request && std::chrono::steady_clock::now() < wrong_deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        TEST_REQUIRE(peer->last_request() != wrong_request && peer->last_light().base_height == 0);
+        TEST_REQUIRE(dag.cache().read_cached_balances().second == snapshot.balances);
+        response.set_message_id(peer->last_request());
+        // A row that is gone and nothing else
+        dag.network_response_light(changes(held, { { { account.id(), ActorId {} }, BigNumberFloat(0) } }),
+                                   response);
         const auto newer_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         const auto newer_section  = SectionId(newer.proof.finalized_proposal.header.dag_section);
         while (dag.cache().section() != newer_section && std::chrono::steady_clock::now() < newer_deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
         TEST_REQUIRE(dag.cache().section() == newer_section);
+        TEST_REQUIRE(dag.cache().read_cached_balances().second == newer.balances);
         TEST_REQUIRE(request_again());
+        TEST_REQUIRE(peer->last_light().base_height == newer.proof.finalized_proposal.header.height);
+        // The wallets are named only while the user looks at the contracts
+        node->consensus()->ask_light_contracts();
+        TEST_REQUIRE(!node->consensus()->light_snapshot_request().owners.empty());
         dag.network_response_light(payload, response);
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         TEST_REQUIRE(dag.cache().section() == newer_section);

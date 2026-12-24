@@ -46,8 +46,16 @@ ActorIndex::ActorIndex(ExtraChain::Core::ExtraChainNode *node)
     eLog("[ActorIndex] Count: {}", records_);
     db.close();
 
+    if (const auto unseen = FileIo::read_all(unseen_own_actors_path()); unseen.has_value()) {
+        unseen_own_actors_ =
+            MessagePack::deserialize<std::set<ActorId>>(unseen.value()).value_or(std::set<ActorId> {});
+    }
     if (records_ > 0) {
-        synch_.set_actors(read_all_actors_ids());
+        auto ids = read_all_actors_ids();
+        std::erase_if(ids, [this](const ActorId &id) {
+            return unseen_own_actors_.contains(id);
+        });
+        synch_.set_actors(ids);
     }
 }
 
@@ -220,11 +228,71 @@ bool ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
     return true;
 }
 
-void ActorIndex::send_system_actor(const Responder &responder) {
-    // auto system_actor = node->account_controller()->system_actor().to_public();
-    const auto &actors = node->account_controller()->current_profile().actors();
+std::filesystem::path ActorIndex::unseen_own_actors_path() const {
+    return std::filesystem::path(folder_path_) / "own-unseen.msgpack";
+}
+
+void ActorIndex::save_unseen_own_actors() const {
+    if (unseen_own_actors_.empty()) {
+        std::error_code error;
+        std::filesystem::remove(unseen_own_actors_path(), error);
+        return;
+    }
+    if (!FileIo::write_atomic(unseen_own_actors_path(), MessagePack::serialize(unseen_own_actors_)).has_value()) {
+        eWarning("[ActorIndex] The accounts that the network has not confirmed are not written");
+    }
+}
+
+void ActorIndex::see_own_actors(const std::vector<ActorId> &ids) {
+    std::vector<ActorId> seen;
+    for (const auto &id : ids) {
+        if (unseen_own_actors_.erase(id) != 0) {
+            seen.push_back(id);
+        }
+    }
+    if (!seen.empty()) {
+        synch_.apply_received_ids(seen);
+        save_unseen_own_actors();
+        eLog("[ActorIndex] The network knows {} accounts of this node", seen.size());
+    }
+}
+
+std::expected<void, ActorSaveError> ActorIndex::keep_own_actor(const Actor<KeyPublic> &actor) {
+    std::lock_guard lock(sync_mutex_);
+    if (!actor.has_valid_id()) {
+        return std::unexpected(ActorSaveError::Undefined);
+    }
+    // One that is here already came from the network
+    if (exists(actor.id())) {
+        return std::unexpected(ActorSaveError::AlreadyExists);
+    }
+    // Written first: an account lost between the two would never be told of
+    if (unseen_own_actors_.insert(actor.id()).second) {
+        save_unseen_own_actors();
+    }
+    return write_actor(actor);
+}
+
+// A restored account comes back in the list of the first peer, and only one that did not is told of
+void ActorIndex::tell_unseen_own_actors() {
+    std::vector<Actor<KeyPublic>> actors;
+    {
+        std::lock_guard lock(sync_mutex_);
+        const auto      now = std::chrono::steady_clock::now();
+        if (unseen_own_actors_.empty() || !sync_first_done_ || now < sync_quiet_after_
+            || (own_actors_told_.has_value() && now - own_actors_told_.value() < ActorReconcileInterval)
+            || !node->network()->is_active_connection_exists()) {
+            return;
+        }
+        own_actors_told_ = now;
+        for (const auto &id : unseen_own_actors_) {
+            if (const auto actor = read_actor(id, ActorGetType::NoRequest); actor.has_value()) {
+                actors.push_back(actor.value());
+            }
+        }
+    }
     for (const auto &actor : actors) {
-        responder.send_response(actor.to_public(), MessageType::Actor, SendMode::Focused, MessageStatus::Response);
+        node->network()->send_broadcast(actor, MessageType::NewActor);
     }
 }
 
@@ -270,6 +338,7 @@ void ActorIndex::request_actors_from(const Responder &responder) {
 }
 
 void ActorIndex::continue_sync() {
+    tell_unseen_own_actors();
     std::string peer;
     {
         std::lock_guard lock(sync_mutex_);
@@ -479,9 +548,13 @@ std::string ActorIndex::read_by_id(const ActorId &id) const {
 }
 
 std::expected<void, ActorSaveError> ActorIndex::store_new_actor(const Actor<KeyPublic> &actor) {
-    auto result = this->save_actor(actor);
+    auto result = this->keep_own_actor(actor);
     if (!result.has_value()) {
         return std::unexpected(result.error());
+    }
+    {
+        std::lock_guard lock(sync_mutex_);
+        own_actors_told_ = std::chrono::steady_clock::now();
     }
 
     new_actor_saved_event_.publish(actor.id());
@@ -510,6 +583,19 @@ std::expected<void, ActorSaveError> ActorIndex::save_actor(const Actor<KeyPublic
     if (!actor.has_valid_id()) {
         return std::unexpected(ActorSaveError::Undefined);
     }
+    auto result = write_actor(actor);
+    if (!result.has_value()) {
+        // A peer sent it: the network has it
+        if (result.error() == ActorSaveError::AlreadyExists) {
+            see_own_actors({ actor.id() });
+        }
+        return std::unexpected(result.error());
+    }
+    synch_.apply_received_ids({ actor.id() });
+    return {};
+}
+
+std::expected<void, ActorSaveError> ActorIndex::write_actor(const Actor<KeyPublic> &actor) {
     auto result = this->add(actor.id(), actor.toJson());
 
     if (!result.has_value()) {
@@ -521,7 +607,6 @@ std::expected<void, ActorSaveError> ActorIndex::save_actor(const Actor<KeyPublic
         return std::unexpected(ActorSaveError::Undefined);
     }
 
-    synch_.apply_received_ids({ actor.id() });
     actor_saved_event_.publish(actor.id());
     return {};
 }
@@ -557,6 +642,7 @@ std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const st
     forget_all_ids();
 
     synch_.apply_received_ids(indexed);
+    see_own_actors(indexed);
     records_ = static_cast<std::uint64_t>(db.count("Actors"));
     const auto saved = records_ > before ? records_ - before : 0;
     if (saved != 0) {

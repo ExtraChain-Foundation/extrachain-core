@@ -506,6 +506,9 @@ namespace ExtraChain::Consensus {
         light_snapshot_received_.reset();
         light_verifier_.reset();
         watched_light_contracts_.clear();
+        light_contracts_asked_.reset();
+        light_base_lost_ = false;
+        balance_journal_ = BalanceJournal {};
         intent_store_.reset();
         intent_pool_ = IntentPool {};
         deferred_contract_intents_.clear();

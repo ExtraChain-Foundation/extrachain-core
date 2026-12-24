@@ -5020,14 +5020,17 @@ void Dag::network_request_light(const Responder                                 
         if (reservation->stopped() || node->consensus() == nullptr) {
             return;
         }
-        auto snapshot = node->consensus()->balance_snapshot(request);
-        if (!snapshot.has_value()) {
-            eLog("[Dag] Light snapshot is unavailable: {}", std::to_underlying(snapshot.error()));
+        const auto answer = node->consensus()->balance_snapshot(request);
+        if (!answer.has_value()) {
+            eLog("[Dag] Light snapshot is unavailable: {}", std::to_underlying(answer.error()));
             return;
         }
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
-        const auto        bytes = MessagePack::serialize(snapshot.value());
-        if (bytes.size() > ExtraChain::Consensus::MaximumBalanceSnapshotBytes) {
+        const auto        bytes =
+            request.format == 0
+                       ? MessagePack::serialize(answer.value().snapshot)
+                       : ExtraChain::Consensus::encode_light_answer(answer.value().snapshot, answer.value().base_height);
+        if (bytes.empty() || bytes.size() > ExtraChain::Consensus::MaximumBalanceSnapshotBytes) {
             return;
         }
         node->network()->send_message_send(bytes,
@@ -5131,18 +5134,29 @@ void Dag::network_response_light(const std::string &serialized, const Responder 
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
         SectionId         section;
         {
-            const auto snapshot = decode_balance_snapshot(payload);
-            if (!snapshot.has_value()) {
+            auto answer = decode_light_answer(payload);
+            if (!answer.has_value()) {
                 refuse("undecodable");
                 return;
             }
-            section = SectionId(snapshot.value().proof.finalized_proposal.header.dag_section);
+            section = SectionId(answer.value().snapshot.proof.finalized_proposal.header.dag_section);
             if (section < cache_.section()) {
                 refuse(fmt::format("section {} is older than {}", section, cache_.section()));
                 return;
             }
             if (node->consensus() == nullptr) {
                 refuse("no consensus");
+                return;
+            }
+            const auto snapshot = node->consensus()->complete_light_answer(std::move(answer.value()));
+            if (!snapshot.has_value()) {
+                refuse(snapshot.error());
+                pending_light_response_.reset();
+                lock.unlock();
+                // The whole list now, not with the half-hourly turn
+                boost::asio::post(node->serial_executor(), [this, responder] {
+                    request_light(responder, true);
+                });
                 return;
             }
             if (const auto accepted = node->consensus()->accept_balance_snapshot(snapshot.value());

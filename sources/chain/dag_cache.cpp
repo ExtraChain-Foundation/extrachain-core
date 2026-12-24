@@ -409,14 +409,33 @@ bool DagCache::write_cached_balances(const Balances& balances, const SectionId& 
         return false;
     }
 
+    // A light client gets a new list for each of its transfers, and few rows of it differ. A table with rows that
+    // cannot be read is written anew
+    Balances held;
+    if (load_table_balances() && cache_db_->count("balance_cache") == table_balances_->second.size()) {
+        held = std::move(table_balances_->second);
+    }
     pass_balances_.reset();
     table_balances_.reset();
-    if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION") || !cache_db_->query("DELETE FROM balance_cache")) {
+    if (!cache_db_->query("BEGIN IMMEDIATE TRANSACTION")
+        || (held.empty() && !cache_db_->query("DELETE FROM balance_cache"))) {
         static_cast<void>(cache_db_->query("ROLLBACK"));
         return false;
     }
 
+    Balances changed;
     for (const auto& [key, balance] : balances) {
+        const auto row = held.find(key);
+        if (row == held.end() || row->second != balance) {
+            changed.emplace(key, balance);
+        }
+    }
+    for (const auto& [key, balance] : held) {
+        if (!balances.contains(key)) {
+            changed.emplace(key, BigNumberFloat(0));
+        }
+    }
+    for (const auto& [key, balance] : changed) {
         if (!write_cached_balance(key.first, key.second, balance)) {
             static_cast<void>(cache_db_->query("ROLLBACK"));
             return false;
@@ -429,7 +448,7 @@ bool DagCache::write_cached_balances(const Balances& balances, const SectionId& 
     }
 
     cached_section_ = section_id;
-    eLog("[DagCache] Wrote {} balances to cache", balances.size());
+    eLog("[DagCache] Wrote {} balances to cache, {} of them changed", balances.size(), changed.size());
     return true;
 }
 
