@@ -771,7 +771,8 @@ public:
                                const ExtraChain::Consensus::LightSnapshotRequestV1 &request);
     // A light client awaiting an update asks with a bare flag and reads balances without a finality proof
     void network_request_legacy_light(const Responder &responder);
-    void request_light(const Responder &responder);
+    // At most one request in five seconds. `again` asks at once: the answer to the last one could not be used yet
+    void request_light(const Responder &responder, bool again = false);
 
     /**
      * @brief Process light mode data received from the network

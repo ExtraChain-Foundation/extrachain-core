@@ -308,7 +308,9 @@ namespace ExtraChain::Consensus {
         const auto interval = !light_snapshot_received_.has_value() ? std::chrono::seconds(30)
                               : waiting                             ? std::chrono::seconds(3)
                                                                     : std::chrono::seconds(30 * 60);
-        if (since(light_snapshot_received_) < interval || since(light_refresh_asked_) < interval)
+        // A request without a usable answer is made again after half a minute, not after the whole interval
+        const auto repeat = std::min(interval, std::chrono::seconds(30));
+        if (since(light_snapshot_received_) < interval || since(light_refresh_asked_) < repeat)
             return false;
         light_refresh_asked_ = now;
         return true;

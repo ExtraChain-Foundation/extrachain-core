@@ -28,6 +28,9 @@
 bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV2& snapshot,
                                    const ExtraChain::Consensus::BalanceSnapshotV2& newer,
                                    const ExtraChain::Consensus::StartDocumentV1&   start);
+bool test_light_history_runtime(const ExtraChain::Consensus::BalanceSnapshotV2&      snapshot,
+                                const ExtraChain::Consensus::BootstrapHistoryPageV1& first_page,
+                                const ExtraChain::Consensus::StartDocumentV1&        start);
 
 namespace {
     using namespace ExtraChain::Consensus;
@@ -1104,6 +1107,8 @@ int main() {
     check("a new light client takes the second epoch from a history page",
           paged.has_value() && paged.value().apply_history_page(history).has_value()
               && paged.value().active_validators().document().epoch == 2);
+    check("a phone asks for the next history page as soon as a good one came",
+          test_light_history_runtime(balance_snapshot, history, start));
     const auto light_client_state_path = root / "light-client.msgpack";
     check("light client writes its trust chain atomically",
           light_client.value().save(light_client_state_path).has_value());

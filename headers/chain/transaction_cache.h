@@ -73,6 +73,21 @@ struct WalletHistoryPage {
 };
 BOOST_DESCRIBE_STRUCT(WalletHistoryPage, (), (actor, token, before, reward_hidden, after, rows))
 
+// The balances of a light client are a snapshot of one section, renewed each half an hour. This tells when the
+// list of a wallet shows a transaction after that section, so the snapshot has to be asked for now
+class SnapshotLag {
+public:
+    void saw(const SectionId &section);
+    // `covered` is the section of the snapshot; true at most once in the interval, whatever a node keeps answering
+    [[nodiscard]] bool due(std::optional<std::uint64_t> covered, std::chrono::steady_clock::time_point now);
+
+    static constexpr std::chrono::seconds Interval { 15 };
+
+private:
+    SectionId                                            newest_ = SectionId(-1);
+    std::optional<std::chrono::steady_clock::time_point> asked_;
+};
+
 class TransactionCache {
 public:
     explicit TransactionCache(ExtraChain::Core::ExtraChainNode *node);
@@ -124,7 +139,7 @@ private:
     std::optional<HistoryRequest>                                                waiting_;
     std::optional<RemoteRequest>                                                 remote_;
     std::size_t                                                                  remote_turn_ = 0;
-    std::optional<std::chrono::steady_clock::time_point>                         balance_asked_;
+    SnapshotLag                                                                  snapshot_lag_;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                              remote_timer_;
     // A page costs a node under a millisecond, a mining wallet's page with its rewards hidden some ten: four
     // at a time for one peer, and a queue the node clears within the five seconds a client waits

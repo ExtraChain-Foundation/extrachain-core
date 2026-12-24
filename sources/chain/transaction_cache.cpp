@@ -21,6 +21,7 @@
 
 #include "chain/chain_index.h"
 #include "chain/dag.h"
+#include "consensus/consensus_service.h"
 #include "core/extrachain_node.h"
 #include "network/network_service.h"
 #include "network/peer_meta.h"
@@ -291,6 +292,20 @@ void TransactionCache::network_request(const WalletHistoryRequest &request, cons
     });
 }
 
+void SnapshotLag::saw(const SectionId &section) {
+    newest_ = std::max(newest_, section);
+}
+
+bool SnapshotLag::due(std::optional<std::uint64_t> covered, std::chrono::steady_clock::time_point now) {
+    // Without a snapshot the client asks for its first one already
+    if (!covered.has_value() || newest_ <= SectionId(covered.value())
+        || (asked_.has_value() && now - asked_.value() < Interval)) {
+        return false;
+    }
+    asked_ = now;
+    return true;
+}
+
 void TransactionCache::network_response(const WalletHistoryPage &page, const Responder &responder) {
     if (responder.identifiers().size() != 1 || page.rows.size() > HistoryPageRows) {
         return;
@@ -309,19 +324,20 @@ void TransactionCache::network_response(const WalletHistoryPage &page, const Res
         remote_timer_->cancel();
     }
     auto rows = history_from_page(page);
-    // Something new came for a wallet whose balance is a snapshot: the snapshot is asked for now, not at its
-    // half-hourly turn. Once a minute at most, whatever a node keeps answering
-    if (page.after != 0 && !rows.empty()) {
-        const auto now = std::chrono::steady_clock::now();
-        bool       due = false;
+    // Asked again until a snapshot covers the row: the node that answers can be a section behind. The first
+    // transfer of a new wallet comes with its first page, and its balance stayed at zero until the half-hourly
+    // snapshot
+    if (node->dag()->mode() == DagMode::Light && node->consensus() != nullptr) {
+        const auto covered = node->consensus()->verified_light_section();
+        bool       due     = false;
         {
             std::lock_guard lock(waiting_mutex_);
-            due = !balance_asked_.has_value() || now - balance_asked_.value() >= std::chrono::minutes(1);
-            if (due) {
-                balance_asked_ = now;
+            for (const auto &row : rows) {
+                snapshot_lag_.saw(row.transaction.section());
             }
+            due = snapshot_lag_.due(covered, std::chrono::steady_clock::now());
         }
-        if (due && node->dag()->mode() == DagMode::Light) {
+        if (due) {
             boost::asio::post(node->serial_executor(), [node = node] {
                 node->dag()->start_check();
             });

@@ -4985,7 +4985,7 @@ bool Dag::matches_light_response(const Responder &responder) const {
            && now >= request.created_at_ms && now - request.created_at_ms < 30'000;
 }
 
-void Dag::request_light(const Responder &responder) {
+void Dag::request_light(const Responder &responder, bool again) {
     if (mode_ != DagMode::Light || responder.identifiers().empty()) {
         return;
     }
@@ -4993,7 +4993,7 @@ void Dag::request_light(const Responder &responder) {
     {
         std::lock_guard lock(light_response_mutex_);
         const auto      now = Utils::current_date_ms();
-        if (pending_light_response_.has_value() && now >= pending_light_response_.value().created_at_ms
+        if (!again && pending_light_response_.has_value() && now >= pending_light_response_.value().created_at_ms
             && now - pending_light_response_.value().created_at_ms < 5'000) {
             return;
         }

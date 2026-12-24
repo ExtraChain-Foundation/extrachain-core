@@ -394,8 +394,10 @@ namespace ExtraChain::Consensus {
         std::expected<bool, ConsensusError> advance_epoch();
         [[nodiscard]] std::uint64_t         intent_height() const noexcept;
 
-        bool accept_light_history(const BootstrapHistoryPageV1& page);
-        void request_light_history();
+        // True when the page was the last one
+        bool accept_light_history(const BootstrapHistoryPageV1& page, std::string_view peer_identifier);
+        // Asks three peers at most every five seconds, or at once the one that sent a good page
+        void request_light_history(std::string_view answered = {});
         // The final blocks of this epoch name other next participants than this node took: peers send the start
         // of the epoch again. Checked at most every five seconds.
         void request_epoch_repair();

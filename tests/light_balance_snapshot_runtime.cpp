@@ -48,6 +48,20 @@ namespace {
                 std::lock_guard lock(mutex_);
                 last_request_ = body.value().message_id;
             }
+            if (body.has_value() && body.value().message_type == MessageType::ConsensusBootstrapRequest) {
+                const auto request =
+                    MessagePack::deserialize<ExtraChain::Consensus::ShadowBootstrapRequest>(body.value().data);
+                std::lock_guard lock(mutex_);
+                if (request.has_value())
+                    asked_epochs_.push_back(request.value().after_epoch);
+            }
+        }
+        void keep_chain() {
+            peer_meta_.capabilities.insert(std::string(SHADOW_CONSENSUS_CAPABILITY));
+        }
+        std::vector<std::uint64_t> asked_epochs() {
+            std::lock_guard lock(mutex_);
+            return asked_epochs_;
         }
         std::string last_request() {
             std::lock_guard lock(mutex_);
@@ -55,10 +69,74 @@ namespace {
         }
 
     private:
-        std::mutex  mutex_;
-        std::string last_request_;
+        std::mutex                 mutex_;
+        std::string                last_request_;
+        std::vector<std::uint64_t> asked_epochs_;
     };
 } // namespace
+
+// A new phone takes the history of the epochs page by page. The next page was asked for with the next balance
+// request only, half a minute later: after a year of epochs the first balance would come after an hour. One peer
+// is enough
+bool test_light_history_runtime(const ExtraChain::Consensus::BalanceSnapshotV2      &snapshot,
+                                const ExtraChain::Consensus::BootstrapHistoryPageV1 &first_page,
+                                const ExtraChain::Consensus::StartDocumentV1        &start) {
+    using namespace ExtraChain::Consensus;
+    const auto original = std::filesystem::current_path();
+    const auto directory =
+        std::filesystem::temp_directory_path() / ("extrachain-light-history-" + Utils::generate_random_hex(8));
+    std::filesystem::create_directories(directory);
+    std::filesystem::current_path(directory);
+    bool passed = false;
+    try {
+        Actor<KeyPrivate> account;
+        account.create(ActorType::User);
+        auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
+        node->process();
+        node->account_controller()->create_profile("light-history", ActorType::User, account);
+        node->actor_index()->set_network_id(start.network_id);
+        TEST_REQUIRE(ShadowConsensus::write_start_document("consensus", start).has_value());
+        node->dag()->set_mode(DagMode::Light);
+        auto peer = std::make_shared<Peer>(*node->network());
+        peer->keep_chain();
+        node->network()->connections()->insert(peer);
+        const auto asked = [&](std::size_t count) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (peer->asked_epochs().size() < count && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return peer->asked_epochs();
+        };
+        auto later                                  = snapshot;
+        later.proof.finalized_proposal.header.epoch = 3;
+        TEST_REQUIRE(!node->consensus()->accept_balance_snapshot(later));
+        TEST_REQUIRE((asked(1) == std::vector<std::uint64_t> { 1 }));
+        auto page             = first_page;
+        page.next_after_epoch = page.entries.back().validators.epoch;
+        ShadowBootstrapResponse response {
+            .network_id   = start.network_id,
+            .page         = page,
+            .latest_epoch = 3,
+        };
+        Responder responder(node->network());
+        responder.add_identifier(peer->identifier());
+        WireFormat::Scope wire(WireFormat::wire());
+        node->consensus()->receive_network_message(MessageType::ConsensusBootstrapResponse,
+                                                   MessageStatus::Response,
+                                                   MessagePack::serialize(response),
+                                                   responder,
+                                                   peer->identifier());
+        TEST_REQUIRE((asked(2) == std::vector<std::uint64_t> { 1, 2 }));
+        node->cleanUp();
+        peer.reset();
+        node.reset();
+        passed = true;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "Light history runtime: %s\n", error.what());
+    }
+    std::filesystem::current_path(original);
+    std::filesystem::remove_all(directory);
+    return passed;
+}
 
 bool test_balance_snapshot_runtime(const ExtraChain::Consensus::BalanceSnapshotV2 &snapshot,
                                    const ExtraChain::Consensus::BalanceSnapshotV2 &newer,

@@ -753,9 +753,11 @@ namespace ExtraChain::Consensus {
             }
             const auto value = MessagePack::deserialize<ShadowBootstrapResponse>(serialized);
             if (status == MessageStatus::Response && value.has_value()) {
-                if (accept_light_history(value.value().page)) {
+                if (accept_light_history(value.value().page, peer_identifier)) {
+                    // The snapshot that came before the history was refused in the same second, and the limit of
+                    // one request in five seconds dropped this one: the balance waited for its half-hourly turn
                     boost::asio::post(node_.serial_executor(), [this, responder] {
-                        node_.dag()->request_light(responder);
+                        node_.dag()->request_light(responder, true);
                     });
                 }
                 repair_epoch_start(value.value().page);
@@ -2695,32 +2697,40 @@ namespace ExtraChain::Consensus {
         return LightClientVerifier::bootstrap(std::move(start.value()), LightHistory::Recent);
     }
 
-    void ConsensusService::request_light_history() {
+    void ConsensusService::request_light_history(std::string_view answered) {
+        // The limit held back the request after a good page too: a new phone got 64 epochs per balance request,
+        // each half a minute, and after a year of epochs it would show no balance for an hour
         const auto now = std::chrono::steady_clock::now();
-        if (!light_verifier_.has_value() || now - last_light_history_request_ < std::chrono::seconds(5)) {
+        if (!light_verifier_.has_value()
+            || (answered.empty() && now - last_light_history_request_ < std::chrono::seconds(5))) {
             return;
         }
         const auto trusted = light_verifier_.value().snapshot();
         if (trusted.start.has_value()) {
             last_light_history_request_ = now;
-            const auto  network = trusted.start.value().network_id;
-            const auto  peers   = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
-            if (peers.size() < 3) {
-                return;
-            }
             const ShadowBootstrapRequest request {
-                .network_id          = network,
+                .network_id          = trusted.start.value().network_id,
                 .start_document_hash = hash_start_document(trusted.start.value()),
                 .after_epoch         = trusted.active_validators.epoch,
                 .maximum_entries     = static_cast<std::uint16_t>(MaximumBootstrapEntries),
             };
-            for (std::size_t index = 0; index < 3; ++index) {
+            if (!answered.empty()) {
+                send_to_peer(request,
+                             MessageType::ConsensusBootstrapRequest,
+                             std::string(answered),
+                             MessageStatus::Request);
+                return;
+            }
+            // Each page proves itself, so one peer is enough when the phone has no more
+            const auto peers = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
+            for (std::size_t index = 0; index < std::min<std::size_t>(3, peers.size()); ++index) {
                 send_to_peer(request, MessageType::ConsensusBootstrapRequest, peers[index], MessageStatus::Request);
             }
         }
     }
 
-    bool ConsensusService::accept_light_history(const BootstrapHistoryPageV1& page) {
+    bool ConsensusService::accept_light_history(const BootstrapHistoryPageV1& page,
+                                                std::string_view              peer_identifier) {
         std::lock_guard lock(mutex_);
         if (node_.dag()->mode() != DagMode::Light || page.network_id != node_.network_id()
             || page.entries.empty()) {
@@ -2740,7 +2750,7 @@ namespace ExtraChain::Consensus {
         }
         light_verifier_ = std::move(candidate);
         if (page.next_after_epoch.has_value()) {
-            request_light_history();
+            request_light_history(peer_identifier);
             return false;
         }
         return true;
