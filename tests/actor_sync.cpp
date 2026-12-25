@@ -73,12 +73,14 @@ int main() {
         auto  node  = start();
         auto *index = node->actor_index();
         before      = index->records();
-        index->note_network_count(before + actors.size());
         TEST_REQUIRE(!index->is_prepare());
 
-        // Each batch is written as it arrives
+        // Each batch is written as it arrives. The first one can come before a peer says how many actors there
+        // are: it is not the whole list
         const std::vector<Actor<KeyPublic>> first(actors.begin(), actors.begin() + 100);
         answer(*node, first);
+        TEST_REQUIRE(!index->is_prepare());
+        index->note_network_count(before + actors.size());
         TEST_REQUIRE_EQ(index->records(), before + 100);
         TEST_REQUIRE(index->exists(actors.front().id()));
         TEST_REQUIRE(!index->is_prepare());

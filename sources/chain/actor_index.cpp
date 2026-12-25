@@ -219,7 +219,8 @@ bool ActorIndex::network_actors_response(const std::vector<Actor<KeyPublic>> &ac
     }
     ++round_batches_;
     round_saved_ += saved.value();
-    if (synch_count_ <= records_ + 15) {
+    // Before a peer says how many there are, the first hundred looked like the whole list
+    if (synch_count_ != 0 && synch_count_ <= records_ + 15) {
         sync_first_done_ = true;
         eLog("[ActorIndex] First sync done: {} actors, peers hold {}", records_, synch_count_);
         node->account_controller()->dogenerate();
