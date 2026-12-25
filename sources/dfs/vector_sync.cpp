@@ -253,7 +253,8 @@ struct Dfs::VectorSync::State : std::enable_shared_from_this<State> {
             std::lock_guard lock(gate);
             pending.erase(client.request_id);
         }
-        if (!client.snapshot.empty()) {
+        // A peer that left has dropped its snapshot: a phone that changed networks warned on the node
+        if (!client.snapshot.empty() && node->network()->peer_meta_for(client.peer).has_value()) {
             Responder target(node->network());
             target.add_identifier(client.peer);
             node->network()->send_message(VectorSyncRequest { link, client.snapshot, { }, true },
