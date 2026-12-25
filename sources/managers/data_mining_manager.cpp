@@ -547,10 +547,10 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                                              && dataset->second.accepted.contains(job.provider.to_string());
                     }
                 }
-                const bool pending = receipt.has_value() && receipt.value().has_value()
-                                     && (receipt.value().value().status == IntentStatus::Accepted
-                                         || receipt.value().value().status == IntentStatus::Certified);
-                if (!reflected && pending)
+                const bool stands = receipt.has_value() && receipt.value().has_value()
+                                    && mining_request_stands(receipt.value().value().status);
+                const bool settled = stands && receipt.value().value().status == IntentStatus::Finalized;
+                if (!reflected && stands && !settled)
                     continue;
                 {
                     // Kept, the request was looked up again on each pass for good
@@ -560,6 +560,9 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
                         found->second.pending.clear();
                 }
                 job.pending.clear();
+                // Final after this pass read the state: the next one sees what came of it
+                if (!reflected && settled)
+                    continue;
             }
             if (!job.available) {
                 if (registered)
@@ -626,8 +629,7 @@ struct DataMiningManager::Work : std::enable_shared_from_this<Work> {
             if (pending != proofs_pending.end()) {
                 const auto receipt = node->consensus()->intent_receipt(pending->second);
                 if (receipt.has_value() && receipt.value().has_value()
-                    && (receipt.value().value().status == IntentStatus::Accepted
-                        || receipt.value().value().status == IntentStatus::Certified))
+                    && mining_request_stands(receipt.value().value().status))
                     continue;
             }
             std::vector<std::filesystem::path> indexes;

@@ -13,6 +13,7 @@
 #include <string>
 
 #include "consensus/consensus_service.h"
+#include "consensus/mining_request.h"
 #include "test_support.h"
 
 using namespace ExtraChain::Consensus;
@@ -35,5 +36,12 @@ int main() {
         mining_request_waits(waiting, std::to_string(request), ConsensusError::InvalidHeight, start);
     }
     TEST_REQUIRE(waiting.size() <= 1025);
+    // A provider sent a second proof of an epoch when its first one became final while it looked: only a request
+    // that was refused or ran out is sent again
+    TEST_REQUIRE(mining_request_stands(IntentStatus::Accepted));
+    TEST_REQUIRE(mining_request_stands(IntentStatus::Certified));
+    TEST_REQUIRE(mining_request_stands(IntentStatus::Finalized));
+    TEST_REQUIRE(!mining_request_stands(IntentStatus::Rejected));
+    TEST_REQUIRE(!mining_request_stands(IntentStatus::Expired));
     return 0;
 }

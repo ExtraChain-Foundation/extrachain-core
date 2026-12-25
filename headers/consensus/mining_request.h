@@ -13,6 +13,14 @@ namespace ExtraChain::Consensus {
         MSGPACK_DEFINE(epoch, proof)
     };
 
+    // Whether a provider leaves alone a request of its own that the mining state it read does not show. The state
+    // is read before the receipt, so one that became final in between is not lost: a second proof of the epoch
+    // took a nonce, every node refused it, and the next proofs waited behind that nonce until it expired
+    [[nodiscard]] constexpr bool mining_request_stands(IntentStatus status) noexcept {
+        return status == IntentStatus::Accepted || status == IntentStatus::Certified
+               || status == IntentStatus::Finalized;
+    }
+
     using MiningRequest = std::variant<StorageDataset, std::string, MiningProofSubmission>;
 
     bool                                         is_mining_operation(IntentOperation operation);
