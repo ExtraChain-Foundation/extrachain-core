@@ -118,6 +118,14 @@ void SocketService::set_told_keeps_chain(bool value) noexcept {
     told_keeps_.store(value, std::memory_order_release);
 }
 
+DfsMode SocketService::told_dfs_mode() const noexcept {
+    return told_dfs_mode_.load(std::memory_order_acquire);
+}
+
+void SocketService::set_told_dfs_mode(DfsMode mode) noexcept {
+    told_dfs_mode_.store(mode, std::memory_order_release);
+}
+
 std::size_t SocketService::queue_size() const {
     std::scoped_lock lock(queue_mutex_);
     return high_queue_.size() + normal_queue_.size() + low_queue_.size();
@@ -334,9 +342,11 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(WALLET_HISTORY_CAPABILITY),
                                                 std::string(SHADOW_INTENT_OFFER_CAPABILITY),
                                                 std::string(DFS_CATALOG_ROOT_CAPABILITY),
+                                                std::string(DFS_HELD_VECTORS_CAPABILITY),
                                                 std::string(CHAIN_MODE_CAPABILITY),
                                                 std::string(PACKET_COMPRESSION_CAPABILITY) },
     };
+    set_told_dfs_mode(message.dfs_mode);
     set_told_keeps_chain(context_.local_keeps_chain());
     if (!told_keeps_chain()) {
         message.capabilities.value().emplace(LIGHT_CHAIN_CAPABILITY);

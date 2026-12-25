@@ -99,6 +99,8 @@ enum class MessageType {
     DfsDictionaryRemove    = 79,
     DfsVectorSyncRequest   = 80,
     DfsVectorSyncReply     = 81,
+    // Request: the vectors that the sender holds. Response: those that the peer holds with another content
+    DfsHeldVectors = 82, // vector<HeldVector>
 
     DfsTempSyncAll = 89,
 

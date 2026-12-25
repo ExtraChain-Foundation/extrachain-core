@@ -152,6 +152,23 @@ std::optional<PeerMeta> NetworkService::peer_meta_for(const std::string &identif
     return std::nullopt;
 }
 
+bool NetworkService::compares_catalog_rows(const std::string &identifier) const {
+    for (const auto &service : connection_snapshot()) {
+        if (service->identifier() == identifier) {
+            const auto &meta = service->peer_meta();
+            return meta.capabilities.contains(std::string(DFS_HELD_VECTORS_CAPABILITY))
+                   && (meta.dfs_mode != DfsMode::Full || service->told_dfs_mode() != DfsMode::Full);
+        }
+    }
+    return false;
+}
+
+bool NetworkService::peer_keeps_chain(const std::string &identifier) const {
+    return std::ranges::any_of(connection_snapshot(), [&](const auto &service) {
+        return service->identifier() == identifier && service->keeps_chain();
+    });
+}
+
 std::optional<SocketDirection> NetworkService::peer_direction(const std::string &identifier) const {
     for (const auto &service : connection_snapshot()) {
         if (service->identifier() == identifier) {
@@ -1351,7 +1368,7 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
     if (message_type == MessageType::DfsFileExistNotification || message_type == MessageType::DfsFileFragment
         || message_type == MessageType::Actors || message_type == MessageType::DfsSyncDirRows
         || message_type == MessageType::DfsSyncDigest || message_type == MessageType::DfsSyncDigestReply
-        || message_type == MessageType::DfsVectorSyncReply
+        || message_type == MessageType::DfsVectorSyncReply || message_type == MessageType::DfsHeldVectors
         || (message_type == MessageType::DagLightData
             && non_serialized_message.status == MessageStatus::Response)) {
         // The digest reply must not overtake the rows it announces (#75): same lane.
@@ -2659,6 +2676,13 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::DfsSyncDigestReply:
         if (status == MessageStatus::Response)
             node->dfs_service()->dirs_manager().network_response_digest(serialized, responder);
+        break;
+    case MessageType::DfsHeldVectors:
+        if (status == MessageStatus::Request) {
+            node->dfs_service()->dirs_manager().network_request_held_vectors(serialized, responder);
+        } else if (status == MessageStatus::Response) {
+            node->dfs_service()->dirs_manager().network_response_held_vectors(serialized, responder);
+        }
         break;
 
     case MessageType::DfsStoreFile: {

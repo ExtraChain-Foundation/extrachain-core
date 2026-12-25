@@ -11,6 +11,7 @@ namespace Dfs {
     // then the digests of the owners of the groups that differ
     inline constexpr std::size_t CatalogGroups     = 256;
     inline constexpr std::size_t CatalogPageBytes  = 4 * 1024 * 1024;
+    inline constexpr std::size_t HeldVectorLimit   = 256;
 
     struct CatalogRowsRequest {
         std::vector<ActorId> owners;

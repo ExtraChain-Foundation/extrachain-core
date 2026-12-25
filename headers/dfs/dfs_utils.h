@@ -410,6 +410,14 @@ namespace Dfs {
         };
         BOOST_DESCRIBE_STRUCT(CatalogDigest, (), (owner_id, rows, digest))
 
+        // A vector with the hash of its content. The catalogs of a phone and a node agree without contents, so the
+        // rows that either of them missed show here
+        struct HeldVector {
+            FileLink    link;
+            std::string hash;
+        };
+        BOOST_DESCRIBE_STRUCT(HeldVector, (), (link, hash))
+
         struct CatalogDigestRequest {
             std::vector<CatalogDigest> owners;
             // A Selective requester narrows the reply to these owners; empty means all.

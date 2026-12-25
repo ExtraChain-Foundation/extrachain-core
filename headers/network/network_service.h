@@ -281,6 +281,10 @@ public:
     // currently connected. Response handlers must reject data when metadata is
     // absent; request handlers may use the legacy format for old peers.
     std::optional<PeerMeta> peer_meta_for(const std::string& identifier) const;
+    // Whether this node and the peer compare their catalogs without the contents of vectors: one of the two does
+    // not keep them all. Both sides see the same, it follows from the handshake
+    bool compares_catalog_rows(const std::string& identifier) const;
+    bool peer_keeps_chain(const std::string& identifier) const;
     // Who opened the link to this peer: only a peer this node dialled is known to listen at its address
     std::optional<SocketDirection> peer_direction(const std::string& identifier) const;
     bool                    server_status(Network::Protocol protocol = Network::Protocol::WebSocket) const;

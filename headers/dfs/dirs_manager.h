@@ -61,15 +61,25 @@ public:
     std::shared_ptr<DbConnector> get_db_instance();
 
     // Content-based catalog sync (#75). Storage thread only.
-    std::vector<Dfs::Packets::CatalogDigest> catalog_digests(const std::vector<ActorId> &only    = {},
-                                                             bool                        bounded = true);
     using CatalogDigests = std::vector<Dfs::Packets::CatalogDigest>;
+    // `rows` gets the same digests without the contents of vectors
+    CatalogDigests catalog_digests(const std::vector<ActorId> &only    = {},
+                                   bool                        bounded = true,
+                                   CatalogDigests             *rows    = nullptr);
     // The digests of the whole catalog, shared by all requests: each used to read every row and open every
     // vector, which took a fifth of a second for one client
-    std::shared_ptr<const CatalogDigests> current_digests();
+    std::shared_ptr<const CatalogDigests> current_digests(bool contents = true);
     void sync_digest(const std::string& identifier, const std::vector<ActorId>& allowed);
     void network_request_digest(const Dfs::Packets::CatalogDigestRequest& request, const Responder& responder);
     void network_response_digest(std::string_view data, const Responder &responder);
+    // A node that does not keep every vector names those that it holds: all of them to a new peer, then a few in
+    // each round. False when the pair compares contents in the digests, or the peer does the naming
+    bool                                  sync_held_vectors(const std::string &identifier, bool all);
+    std::vector<Dfs::Packets::HeldVector> held_vectors(bool all);
+    std::string request_held_vectors(const std::vector<Dfs::Packets::HeldVector> &vectors,
+                                     const Responder                             &target);
+    void        network_request_held_vectors(std::string_view data, const Responder &responder);
+    void        network_response_held_vectors(std::string_view data, const Responder &responder);
     // Whether the peer behind this connection identifier has answered a digest request.
     // Per peer, not a global counter: a node with mixed peers gets replies from the new
     // ones within the fallback window, and a global counter would hide the silent old one.
@@ -82,13 +92,20 @@ private:
     std::string          request_group_digests(const std::vector<ActorId>     &allowed,
                                                const std::vector<std::string> &remote,
                                                const Responder                &target);
+    // Asks the peer for the vectors whose content differs, and returns them with the hashes that this node has
+    std::optional<std::vector<Dfs::Packets::HeldVector>> compare_held_vectors(std::string_view   data,
+                                                                              const std::string &peer);
     struct CatalogWork;
     std::shared_ptr<CatalogWork> work_;
 
     std::shared_ptr<DbConnector> db_;
 
     std::mutex                              digest_cache_mutex_;
-    std::shared_ptr<const CatalogDigests>   digest_cache_;
+    struct DigestSets {
+        CatalogDigests contents;
+        CatalogDigests rows;
+    };
+    std::shared_ptr<const DigestSets>       digest_cache_;
     std::pair<std::uint64_t, std::uint64_t> digest_cache_changes_;
     std::chrono::steady_clock::time_point   digest_cache_at_;
     // The time that the digests may still take while the catalog keeps changing

@@ -3501,12 +3501,12 @@ std::vector<ActorId> DfsService::startup_sync_actors() const {
     return { actors.begin(), actors.end() };
 }
 
-void DfsService::sync(const std::string &identifier) {
+void DfsService::sync(const std::string &identifier, bool round) {
     ensure_periodic_reconcile();
     if (requires_update(identifier)) {
         return;
     }
-    node->post_storage([this, identifier]() {
+    node->post_storage([this, identifier, round]() {
         // No digest for a peer that left while this waited in the queue: a phone that changed networks warned on
         // the node
         if (const auto connected = node->network()->active_connection_identifiers();
@@ -3516,6 +3516,9 @@ void DfsService::sync(const std::string &identifier) {
             // Asked first: the scan of files below takes seconds on a node with many vectors
             const auto allowed = mode() == DfsMode::Selective ? startup_sync_actors() : std::vector<ActorId> { };
             dirs_manager_.sync_digest(identifier, allowed);
+            if (!dirs_manager_.sync_held_vectors(identifier, !round) && round) {
+                check_legacy_vectors();
+            }
 
             // A phone that starts takes catalog pages first and answered after 3 s: each such start sent the
             // whole catalog of the phone again and warned on the node
@@ -3657,8 +3660,7 @@ void DfsService::reconcile_tick() {
     if (!identifiers.empty()) {
         const auto &pick = identifiers[reconcile_round_++ % identifiers.size()];
         eLog("[Dfs] Periodic catalog reconcile: identifier={}, peers={}", pick, identifiers.size());
-        sync(pick);
-        check_legacy_vectors();
+        sync(pick, true);
         check_stored_file();
     } else {
         eLog("[Dfs] Periodic catalog reconcile: no eligible peer");

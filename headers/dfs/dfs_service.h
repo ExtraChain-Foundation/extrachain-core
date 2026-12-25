@@ -738,7 +738,8 @@ public:
     LoadManager &download_manager();
     size_t       load_manager_downloads_size();
 
-    void sync(const std::string &identifier);
+    // `round`: a repeated comparison with a connected peer, not a new connection
+    void sync(const std::string &identifier, bool round = false);
 
     // Full-catalog sync as it was before #75; the fallback for peers without digest sync.
 

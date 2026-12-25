@@ -119,6 +119,9 @@ public:
     // Whether the peer was last told that this node keeps the chain
     [[nodiscard]] bool                      told_keeps_chain() const noexcept;
     void                                    set_told_keeps_chain(bool value) noexcept;
+    // The mode that the handshake gave the peer: a mode switched later counts from the next connection
+    [[nodiscard]] DfsMode                   told_dfs_mode() const noexcept;
+    void                                    set_told_dfs_mode(DfsMode mode) noexcept;
     [[nodiscard]] std::size_t               queue_size() const;
 
     void set_constant(bool constant) noexcept;
@@ -177,6 +180,7 @@ protected:
     std::atomic_bool          closed_       = false;
     std::atomic_bool          keeps_chain_  = true;
     std::atomic_bool          told_keeps_   = true;
+    std::atomic<DfsMode>      told_dfs_mode_ = DfsMode::Full;
     std::atomic<std::int64_t> bytes_incoming_ { 0 };
     std::atomic<std::int64_t> last_incoming_ms_ { steady_now_ms() };
     std::atomic<std::int64_t> bytes_outgoing_ { 0 };

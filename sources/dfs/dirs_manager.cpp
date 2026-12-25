@@ -125,7 +125,8 @@ namespace {
 struct DirsManager::CatalogWork {
     enum class Kind {
         Rows,
-        Digest
+        Digest,
+        Held
     };
     struct Pending {
         Kind                                  kind;
@@ -144,6 +145,7 @@ struct DirsManager::CatalogWork {
     std::map<std::string, std::size_t>                scope_cursor;
     std::map<std::string, Dfs::FileLink>              legacy_cursor;
     std::size_t                                       group_cursor = 0;
+    std::int64_t                                      held_cursor  = 0;
     std::atomic_bool                                  stopped { false };
     bool track(const std::string &id, Kind kind, const std::string &peer, const Dfs::CatalogRowsRequest &request) {
         std::lock_guard lock(mutex);
@@ -338,27 +340,37 @@ std::shared_ptr<DbConnector> DirsManager::get_db_instance() {
 // Content-based catalog sync (#75)
 // ---------------------------------------------------------------------------
 
-std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std::vector<ActorId> &only,
-                                                                      bool                        bounded) {
-    std::vector<Dfs::Packets::CatalogDigest> digests;
+DirsManager::CatalogDigests DirsManager::catalog_digests(const std::vector<ActorId> &only,
+                                                         bool                        bounded,
+                                                         CatalogDigests             *rows) {
+    CatalogDigests                           digests;
     Dfs::CatalogRowsRequest                  request { .owners = only };
     std::optional<ActorId>                   current;
     std::uint64_t                            count = 0;
     blake3_hasher                            hasher;
+    blake3_hasher                            rows_hasher;
     blake3_hasher_init(&hasher);
+    blake3_hasher_init(&rows_hasher);
+    const auto close = [&](blake3_hasher &owner_hasher, CatalogDigests &result) {
+        std::array<std::uint8_t, BLAKE3_OUT_LEN> digest;
+        blake3_hasher_finalize(&owner_hasher, digest.data(), digest.size());
+        result.push_back({ .owner_id = current.value(),
+                           .rows     = count,
+                           .digest   = fmt::format("{:02x}", fmt::join(digest, "")) });
+        blake3_hasher_init(&owner_hasher);
+    };
     const auto flush = [&] {
         if (!current.has_value())
             return;
-        std::array<std::uint8_t, BLAKE3_OUT_LEN> digest;
-        blake3_hasher_finalize(&hasher, digest.data(), digest.size());
-        digests.push_back({ .owner_id = current.value(),
-                            .rows     = count,
-                            .digest   = fmt::format("{:02x}", fmt::join(digest, "")) });
-        blake3_hasher_init(&hasher);
+        close(hasher, digests);
+        if (rows != nullptr) {
+            close(rows_hasher, *rows);
+        }
         count = 0;
     };
     const auto append = [&](std::string_view value) {
         blake3_hasher_update(&hasher, value.data(), value.size());
+        blake3_hasher_update(&rows_hasher, value.data(), value.size());
     };
     while (true) {
         if (work_->stopped.load())
@@ -380,17 +392,19 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
                 if (bounded && digests.size() > Dfs::CatalogOwnerLimit)
                     return digests;
             }
-            current   = row.owner_id;
-            auto hash = row.hash;
-            // A row of the old network counts with the hash its owner signed, the same on every node
-            if (row.metadata_revision != 0 && row.state != Dfs::FileState::Removed
-                && (row.type == Dfs::FileType::Vector || row.type == Dfs::FileType::Dictionary))
-                hash = local_vector_content(row.owner_id, row.file_id).first;
+            current = row.owner_id;
             append(row.file_id);
             append(std::string_view("\0", 1));
             append(Utils::to_base64(row.sign));
             append(std::string_view("\0", 1));
-            append(hash);
+            // A row of the old network counts with the hash its owner signed, the same on every node
+            if (row.metadata_revision != 0 && row.state != Dfs::FileState::Removed
+                && (row.type == Dfs::FileType::Vector || row.type == Dfs::FileType::Dictionary)) {
+                const auto content = local_vector_content(row.owner_id, row.file_id).first;
+                blake3_hasher_update(&hasher, content.data(), content.size());
+            } else {
+                append(row.hash);
+            }
             append("\n");
             ++count;
         }
@@ -402,7 +416,7 @@ std::vector<Dfs::Packets::CatalogDigest> DirsManager::catalog_digests(const std:
     return digests;
 }
 
-std::shared_ptr<const DirsManager::CatalogDigests> DirsManager::current_digests() {
+std::shared_ptr<const DirsManager::CatalogDigests> DirsManager::current_digests(bool contents) {
     // Not everything that a digest reads shows as a change: the actor of an old row, for one
     constexpr auto MaximumAge  = std::chrono::minutes(2);
     constexpr auto WorkShare   = 0.1;
@@ -416,22 +430,27 @@ std::shared_ptr<const DirsManager::CatalogDigests> DirsManager::current_digests(
         std::min<std::chrono::duration<double>>(WorkReserve,
                                                 digest_allowance_ + (now - digest_allowance_at_) * WorkShare);
     digest_allowance_at_ = now;
+    const auto chosen    = [contents](std::shared_ptr<const DigestSets> sets) {
+        const auto *digests = contents ? &sets->contents : &sets->rows;
+        return std::shared_ptr<const CatalogDigests>(std::move(sets), digests);
+    };
     if (digest_cache_ != nullptr) {
         const bool current = changes == digest_cache_changes_ && now - digest_cache_at_ < MaximumAge;
         // Hundreds of clients ask while the catalog changes: they get the digests of a moment ago
         if (current || digest_allowance_.count() <= 0) {
-            return digest_cache_;
+            return chosen(digest_cache_);
         }
     }
-    auto digests = std::make_shared<const CatalogDigests>(catalog_digests({}, false));
+    auto digests      = std::make_shared<DigestSets>();
+    digests->contents = catalog_digests({}, false, &digests->rows);
     if (work_->stopped.load()) {
-        return digests;
+        return chosen(digests);
     }
     digest_allowance_ -= std::chrono::steady_clock::now() - now;
     digest_cache_         = digests;
     digest_cache_changes_ = changes;
     digest_cache_at_      = now;
-    return digests;
+    return chosen(digests);
 }
 
 bool DirsManager::legacy_row(Dfs::DirRow &row) {
@@ -630,7 +649,9 @@ std::string DirsManager::request_catalog_digest(const std::vector<ActorId> &allo
     const auto responder = target.with_new_message_id();
     if (!work_->track(responder.message_id(), CatalogWork::Kind::Digest, peer, { .owners = owners }))
         return { };
-    const auto                         catalog = current_digests();
+    // A phone keeps few vectors, and a digest with the contents of all never matched: the phone and the node sent
+    // each other every row of the owners of such vectors twice a minute, 25 MB an hour each way
+    const auto                         catalog = current_digests(!node->network()->compares_catalog_rows(peer));
     const auto                         local   = scoped(*catalog, owners);
     const auto                         meta    = node->network()->peer_meta_for(peer);
     Dfs::Packets::CatalogDigestRequest request { .allowed = owners };
@@ -655,7 +676,8 @@ std::string DirsManager::request_catalog_digest(const std::vector<ActorId> &allo
 std::string DirsManager::request_group_digests(const std::vector<ActorId>     &allowed,
                                                const std::vector<std::string> &remote,
                                                const Responder                &target) {
-    const auto                                  catalog = current_digests();
+    const auto peer    = *target.identifiers().begin();
+    const auto catalog = current_digests(!node->network()->compares_catalog_rows(peer));
     const auto                                  local   = scoped(*catalog, allowed);
     const auto                                  own     = group_hashes(local);
     std::array<std::size_t, Dfs::CatalogGroups> sizes {};
@@ -693,7 +715,6 @@ std::string DirsManager::request_group_digests(const std::vector<ActorId>     &a
             request.owners.push_back(*digest);
         }
     }
-    const auto peer      = *target.identifiers().begin();
     const auto responder = target.with_new_message_id();
     if (!work_->track(responder.message_id(), CatalogWork::Kind::Digest, peer, { .owners = allowed })) {
         return {};
@@ -932,8 +953,9 @@ void DirsManager::network_request_digest(const Dfs::Packets::CatalogDigestReques
     auto work = [this, request, groups, responder, ticket] {
         if (ticket->stopped())
             return;
-        const auto                       catalog = current_digests();
-        auto                             local   = scoped(*catalog, request.allowed);
+        const auto catalog =
+            current_digests(!node->network()->compares_catalog_rows(*responder.identifiers().begin()));
+        auto                             local = scoped(*catalog, request.allowed);
         Dfs::Packets::CatalogDigestReply reply;
         std::vector<ActorId>             pull;
         if (!request.root.empty()) {
@@ -1055,4 +1077,155 @@ void DirsManager::network_response_digest(std::string_view data, const Responder
     };
     boost::asio::post(work_->strand,
                       ExtraChain::Core::Runtime::guard_handler("catalog digest response", std::move(work)));
+}
+
+std::vector<Dfs::Packets::HeldVector> DirsManager::held_vectors(bool all) {
+    // A node holds the chats of many, an app those of its user
+    const std::size_t round = node->runtime_profile() == RuntimeProfile::FullNode ? 64 : 4;
+    std::int64_t      after = 0;
+    if (!all) {
+        std::lock_guard lock(work_->mutex);
+        after = work_->held_cursor;
+    }
+    const auto rows =
+        db_->select(fmt::format("SELECT rowid AS position, owner_id, file_id FROM {} WHERE type IN "
+                                "({}, {}) AND state = {} AND rowid > {} ORDER BY {} LIMIT {}",
+                                Dfs::Tables::DirsFile::TableNameActorsFiles,
+                                std::to_underlying(Dfs::FileType::Vector),
+                                std::to_underlying(Dfs::FileType::Dictionary),
+                                std::to_underlying(Dfs::FileState::Ready),
+                                after,
+                                all ? "last_modified DESC" : "rowid",
+                                all ? Dfs::HeldVectorLimit : round));
+    if (!all) {
+        std::lock_guard lock(work_->mutex);
+        work_->held_cursor = rows.size() < round ? 0 : std::stoll(rows.back().at("position"));
+    }
+    std::vector<Dfs::Packets::HeldVector> vectors;
+    for (const auto &row : rows) {
+        const auto owner = ActorId::create(row.at("owner_id"));
+        if (!owner.has_value()) {
+            continue;
+        }
+        auto hash = local_vector_content(owner.value(), row.at("file_id")).first;
+        if (!hash.empty()) {
+            vectors.push_back(
+                { .link = { .owner_id = owner.value(), .file_id = row.at("file_id") }, .hash = std::move(hash) });
+        }
+    }
+    return vectors;
+}
+
+bool DirsManager::sync_held_vectors(const std::string &identifier, bool all) {
+    if (node->dfs()->mode() == DfsMode::Full || !node->network()->compares_catalog_rows(identifier)
+        || (node->runtime_profile() == RuntimeProfile::FullNode
+            && !node->network()->peer_keeps_chain(identifier))) {
+        return false;
+    }
+    const auto vectors = held_vectors(all);
+    if (!vectors.empty()) {
+        Responder target(node->network());
+        target.add_identifier(identifier);
+        request_held_vectors(vectors, target);
+    }
+    return true;
+}
+
+std::string DirsManager::request_held_vectors(const std::vector<Dfs::Packets::HeldVector> &vectors,
+                                              const Responder                             &target) {
+    if (!catalog_peer(target) || vectors.empty() || vectors.size() > Dfs::HeldVectorLimit) {
+        return {};
+    }
+    const auto responder = target.with_new_message_id();
+    if (!work_->track(responder.message_id(), CatalogWork::Kind::Held, *target.identifiers().begin(), {})) {
+        return {};
+    }
+    WireFormat::Scope scope(WireFormat::wire());
+    if (responder.send_response(vectors, MessageType::DfsHeldVectors, SendMode::Focused, MessageStatus::Request)
+            .empty()) {
+        work_->finish(responder.message_id());
+        return {};
+    }
+    return responder.message_id();
+}
+
+std::optional<std::vector<Dfs::Packets::HeldVector>> DirsManager::compare_held_vectors(std::string_view   data,
+                                                                                       const std::string &peer) {
+    if (!MessagePack::has_bounded_structure(data, 4096, Dfs::HeldVectorLimit, 8)) {
+        return std::nullopt;
+    }
+    const auto theirs = MessagePack::deserialize<std::vector<Dfs::Packets::HeldVector>>(data);
+    if (!theirs.has_value() || !std::ranges::all_of(theirs.value(), [](const auto &vector) {
+            return hex_text(vector.hash, 64);
+        })) {
+        return std::nullopt;
+    }
+    std::vector<Dfs::Packets::HeldVector> differing;
+    for (const auto &[link, hash] : theirs.value()) {
+        auto row = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(db_, link.owner_id, link.file_id);
+        if (!row.has_value() || row.value().state == Dfs::FileState::Removed
+            || (row.value().type != Dfs::FileType::Vector && row.value().type != Dfs::FileType::Dictionary)) {
+            continue;
+        }
+        auto own = local_vector_content(link.owner_id, link.file_id).first;
+        if (own == hash) {
+            continue;
+        }
+        if (!own.empty()) {
+            differing.push_back({ .link = link, .hash = std::move(own) });
+        }
+        // The queue drops what this node does not keep
+        row.value().hash = hash;
+        node->dfs()->download_manager().add_to_queue(link.owner_id, std::vector { row.value() }, peer);
+    }
+    return differing;
+}
+
+void DirsManager::network_request_held_vectors(std::string_view data, const Responder &responder) {
+    if (!catalog_peer(responder) || data.size() > 128 * 1024 || !node_enabled.load()) {
+        return;
+    }
+    const auto ticket = work_->budget.reserve(*responder.identifiers().begin(), data.size());
+    if (!ticket) {
+        return;
+    }
+    auto work = [this, responder, ticket, data = std::string(data)] {
+        if (ticket->stopped()) {
+            return;
+        }
+        const auto differing = compare_held_vectors(data, *responder.identifiers().begin());
+        if (!differing.has_value()) {
+            return;
+        }
+        WireFormat::Scope scope(WireFormat::wire());
+        responder.send_response(differing.value(),
+                                MessageType::DfsHeldVectors,
+                                SendMode::Focused,
+                                MessageStatus::Response);
+    };
+    boost::asio::post(work_->strand,
+                      ExtraChain::Core::Runtime::guard_handler("held vectors request", std::move(work)));
+}
+
+void DirsManager::network_response_held_vectors(std::string_view data, const Responder &responder) {
+    if (!catalog_peer(responder) || data.size() > 128 * 1024) {
+        return;
+    }
+    if (!work_->begin(responder.message_id(), CatalogWork::Kind::Held, *responder.identifiers().begin())
+             .has_value()) {
+        return;
+    }
+    const auto ticket = work_->budget.reserve(*responder.identifiers().begin(), data.size());
+    if (!ticket) {
+        work_->finish(responder.message_id());
+        return;
+    }
+    auto work = [this, state = work_, responder, ticket, data = std::string(data)] {
+        CatalogWork::Finish finish { *state, responder.message_id() };
+        if (!ticket->stopped()) {
+            compare_held_vectors(data, *responder.identifiers().begin());
+        }
+    };
+    boost::asio::post(work_->strand,
+                      ExtraChain::Core::Runtime::guard_handler("held vectors response", std::move(work)));
 }

@@ -137,6 +137,14 @@ compares catalogues in three steps, and most rounds end after the first:
 2. when it differs, the hashes of 256 groups, by the first two characters of the owner;
 3. the digests of the owners in the groups that differ, at most 4096 a round.
 
+The digest of an owner counts the contents of its vectors, so two nodes that keep everything find a missed
+row at once. A node in light mode keeps few vectors: its digests would never match, and both sides would send
+all rows of such owners every round. When one of the two says light mode in the handshake (and the peer has
+`dfs_held_vectors_v1`), both leave the contents out, and the light one names the vectors that it holds with
+the hash of each (`DfsHeldVectors`): all of them on a new connection, a few in each round. The peer answers
+with those that it holds with another content, and each side takes what it lacks. A server does not name its
+vectors to a client that keeps no chain: the client names its own.
+
 The digests of a node are computed once for all requests and again only after a change. While the
 catalogue keeps changing they take at most a tenth of a thread, and a client can get those of a moment ago.
 
