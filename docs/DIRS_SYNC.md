@@ -141,7 +141,7 @@ The digest of an owner counts the contents of its vectors, so two nodes that kee
 row at once. A node in light mode keeps few vectors: its digests would never match, and both sides would send
 all rows of such owners every round. When one of the two says light mode in the handshake (and the peer has
 `dfs_held_vectors_v1`), both leave the contents out, and the light one names the vectors that it holds with
-the hash of each (`DfsHeldVectors`): all of them on a new connection, a few in each round. The peer answers
+the hash of each (`DfsHeldVectors`): all of them on a new connection, the next 16 (64 on a server) in each round with that peer. The peer answers
 with those that it holds with another content, and each side takes what it lacks. A server does not name its
 vectors to a client that keeps no chain: the client names its own.
 

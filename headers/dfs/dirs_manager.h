@@ -75,7 +75,7 @@ public:
     // A node that does not keep every vector names those that it holds: all of them to a new peer, then a few in
     // each round. False when the pair compares contents in the digests, or the peer does the naming
     bool                                  sync_held_vectors(const std::string &identifier, bool all);
-    std::vector<Dfs::Packets::HeldVector> held_vectors(bool all);
+    std::vector<Dfs::Packets::HeldVector> held_vectors(const std::string &peer, bool all);
     std::string request_held_vectors(const std::vector<Dfs::Packets::HeldVector> &vectors,
                                      const Responder                             &target);
     void        network_request_held_vectors(std::string_view data, const Responder &responder);

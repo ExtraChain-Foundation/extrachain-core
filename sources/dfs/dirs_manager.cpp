@@ -145,7 +145,7 @@ struct DirsManager::CatalogWork {
     std::map<std::string, std::size_t>                scope_cursor;
     std::map<std::string, Dfs::FileLink>              legacy_cursor;
     std::size_t                                       group_cursor = 0;
-    std::int64_t                                      held_cursor  = 0;
+    std::map<std::string, std::int64_t>               held_cursor;
     std::atomic_bool                                  stopped { false };
     bool track(const std::string &id, Kind kind, const std::string &peer, const Dfs::CatalogRowsRequest &request) {
         std::lock_guard lock(mutex);
@@ -1079,13 +1079,18 @@ void DirsManager::network_response_digest(std::string_view data, const Responder
                       ExtraChain::Core::Runtime::guard_handler("catalog digest response", std::move(work)));
 }
 
-std::vector<Dfs::Packets::HeldVector> DirsManager::held_vectors(bool all) {
+std::vector<Dfs::Packets::HeldVector> DirsManager::held_vectors(const std::string &peer, bool all) {
     // A node holds the chats of many, an app those of its user
-    const std::size_t round = node->runtime_profile() == RuntimeProfile::FullNode ? 64 : 4;
+    const std::size_t round = node->runtime_profile() == RuntimeProfile::FullNode ? 64 : 16;
     std::int64_t      after = 0;
     if (!all) {
+        // A place for each peer: with one for all a vector could meet the same peer each time, and only some of
+        // the peers have it
         std::lock_guard lock(work_->mutex);
-        after = work_->held_cursor;
+        if (work_->held_cursor.size() >= 128 && !work_->held_cursor.contains(peer)) {
+            work_->held_cursor.clear();
+        }
+        after = work_->held_cursor[peer];
     }
     const auto rows =
         db_->select(fmt::format("SELECT rowid AS position, owner_id, file_id FROM {} WHERE type IN "
@@ -1099,7 +1104,7 @@ std::vector<Dfs::Packets::HeldVector> DirsManager::held_vectors(bool all) {
                                 all ? Dfs::HeldVectorLimit : round));
     if (!all) {
         std::lock_guard lock(work_->mutex);
-        work_->held_cursor = rows.size() < round ? 0 : std::stoll(rows.back().at("position"));
+        work_->held_cursor[peer] = rows.size() < round ? 0 : std::stoll(rows.back().at("position"));
     }
     std::vector<Dfs::Packets::HeldVector> vectors;
     for (const auto &row : rows) {
@@ -1122,7 +1127,7 @@ bool DirsManager::sync_held_vectors(const std::string &identifier, bool all) {
             && !node->network()->peer_keeps_chain(identifier))) {
         return false;
     }
-    const auto vectors = held_vectors(all);
+    const auto vectors = held_vectors(identifier, all);
     if (!vectors.empty()) {
         Responder target(node->network());
         target.add_identifier(identifier);

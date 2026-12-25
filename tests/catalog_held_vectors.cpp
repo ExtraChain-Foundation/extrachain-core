@@ -2,8 +2,10 @@
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -97,7 +99,7 @@ int main() {
     std::filesystem::current_path(directory);
     Actor<KeyPrivate> owner;
     owner.create(ActorType::User);
-    auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
+    auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0, RuntimeProfile::MobileLight);
     node->process();
     node->account_controller()->create_profile("held-vectors", ActorType::User, owner);
     node->dfs()->set_mode(DfsMode::Light);
@@ -150,7 +152,7 @@ int main() {
     const auto full_before   = root(true, DfsMode::Full, DfsMode::Full);
     const auto old_before    = root(false, DfsMode::Full, DfsMode::Light);
     TEST_REQUIRE(light_before == served_before && full_before == old_before && light_before != full_before);
-    const auto held_before = dirs.held_vectors(true);
+    const auto held_before = dirs.held_vectors("peer", true);
     add("second");
     TEST_REQUIRE(root(true, DfsMode::Full, DfsMode::Light) == light_before);
     TEST_REQUIRE(root(true, DfsMode::Light, DfsMode::Full) == light_before);
@@ -163,17 +165,37 @@ int main() {
     const auto path = Dfs::Path::file_path(link.owner_id, link.file_id).value().native();
     std::filesystem::rename(path, path.string() + ".away");
     const auto contents = dirs.catalog_digests({ owner.id() }, true, &without);
-    TEST_REQUIRE(dirs.held_vectors(true).empty());
+    TEST_REQUIRE(dirs.held_vectors("peer", true).empty());
     std::filesystem::rename(path.string() + ".away", path);
     TEST_REQUIRE(with.size() == 1 && without.size() == 1 && with.front().digest == without.front().digest);
     TEST_REQUIRE(contents.front().digest == without.front().digest);
 
     // The vectors that this device holds go by name, and their contents are compared there
-    const auto held = dirs.held_vectors(true);
+    const auto held = dirs.held_vectors("peer", true);
     TEST_REQUIRE(held.size() == 1 && held.front().link == link && held_before.size() == 1);
     TEST_REQUIRE(held.front().hash != held_before.front().hash);
-    TEST_REQUIRE_EQ(dirs.held_vectors(false).size(), std::size_t(1));
-    TEST_REQUIRE_EQ(dirs.held_vectors(false).size(), std::size_t(1));
+    // More vectors than go in a round: each peer hears of all of them, whatever the others heard
+    for (int index = 0; index < 40; ++index) {
+        TEST_REQUIRE(node->dfs()
+                         ->store_vector(owner.id(),
+                                        owner.id(),
+                                        "more " + std::to_string(index),
+                                        owner.id(),
+                                        stored_template->file_id)
+                         .has_value());
+    }
+    std::map<std::string, std::set<Dfs::FileLink>> heard;
+    for (int round = 0; round < 9; ++round) {
+        const auto peer  = "peer " + std::to_string(round % 3);
+        const auto named = dirs.held_vectors(peer, false);
+        TEST_REQUIRE(!named.empty() && named.size() <= 16);
+        for (const auto &one : named) {
+            heard[peer].insert(one.link);
+        }
+    }
+    for (const auto &[peer, links] : heard) {
+        TEST_REQUIRE_EQ(links.size(), std::size_t(41));
+    }
     TEST_REQUIRE(dirs.sync_held_vectors(connect(true, DfsMode::Full, DfsMode::Light), true));
     TEST_REQUIRE(!dirs.sync_held_vectors(connect(false, DfsMode::Full, DfsMode::Light), true));
     TEST_REQUIRE(!dirs.sync_held_vectors("nobody", true));
