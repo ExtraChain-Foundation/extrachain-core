@@ -3103,10 +3103,27 @@ void NetworkService::message_received(const std::string &message,
             if (request.has_value()) {
                 node->dag()->transaction_cache().network_request(request.value(), responder);
             }
+        }
+        break;
+    }
+
+    case MessageType::DagTransfers: {
+        if (status == MessageStatus::Request) {
+            if (serialized.size() > 256 || !MessagePack::has_bounded_structure(serialized, 16, 8, 4)) {
+                return;
+            }
+            const auto request = MessagePack::deserialize<TransferFeedRequest>(serialized);
+            if (request.has_value()) {
+                node->dag()->transaction_cache().network_transfers_request(request.value(), responder);
+            }
         } else if (status == MessageStatus::Response) {
-            const auto page = MessagePack::deserialize<WalletHistoryPage>(serialized);
+            if (serialized.size() > 4 * 1024 * 1024
+                || !MessagePack::has_bounded_structure(serialized, 256 * 1024, 32 * 1024, 6)) {
+                return;
+            }
+            const auto page = MessagePack::deserialize<TransferFeedPage>(serialized);
             if (page.has_value()) {
-                node->dag()->transaction_cache().network_response(page.value(), responder);
+                node->dag()->transaction_cache().network_transfers_response(page.value(), responder);
             }
         }
         break;

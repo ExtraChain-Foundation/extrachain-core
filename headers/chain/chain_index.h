@@ -28,6 +28,7 @@
 #include <stop_token>
 #include <vector>
 
+#include "chain/transfer_feed.h"
 #include "extrachain_global.h"
 #include "utils/bignumber.h"
 
@@ -51,6 +52,14 @@ struct ChainIndexEntry {
     int           type;      // TransactionType enum value
     std::uint64_t timestamp; // ms
     std::string   amount;
+};
+
+// Transfers of the whole network from some section on, see TransferFeedRequest
+struct TransferRange {
+    std::vector<ChainIndexEntry> rows;
+    std::uint64_t                next = 0; // the first section after the range
+    bool                         more = false;
+    std::optional<TransferTotal> total;
 };
 
 /**
@@ -112,6 +121,10 @@ public:
                                                   const std::string &token            = {},
                                                   std::uint64_t      before_timestamp = 0,
                                                   int                limit            = 50) const;
+
+    // What a wallet can show apart from rewards and the service records of the consensus, by sections and about
+    // `limit` rows: a range ends between two sections. Nothing while the index is incomplete
+    std::optional<TransferRange> transfers_from(std::uint64_t first, int limit, bool with_total) const;
 
     // Count transactions of one type that involve the actor at or after the
     // supplied timestamp. This avoids loading matching DAG sections.

@@ -30,6 +30,7 @@ inline constexpr std::string_view TOKEN_MIGRATION_CAPABILITY  = "contract_token_
 inline constexpr std::string_view DAG_REPAIR_CAPABILITY       = "dag_repair_v1";
 inline constexpr std::string_view SHADOW_RELAY_CAPABILITY     = "shadow_relay_v1";
 inline constexpr std::string_view WALLET_HISTORY_CAPABILITY   = "wallet_history_v1";
+inline constexpr std::string_view TRANSFER_FEED_CAPABILITY       = "transfer_feed_v1";
 inline constexpr std::string_view SHADOW_INTENT_OFFER_CAPABILITY = "shadow_intent_offer_v1";
 inline constexpr std::string_view DFS_CATALOG_ROOT_CAPABILITY    = "dfs_catalog_root_v1";
 // With a peer that does not keep every vector the catalogs are compared without their contents, and it names

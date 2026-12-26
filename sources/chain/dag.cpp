@@ -5789,6 +5789,7 @@ void Dag::clear_dag() {
     next_pack_index_ = 0;
     if (chain_index_enabled_ && chain_index_)
         chain_index_->clear();
+    transaction_cache_.clear();
     if (control_index_)
         control_index_->clear();
 

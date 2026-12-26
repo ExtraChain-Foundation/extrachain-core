@@ -93,6 +93,18 @@ namespace {
     static_assert(static_cast<int>(TransactionType::Reward) == 4
                   && static_cast<int>(TransactionType::Conversion) == 6);
 
+    // The rows of a light client's transfer feed: no rewards and no service records, of which the chain gets
+    // thousands a day. The index holds only these rows, and its condition is repeated in each lookup
+    constexpr const char *TRANSFER_ROWS = "type NOT IN (4, 6, 13, 14, 15, 16, 17, 19, 20, 22)";
+    static_assert(static_cast<int>(TransactionType::StorageRegister) == 13
+                  && static_cast<int>(TransactionType::StorageUnregister) == 14
+                  && static_cast<int>(TransactionType::StorageProof) == 15
+                  && static_cast<int>(TransactionType::MiningSettlement) == 16
+                  && static_cast<int>(TransactionType::IntentCancel) == 17
+                  && static_cast<int>(TransactionType::StakeRequest) == 19
+                  && static_cast<int>(TransactionType::StakeRelease) == 20
+                  && static_cast<int>(TransactionType::MiningRejected) == 22);
+
     constexpr const char *DERIVED_INDEX_VERSION = "2";
     constexpr long long   NO_SEALED_POSITION    = -2;
     constexpr std::size_t LIVE_WRITE_BATCH_SIZE = 128;
@@ -192,6 +204,9 @@ struct ChainIndex::Impl {
     sqlite3_stmt *stmt_actor_blob_by_id        = nullptr;
     sqlite3_stmt *stmt_token_blob_by_id        = nullptr;
     sqlite3_stmt *stmt_count_actor_type_since  = nullptr;
+    sqlite3_stmt *stmt_transfers_end           = nullptr;
+    sqlite3_stmt *stmt_transfers               = nullptr;
+    sqlite3_stmt *stmt_transfers_total         = nullptr;
 
     mutable std::mutex                    write_mutex;
     bool                                  derived_index_ready  = false;
@@ -239,6 +254,9 @@ struct ChainIndex::Impl {
         finalize(stmt_actor_blob_by_id);
         finalize(stmt_token_blob_by_id);
         finalize(stmt_count_actor_type_since);
+        finalize(stmt_transfers_end);
+        finalize(stmt_transfers);
+        finalize(stmt_transfers_total);
         if (db) {
             sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
             sqlite3_close(db);
@@ -429,6 +447,13 @@ struct ChainIndex::Impl {
             }
         }
 
+        // After the table is in its present shape: the change of an old one drops it with its indexes
+        if (!exec(fmt::format("CREATE INDEX IF NOT EXISTS idx_transfers ON tx_index(section, timestamp) WHERE {}",
+                              TRANSFER_ROWS)
+                      .c_str())) {
+            return false;
+        }
+
         const bool current  = read_meta("derived_index_version") == DERIVED_INDEX_VERSION;
         derived_index_ready = current && read_meta("clean_shutdown") == "1";
         if (current) {
@@ -501,14 +526,26 @@ struct ChainIndex::Impl {
         stmt_count_actor_type_since = prepare(
             "SELECT COUNT(*) FROM tx_index"
             " WHERE type = ? AND timestamp >= ? AND (sender = ? OR receiver = ?)");
+        stmt_transfers_end   = prepare(fmt::format("SELECT section FROM tx_index WHERE {} AND section >= ?"
+                                                   " ORDER BY section LIMIT 1 OFFSET ?",
+                                                 TRANSFER_ROWS)
+                                         .c_str());
+        stmt_transfers       = prepare(fmt::format("{} WHERE t.{} AND t.section >= ? AND t.section < ?"
+                                                   " ORDER BY t.section, t.timestamp, t.id",
+                                             select_cols,
+                                             TRANSFER_ROWS)
+                                     .c_str());
+        stmt_transfers_total = prepare(
+            fmt::format("SELECT {} FROM tx_index WHERE {} AND section < ?", TransferTotal::Columns, TRANSFER_ROWS)
+                .c_str());
 
         return stmt_insert_tx && stmt_delete_section && stmt_find_sent && stmt_find_sent_token && stmt_find_recv
                && stmt_find_recv_token && stmt_find_sent_plain && stmt_find_sent_token_plain
                && stmt_find_recv_plain && stmt_find_recv_token_plain && stmt_row_count && stmt_last_section
-               && stmt_delete_contract_section
-               && stmt_insert_contract_tx && stmt_find_contract_sections && stmt_actor_select && stmt_actor_insert
-               && stmt_token_select && stmt_token_insert && stmt_actor_blob_by_id && stmt_token_blob_by_id
-               && stmt_count_actor_type_since;
+               && stmt_delete_contract_section && stmt_insert_contract_tx && stmt_find_contract_sections
+               && stmt_actor_select && stmt_actor_insert && stmt_token_select && stmt_token_insert
+               && stmt_actor_blob_by_id && stmt_token_blob_by_id && stmt_count_actor_type_since
+               && stmt_transfers_end && stmt_transfers && stmt_transfers_total;
     }
 
     bool should_index(const Transaction &tx) const {
@@ -1014,6 +1051,60 @@ std::vector<ChainIndexEntry> ChainIndex::find_for_actor(const std::string &actor
         out.push_back(std::move(e));
     }
     return out;
+}
+
+std::optional<TransferRange> ChainIndex::transfers_from(std::uint64_t first, int limit, bool with_total) const {
+    if (!impl_->db || limit <= 0) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    if (!impl_->derived_index_ready) {
+        return std::nullopt;
+    }
+    const auto number = [](sqlite3_stmt *statement, std::initializer_list<sqlite3_int64> values, int column = 0) {
+        std::optional<sqlite3_int64> result;
+        sqlite3_reset(statement);
+        int index = 0;
+        for (const auto value : values) {
+            sqlite3_bind_int64(statement, ++index, value);
+        }
+        if (sqlite3_step(statement) == SQLITE_ROW) {
+            result = sqlite3_column_int64(statement, column);
+        }
+        sqlite3_reset(statement);
+        return result;
+    };
+    const auto last = number(impl_->stmt_last_section, {}).value_or(-1);
+    const auto from =
+        static_cast<sqlite3_int64>(std::min<std::uint64_t>(first, std::numeric_limits<sqlite3_int64>::max()));
+
+    TransferRange range { .next = static_cast<std::uint64_t>(last + 1) };
+    if (from > last) {
+        return range;
+    }
+    const auto end = number(impl_->stmt_transfers_end, { from, limit - 1 });
+    if (end.has_value() && end.value() < last) {
+        range.next = static_cast<std::uint64_t>(end.value() + 1);
+        range.more = true;
+    }
+    const auto next      = static_cast<sqlite3_int64>(range.next);
+    auto      *statement = impl_->stmt_transfers;
+    sqlite3_reset(statement);
+    sqlite3_bind_int64(statement, 1, from);
+    sqlite3_bind_int64(statement, 2, next);
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        range.rows.push_back(Impl::row_to_entry(statement));
+    }
+    sqlite3_reset(statement);
+    if (with_total && !range.more) {
+        const auto count = number(impl_->stmt_transfers_total, { next }, 0);
+        const auto sum   = number(impl_->stmt_transfers_total, { next }, 1);
+        if (count.has_value() && sum.has_value()) {
+            range.total = TransferTotal { .count = static_cast<std::uint64_t>(count.value()),
+                                          .sum   = static_cast<std::uint64_t>(sum.value()) };
+        }
+    }
+    return range;
 }
 
 std::uint64_t ChainIndex::count_for_actor_by_type_since(const std::string &actor,

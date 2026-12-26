@@ -95,6 +95,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/chain/transaction.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chain/transaction_status.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chain/transaction_cache.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/chain/transfer_feed.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chain/private_profile.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chain/dag.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/chain/dag_cache.h
@@ -207,6 +208,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/chain/actor_index.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chain/transaction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chain/transaction_cache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/chain/transfer_feed.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chain/private_profile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chain/dag.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/chain/dag_admission.cpp

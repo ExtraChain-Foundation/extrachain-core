@@ -22,16 +22,20 @@
 #include "chain/actor_id.h"
 #include "chain/transaction.h"
 #include "chain/transaction_status.h"
+#include "chain/transfer_feed.h"
 #include "runtime/event.h"
 #include "runtime/work_budget.h"
 
 #include <boost/describe.hpp>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+
+struct ChainIndexEntry;
 
 namespace ExtraChain::Core {
     class ExtraChainNode;
@@ -40,8 +44,8 @@ namespace ExtraChain::Core {
 class Transaction;
 class Responder;
 
-// A wallet's page of transactions as a full node gives it to a light client. It is for display only: the node
-// can leave rows out or make them up, and the balance is verified apart
+// A wallet's page of transactions as a full node gave it to the light clients before the transfer feed: the
+// request names the wallet. A light client of today makes such pages of its own feed
 struct WalletHistoryRequest {
     ActorId       actor;
     TokenId       token;
@@ -50,18 +54,6 @@ struct WalletHistoryRequest {
     std::uint64_t after         = 0; // only rows newer than this moment: a wallet's check for something new
 };
 BOOST_DESCRIBE_STRUCT(WalletHistoryRequest, (), (actor, token, before, reward_hidden, after))
-
-struct WalletHistoryRow {
-    std::string   section;
-    ActorId       sender;
-    ActorId       receiver;
-    TokenId       token;
-    int           type      = 0;
-    std::uint64_t timestamp = 0;
-    std::string   amount;
-    std::string   hash;
-};
-BOOST_DESCRIBE_STRUCT(WalletHistoryRow, (), (section, sender, receiver, token, type, timestamp, amount, hash))
 
 struct WalletHistoryPage {
     ActorId                       actor;
@@ -101,13 +93,17 @@ public:
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       &self_transaction_event();
     // A full node answers history from a complete index: the request made while it was rebuilt is answered now
     void index_ready();
-    // A light client asks a full node for the page, and a full node answers from its index
+    // A full node answers an older light client from its index
     void network_request(const WalletHistoryRequest &request, const Responder &responder);
-    void network_response(const WalletHistoryPage &page, const Responder &responder);
+    // A light client keeps the transfers of the whole network and asks full nodes for the new ones
+    void network_transfers_request(const TransferFeedRequest &request, const Responder &responder);
+    void network_transfers_response(const TransferFeedPage &page, const Responder &responder);
+    void clear();
     // The rows of a page that concern the wallet it was asked for, as the wallet shows them
     static std::vector<TransactionInfo> history_from_page(const WalletHistoryPage &page);
 
-    static constexpr std::size_t HistoryPageRows = 50;
+    static constexpr std::size_t HistoryPageRows  = 50;
+    static constexpr int         TransferPageRows = 200;
 
 private:
     struct HistoryRequest {
@@ -119,28 +115,54 @@ private:
 
         bool operator==(const HistoryRequest &) const = default;
     };
-    struct RemoteRequest {
+    // One question to one node; a round ends when a node has nothing more
+    struct TransferRound {
+        std::string   peer;
+        std::uint64_t from     = 0;
+        int           attempt  = 0;
+        int           pages    = 0;
+        bool          answered = false;
+    };
+    struct ShownHistory {
         HistoryRequest request;
-        std::string    peer;
-        int            attempt = 0;
+        bool           answered = false; // the rows that were here have been shown already
     };
 
     void adding(const Transaction &transaction);
     void prepare(const HistoryRequest &request);
     void cache();
     std::vector<TransactionInfo> collect(const HistoryRequest &request);
-    void request_from_network(const HistoryRequest &request, int attempt = 0);
-    void remote_timeout();
+    // The rows of an index lookup with their transactions; a row without one is left out
+    std::vector<TransactionInfo> resolve(const std::vector<ChainIndexEntry> &entries, const ActorId &wallet);
+    std::vector<TransactionInfo> own_transfers(const HistoryRequest &request) const;
+    void                         show_transfers(const HistoryRequest &request);
+    TransferFeedPage             transfers_page(const TransferFeedRequest &request);
+    void                         ask_transfers(int attempt, int pages);
+    void                         accept_transfers(const TransferFeedPage &page, const TransferRound &round);
+    void                         differs_from(const std::string &peer);
+    void                         finish_transfers();
+    void                         transfers_timeout();
 
     ExtraChain::Core::ExtraChainNode                                            *node;
     ExtraChain::Core::Event<ActorId, TokenId, int, std::vector<TransactionInfo>> response_event_;
     ExtraChain::Core::Event<const Transaction &, StatusTrx::StatusTrxType>       self_transaction_event_;
     std::mutex                                                                   waiting_mutex_;
     std::optional<HistoryRequest>                                                waiting_;
-    std::optional<RemoteRequest>                                                 remote_;
-    std::size_t                                                                  remote_turn_ = 0;
-    SnapshotLag                                                                  snapshot_lag_;
-    std::shared_ptr<ExtraChain::Core::DeadlineTask>                              remote_timer_;
+    TransferFeed                                                                 feed_;
+    std::optional<ShownHistory>                                                  shown_; // waits for the round
+    std::optional<TransferRound>                                                 round_;
+    std::size_t                                                                  round_turn_ = 0;
+    bool                                                                         round_news_ = false;
+    std::shared_ptr<ExtraChain::Core::DeadlineTask>                              round_timer_;
+    // The total is compared with a node other than the one the last rows came from. Two nodes in a row that have
+    // something else are right: the feed starts again, at most once an hour
+    bool                                                 total_due_ = true;
+    std::string                                          rows_from_;
+    std::string                                          differs_;
+    std::optional<std::chrono::steady_clock::time_point> restarted_;
+    SnapshotLag                                          snapshot_lag_;
+    // Whole pages do not change, and every new client asks for the same ones from the first section
+    std::map<std::uint64_t, TransferFeedPage> transfer_pages_;
     // A page costs a node under a millisecond, a mining wallet's page with its rewards hidden some ten: four
     // at a time for one peer, and a queue the node clears within the five seconds a client waits
     ExtraChain::Core::WorkBudget history_budget_ { { 8 * 1024 * 1024, 512, 64 * 1024, 4 } };

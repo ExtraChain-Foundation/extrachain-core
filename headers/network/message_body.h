@@ -47,7 +47,8 @@ enum class MessageType {
     DagSections          = 32,
     DagLightData         = 33,
     DagIntervalHash      = 34,
-    DagHistory           = 35, // a wallet's page of transactions: a light client keeps no history of its own
+    DagHistory           = 35, // a wallet's page of transactions, asked only by the clients before DagTransfers
+    DagTransfers         = 36, // the transfers of the whole network after a section: they name no wallet
 
     DagSyncLastInfo = 39,
 

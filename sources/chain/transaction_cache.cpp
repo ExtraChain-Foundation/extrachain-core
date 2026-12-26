@@ -36,21 +36,6 @@
 #include <set>
 
 namespace {
-    bool hex_digest(std::string_view value) {
-        return value.size() == 64 && std::ranges::all_of(value, [](char c) {
-            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        });
-    }
-
-    // Digits with at most one point between them: BigNumberFloat does not survive anything else
-    bool decimal_amount(std::string_view value) {
-        if (value.empty() || value.size() > 80 || value.front() == '.' || value.back() == '.')
-            return false;
-        return std::ranges::count(value, '.') <= 1 && std::ranges::all_of(value, [](char c) {
-            return (c >= '0' && c <= '9') || c == '.';
-        });
-    }
-
     TransactionAmountOperation history_operation(const ActorId  &wallet,
                                                  const ActorId  &sender,
                                                  TransactionType type) {
@@ -58,10 +43,23 @@ namespace {
                    ? TransactionAmountOperation::Minus
                    : TransactionAmountOperation::Plus;
     }
+
+    WalletHistoryRow history_row(const TransactionInfo &info) {
+        const auto &transaction = info.transaction;
+        return WalletHistoryRow { .section   = transaction.section().to_string(),
+                                  .sender    = transaction.sender(),
+                                  .receiver  = transaction.receiver(),
+                                  .token     = transaction.token(),
+                                  .type      = static_cast<int>(transaction.type()),
+                                  .timestamp = transaction.timestamp(),
+                                  .amount    = transaction.amount().to_string(NumeralBase::Dec),
+                                  .hash      = info.hash };
+    }
 } // namespace
 
 TransactionCache::TransactionCache(ExtraChain::Core::ExtraChainNode *node)
-    : node(node) {
+    : node(node)
+    , feed_(ChainConst::DAG_CACHE_FOLDER + "/Transfers.db") {
     make_files();
 }
 
@@ -82,9 +80,17 @@ void TransactionCache::index_ready() {
     {
         std::lock_guard lock(waiting_mutex_);
         waiting.swap(waiting_);
+        transfer_pages_.clear();
     }
     if (waiting.has_value())
         prepare(waiting.value());
+}
+
+void TransactionCache::clear() {
+    feed_.clear();
+    std::lock_guard lock(waiting_mutex_);
+    transfer_pages_.clear();
+    total_due_ = true;
 }
 
 void TransactionCache::make_cache() {
@@ -127,7 +133,10 @@ void TransactionCache::prepare(const HistoryRequest &request) {
     auto *dag   = node->dag();
     auto *index = dag != nullptr ? dag->chain_index() : nullptr;
     if (dag != nullptr && dag->mode() == DagMode::Light) {
-        request_from_network(request);
+        // Not the storage worker: a phone has one, and it can be reading a large file
+        node->post_compute([this, request] {
+            show_transfers(request);
+        });
         return;
     }
     if (index == nullptr) {
@@ -145,26 +154,31 @@ void TransactionCache::prepare(const HistoryRequest &request) {
 // One lookup for a page. A wallet that hides its rewards reads the index kept without them, so its page costs
 // the same for a miner with thousands of rewards between two transfers
 std::vector<TransactionInfo> TransactionCache::collect(const HistoryRequest &request) {
-    std::vector<TransactionInfo> transactions;
-    auto                        *dag   = node->dag();
-    auto                        *index = dag != nullptr ? dag->chain_index() : nullptr;
+    auto *dag   = node->dag();
+    auto *index = dag != nullptr ? dag->chain_index() : nullptr;
     if (index == nullptr) {
-        return transactions;
+        return {};
     }
+    return resolve(index->find_for_actor(request.actor_id.to_string(),
+                                         request.token.to_string(),
+                                         request.from_time,
+                                         static_cast<int>(HistoryPageRows),
+                                         request.after,
+                                         request.reward_hidden),
+                   request.actor_id);
+}
 
-    std::set<std::string> selected_hashes;
+std::vector<TransactionInfo> TransactionCache::resolve(const std::vector<ChainIndexEntry> &entries,
+                                                       const ActorId                      &wallet) {
+    std::vector<TransactionInfo> transactions;
+    std::set<std::string>        selected_hashes;
     // Rows of one page often sit in one section, and a section of thousands of balances takes a millisecond to
     // read: each section of the page is read once
     std::map<SectionId, std::optional<Section>> sections;
-    for (const auto &entry : index->find_for_actor(request.actor_id.to_string(),
-                                                   request.token.to_string(),
-                                                   request.from_time,
-                                                   static_cast<int>(HistoryPageRows),
-                                                   request.after,
-                                                   request.reward_hidden)) {
+    for (const auto &entry : entries) {
         auto read = sections.find(entry.section_id);
         if (read == sections.end()) {
-            read = sections.emplace(entry.section_id, dag->read_section(entry.section_id)).first;
+            read = sections.emplace(entry.section_id, node->dag()->read_section(entry.section_id)).first;
         }
         const auto &section = read->second;
         if (!section.has_value()) {
@@ -186,68 +200,269 @@ std::vector<TransactionInfo> TransactionCache::collect(const HistoryRequest &req
         }
 
         selected_hashes.insert(matching->hash());
-        transactions.push_back(TransactionInfo {
-            .operation   = history_operation(request.actor_id, matching->sender(), matching->type()),
-            .transaction = *matching,
-            .hash        = matching->hash() });
+        transactions.push_back(
+            TransactionInfo { .operation   = history_operation(wallet, matching->sender(), matching->type()),
+                              .transaction = *matching,
+                              .hash        = matching->hash() });
     }
     return transactions;
 }
 
-// A light client has no chain to look in. It asks one full node that answers such requests, another one each
-// time and once more when the first is silent, and shows nothing if none answers
-void TransactionCache::request_from_network(const HistoryRequest &request, int attempt) {
-    const auto peers = node->network()->active_full_peers_with_capability(WALLET_HISTORY_CAPABILITY);
-    if (peers.empty()) {
-        response_event_.publish(request.actor_id, request.token, 0, std::vector<TransactionInfo> { });
+std::vector<TransactionInfo> TransactionCache::own_transfers(const HistoryRequest &request) const {
+    return history_from_page(WalletHistoryPage {
+        .actor  = request.actor_id,
+        .token  = request.token,
+        .before = request.from_time,
+        .after  = request.after,
+        .rows = feed_.rows(request.actor_id, request.token, request.from_time, request.after, HistoryPageRows) });
+}
+
+// A light client has no chain to look in, but it has every transfer of the network: the page comes from here at
+// once, and a node is asked only for what is new. Rewards are not in the feed, there are thousands of them
+void TransactionCache::show_transfers(const HistoryRequest &request) {
+    const bool known = feed_.next() != 0;
+    if (known && request.after == 0) {
+        response_event_.publish(request.actor_id, request.token, 0, own_transfers(request));
+    }
+    if (request.from_time != 0) {
+        if (!known) {
+            response_event_.publish(request.actor_id, request.token, 0, std::vector<TransactionInfo> {});
+        }
         return;
     }
-    std::string peer;
     {
         std::lock_guard lock(waiting_mutex_);
-        // The same page is already on its way: a screen asks for it several times as it opens
-        if (attempt == 0 && remote_.has_value() && remote_->request == request) {
+        shown_ = ShownHistory { request, known };
+        if (round_.has_value()) {
             return;
         }
-        peer    = peers[remote_turn_++ % peers.size()];
-        remote_ = RemoteRequest { request, peer, attempt };
-        if (!remote_timer_) {
-            remote_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
-                remote_timeout();
+        round_ = TransferRound { .answered = true };
+    }
+    ask_transfers(0, 0);
+}
+
+// Another node each time, and once more when the first is silent
+void TransactionCache::ask_transfers(int attempt, int pages) {
+    const auto peers = node->network()->active_full_peers_with_capability(TRANSFER_FEED_CAPABILITY);
+    if (peers.empty()) {
+        finish_transfers();
+        return;
+    }
+    TransferFeedRequest request { .from = feed_.next() };
+    Responder           target(node->network());
+    {
+        std::lock_guard lock(waiting_mutex_);
+        const auto     &peer = peers[round_turn_++ % peers.size()];
+        round_        = TransferRound { .peer = peer, .from = request.from, .attempt = attempt, .pages = pages };
+        request.check = total_due_;
+        target.add_identifier(peer);
+        if (!round_timer_) {
+            round_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
+                transfers_timeout();
             });
         }
     }
-    Responder target(node->network());
-    target.add_identifier(peer);
-    node->network()->send_message(WalletHistoryRequest { .actor         = request.actor_id,
-                                                         .token         = request.token,
-                                                         .before        = request.from_time,
-                                                         .reward_hidden = request.reward_hidden,
-                                                         .after         = request.after },
-                                  MessageType::DagHistory,
+    round_timer_->schedule_after(std::chrono::seconds(5));
+    node->network()->send_message(request,
+                                  MessageType::DagTransfers,
                                   SendMode::Focused,
                                   MessageStatus::Request,
                                   target);
-    remote_timer_->schedule_after(std::chrono::seconds(5));
 }
 
-void TransactionCache::remote_timeout() {
-    std::optional<RemoteRequest> unanswered;
+void TransactionCache::transfers_timeout() {
+    TransferRound silent;
     {
         std::lock_guard lock(waiting_mutex_);
-        unanswered.swap(remote_);
-    }
-    if (unanswered.has_value()) {
-        eLog("[TransactionCache] No history page from {}", unanswered->peer.substr(0, 8));
-        if (unanswered->attempt == 0) {
-            request_from_network(unanswered->request, 1);
+        if (!round_.has_value() || round_->answered) {
             return;
         }
-        response_event_.publish(unanswered->request.actor_id,
-                                unanswered->request.token,
-                                0,
-                                std::vector<TransactionInfo> { });
+        round_->answered = true;
+        silent           = round_.value();
     }
+    eLog("[TransactionCache] No transfers from {}", silent.peer.substr(0, 8));
+    node->post_compute([this, silent] {
+        silent.attempt == 0 ? ask_transfers(1, silent.pages) : finish_transfers();
+    });
+}
+
+void TransactionCache::network_transfers_response(const TransferFeedPage &page, const Responder &responder) {
+    TransferRound round;
+    {
+        // Only the page that was asked for, from the node it was asked of
+        std::lock_guard lock(waiting_mutex_);
+        if (responder.identifiers().size() != 1 || !round_.has_value() || round_->answered
+            || round_->peer != *responder.identifiers().begin() || round_->from != page.from) {
+            return;
+        }
+        round_->answered = true;
+        round            = round_.value();
+    }
+    round_timer_->cancel();
+    node->post_compute([this, page, round] {
+        accept_transfers(page, round);
+    });
+}
+
+void TransactionCache::accept_transfers(const TransferFeedPage &page, const TransferRound &round) {
+    constexpr int           MaximumPages = 4096;
+    constexpr std::uint64_t FarBehind    = 2000;
+    // A node a few blocks behind this client is no news; one far behind has another chain, or this client was
+    // told of sections that do not exist
+    if (page.next != 0 && page.next < page.from && page.from - page.next < FarBehind) {
+        finish_transfers();
+        return;
+    }
+    if (page.next < page.from || page.next == 0 || !feed_.apply(page)) {
+        eLog("[TransactionCache] No transfers from section {} in the answer of {}: next {}, rows {}",
+             page.from,
+             round.peer.substr(0, 8),
+             page.next,
+             page.rows.size());
+        if (page.next != 0) {
+            differs_from(round.peer);
+        }
+        round.attempt == 0 ? ask_transfers(1, round.pages) : finish_transfers();
+        return;
+    }
+    if (!page.rows.empty()) {
+        std::lock_guard lock(waiting_mutex_);
+        round_news_ = true;
+        total_due_  = true;
+        rows_from_  = round.peer;
+        // Any transfer, not only an own one: a question that follows only these would tell them from the rest
+        for (const auto &row : page.rows) {
+            if (const auto section = BigNumber::create(row.section, NumeralBase::Dec); section.has_value()) {
+                snapshot_lag_.saw(section.value());
+            }
+        }
+    }
+    if (page.more && round.pages < MaximumPages) {
+        ask_transfers(0, round.pages + 1);
+        return;
+    }
+    if (page.checked) {
+        if (feed_.total() == TransferTotal { .count = page.count, .sum = page.sum }) {
+            std::lock_guard lock(waiting_mutex_);
+            differs_.clear();
+            total_due_ = round.peer == rows_from_;
+        } else {
+            differs_from(round.peer);
+        }
+    }
+    finish_transfers();
+}
+
+void TransactionCache::differs_from(const std::string &peer) {
+    {
+        std::lock_guard lock(waiting_mutex_);
+        const auto      now = std::chrono::steady_clock::now();
+        if (differs_.empty() || differs_ == peer) {
+            differs_ = peer;
+            eLog("[TransactionCache] {} has other transfers than this client", peer.substr(0, 8));
+            return;
+        }
+        differs_.clear();
+        if (restarted_.has_value() && now - restarted_.value() < std::chrono::hours(1)) {
+            return;
+        }
+        restarted_ = now;
+        total_due_ = true;
+        rows_from_.clear();
+    }
+    eInfo("[TransactionCache] Two nodes have other transfers than this client: it takes them again");
+    feed_.clear();
+}
+
+void TransactionCache::finish_transfers() {
+    const bool                  light   = node->dag()->mode() == DagMode::Light && node->consensus() != nullptr;
+    const auto                  covered = light ? node->consensus()->verified_light_section() : std::nullopt;
+    std::optional<ShownHistory> shown;
+    bool                        news = false;
+    bool                        due  = false;
+    {
+        std::lock_guard lock(waiting_mutex_);
+        shown.swap(shown_);
+        news = std::exchange(round_news_, false);
+        round_.reset();
+        // Asked again until a snapshot covers the transfer: the node that answers can be a section behind. The
+        // first transfer of a new wallet comes before its balance, which stayed at zero until the half-hourly
+        // snapshot
+        due = light && snapshot_lag_.due(covered, std::chrono::steady_clock::now());
+    }
+    if (due) {
+        boost::asio::post(node->serial_executor(), [node = node] {
+            node->dag()->start_check();
+        });
+    }
+    if (shown.has_value() && (news || !shown->answered)) {
+        // The newest page, whatever moment was asked: a new row can share the moment of the last one shown
+        shown->request.after = 0;
+        response_event_.publish(shown->request.actor_id, shown->request.token, 0, own_transfers(shown->request));
+    }
+}
+
+void TransactionCache::network_transfers_request(const TransferFeedRequest &request, const Responder &responder) {
+    if (responder.identifiers().size() != 1) {
+        return;
+    }
+    const auto ticket = history_budget_.reserve(*responder.identifiers().begin(), 64 * 1024);
+    if (!ticket) {
+        return;
+    }
+    node->post_storage([this, request, responder, ticket] {
+        if (!ticket->stopped()) {
+            responder.send_response(transfers_page(request),
+                                    MessageType::DagTransfers,
+                                    SendMode::Focused,
+                                    MessageStatus::Response);
+        }
+    });
+}
+
+// An answer always goes back, also when this node cannot tell: the client waits for it and then asks another one
+TransferFeedPage TransactionCache::transfers_page(const TransferFeedRequest &request) {
+    constexpr std::size_t MaximumKeptPages = 64;
+    TransferFeedPage      page { .from = request.from };
+    auto                 *dag   = node->dag();
+    auto                 *index = dag != nullptr ? dag->chain_index() : nullptr;
+    if (index == nullptr || dag->mode() != DagMode::Full) {
+        return page;
+    }
+    {
+        std::lock_guard lock(waiting_mutex_);
+        if (const auto kept = transfer_pages_.find(request.from); kept != transfer_pages_.end()) {
+            return kept->second;
+        }
+    }
+    const auto range = index->transfers_from(request.from, TransferPageRows, request.check);
+    if (!range.has_value()) {
+        return page;
+    }
+    const auto transactions = resolve(range->rows, ActorId());
+    if (transactions.size() != range->rows.size()) {
+        eWarning("[TransactionCache] {} of {} transfers from section {} have no transaction",
+                 range->rows.size() - transactions.size(),
+                 range->rows.size(),
+                 request.from);
+        return page;
+    }
+    page.next = range->next;
+    page.more = range->more;
+    page.rows.reserve(transactions.size());
+    for (const auto &info : transactions) {
+        page.rows.push_back(history_row(info));
+    }
+    if (range->total.has_value()) {
+        page.checked = true;
+        page.count   = range->total->count;
+        page.sum     = range->total->sum;
+    }
+    std::lock_guard lock(waiting_mutex_);
+    if (page.more && transfer_pages_.size() < MaximumKeptPages) {
+        transfer_pages_.insert_or_assign(page.from, page);
+    }
+    return page;
 }
 
 void TransactionCache::network_request(const WalletHistoryRequest &request, const Responder &responder) {
@@ -276,16 +491,7 @@ void TransactionCache::network_request(const WalletHistoryRequest &request, cons
                                                              request.reward_hidden,
                                                              request.before,
                                                              request.after })) {
-                const auto &transaction = info.transaction;
-                page.rows.push_back(
-                    WalletHistoryRow { .section   = transaction.section().to_string(),
-                                       .sender    = transaction.sender(),
-                                       .receiver  = transaction.receiver(),
-                                       .token     = transaction.token(),
-                                       .type      = static_cast<int>(transaction.type()),
-                                       .timestamp = transaction.timestamp(),
-                                       .amount    = transaction.amount().to_string(NumeralBase::Dec),
-                                       .hash      = info.hash });
+                page.rows.push_back(history_row(info));
             }
         }
         responder.send_response(page, MessageType::DagHistory, SendMode::Focused, MessageStatus::Response);
@@ -306,46 +512,6 @@ bool SnapshotLag::due(std::optional<std::uint64_t> covered, std::chrono::steady_
     return true;
 }
 
-void TransactionCache::network_response(const WalletHistoryPage &page, const Responder &responder) {
-    if (responder.identifiers().size() != 1 || page.rows.size() > HistoryPageRows) {
-        return;
-    }
-    {
-        // Only the page that was asked for, from the node it was asked of
-        std::lock_guard lock(waiting_mutex_);
-        if (!remote_.has_value() || remote_->peer != *responder.identifiers().begin()
-            || remote_->request
-                   != HistoryRequest { page.actor, page.token, page.reward_hidden, page.before, page.after }) {
-            return;
-        }
-        remote_.reset();
-    }
-    if (remote_timer_) {
-        remote_timer_->cancel();
-    }
-    auto rows = history_from_page(page);
-    // Asked again until a snapshot covers the row: the node that answers can be a section behind. The first
-    // transfer of a new wallet comes with its first page, and its balance stayed at zero until the half-hourly
-    // snapshot
-    if (node->dag()->mode() == DagMode::Light && node->consensus() != nullptr) {
-        const auto covered = node->consensus()->verified_light_section();
-        bool       due     = false;
-        {
-            std::lock_guard lock(waiting_mutex_);
-            for (const auto &row : rows) {
-                snapshot_lag_.saw(row.transaction.section());
-            }
-            due = snapshot_lag_.due(covered, std::chrono::steady_clock::now());
-        }
-        if (due) {
-            boost::asio::post(node->serial_executor(), [node = node] {
-                node->dag()->start_check();
-            });
-        }
-    }
-    response_event_.publish(page.actor, page.token, 0, std::move(rows));
-}
-
 std::vector<TransactionInfo> TransactionCache::history_from_page(const WalletHistoryPage &page) {
     std::vector<TransactionInfo> transactions;
     std::set<std::string>        seen;
@@ -355,8 +521,7 @@ std::vector<TransactionInfo> TransactionCache::history_from_page(const WalletHis
         // A row of another wallet or another token, or one that does not read as a transaction, is left out
         if ((row.sender != page.actor && row.receiver != page.actor)
             || (!page.token.is_zero() && row.token != page.token) || !type.has_value() || !section.has_value()
-            || !decimal_amount(row.amount) || !hex_digest(row.hash)
-            || (page.before != 0 && row.timestamp >= page.before)
+            || !TransferFeed::valid(row) || (page.before != 0 && row.timestamp >= page.before)
             || (page.after != 0 && row.timestamp <= page.after) || !seen.insert(row.hash).second) {
             continue;
         }

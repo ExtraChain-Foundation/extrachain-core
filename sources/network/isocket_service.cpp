@@ -340,6 +340,7 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(SHADOW_CONSENSUS_CAPABILITY),
                                                 std::string(SHADOW_RELAY_CAPABILITY),
                                                 std::string(WALLET_HISTORY_CAPABILITY),
+                                                std::string(TRANSFER_FEED_CAPABILITY),
                                                 std::string(SHADOW_INTENT_OFFER_CAPABILITY),
                                                 std::string(DFS_CATALOG_ROOT_CAPABILITY),
                                                 std::string(DFS_HELD_VECTORS_CAPABILITY),
