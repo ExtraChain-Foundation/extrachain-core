@@ -453,6 +453,8 @@ struct ChainIndex::Impl {
                       .c_str())) {
             return false;
         }
+        // The first start with this index reads the whole table for it, and the pages stayed in memory: 25 MB
+        exec("PRAGMA shrink_memory");
 
         const bool current  = read_meta("derived_index_version") == DERIVED_INDEX_VERSION;
         derived_index_ready = current && read_meta("clean_shutdown") == "1";
