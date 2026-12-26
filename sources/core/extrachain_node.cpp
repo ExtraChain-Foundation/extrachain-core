@@ -1905,19 +1905,22 @@ namespace ExtraChain::Core {
         };
         auto read_artifact = [this, &contract_id](const std::string& name, const ActorId& expected_author)
             -> std::expected<std::vector<std::uint8_t>, TransactionProveError> {
-            auto row = dfs_->read_file_status(contract_id, name, Dfs::Basic::TEMPLATE_CONTRACTS);
-            if (!row.has_value() || row->state != Dfs::FileState::Ready) {
+            const auto row = dfs_->read_file_status(contract_id, name, Dfs::Basic::TEMPLATE_CONTRACTS);
+            if (!row.has_value()) {
+                dfs_->refresh_actors({ contract_id });
                 return std::unexpected(TransactionProveError::ContractDependencyMissing);
             }
-            if (row->actor_id != expected_author) {
+            if (row.value().actor_id != expected_author) {
                 return std::unexpected(TransactionProveError::InvalidContractPayload);
             }
-            auto content = Dfs::Tables::DirsFile::ActorSpace::get_file_content(contract_id, row->file_id);
-            if (!content.has_value()) {
-                dfs_->request_file(contract_id, row->file_id);
-                return std::unexpected(TransactionProveError::ContractDependencyMissing);
+            if (row.value().state == Dfs::FileState::Ready) {
+                auto content = Dfs::Tables::DirsFile::ActorSpace::get_file_content(contract_id, row.value().file_id);
+                if (content.has_value()) {
+                    return std::move(content.value());
+                }
             }
-            return *content;
+            dfs_->request_file(contract_id, row.value().file_id);
+            return std::unexpected(TransactionProveError::ContractDependencyMissing);
         };
 
         auto verify_output =
