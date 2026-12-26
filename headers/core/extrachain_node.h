@@ -366,7 +366,7 @@ namespace ExtraChain::Core {
         bool                                      stage_contract_change(std::string                                   transaction_hash,
                                                                         ExtraChain::Contracts::PreparedContractChange change);
         void finalize_contract_change(std::string_view transaction_hash, bool approved);
-        std::expected<Transaction, TransactionError> send_contract_transaction(
+        std::expected<Transaction, ExtraChain::Contracts::ContractFailure> send_contract_transaction(
             Transaction                                   transaction,
             const Actor<KeyPrivate>&                      signer,
             ExtraChain::Contracts::PreparedContractChange change);

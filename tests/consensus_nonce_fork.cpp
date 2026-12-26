@@ -26,6 +26,10 @@ namespace ExtraChain::Consensus {
             std::lock_guard lock(service.mutex_);
             return service.next_local_nonce(sender);
         }
+        static bool requested_ancestor(ConsensusService& service, const std::string& header_hash) {
+            std::lock_guard lock(service.mutex_);
+            return service.ancestor_requests_.contains(header_hash);
+        }
     };
 } // namespace ExtraChain::Consensus
 using namespace ExtraChain::Consensus;
@@ -122,9 +126,19 @@ int main() {
         parent             = certificate;
         prior_state        = proposal.header.state_commitment;
         prior_section_root = root;
+        return batch;
     };
 
-    certify(1);
+    // Cold start can restore the certificate before its batch. Local submission
+    // must wait for that ancestor and must not consume a nonce.
+    const auto first_batch = certify(1, false);
+    const auto cold_nonce = ConsensusStateTestFixture::next_nonce(service, sender.id());
+    TEST_REQUIRE(!cold_nonce.has_value() && cold_nonce.error() == ConsensusError::DataUnavailable);
+    TEST_REQUIRE(service.ready_intents(10, 1024 * 1024).empty());
+    TEST_REQUIRE(ConsensusStateTestFixture::requested_ancestor(service, first_batch.header_hash));
+    TEST_REQUIRE(engine.stage_batch(first_batch).has_value());
+    TEST_REQUIRE_EQ(ConsensusStateTestFixture::next_nonce(service, sender.id()).value(), std::uint64_t(1));
+
     const auto proof = service.submit_local_intent(TransactionIntentV2 { .network_id = network.id(),
                                                                          .sender     = sender.id(),
                                                                          .receiver   = sender.id(),

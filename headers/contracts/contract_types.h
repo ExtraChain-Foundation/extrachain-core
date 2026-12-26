@@ -237,7 +237,8 @@ namespace ExtraChain::Contracts {
         InvalidProof,
         Conflict,
         StorageError,
-        UpgradeDenied
+        UpgradeDenied,
+        SubmissionNotReady ///< Local submission has not entered the intent store
     };
 
     struct ContractFailure {

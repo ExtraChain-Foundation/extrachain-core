@@ -1584,13 +1584,15 @@ namespace ExtraChain::Core {
         return ExtraChain::Contracts::ExecutionLimits {}.instructions;
     }
 
-    std::expected<Transaction, TransactionError> ExtraChainNode::send_contract_transaction(
+    std::expected<Transaction, ExtraChain::Contracts::ContractFailure> ExtraChainNode::send_contract_transaction(
         Transaction                                   transaction,
         const Actor<KeyPrivate>&                      signer,
         ExtraChain::Contracts::PreparedContractChange change) {
+        using namespace ExtraChain::Contracts;
         if (dag_->mode() == DagMode::Light || (consensus_service_ && consensus_service_->requires_intent_v2())) {
             if (!consensus_service_ || !consensus_service_->requires_intent_v2())
-                return std::unexpected(TransactionError::NotReady);
+                return std::unexpected(ContractFailure { ContractError::SubmissionNotReady,
+                                                        "Shadow contract submission is not active" });
             Consensus::IntentOperation operation;
             switch (transaction.type()) {
             case TransactionType::ContractDeploy:
@@ -1603,18 +1605,26 @@ namespace ExtraChain::Core {
                 operation = Consensus::IntentOperation::ContractUpgrade;
                 break;
             default:
-                return std::unexpected(TransactionError::Unknown);
+                return std::unexpected(ContractFailure { ContractError::InvalidArguments,
+                                                        "Unsupported contract transaction type" });
             }
-            if (!contract_manager_->stage(change, false).has_value())
-                return std::unexpected(TransactionError::Unknown);
+            const auto staged = contract_manager_->stage(change, false);
+            if (!staged.has_value())
+                return std::unexpected(ContractFailure { staged.error().error,
+                                                        "Cannot stage contract artifacts: " + staged.error().detail });
             auto metadata = Json::deserialize<ContractTransactionData>(transaction.meta().value_or(""));
             if (!metadata.has_value())
-                return std::unexpected(TransactionError::Unknown);
+                return std::unexpected(ContractFailure { ContractError::InvalidArguments,
+                                                        "Cannot decode contract transaction metadata" });
             metadata.value().instructions = contract_instruction_limit(transaction, metadata.value(), change);
             const auto request_metadata =
                 Consensus::contract_intent_request_metadata(Json::serialize(metadata.value()));
             if (!request_metadata.has_value())
-                return std::unexpected(TransactionError::Unknown);
+                return std::unexpected(ContractFailure {
+                    ContractError::InvalidArguments,
+                    fmt::format("Cannot encode Shadow contract request (consensus error {})",
+                                std::to_underlying(request_metadata.error())),
+                });
             if (dag_->mode() == DagMode::Light)
                 consensus_service_->watch_light_contract(transaction.receiver());
             const auto submitted = consensus_service_->submit_local_intent_envelope(
@@ -1629,30 +1639,47 @@ namespace ExtraChain::Core {
                 request_metadata.value(),
                 signer);
             if (!submitted.has_value()) {
-                eWarning("[Contract] V2 intent submission failed: {}", std::to_underlying(submitted.error()));
-                return std::unexpected(submitted.error() == Consensus::ConsensusError::NotReady
-                                           ? TransactionError::NotReady
-                                           : TransactionError::Unknown);
+                const auto error = submitted.error();
+                const bool waiting = error == Consensus::ConsensusError::NotReady
+                                     || error == Consensus::ConsensusError::DataUnavailable;
+                return std::unexpected(ContractFailure {
+                    waiting ? ContractError::SubmissionNotReady : ContractError::StorageError,
+                    fmt::format("{} (consensus error {})",
+                                waiting ? "Shadow contract submission is not ready"
+                                        : "Cannot submit Shadow contract intent",
+                                std::to_underlying(error)),
+                });
             }
             // No DAG section or block time is assigned until the committee orders the signed request.
             const auto pending = Consensus::materialize_intent(submitted.value(), 0, 0, {});
-            return pending.has_value() ? std::expected<Transaction, TransactionError>(pending.value())
-                                       : std::unexpected(TransactionError::Unknown);
+            if (!pending.has_value())
+                return std::unexpected(ContractFailure {
+                    ContractError::StorageError,
+                    fmt::format("Cannot materialize admitted Shadow contract intent {} (consensus error {})",
+                                Consensus::hash_intent(submitted->intent),
+                                std::to_underlying(pending.error())),
+                });
+            return *pending;
         }
         auto prepared = dag_->prepare_transaction(transaction, signer);
         if (!prepared.has_value()) {
             eWarning("[Contract] Cannot prepare transaction: {}", prepared.error());
-            return std::unexpected(prepared.error());
+            return std::unexpected(ContractFailure {
+                prepared.error() == TransactionError::NotReady ? ContractError::SubmissionNotReady
+                                                               : ContractError::StorageError,
+                "Cannot prepare contract transaction: " + transaction_error_description(prepared.error()),
+            });
         }
         if (!stage_contract_change(prepared->hash(), change)) {
             eWarning("[Contract] Another pending transaction changes the same contract");
-            return std::unexpected(TransactionError::Unknown);
+            return std::unexpected(ContractFailure { ContractError::Conflict,
+                                                    "Another pending transaction changes the same contract" });
         }
         auto staged = contract_manager_->stage(change);
         if (!staged.has_value()) {
             finalize_contract_change(prepared->hash(), false);
             eWarning("[Contract] Cannot stage transaction artifacts: {}", staged.error().detail);
-            return std::unexpected(TransactionError::Unknown);
+            return std::unexpected(staged.error());
         }
         const auto request = Responder(nullptr).with_new_message_id();
         dag_->add_transaction_sended(prepared.value(), request);
@@ -2173,14 +2200,7 @@ namespace ExtraChain::Core {
         transaction.set_token(TokenId());
         transaction.set_type(TransactionType::ContractDeploy);
         transaction.set_meta(Json::serialize(metadata));
-        auto sent = send_contract_transaction(transaction, signer, std::move(*change));
-        if (!sent.has_value()) {
-            return std::unexpected(ExtraChain::Contracts::ContractFailure {
-                .error  = ExtraChain::Contracts::ContractError::StorageError,
-                .detail = transaction_error_description(sent.error()),
-            });
-        }
-        return *sent;
+        return send_contract_transaction(transaction, signer, std::move(*change));
     }
 
     std::expected<Transaction, ExtraChain::Contracts::ContractFailure> ExtraChainNode::submit_contract_call(
@@ -2260,14 +2280,7 @@ namespace ExtraChain::Core {
         transaction.set_token(TokenId());
         transaction.set_type(TransactionType::ContractCall);
         transaction.set_meta(Json::serialize(metadata));
-        auto sent = send_contract_transaction(transaction, signer, std::move(*change));
-        if (!sent.has_value()) {
-            return std::unexpected(ExtraChain::Contracts::ContractFailure {
-                .error  = ExtraChain::Contracts::ContractError::StorageError,
-                .detail = transaction_error_description(sent.error()),
-            });
-        }
-        return *sent;
+        return send_contract_transaction(transaction, signer, std::move(*change));
     }
 
     std::expected<Transaction, ExtraChain::Contracts::ContractFailure> ExtraChainNode::submit_legacy_token_import(
@@ -2326,14 +2339,7 @@ namespace ExtraChain::Core {
         transaction.set_token(TokenId());
         transaction.set_type(TransactionType::ContractCall);
         transaction.set_meta(Json::serialize(metadata));
-        auto sent = send_contract_transaction(transaction, signer, std::move(*change));
-        if (!sent.has_value()) {
-            return std::unexpected(ExtraChain::Contracts::ContractFailure {
-                .error  = ExtraChain::Contracts::ContractError::StorageError,
-                .detail = transaction_error_description(sent.error()),
-            });
-        }
-        return *sent;
+        return send_contract_transaction(transaction, signer, std::move(*change));
     }
 
     std::expected<Transaction, ExtraChain::Contracts::ContractFailure> ExtraChainNode::submit_contract_upgrade(
@@ -2384,14 +2390,7 @@ namespace ExtraChain::Core {
         transaction.set_token(TokenId());
         transaction.set_type(TransactionType::ContractUpgrade);
         transaction.set_meta(Json::serialize(metadata));
-        auto sent = send_contract_transaction(transaction, signer, std::move(*change));
-        if (!sent.has_value()) {
-            return std::unexpected(ExtraChain::Contracts::ContractFailure {
-                .error  = ExtraChain::Contracts::ContractError::StorageError,
-                .detail = transaction_error_description(sent.error()),
-            });
-        }
-        return *sent;
+        return send_contract_transaction(transaction, signer, std::move(*change));
     }
 
     std::expected<ExtraChain::Contracts::ContractReceipt, ExtraChain::Contracts::ContractFailure> ExtraChainNode::

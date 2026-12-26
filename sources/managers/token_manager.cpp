@@ -1816,7 +1816,7 @@ std::expected<TokenData, CreateTokenError> TokenManager::create_token(
 
     auto tx_res = node->send_contract_transaction(tx, owner_actor.value().get(), std::move(deployment.value()));
     if (!tx_res.has_value()) {
-        eWarning("[TokenManager] Contract deployment transaction failed: {}", tx_res.error());
+        eWarning("[TokenManager] Contract deployment transaction failed: {}", tx_res.error().detail);
         return std::unexpected(CreateTokenError::InvalidTx);
     }
     track_token_creation(tx_res.value(), token_data);

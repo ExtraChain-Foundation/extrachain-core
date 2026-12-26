@@ -4810,9 +4810,13 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::NotReady);
         // Observers can restart with certified headers but no unfinalized payloads.
         // Keep their pending requests on disk until the certified nonce frontier is known.
-        const auto nonce_frontier = local_nonce_frontier();
-        if (!nonce_frontier.has_value())
+        std::string missing_ancestor;
+        const auto  nonce_frontier = local_nonce_frontier(&missing_ancestor);
+        if (!nonce_frontier.has_value()) {
+            if (nonce_frontier.error() == ConsensusError::DataUnavailable && !missing_ancestor.empty())
+                request_ancestor_batch(missing_ancestor, {});
             return std::unexpected(nonce_frontier.error());
+        }
         const auto pending_intents = intent_store_->load_pending();
         if (!pending_intents.has_value())
             return std::unexpected(pending_intents.error());
