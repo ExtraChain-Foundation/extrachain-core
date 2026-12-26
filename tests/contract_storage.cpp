@@ -387,6 +387,28 @@ int main() {
         TEST_REQUIRE(forged.verify(owner.to_public()));
         TEST_REQUIRE_EQ(node->validate_contract_transaction(forged, false),
                         TransactionProveError::InvalidContractPayload);
+
+        const auto module_name = "contract-module-v000001-" + version.module_hash.substr(0, 12) + ".wasm";
+        const auto row =
+            node->dfs()->read_file_status(deployed_actor.id(), module_name, Dfs::Basic::TEMPLATE_CONTRACTS);
+        TEST_REQUIRE(row.has_value());
+        const auto module_path = Dfs::Path::file_path(deployed_actor.id(), row.value().file_id);
+        TEST_REQUIRE(module_path.has_value());
+        std::filesystem::rename(module_path.value().native(), "delayed-module.wasm");
+        const auto update_module_state = [&](Dfs::FileState state) {
+            Dfs::Tables::DirsFile::ActorSpace::update_file_state(node->dfs()->get_db_instance(),
+                                                                 deployed_actor.id(),
+                                                                 row.value().file_id,
+                                                                 state);
+        };
+        update_module_state(Dfs::FileState::Known);
+        const auto queued = node->dfs()->load_manager_downloads_size();
+        TEST_REQUIRE_EQ(node->validate_contract_transaction(pending.value(), false),
+                        TransactionProveError::ContractDependencyMissing);
+        TEST_REQUIRE_EQ(node->dfs()->load_manager_downloads_size(), queued + 1);
+        std::filesystem::rename("delayed-module.wasm", module_path.value().native());
+        update_module_state(Dfs::FileState::Ready);
+
         TEST_REQUIRE_EQ(node->validate_contract_transaction(pending.value()), TransactionProveError::NoError);
         TEST_REQUIRE(node->dag()->save_transaction(pending.value()));
         node->dag()->set_current_section(SectionId(2));
