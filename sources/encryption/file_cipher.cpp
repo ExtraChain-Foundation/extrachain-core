@@ -215,6 +215,48 @@ namespace {
         return written.has_value() ? std::expected<bool, FsError>(true) : std::unexpected(FsError::IoError);
     }
 
+    bool has_stream_magic(const FsPath& path) {
+        std::ifstream                          input(path.native(), std::ios::binary);
+        std::array<std::uint8_t, MAGIC.size()> head {};
+        return input.read(reinterpret_cast<char*>(head.data()), head.size()) && head == MAGIC;
+    }
+
+    using BlockOpener = std::function<Cryptography::CryptoResult(const Bytes&)>;
+
+    // Files of the releases before the stream format: blocks in a row, each with its own nonce and tag. A cut at
+    // the edge of a block is not seen here, only by the hash of the file in the catalog
+    std::expected<bool, FsError> decrypt_blocks(const FsPath&      input_path,
+                                                const FsPath&      output_path,
+                                                const BlockOpener& open,
+                                                std::size_t        block_size) {
+        const auto valid = Cryptography::validate_encryption_paths(input_path, output_path);
+        if (!valid.has_value() || !valid.value() || block_size == 0 || block_size > MAX_CHUNK) {
+            return std::unexpected(FsError::ValidationError);
+        }
+        std::ifstream input(input_path.native(), std::ios::binary);
+        const auto    written = FileIo::write_private_atomic_stream(output_path.native(), [&](std::FILE* output) {
+            Bytes block;
+            for (bool any = false;; any = true) {
+                block.resize((block_size / 8 + 1) * 8 + Cryptography::MIN_ENCRYPTED_SIZE_SYMMETRIC);
+                input.read(reinterpret_cast<char*>(block.data()), block.size());
+                block.resize(static_cast<std::size_t>(input.gcount()));
+                if (block.empty()) {
+                    return any && input.eof() && !input.bad();
+                }
+                auto plain = open(block);
+                if (!plain.has_value()) {
+                    return false;
+                }
+                const auto count = std::fwrite(plain.value().data(), 1, plain.value().size(), output);
+                sodium_memzero(plain.value().data(), plain.value().size());
+                if (count != plain.value().size()) {
+                    return false;
+                }
+            }
+        });
+        return written.has_value() ? std::expected<bool, FsError>(true) : std::unexpected(FsError::IoError);
+    }
+
     using KeyWrapper = std::function<Cryptography::CryptoResult(const Bytes&)>;
     std::expected<bool, FsError> encrypt_wrapped(const FsPath&     input,
                                                  const FsPath&     output,
@@ -245,6 +287,15 @@ std::expected<bool, FsError> Cryptography::symmetric_decrypt_file(const FsPath& 
                                                                   const FsPath&  output,
                                                                   const KeyPass& key,
                                                                   std::size_t    block_size) {
+    if (!has_stream_magic(input)) {
+        return decrypt_blocks(
+            input,
+            output,
+            [&](const Bytes& block) {
+                return symmetric_decrypt(block, key);
+            },
+            block_size);
+    }
     return decrypt_stream(
         input,
         output,
@@ -299,6 +350,15 @@ std::expected<bool, FsError> Cryptography::asymmetric_decrypt_file(const FsPath&
                                                                    const PrivateKey& receiver,
                                                                    const PublicKey&  sender,
                                                                    std::size_t       block_size) {
+    if (!has_stream_magic(input)) {
+        return decrypt_blocks(
+            input,
+            output,
+            [&](const Bytes& block) {
+                return asymmetric_decrypt(block, receiver, sender);
+            },
+            block_size);
+    }
     return decrypt_stream(
         input,
         output,

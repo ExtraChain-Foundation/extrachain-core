@@ -164,6 +164,72 @@ int main(int argc, char** argv) {
             }
         });
     }
+    if (!integrity_only) {
+        using Seal = std::function<Cryptography::CryptoResult(const Bytes&)>;
+        const std::vector<Seal> seals { [&](const Bytes& data) {
+                                           return Cryptography::symmetric_encrypt(data, key);
+                                       },
+                                        [&](const Bytes& data) {
+                                            return Cryptography::asymmetric_encrypt(data,
+                                                                                    sender_secret,
+                                                                                    receiver_public);
+                                        } };
+        for (std::size_t mode = 0; mode < seals.size(); ++mode) {
+            const auto& decrypt = modes[mode].second;
+            // The releases before the stream format rounded the block up: 60000 gave blocks of 60008
+            const auto seal = [&](const std::string& data, std::size_t block) {
+                std::vector<std::string> records;
+                for (std::size_t offset = 0; offset < data.size(); offset += block) {
+                    const auto part   = data.substr(offset, block);
+                    const auto sealed = seals[mode](Bytes(part.begin(), part.end()));
+                    TEST_REQUIRE(sealed.has_value());
+                    records.emplace_back(sealed.value().begin(), sealed.value().end());
+                }
+                return records;
+            };
+            tests.run("files of the releases before the stream format open", [&] {
+                for (const auto& [size, hint, block] :
+                     std::vector<std::array<std::size_t, 3>> { { 1, 64, 72 },
+                                                               { 72, 64, 72 },
+                                                               { 73, 64, 72 },
+                                                               { 4113, 64, 72 },
+                                                               { 60008, 60000, 60008 },
+                                                               { 200001, 60000, 60008 } }) {
+                    std::string data(size, '\0');
+                    for (std::size_t i = 0; i < size; ++i) {
+                        data[i] = static_cast<char>(i % 251);
+                    }
+                    const auto sealed = join({ .prefix = {}, .records = seal(data, block) });
+                    TEST_REQUIRE(FileIo::write_atomic(encrypted.native(), sealed).has_value());
+                    const auto restored = decrypt(encrypted, output, hint);
+                    TEST_REQUIRE(restored.has_value() && restored.value());
+                    TEST_REQUIRE_EQ(FileIo::read_all(output.native()).value(), data);
+                }
+            });
+            tests.run("a broken file of an earlier release keeps the destination", [&] {
+                const auto good    = join({ .prefix = {}, .records = seal(std::string(199, 'a'), 72) });
+                auto       flipped = good;
+                flipped.back() ^= 1;
+                auto first = good;
+                first.front() ^= 1;
+                for (const auto& data : { std::string(),
+                                          std::string("short"),
+                                          std::string("EXCSTRM2") + good,
+                                          good.substr(0, good.size() - 1),
+                                          good + "tail",
+                                          flipped,
+                                          first }) {
+                    TEST_REQUIRE(FileIo::write_atomic(encrypted.native(), data).has_value());
+                    TEST_REQUIRE(FileIo::write_atomic(output.native(), "keep the existing file").has_value());
+                    TEST_REQUIRE(!decrypt(encrypted, output, 64).has_value());
+                    TEST_REQUIRE_EQ(FileIo::read_all(output.native()).value(), "keep the existing file");
+                }
+                TEST_REQUIRE(FileIo::write_atomic(encrypted.native(), good).has_value());
+                TEST_REQUIRE(!wrong_decrypt[mode](encrypted, output, 64).has_value());
+                TEST_REQUIRE_EQ(FileIo::read_all(output.native()).value(), "keep the existing file");
+            });
+        }
+    }
     std::filesystem::current_path(original);
     const auto result = tests.result();
     if (result == 0) {
