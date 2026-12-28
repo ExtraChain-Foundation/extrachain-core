@@ -309,6 +309,7 @@ namespace ExtraChain::Consensus {
         void vote_for_own_proposal(const Proposal& proposal);
         void timeout_elapsed();
         void reset_timeout();
+        void arm_timeout(std::chrono::milliseconds delay);
         // Sends the certificates that ended the peer's view. Nothing else sends them again.
         void send_view_end(std::uint64_t view, const std::string& identifier);
         // Sends them to validators whose last timeout vote is for an earlier view and older than a whole
@@ -611,6 +612,7 @@ namespace ExtraChain::Consensus {
         /// the finalized height they failed at. Copies are dropped until it moves.
         std::map<std::string, std::uint64_t>                          rejected_batches_;
         std::shared_ptr<Core::DeadlineTask>                           timeout_task_;
+        std::chrono::steady_clock::time_point                         timeout_due_ {};
         // Several participants can have a proposal seat in a view. A node collects the proposals of the
         // view for a short window and votes for the one with the lowest rank, so that the votes meet.
         struct ProposalCandidate {

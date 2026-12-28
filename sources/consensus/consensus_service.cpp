@@ -4083,6 +4083,12 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::timeout_elapsed() {
         std::lock_guard lock(mutex_);
+        // The timer of a view fired while a slow write held the lock and the next view opened: the handler that
+        // waited gave the timeout vote of the new view 0.7 s into it, and this node had no vote there. The new
+        // view has armed the timer again
+        if (std::chrono::steady_clock::now() < timeout_due_) {
+            return;
+        }
         if (voting_paused_ && consensus_ && consensus_->engine().identity().has_value()) {
             // Retry whatever we could not finish, and only rejoin the vote if it
             // now goes through.
@@ -4093,8 +4099,7 @@ namespace ExtraChain::Consensus {
                 voting_enabled_ = true;
                 voting_paused_  = false;
             } else if (timeout_task_) {
-                timeout_task_->schedule_after(
-                    std::chrono::milliseconds(consensus_->configuration().proposal_timeout_ms));
+                arm_timeout(std::chrono::milliseconds(consensus_->configuration().proposal_timeout_ms));
                 return;
             }
         }
@@ -4182,8 +4187,12 @@ namespace ExtraChain::Consensus {
         const auto& configuration = consensus_->configuration();
         const auto  base          = view_timeout_ms(configuration, consensus_->engine().timer_doublings());
         const auto  jitter = std::hash<std::string> {}(node_.node_identifier()) % 251;
-        timeout_task_->schedule_after(
-            std::chrono::milliseconds(std::min(configuration.maximum_timeout_ms, base + jitter)));
+        arm_timeout(std::chrono::milliseconds(std::min(configuration.maximum_timeout_ms, base + jitter)));
+    }
+
+    void ConsensusService::arm_timeout(std::chrono::milliseconds delay) {
+        timeout_due_ = std::chrono::steady_clock::now() + delay;
+        timeout_task_->schedule_after(delay);
     }
 
     void ConsensusService::halt_voting() {
@@ -4204,7 +4213,7 @@ namespace ExtraChain::Consensus {
         if (timeout_task_) {
             // Deliberately not cancelled: the pacemaker is what gets us back, and it
             // also drives peer re-authentication, which a halted node loses too.
-            timeout_task_->schedule_after(
+            arm_timeout(
                 std::chrono::milliseconds(consensus_ ? consensus_->configuration().proposal_timeout_ms : 4000));
         }
     }
