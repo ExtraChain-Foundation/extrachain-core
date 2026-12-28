@@ -31,9 +31,9 @@ class RestartReadinessTest(unittest.TestCase):
     def test_persisted_data_does_not_make_a_restarting_member_ready(self):
         for index in range(7):
             (self.run.barrier / f'node-{index}').write_text('ready')
-            state = self.run.home(index) / 'data/consensus/mining-state.msgpack'
+            state = self.run.home(index) / 'data/consensus/mining-state-v2.msgpack'
             state.parent.mkdir(parents=True)
-            state.write_bytes(msgpack.packb(['checkpoint', [0, 100, 10, 5, [], [], [], 0]]))
+            state.write_bytes(msgpack.packb(['checkpoint', [0, 100, 10, 5, [], [], [], 0, {}, []]]))
         marker = self.run.barrier / 'node-0'
         marker.unlink()
 
