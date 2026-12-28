@@ -658,7 +658,7 @@ namespace ExtraChain::Consensus {
         // A stake without a request for InactiveEpochs epochs has no weight: the node says each half epoch
         // that it is online. A node without RandomX sends it too.
         const auto half   = std::chrono::milliseconds(std::max<std::uint64_t>(stake.epoch_duration_ms / 2, 1));
-        const auto active_due = entry.release_time == 0
+        const auto active_due = entry.release_time == 0 && !entry.penalized
                                 && now_ms() >= entry.active_time + static_cast<std::uint64_t>(half.count());
         if (!active_due)
             work.activity.clear_retry();

@@ -3338,9 +3338,11 @@ namespace ExtraChain::Consensus {
             std::vector<Transaction> system_records;
             if (settlement.value().has_value())
                 system_records.push_back(settlement.value().value());
+            const StakeReleaseCommittees committees { consensus_->engine().validators().document(),
+                                                      consensus_->next_validators() };
             {
                 auto       released_state = *parent_mining.value();
-                const auto released       = release_stakes(released_state, parent_time);
+                const auto released       = release_stakes(released_state, parent_time, &committees);
                 if (!released.empty()) {
                     auto release = make_stake_release_transaction(
                         consensus_->engine().validators().document().network_id,
@@ -3423,7 +3425,8 @@ namespace ExtraChain::Consensus {
                         },
                         *verifier.value(),
                         &invalid_request,
-                        &refused);
+                        &refused,
+                        &committees);
                     if (!replayed.has_value() && !invalid_request.empty()) {
                         refused.insert_or_assign(invalid_request, replayed.error());
                     }

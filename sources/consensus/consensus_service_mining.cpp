@@ -400,6 +400,15 @@ namespace ExtraChain::Consensus {
                 if (!batch.has_value()
                     || hash_batch_manifest(batch.value().manifest) != proposal.header.batch_root)
                     return std::unexpected(ConsensusError::DataUnavailable);
+                const StakeReleaseCommittees* committees = nullptr;
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+                const auto epoch = proposal.header.epoch;
+                if (epoch == 0 || epoch > starts.size())
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+                const auto&                  epoch_start = starts[epoch - 1];
+                const StakeReleaseCommittees historical { epoch_start.validators, epoch_start.next_validators };
+                committees = &historical;
+#endif
                 const auto replayed = replay_mining_batch(
                     snapshot.state,
                     consensus_->mining_policy(),
@@ -407,7 +416,10 @@ namespace ExtraChain::Consensus {
                     [&](auto target) {
                         return branch_finality(proposal.parent_certificate, target);
                     },
-                    *verifier.value());
+                    *verifier.value(),
+                    nullptr,
+                    nullptr,
+                    committees);
                 if (!replayed.has_value())
                     return std::unexpected(replayed.error());
                 snapshot.state = replayed.value();
@@ -519,14 +531,19 @@ namespace ExtraChain::Consensus {
             const auto verifier = mining_verifier();
             if (!verifier.has_value())
                 return std::unexpected(verifier.error());
-            auto replayed = replay_mining_batch(
+            const StakeReleaseCommittees committees { consensus_->engine().validators().document(),
+                                                      consensus_->next_validators() };
+            auto                         replayed = replay_mining_batch(
                 *state.value(),
                 consensus_->mining_policy(),
                 batch,
                 [&](auto section) {
                     return branch_finality(parent, section);
                 },
-                *verifier.value());
+                *verifier.value(),
+                nullptr,
+                nullptr,
+                &committees);
             if (!replayed.has_value())
                 return std::unexpected(replayed.error());
             projection->state = std::move(replayed.value());

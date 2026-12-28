@@ -1,5 +1,7 @@
+#include "chain/dag.h"
 #include "consensus/mining_state.h"
 #include "consensus_cluster.h"
+#include "network/wire_format.h"
 #include "utils/serialization.h"
 
 #include <algorithm>
@@ -398,6 +400,188 @@ namespace {
         TEST_REQUIRE(!resume().has_value());
     }
 
+    void check_deferred_exits(const ActorId& network, const std::vector<Participant>& members) {
+        const auto first_seven       = std::span(members).first(7);
+        auto       start             = make_network(network, { first_seven.begin(), first_seven.end() });
+        start.stake.bootstrap_epochs = 20;
+        start.stake.evidence_epochs  = 2;
+        auto state                   = start_mining_state(start).value();
+        const auto [first, second]   = start_validator_sets(start).value();
+        const StakeReleaseCommittees initial { first, second };
+        const auto&                  alice        = members[0];
+        const auto&                  bob          = members[1];
+        const auto                   alice_id     = alice.actor.id().to_string();
+        const auto                   bob_id       = bob.actor.id().to_string();
+        const auto                   request_time = EpochMs;
+        const auto                   deposit_for  = [&](const Participant& member, const KeyPrivate& key) {
+            const auto metadata = stake_deposit_metadata(network,
+                                                         member.actor,
+                                                         key,
+                                                         member.vrf.public_key,
+                                                         member.record.node_identifier);
+            return IntentEnvelope { TransactionIntentV2 { .network_id = network,
+                                                                             .sender     = member.actor.id(),
+                                                                             .amount     = "1",
+                                                                             .operation = IntentOperation::StakeDeposit },
+                                    metadata.value() };
+        };
+        TEST_REQUIRE(!apply_stake_deposit(state, deposit_for(alice, bob.key), request_time).has_value());
+        TEST_REQUIRE(!apply_stake_deposit(state, deposit_for(alice, members[8].key), request_time).has_value());
+        TEST_REQUIRE(apply_stake_deposit(state, deposit_for(alice, alice.key), request_time).has_value());
+
+        const auto request_for = [&](const Participant& member, IntentOperation operation) {
+            return IntentEnvelope { TransactionIntentV2 { .network_id = network,
+                                                          .sender     = member.actor.id(),
+                                                          .receiver   = network,
+                                                          .amount     = "0",
+                                                          .operation  = operation },
+                                    "" };
+        };
+        const auto exit_alice = request_for(alice, IntentOperation::StakeExit);
+        const auto exit_bob   = request_for(bob, IntentOperation::StakeExit);
+        TEST_REQUIRE(apply_stake_request(state, exit_alice, request_time).has_value());
+        TEST_REQUIRE(!apply_stake_request(state, exit_alice, request_time).has_value());
+        TEST_REQUIRE(!apply_stake_deposit(state, deposit_for(alice, alice.key), request_time).has_value());
+        TEST_REQUIRE(apply_stake_request(state, request_for(alice, IntentOperation::StakeActive), request_time)
+                         .has_value());
+
+        const auto derive = [&](const ValidatorSet& current, const ValidatorSet& next, std::uint64_t time) {
+            const Proposal last { .header = ConsensusHeader { .network_id   = network,
+                                                              .epoch        = current.epoch,
+                                                              .height       = 1,
+                                                              .logical_time = time } };
+            return derive_safe_epoch_rotation(start, current, next, last, state).value();
+        };
+        const auto carried = derive(first, second, request_time);
+        TEST_REQUIRE(carried.carried);
+        TEST_REQUIRE_EQ(identities(carried.validators), identities(second));
+        TEST_REQUIRE(ValidatorSetView::create(carried.validators).value().has_quorum(5));
+        TEST_REQUIRE(!ValidatorSetView::create(carried.validators).value().has_quorum(4));
+
+        TEST_REQUIRE(
+            apply_stake_deposit(state, deposit_for(members[7], members[7].key), request_time).has_value());
+        const auto single = derive(first, second, request_time);
+        TEST_REQUIRE(!single.carried);
+        TEST_REQUIRE(!identities(single.validators).contains(alice.validator_id()));
+        TEST_REQUIRE(identities(single.validators).contains(members[7].validator_id()));
+
+        TEST_REQUIRE(apply_stake_request(state, exit_bob, request_time).has_value());
+        const auto competing = derive(first, second, request_time);
+        TEST_REQUIRE(competing.carried);
+        TEST_REQUIRE_EQ(identities(competing.validators), identities(second));
+        TEST_REQUIRE(release_stakes(state, 10 * EpochMs, &initial).empty());
+        TEST_REQUIRE_EQ(state.stakes.at(alice_id).release_time, 0ULL);
+        TEST_REQUIRE_EQ(state.stakes.at(bob_id).release_time, 0ULL);
+
+        const auto view       = ValidatorSetView::create(first).value();
+        auto       vote       = Vote { .network_id  = network,
+                                       .epoch       = first.epoch,
+                                       .height      = 1,
+                                       .view        = 1,
+                                       .header_hash = std::string(64, 'a') };
+        const auto first_vote = signed_vote(view, alice, vote);
+        vote.header_hash      = std::string(64, 'b');
+        const DoubleVoteEvidence evidence { first_vote, signed_vote(view, alice, vote), view.hash() };
+        auto                     penalty = request_for(bob, IntentOperation::StakeEvidence);
+        penalty.metadata                 = Utils::to_base64(MessagePack::serialize(evidence));
+        for (const auto basis_points : { 500ULL, 10'000ULL }) {
+            auto punished                       = state;
+            punished.stake.penalty_basis_points = basis_points;
+            TEST_REQUIRE(apply_stake_request(punished, penalty, request_time).has_value());
+            TEST_REQUIRE(release_stakes(punished, 10 * EpochMs, &initial).empty());
+            const auto& stake = punished.stakes.at(alice_id);
+            TEST_REQUIRE_EQ(stake.release_time, 0ULL);
+            TEST_REQUIRE_EQ(stake.units, 2 * NativeCoinUnits * (10'000 - basis_points) / 10'000);
+            const Proposal last { .header = ConsensusHeader { .network_id   = network,
+                                                              .epoch        = first.epoch,
+                                                              .height       = 1,
+                                                              .logical_time = request_time } };
+            TEST_REQUIRE(!derive_safe_epoch_rotation(start, first, second, last, punished).has_value());
+            TEST_REQUIRE(
+                !apply_stake_request(punished, request_for(alice, IntentOperation::StakeActive), request_time)
+                     .has_value());
+        }
+
+        const auto saved = MessagePack::serialize(state);
+        state            = MessagePack::deserialize<MiningState>(saved).value();
+        TEST_REQUIRE_EQ(MessagePack::serialize(state), saved);
+        TEST_REQUIRE(state.stakes.at(alice_id).exit_requested);
+        TEST_REQUIRE(state.stakes.at(bob_id).exit_requested);
+        const auto restored = derive(first, second, request_time);
+        TEST_REQUIRE(restored.carried);
+        TEST_REQUIRE_EQ(hash_validator_set(restored.validators), hash_validator_set(competing.validators));
+
+        TEST_REQUIRE(!apply_stake_deposit(state, deposit_for(alice, members[8].key), request_time).has_value());
+        TEST_REQUIRE(
+            apply_stake_deposit(state, deposit_for(members[8], members[8].key), request_time).has_value());
+        const auto replacement = derive(first, second, request_time);
+        TEST_REQUIRE(!replacement.carried);
+        const auto replacement_ids = identities(replacement.validators);
+        TEST_REQUIRE_EQ(replacement_ids.size(), std::size_t(7));
+        TEST_REQUIRE(!replacement_ids.contains(alice.validator_id()));
+        TEST_REQUIRE(!replacement_ids.contains(bob.validator_id()));
+        TEST_REQUIRE(replacement_ids.contains(members[7].validator_id()));
+        TEST_REQUIRE(replacement_ids.contains(members[8].validator_id()));
+
+        const StakeReleaseCommittees current_only { second, replacement.validators };
+        const StakeReleaseCommittees next_only { replacement.validators, second };
+        const auto                   excluded_time = 11 * EpochMs;
+        TEST_REQUIRE(release_stakes(state, excluded_time, &current_only).empty());
+        TEST_REQUIRE(release_stakes(state, excluded_time, &next_only).empty());
+        TEST_REQUIRE_EQ(state.stakes.at(alice_id).release_time, 0ULL);
+        TEST_REQUIRE_EQ(state.stakes.at(bob_id).release_time, 0ULL);
+
+        auto later = replacement.validators;
+        ++later.epoch;
+        for (auto& member : later.validators)
+            member.epoch = later.epoch;
+        const StakeReleaseCommittees excluded { replacement.validators, later };
+        const auto                   release_time = excluded_time + start.stake.evidence_epochs * EpochMs;
+        const auto                   verifier     = LightClientVerifier::bootstrap(start).value();
+        const auto                   replay       = [&](const MiningState&            parent,
+                                std::uint64_t                 time,
+                                const StakeReleases&          releases,
+                                const StakeReleaseCommittees& committees) {
+            const auto section_number = parent.section + 1;
+            Section    section;
+            if (!releases.empty())
+                section.transactions.insert(
+                    make_stake_release_transaction(network, section_number, releases).value());
+            WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+            SectionBatchData  batch { .manifest = SectionBatchManifest { .first_section = section_number,
+                                                                                                 .last_section = section_number,
+                                                                                                 .parent_time = time },
+                                                              .sections = { { section_number, Json::serialize(section) } } };
+            const auto        no_finality = [](std::uint64_t) {
+                return std::expected<std::optional<FinalityProof>, ConsensusError> {};
+            };
+            return replay_mining_batch(
+                parent, start.mining_policy, batch, no_finality, verifier, nullptr, nullptr, &committees);
+        };
+        const StakeReleases expected { { alice_id, 2 * NativeCoinUnits }, { bob_id, NativeCoinUnits } };
+        TEST_REQUIRE(!replay(state, excluded_time, expected, excluded).has_value());
+        auto waiting = replay(state, excluded_time, {}, excluded).value();
+        TEST_REQUIRE_EQ(waiting.stakes.at(alice_id).release_time, release_time);
+        TEST_REQUIRE_EQ(waiting.stakes.at(bob_id).release_time, release_time);
+        const auto saved_waiting = MessagePack::serialize(waiting);
+        waiting                  = MessagePack::deserialize<MiningState>(saved_waiting).value();
+        TEST_REQUIRE_EQ(MessagePack::serialize(waiting), saved_waiting);
+        TEST_REQUIRE(!replay(waiting, release_time - 1, expected, excluded).has_value());
+        TEST_REQUIRE(!replay(waiting, release_time, {}, excluded).has_value());
+        auto punished = waiting;
+        TEST_REQUIRE(apply_stake_request(punished, penalty, release_time - 1).has_value());
+        TEST_REQUIRE_EQ(punished.stakes.at(alice_id).release_time, release_time);
+        const auto          reduced = 2 * NativeCoinUnits * (10'000 - start.stake.penalty_basis_points) / 10'000;
+        const StakeReleases after_penalty { { alice_id, reduced }, { bob_id, NativeCoinUnits } };
+        TEST_REQUIRE(!replay(punished, release_time, expected, excluded).has_value());
+        TEST_REQUIRE(replay(punished, release_time, after_penalty, excluded).has_value());
+        auto returned = replay(waiting, release_time, expected, excluded).value();
+        TEST_REQUIRE(!returned.stakes.contains(alice_id));
+        TEST_REQUIRE(!returned.stakes.contains(bob_id));
+        TEST_REQUIRE(!replay(returned, release_time, expected, excluded).has_value());
+        TEST_REQUIRE(apply_stake_deposit(returned, deposit_for(alice, members[9].key), release_time).has_value());
+    }
+
     void check_bootstrap_reserve(const ActorId& network, const std::vector<Participant>& members) {
         auto start                   = make_network(network, members);
         start.stake.bootstrap_epochs = 2;
@@ -461,6 +645,9 @@ int main() {
     });
     tests.run("continue with twelve eligible stakes from the last final state", [&] {
         check_continuation(network, participants);
+    });
+    tests.run("defer competing exits until both scheduled committees exclude the accounts", [&] {
+        check_deferred_exits(network, participants);
     });
     tests.run("bootstrap from twelve and promote a proved reserve", [&] {
         check_bootstrap_reserve(network, participants);

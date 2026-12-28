@@ -8,12 +8,12 @@ what we deliberately postponed.
 
 ## Open
 
-### Two-stage validator exit before mainnet
+### Two-stage validator exit rollout before mainnet
 
-For two-fault rotation, keep the exiting stake and keys bound until a qualifying
-replacement has taken effect in the finalized committee. Cover seven voters with
-and without a replacement, concurrent exits, epoch changes and restart. An exit
-must not make the next validator set invalid or lower the safety threshold.
+The experimental two-fault profile now defers release until both committees exclude
+the account and the evidence period has elapsed. Test the transition on stopped
+network copies, including existing exits and penalties, and test mixed-version
+rejection before rollout. See [RESERVE_ROTATION.md](RESERVE_ROTATION.md).
 
 ### 0.-3 Concurrent calls of one contract are refused — done 2026-11-30
 

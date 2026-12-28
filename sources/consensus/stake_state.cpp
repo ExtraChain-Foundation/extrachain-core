@@ -151,6 +151,12 @@ namespace ExtraChain::Consensus {
         const auto known = state.stakes.find(actor);
         if (known == state.stakes.end() && units.value() < state.stake.minimum_stake_units)
             return std::unexpected(ConsensusError::InvalidIntent);
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        if (known != state.stakes.end()
+            && (known->second.exit_requested
+                || validator_binding_payload(known->second.record) != validator_binding_payload(record.value())))
+            return std::unexpected(ConsensusError::InvalidIntent);
+#endif
         auto& entry = state.stakes[actor];
         if (entry.release_time != 0 || entry.units > std::numeric_limits<std::uint64_t>::max() - units.value())
             return std::unexpected(ConsensusError::InvalidIntent);
@@ -177,7 +183,7 @@ namespace ExtraChain::Consensus {
             const auto signal = rules_signal(envelope.metadata);
             if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
                 || intent.amount != "0" || !signal.has_value() || entry == state.stakes.end()
-                || entry->second.release_time != 0)
+                || entry->second.release_time != 0 || entry->second.penalized)
                 return std::unexpected(ConsensusError::InvalidIntent);
             mark_active(state, intent.sender, parent_time);
             if (signal.value() > 1)
@@ -189,12 +195,20 @@ namespace ExtraChain::Consensus {
         if (intent.network_id != state.network || intent.receiver != state.network || !intent.token.is_zero()
             || intent.amount != "0")
             return std::unexpected(ConsensusError::InvalidIntent);
+#ifndef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
         const auto release = saturating_add(parent_time, evidence_period(state.stake));
+#endif
         if (intent.operation == IntentOperation::StakeExit) {
             const auto entry = state.stakes.find(intent.sender.to_string());
             if (!envelope.metadata.empty() || entry == state.stakes.end() || entry->second.release_time != 0)
                 return std::unexpected(ConsensusError::InvalidIntent);
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+            if (entry->second.exit_requested)
+                return std::unexpected(ConsensusError::InvalidIntent);
+            entry->second.exit_requested = true;
+#else
             entry->second.release_time = release;
+#endif
             return { };
         }
         if (intent.operation != IntentOperation::StakeEvidence)
@@ -213,8 +227,12 @@ namespace ExtraChain::Consensus {
                                                         * state.stake.penalty_basis_points / 10'000);
         entry->second.units -= penalty;
         entry->second.penalized = true;
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        entry->second.exit_requested = true;
+#else
         if (entry->second.release_time == 0)
             entry->second.release_time = release;
+#endif
         return { };
     }
 
@@ -255,9 +273,29 @@ namespace ExtraChain::Consensus {
         return current;
     }
 
-    StakeReleases release_stakes(MiningState& state, std::uint64_t parent_time) {
+    StakeReleases release_stakes(MiningState&                                   state,
+                                 std::uint64_t                                  parent_time,
+                                 [[maybe_unused]] const StakeReleaseCommittees* committees) {
         StakeReleases released;
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        if (committees == nullptr)
+            return released;
+        std::set<std::string> scheduled;
+        for (const auto& member : committees->current.validators)
+            scheduled.insert(member.actor_id.to_string());
+        for (const auto& member : committees->next.validators)
+            scheduled.insert(member.actor_id.to_string());
+#endif
         for (auto entry = state.stakes.begin(); entry != state.stakes.end();) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+            if ((entry->second.exit_requested || entry->second.release_time != 0)
+                && scheduled.contains(entry->first)) {
+                ++entry;
+                continue;
+            }
+            if (entry->second.exit_requested && entry->second.release_time == 0)
+                entry->second.release_time = saturating_add(parent_time, evidence_period(state.stake));
+#endif
             if (entry->second.release_time == 0 || entry->second.release_time > parent_time) {
                 ++entry;
                 continue;
@@ -278,6 +316,10 @@ namespace ExtraChain::Consensus {
                                const StakeEntry&  entry,
                                std::uint64_t      epoch,
                                std::uint64_t      time) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        if (entry.exit_requested)
+            return 0;
+#endif
         const auto& stake = state.stake;
         const auto  coins = stake_active(state, entry, time) ? active_stake_coins(state, entry) : 0;
         if (coins == 0 || epoch <= stake.bootstrap_epochs)
@@ -442,8 +484,8 @@ namespace ExtraChain::Consensus {
         if (valid(candidate))
             return SafeEpochRotation { .validators = std::move(candidate) };
 
-        // Briefly missing checks or activity may leave too few proved candidates. The preceding set
-        // supplies a weight ceiling, and the stake still locked against that binding supplies another.
+        // Missing checks, activity, or voluntary exits may leave too few candidates. An exit request
+        // keeps its stake locked for the carry. A penalty revokes eligibility even for the carry.
         std::vector<ValidatorRecord> retained;
         retained.reserve(next.validators.size());
         for (auto record : next.validators) {
@@ -454,15 +496,17 @@ namespace ExtraChain::Consensus {
             const auto coins = active_stake_coins(state, entry->second);
             if (coins == 0)
                 continue;
+    #ifndef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
             const auto factor = epoch <= state.stake.bootstrap_epochs ? 1 : state.stake.storage_factor;
             const auto stake_bound = static_cast<unsigned __int128>(coins) * factor;
             record.weight = static_cast<std::uint64_t>(std::min<unsigned __int128>(record.weight, stake_bound));
+    #endif
             retained.push_back(std::move(record));
         }
-#if defined(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
+    #if defined(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
         if (retained.size() != next.validators.size())
             return std::unexpected(ConsensusError::InvalidValidatorSet);
-#elif defined(EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION)
+    #elif defined(EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION)
         if (limited) {
             rotate_by_epoch(retained, epoch);
             auto active = retained;
@@ -490,7 +534,7 @@ namespace ExtraChain::Consensus {
             if (retained.size() > MaximumReserveRotationCommittee)
                 retained.resize(MaximumReserveRotationCommittee);
         }
-#endif
+    #endif
         auto carried = build(std::move(retained));
         if (!valid(carried))
             return std::unexpected(ConsensusError::InvalidValidatorSet);

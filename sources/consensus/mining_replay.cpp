@@ -66,6 +66,10 @@ namespace ExtraChain::Consensus {
             if (entry->second.penalized)
                 return std::unexpected(ConsensusError::InvalidValidator);
 #endif
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+            if (entry->second.exit_requested)
+                return std::unexpected(ConsensusError::InvalidValidator);
+#endif
             const auto& record = entry->second.record;
             if (entry->second.release_time != 0 || entry->second.units != participant.weight
                 || record.validator_id != participant.validator_id
@@ -146,11 +150,19 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier,
         std::string*                               invalid_request,
-        std::map<std::string, ConsensusError>*     refused_proofs) {
+        std::map<std::string, ConsensusError>*     refused_proofs,
+        const StakeReleaseCommittees*              committees) {
         if (invalid_request != nullptr)
             invalid_request->clear();
         if (refused_proofs != nullptr)
             refused_proofs->clear();
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        // Without both committees replay cannot determine when a pending exit starts its evidence window.
+        if (!committees && std::ranges::any_of(state.stakes, [](const auto& item) {
+                return item.second.exit_requested || item.second.release_time != 0;
+            }))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+#endif
         if (state.emission_policy_hash != mining_policy_hash(policy) || state.section == UINT64_MAX
             || batch.manifest.first_section != state.section + 1
             || batch.manifest.last_section < batch.manifest.first_section
@@ -169,7 +181,7 @@ namespace ExtraChain::Consensus {
             if (!payouts.has_value())
                 return std::unexpected(payouts.error());
             expire_storage_checks(state, batch.manifest.parent_time);
-            const auto released = release_stakes(state, batch.manifest.parent_time);
+            const auto released = release_stakes(state, batch.manifest.parent_time, committees);
             bool       settled  = false;
             bool       returned = false;
             std::map<ActorId, std::map<std::uint64_t, IntentEnvelope>> requests;

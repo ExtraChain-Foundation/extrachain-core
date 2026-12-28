@@ -154,14 +154,20 @@ int main() {
         // The exit keeps the stake for the evidence period, and the account cannot add to it then.
         const std::uint64_t exit_time = 1'000;
         TEST_REQUIRE(apply_stake_request(state, exit_request(network, alice, 2), exit_time).has_value());
+        const ValidatorSet           empty;
+        const StakeReleaseCommittees committees { empty, empty };
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        TEST_REQUIRE_EQ(state.stakes.at(alice.account.id().to_string()).release_time, 0ULL);
+        TEST_REQUIRE(release_stakes(state, exit_time, &committees).empty());
+#endif
         const auto release = state.stakes.at(alice.account.id().to_string()).release_time;
         TEST_REQUIRE(release > exit_time);
         TEST_REQUIRE(stake_participants(state, 3, 0).empty());
         TEST_REQUIRE(!apply_stake_request(state, exit_request(network, alice, 3), exit_time).has_value());
         TEST_REQUIRE(
             !apply_stake_deposit(state, deposit(network, alice, "node-alice", "1", 3).value(), 0).has_value());
-        TEST_REQUIRE(release_stakes(state, release - 1).empty());
-        const auto released = release_stakes(state, release);
+        TEST_REQUIRE(release_stakes(state, release - 1, &committees).empty());
+        const auto released = release_stakes(state, release, &committees);
         TEST_REQUIRE_EQ(released.at(alice.account.id().to_string()), 25 * NativeCoinUnits);
         TEST_REQUIRE(state.stakes.empty());
 
@@ -252,8 +258,15 @@ int main() {
             !apply_stake_request(state, stake_request(network, applicant(), 1, IntentOperation::StakeActive), 0)
                  .has_value());
         TEST_REQUIRE(apply_stake_request(state, exit_request(network, alice, 3), window_end + 4).has_value());
-        TEST_REQUIRE(!apply_stake_request(state, stake_request(network, alice, 4, IntentOperation::StakeActive), 0)
-                          .has_value());
+        const auto active_during_exit =
+            apply_stake_request(state,
+                                stake_request(network, alice, 4, IntentOperation::StakeActive),
+                                window_end + 5);
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        TEST_REQUIRE(active_during_exit.has_value());
+#else
+        TEST_REQUIRE(!active_during_exit.has_value());
+#endif
     });
 
     tests.run("Evidence of a double vote counts only for two votes of one validator set", [&] {
@@ -281,13 +294,25 @@ int main() {
         const auto& punished = state.stakes.at(alice.account.id().to_string());
         TEST_REQUIRE(punished.penalized);
         TEST_REQUIRE_EQ(punished.units, 95 * NativeCoinUnits);
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        TEST_REQUIRE(punished.exit_requested);
+        TEST_REQUIRE_EQ(punished.release_time, 0ULL);
+#else
         TEST_REQUIRE(punished.release_time != 0);
+#endif
     });
 
     tests.run("A continuation start carries the final state of a stopped chain", [&] {
         std::vector<Applicant>       first;
         std::vector<ValidatorRecord> records;
-        for (std::size_t index = 0; index < 4; ++index) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        constexpr std::size_t Online        = 7;
+        constexpr auto        StartingStake = NativeCoinUnits;
+#else
+        constexpr std::size_t Online = 2;
+        constexpr auto StartingStake = 10 * NativeCoinUnits;
+#endif
+        for (std::size_t index = 0; index < Online + 2; ++index) {
             first.push_back(applicant());
             auto record = make_validator_record(network,
                                                 first.back().account,
@@ -295,7 +320,7 @@ int main() {
                                                 first.back().vrf_public_key,
                                                 "node-" + std::to_string(index))
                               .value();
-            record.weight = 10 * NativeCoinUnits;
+            record.weight = StartingStake;
             records.push_back(std::move(record));
         }
         StartDocumentV1 previous {
@@ -319,9 +344,11 @@ int main() {
                                            .previous_final_header_hash   = std::string(64, 'f'),
                                            .state                        = MessagePack::serialize(state) };
 
-        // Two of the four first participants are online.
-        const std::vector<ActorId> online { first[0].account.id(), first[1].account.id() };
-        const auto                 next = make_continuation_start(previous,
+        // Leave the last two original participants offline.
+        std::vector<ActorId> online;
+        for (std::size_t index = 0; index < Online; ++index)
+            online.push_back(first[index].account.id());
+        const auto next = make_continuation_start(previous,
                                                   final_state,
                                                   online,
                                                   20 * ShadowSectionInterval,
@@ -331,8 +358,8 @@ int main() {
         TEST_REQUIRE(next.has_value());
         TEST_REQUIRE(verify_start_document(next.value()));
         TEST_REQUIRE(hash_start_document(next.value()) != hash_start_document(previous));
-        TEST_REQUIRE_EQ(next.value().participants.size(), std::size_t(2));
-        TEST_REQUIRE_EQ(next.value().participants.front().weight, 10 * NativeCoinUnits);
+        TEST_REQUIRE_EQ(next.value().participants.size(), Online);
+        TEST_REQUIRE_EQ(next.value().participants.front().weight, StartingStake);
 
         // The document goes through its bytes; a document without a continuation keeps its old bytes.
         const auto bytes   = MessagePack::serialize(next.value());
@@ -346,15 +373,15 @@ int main() {
         // The state goes on: all stakes, the online participants active from the new start, the others not.
         const auto continued = start_mining_state(next.value());
         TEST_REQUIRE(continued.has_value());
-        TEST_REQUIRE_EQ(continued.value().stakes.size(), std::size_t(5));
+        TEST_REQUIRE_EQ(continued.value().stakes.size(), first.size() + 1);
         TEST_REQUIRE_EQ(continued.value().section, 20 * ShadowSectionInterval);
         TEST_REQUIRE_EQ(continued.value().stakes.at(first[0].account.id().to_string()).active_time,
                         std::uint64_t(50'000));
-        TEST_REQUIRE_EQ(continued.value().stakes.at(first[3].account.id().to_string()).active_time,
+        TEST_REQUIRE_EQ(continued.value().stakes.at(first.back().account.id().to_string()).active_time,
                         std::uint64_t(1'000));
         const auto later = 50'000 + InactiveEpochs * previous.stake.epoch_duration_ms;
         const auto sets  = stake_participants(continued.value(), 3, later);
-        TEST_REQUIRE_EQ(sets.size(), std::size_t(2));
+        TEST_REQUIRE_EQ(sets.size(), Online);
 
         // A record that is not the one of the state, another previous document, or an unknown account is refused.
         auto forged                        = next.value();

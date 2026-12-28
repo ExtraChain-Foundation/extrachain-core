@@ -76,7 +76,9 @@ int main() {
         TEST_REQUIRE(state.rules_signals.empty());
         TEST_REQUIRE(apply_stake_request(state, active(account(1), "2"), 30).has_value());
         state.stakes.at(account(1).to_string()).release_time = 40;
-        static_cast<void>(release_stakes(state, 40));
+        const ValidatorSet           empty;
+        const StakeReleaseCommittees committees { empty, empty };
+        static_cast<void>(release_stakes(state, 40, &committees));
         TEST_REQUIRE(state.rules_signals.empty());
     });
 

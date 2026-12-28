@@ -81,6 +81,27 @@ An eleven-voter committee can tolerate four simultaneous losses only if the othe
 
 When fewer than seven eligible candidates remain, the previous set can carry forward if its stake and key bindings still hold. This preserves existing authority and does not create new evidence of storage. Invalid bindings, missing stake or an oversized carried set at the end of bootstrap can stop rotation. A committee that temporarily shrinks below eleven no longer tolerates any four additional losses.
 
+## Exit and restart in two-fault builds
+
+A voluntary exit excludes the validator from the candidate pool. The previous committee
+can continue if there are too few candidates. The validator must continue to vote while
+assigned. Its stake and original keys stay bound. Deposits cannot replace a binding.
+The evidence period starts on the first replayed section after the validator has left
+both the current and scheduled committees. The account receives the remaining stake
+only after that period. A penalty excludes the record from carry. Rotation fails if a
+safe committee cannot form without the penalized record.
+
+Replay uses the two committees of the historical epoch. Entries without an exit keep
+their previous encoding. Do not mix builds across this rule change. A network that
+already finalized exits or penalties under the former rules needs a coordinated
+transition and a replay check before deployment.
+
+In SAFE_ROTATION builds a changed start must match the local start hash and the last
+saved final state through its continuation. On a mismatch, keep the old voting files
+and compare the start hash, final header and state on a stopped copy. Never remove the
+safety database to bypass this check. A new node still needs an authenticated start
+document. Network ID alone cannot authenticate a replacement committee.
+
 ## Storage recovery
 
 Storage readiness is an optional peer notification. It contributes no proven storage. When checks exceed the budget, the scheduler uses finalized failures to space extra assignments and chooses a checker deterministically. Ordinary VRF checks remain available. Different finalized snapshots can lead to different assignments. Local scheduling does not impose a new consensus validity rule on attestations.

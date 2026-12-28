@@ -19,8 +19,8 @@ namespace ExtraChain::Consensus {
         // The record of the last deposit: the keys and the node of the participant.
         ValidatorRecord record;
         std::uint64_t   units = 0;
-        // Zero while the stake is active. After an exit or a fault, the block time at which the
-        // remaining stake goes back to the account.
+        // The block time when the remaining stake may go back to the account. In TWO_FAULT, the clock
+        // starts after exclusion from both scheduled committees.
         std::uint64_t release_time = 0;
         bool          penalized    = false;
         // The packed units that the participant declared, and the checks of the last rounds by round.
@@ -29,7 +29,49 @@ namespace ExtraChain::Consensus {
         // The block time of the last request of the account: a deposit, StakeActive, or a storage request.
         std::uint64_t active_time = 0;
 
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        // This trailing field preserves the legacy encoding of entries without an exit. Replaying a
+        // TWO_FAULT history with exits or penalties under the former rules requires a protocol upgrade.
+        bool exit_requested = false;
+
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (exit_requested)
+                msgpack::type::make_define_array(record,
+                                                 units,
+                                                 release_time,
+                                                 penalized,
+                                                 storage_units,
+                                                 storage_checks,
+                                                 active_time,
+                                                 exit_requested)
+                    .msgpack_pack(packer);
+            else
+                msgpack::type::make_define_array(record,
+                                                 units,
+                                                 release_time,
+                                                 penalized,
+                                                 storage_units,
+                                                 storage_checks,
+                                                 active_time)
+                    .msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            exit_requested = false;
+            msgpack::type::make_define_array(record,
+                                             units,
+                                             release_time,
+                                             penalized,
+                                             storage_units,
+                                             storage_checks,
+                                             active_time,
+                                             exit_requested)
+                .msgpack_unpack(object);
+        }
+#else
         MSGPACK_DEFINE(record, units, release_time, penalized, storage_units, storage_checks, active_time)
+#endif
     };
 
     // A stake without a request in this many epochs has no weight, also in the bootstrap epochs: when its
@@ -48,6 +90,11 @@ namespace ExtraChain::Consensus {
     };
 
     using StakeReleases = std::map<std::string, std::uint64_t>;
+
+    struct StakeReleaseCommittees {
+        const ValidatorSet& current;
+        const ValidatorSet& next;
+    };
 
     [[nodiscard]] bool is_stake_operation(IntentOperation operation);
     // The base units of a decimal amount of the native coin, or nothing for more than eight decimals.
@@ -69,8 +116,11 @@ namespace ExtraChain::Consensus {
     std::expected<void, ConsensusError> apply_stake_request(MiningState&          state,
                                                             const IntentEnvelope& envelope,
                                                             std::uint64_t         parent_time);
-    // Removes the stakes whose release time came, and gives the units that go back to each account.
-    StakeReleases release_stakes(MiningState& state, std::uint64_t parent_time);
+    // Returns matured stakes. In TWO_FAULT, both authenticated committees are required to start or
+    // complete a release.
+    StakeReleases release_stakes(MiningState&                  state,
+                                 std::uint64_t                 parent_time,
+                                 const StakeReleaseCommittees* committees = nullptr);
 
     // True when the account sent a request in the last InactiveEpochs epochs before `time`.
     [[nodiscard]] bool stake_active(const MiningState& state, const StakeEntry& entry, std::uint64_t time);
@@ -112,7 +162,7 @@ namespace ExtraChain::Consensus {
     // The stake of one account as an operator sees it.
     struct StakeStatus {
         StakeEntry entry;
-        // The whole ExC that take part: zero after an exit or a penalty, or below the minimum stake.
+        // Whole ExC available to storage. A voluntary pending TWO_FAULT exit can still take part.
         std::uint64_t coins = 0;
         // The declared units that the checks accept.
         std::uint64_t proven_units = 0;

@@ -64,5 +64,6 @@ namespace ExtraChain::Consensus {
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier,
         std::string*                               invalid_request,
-        std::map<std::string, ConsensusError>*     refused_proofs = nullptr);
+        std::map<std::string, ConsensusError>*     refused_proofs = nullptr,
+        const StakeReleaseCommittees*              committees     = nullptr);
 } // namespace ExtraChain::Consensus
