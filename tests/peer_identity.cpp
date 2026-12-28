@@ -3,6 +3,7 @@
 #include <filesystem>
 
 #include "core/extrachain_node.h"
+#include "consensus/shadow_consensus.h"
 #include "chain/actor_index.h"
 #include "dfs/dfs_service.h"
 #include "network/network_service.h"
@@ -380,6 +381,8 @@ int main() {
     auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
     node->process();
     node->account_controller()->create_profile("stable-identity", ActorType::User);
+    // A pinned profile without a document must suppress ordinary traffic in both directions.
+    const bool waiting = !ExtraChain::Consensus::pinned_start_hash().empty();
     {
         auto restricted = std::make_shared<Socket>(*node->network());
         restricted->restrict_for_dispatch(std::string(64, 'c'));
@@ -442,7 +445,7 @@ int main() {
                                            SendMode::Focused,
                                            MessageStatus::NoStatus,
                                            target);
-        TEST_REQUIRE_EQ(restricted->fragments_sent.load(), 1U);
+        TEST_REQUIRE_EQ(restricted->fragments_sent.load(), waiting ? 0U : 1U);
         Actor<KeyPrivate> source;
         source.create(ActorType::User);
         TEST_REQUIRE(node->actor_index()->save_actor(source.to_public()).has_value());
@@ -478,7 +481,7 @@ int main() {
             };
             TEST_REQUIRE(listed());
             mode(false);
-            TEST_REQUIRE(!peer->keeps_chain() && !listed());
+            TEST_REQUIRE(peer->keeps_chain() == waiting && listed() == waiting);
             mode(true);
             TEST_REQUIRE(peer->keeps_chain() && listed());
             auto connections = *node->network()->connections();
@@ -496,9 +499,9 @@ int main() {
             return body.serialize() + ByteArray(signature).toString();
         };
         node->network()->message_received(packet(), "127.0.0.1", "unrestricted-test-origin");
-        TEST_REQUIRE_EQ(delivered, 1U);
+        TEST_REQUIRE_EQ(delivered, waiting ? 0U : 1U);
         node->network()->message_received(packet(), "127.0.0.1", restricted->identifier());
-        TEST_REQUIRE_EQ(delivered, 1U);
+        TEST_REQUIRE_EQ(delivered, waiting ? 0U : 1U);
         {
             auto connections = *node->network()->connections();
             connections->erase(restricted);

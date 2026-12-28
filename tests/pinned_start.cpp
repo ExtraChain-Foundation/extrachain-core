@@ -6,6 +6,7 @@
 #include "core/extrachain_node.h"
 #include "dag_admission_fixture.h"
 #include "network/network_runtime.h"
+#include "network/wire_format.h"
 #include "test_support.h"
 #include "utils/file_io.h"
 #include "utils/serialization.h"
@@ -153,7 +154,8 @@ int main() {
         TEST_REQUIRE_EQ(DagAdmissionTestFixture::update_file_sync_target(*node->dag(), past, past), last);
         DagAdmissionTestFixture::request_file_sections(*node->dag(), last, past, responder);
         TEST_REQUIRE_EQ(capture.requests.size(), std::size_t(1));
-        TEST_REQUIRE_EQ(capture.requests.front().last, last.to_string());
+        const auto encoded = WireFormat::wire() == WireFormat::Mode::Legacy ? last.to_hex_string() : last.to_string();
+        TEST_REQUIRE_EQ(capture.requests.front().last, encoded);
         DagAdmissionTestFixture::request_file_sections(*node->dag(), past, past, responder);
         TEST_REQUIRE_EQ(capture.requests.size(), std::size_t(1));
 
