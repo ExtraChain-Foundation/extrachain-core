@@ -116,6 +116,8 @@ namespace ExtraChain::Consensus {
         // The participants of the next epoch.
         [[nodiscard]] const ValidatorSet&                        next_validators() const noexcept;
         [[nodiscard]] std::vector<EpochStartV1>                  epoch_starts() const;
+        // The last epoch that has started at this section, or zero before activation.
+        [[nodiscard]] std::uint64_t epoch_at_section(std::uint64_t section) const noexcept;
         // The keys of this node, also while no epoch has it as a participant.
         [[nodiscard]] const std::optional<IdentityDocument>& identity() const noexcept;
         // Writes the keys of this node. They are used from the first epoch that has the node as a

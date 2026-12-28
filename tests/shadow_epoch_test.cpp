@@ -229,6 +229,11 @@ int main() {
                   !refused.has_value() && refused.error() == ConsensusError::InvalidValidatorSet
                       && shadow.value()->engine().validators().document().epoch == epoch);
             const auto started = shadow.value()->start_next_epoch(after_next());
+            const auto first_section = shadow.value()->epoch_starts().back().bootstrap.first_dag_section;
+            check("historical section lookup changes at the exact epoch boundary",
+                  first_section > 0 && shadow.value()->epoch_at_section(first_section - 1) == epoch
+                      && shadow.value()->epoch_at_section(first_section) == epoch + 1
+                      && shadow.value()->epoch_at_section(first_section + 1) == epoch + 1);
             check("the final last block starts epoch " + std::to_string(epoch + 1),
                   started.has_value() && started.value()
                       && shadow.value()->engine().validators().document().epoch == epoch + 1

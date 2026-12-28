@@ -1610,14 +1610,9 @@ namespace ExtraChain::Consensus {
         auto       below = current - 1;
         if (app) {
             // A start replays the mining state from the one on disk: the epochs from it on stay
-            std::uint64_t reached = 0;
-            for (const auto& start : consensus_->epoch_starts()) {
-                if (!saved_mining_section_.has_value()
-                    || start.bootstrap.first_dag_section > saved_mining_section_.value()) {
-                    break;
-                }
-                reached = start.validators.epoch;
-            }
+            const auto reached = saved_mining_section_.has_value()
+                                     ? consensus_->epoch_at_section(saved_mining_section_.value())
+                                     : 0;
             if (reached >= below) {
                 tidied_epoch_ = current;
             }

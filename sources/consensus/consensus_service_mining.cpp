@@ -269,12 +269,10 @@ namespace ExtraChain::Consensus {
             const auto& bootstrap = consensus_->engine().epoch_bootstrap();
             if (!bootstrap.has_value() || section >= bootstrap.value().first_dag_section)
                 return consensus_->engine().finality_proof_for_section(section);
-            auto path = directory_ / "safety-epoch-1.sqlite";
-            for (const auto& start : consensus_->epoch_starts()) {
-                if (start.bootstrap.first_dag_section > section)
-                    break;
-                path = directory_ / fmt::format("safety-epoch-{}.sqlite", start.validators.epoch);
-            }
+            const auto epoch = consensus_->epoch_at_section(section);
+            if (epoch == 0)
+                return std::unexpected(ConsensusError::DataUnavailable);
+            const auto path = directory_ / fmt::format("safety-epoch-{}.sqlite", epoch);
             std::error_code error;
             if (!std::filesystem::is_regular_file(path, error) || error)
                 return std::unexpected(ConsensusError::StorageUnavailable);

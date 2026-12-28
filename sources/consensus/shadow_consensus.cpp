@@ -10,7 +10,9 @@
 
 #include "consensus/shadow_consensus.h"
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <fstream>
 
 #include <fmt/format.h>
@@ -955,6 +957,18 @@ namespace ExtraChain::Consensus {
 
     const ValidatorSet& ShadowConsensus::next_validators() const noexcept {
         return epoch_history_.back().next_validators;
+    }
+
+    std::uint64_t ShadowConsensus::epoch_at_section(std::uint64_t section) const noexcept {
+        // Epoch starts are appended in finalized order. Keep the lookup inside the
+        // owner so replay never copies proofs or retains a reference across rotation.
+        const auto next = std::upper_bound(epoch_history_.begin(),
+                                           epoch_history_.end(),
+                                           section,
+                                           [](std::uint64_t target, const EpochStartV1& start) {
+                                               return target < start.bootstrap.first_dag_section;
+                                           });
+        return next == epoch_history_.begin() ? 0 : std::prev(next)->validators.epoch;
     }
 
     std::vector<EpochStartV1> ShadowConsensus::epoch_starts() const {
