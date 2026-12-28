@@ -735,6 +735,13 @@ bool DbConnector::implementation_insert(const std::string &tableName, const DbRo
     values.erase(values.size() - 2, 2);
     query += fmt::format("({}) VALUES ({})", fields, values);
 
+    // Serialize competing autocommit inserts across local connections to the same file.
+    // A transaction already owns its SQLite locks and must be able to finish independently.
+    static std::array<std::mutex, CONNECTION_LIFECYCLE_STRIPES> writers;
+    std::unique_lock writer(writers[m_lifecycle_stripe], std::defer_lock);
+    if (m_lifecycle_stripe != 0 && sqlite3_get_autocommit(db))
+        writer.lock();
+
     sqlite3_stmt *stmt = nullptr;
     int           rc   = sqlite3_prepare_v2(db, query.c_str(), -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
