@@ -8,6 +8,13 @@ what we deliberately postponed.
 
 ## Open
 
+### Two-stage validator exit before mainnet
+
+For two-fault rotation, keep the exiting stake and keys bound until a qualifying
+replacement has taken effect in the finalized committee. Cover seven voters with
+and without a replacement, concurrent exits, epoch changes and restart. An exit
+must not make the next validator set invalid or lower the safety threshold.
+
 ### 0.-3 Concurrent calls of one contract are refused — done 2026-11-30
 
 The committee orders the calls and each call continues the previous one

@@ -1,6 +1,6 @@
 # Reserve rotation experiments
 
-The normal build keeps its existing quorum rule. Optional committee rules below are for isolated, fresh networks. Build every voting node and verifier on a given test network with the same options. Never change quorum modes on a running network.
+The normal build keeps its existing quorum rule. Optional committee rules below are for isolated test networks. Build every voting node and verifier on a given test network with the same options. Never change quorum modes on a running network.
 
 ## CMake build profiles
 
@@ -28,9 +28,42 @@ cmake --build build/tests-two-fault --target extrachain-two-fault-rotation extra
 ctest --test-dir build/tests-two-fault --output-on-failure -R '^(two-fault-rotation|storage-checks)$'
 ```
 
-Use a dedicated build directory, network ID and node data directories for each experiment. Use the same profile when configuring validators and verifiers for that network. The six-of-ten rule in `flex` assumes at most one Byzantine voter.
+Use a dedicated build directory, network ID and node data directories for each independent experiment. Use the same profile when configuring validators and verifiers for that network. The six-of-ten rule in `flex` assumes at most one Byzantine voter.
+
+## Embed an experimental test network
+
+A SAFE_ROTATION build without an explicit document still needs a start document in the profile.
+To build for a specific test network, use the same options and file for the application and tests.
+Use an absolute path. Clear the cached path with `-DEXTRACHAIN_EXPERIMENTAL_START_DOCUMENT=`
+when returning to profile-only discovery.
+
+```bash
+cmake -S tests -B build/testnet -C cmake/profiles/two-fault.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+  -DEXTRACHAIN_TEST_NETWORK=ON \
+  -DEXTRACHAIN_EXPERIMENTAL_START_DOCUMENT=/absolute/path/to/start.msgpack
+cmake --build build/testnet --target extrachain-experimental-start
+ctest --test-dir build/testnet -R '^experimental-start$' --output-on-failure
+```
+
+CMake checks the path and file size. Run the test before distributing the binary to check
+decoding, consensus rules, network discovery and the initial validator sets. The embedded
+document takes precedence for its network ID. A changed document requires a rebuild.
+
+To keep the same network ID, rehearse a coordinated [continuation](SHADOW_ACTIVATION.md)
+on isolated copies first. Stop the old voters at a common final state. Compare the old start
+hash, last final header and state, seal the same DAG boundary and verify the continuation
+on every node. The new chain starts at height 1. Its continuation carries mining and stake
+state. Keep the DAG and identities and compare balances before and after the switch.
+Never run both committees on the same live network. The old document supplies the rules,
+including bootstrap duration and seat parameters. Each named actor must already have an
+eligible stake in the final state. A missing, exiting or penalized stake blocks the switch.
 
 ## Two-fault configuration
+
+With twelve equal starting stakes, bootstrap requires eight of twelve votes. After selection,
+eleven voters require seven votes and leave one eligible standby if all twelve still qualify.
+Exactly eleven eligible participants leave no spare for a planned swap.
 
 Use one ExC of starting stake per participant and the 7500/5049 seat parameters. After bootstrap the two-fault experiment gives each qualified participant one vote and selects 7 to 11 voters. Nodes derive candidates from finalized activity, stake and storage records. The next committee already committed by the preceding epoch takes effect before a newly selected replacement can vote. A timeout alone cannot install a reserve.
 

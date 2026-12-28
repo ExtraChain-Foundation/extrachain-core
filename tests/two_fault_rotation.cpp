@@ -1,5 +1,6 @@
 #include "consensus/mining_state.h"
 #include "consensus_cluster.h"
+#include "utils/serialization.h"
 
 #include <algorithm>
 #include <array>
@@ -357,6 +358,46 @@ namespace {
         TEST_REQUIRE_EQ(shadow->engine().validators().active().size(), std::size_t(7));
     }
 
+    void check_continuation(const ActorId& network, const std::vector<Participant>& members) {
+        auto previous = make_network(network, members);
+        auto state    = start_mining_state(previous).value();
+        // Four original validators, with eight later deposits present at the final height.
+        previous.participants.resize(4);
+        std::vector<ActorId> actors;
+        for (const auto& member : members)
+            actors.push_back(member.record.actor_id);
+        auto resume = [&] {
+            const ContinuationV1 final_state { .previous_start_document_hash = hash_start_document(previous),
+                                               .previous_final_header_hash   = std::string(64, 'f'),
+                                               .state                        = MessagePack::serialize(state) };
+            return make_continuation_start(previous,
+                                           final_state,
+                                           actors,
+                                           previous.activation_dag_section + ShadowSectionInterval,
+                                           std::string(64, 'b'),
+                                           10'000,
+                                           std::string(64, 'a'));
+        };
+        const auto next = resume();
+        TEST_REQUIRE(next.has_value());
+        TEST_REQUIRE(next->network_id == network);
+        TEST_REQUIRE_EQ(next->activation_height, 1ULL);
+        TEST_REQUIRE_EQ(next->participants.size(), members.size());
+        TEST_REQUIRE(next->continuation->state == MessagePack::serialize(state));
+        TEST_REQUIRE_EQ(start_mining_state(next.value()).value().stakes.size(), members.size());
+        auto& stake        = state.stakes.at(actors.back().to_string());
+        stake.release_time = 1;
+        TEST_REQUIRE(!resume().has_value());
+        stake.release_time = 0;
+        stake.penalized    = true;
+        TEST_REQUIRE(!resume().has_value());
+        stake.penalized = false;
+        stake.units += 1;
+        TEST_REQUIRE(!resume().has_value());
+        state.stakes.erase(actors.back().to_string());
+        TEST_REQUIRE(!resume().has_value());
+    }
+
     void check_bootstrap_reserve(const ActorId& network, const std::vector<Participant>& members) {
         auto start                   = make_network(network, members);
         start.stake.bootstrap_epochs = 2;
@@ -417,6 +458,9 @@ int main() {
     });
     tests.run("finalized three-plus-one loss and unchanged seven-member carry", [&] {
         check_staged_loss(network, participants);
+    });
+    tests.run("continue with twelve eligible stakes from the last final state", [&] {
+        check_continuation(network, participants);
     });
     tests.run("bootstrap from twelve and promote a proved reserve", [&] {
         check_bootstrap_reserve(network, participants);

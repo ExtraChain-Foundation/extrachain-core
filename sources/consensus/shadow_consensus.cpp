@@ -309,16 +309,15 @@ namespace ExtraChain::Consensus {
             };
         }
 
-        // The start document of the network that this build joins, as resources/consensus has it.
+        // Experimental builds only carry an explicitly configured test network.
         std::optional<StartDocumentV1> carried_start_document() {
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-            return std::nullopt;
-#else
-    #if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
+            const auto& bytes = Builtin::experimental_start;
+#elif !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
             const auto& bytes = Builtin::test_network_start;
-    #else
+#else
             const auto& bytes = Builtin::main_network_start;
-    #endif
+#endif
             if (bytes.empty())
                 return std::nullopt;
             static const auto document = [&]() -> std::optional<StartDocumentV1> {
@@ -329,7 +328,6 @@ namespace ExtraChain::Consensus {
                 return std::move(decoded.value());
             }();
             return document;
-#endif
         }
     } // namespace
 
