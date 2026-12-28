@@ -98,7 +98,7 @@ class Cycle:
         store = max(path.glob('safety-epoch-*.sqlite'), key=lambda item: int(item.stem.rsplit('-', 1)[1]))
         with closing(sqlite3.connect(f'{store.as_uri()}?mode=ro', uri=True)) as database:
             payload = database.execute("SELECT payload FROM safety_state WHERE slot='active'").fetchone()[0]
-        view = decode_store_payload(payload)[9]
+        view = decode_store_payload(payload, raw=True)[9]
         # Only the keys of the participants show the lowest proposal rank, so each node home is read.
         homes = [str(self.home(index) / 'data') for index in range(self.nodes)]
         identifier = subprocess.run([self.binary, 'leader', str(view), *homes],

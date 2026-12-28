@@ -48,6 +48,13 @@ class ReceiptAuditTest(unittest.TestCase):
         self.databases[6].unlink()
         self.assertFalse(self.result()['complete'])
 
+    def test_leader_view_with_non_text_safety_fields(self):
+        state = [bytes([0xe4, 0xff])] + [0] * 8 + [63]
+        payload = base64.urlsafe_b64encode(msgpack.packb(state, use_bin_type=False)).decode().rstrip('=')
+        self.assertEqual(decode_store_payload(payload, raw=True)[9], 63)
+        with self.assertRaises(UnicodeDecodeError):
+            decode_store_payload(payload)
+
     def test_urlsafe_store_payload_and_invalid_alphabet(self):
         receipt = [self.intent, 2, 255, 65535, 0, 0]
         payload = base64.urlsafe_b64encode(msgpack.packb(receipt)).decode().rstrip('=')

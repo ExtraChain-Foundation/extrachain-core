@@ -19,9 +19,9 @@ import msgpack
 SUBMISSION = re.compile(r'intent hash=([0-9a-f]{64}) submitted_at_ms=(\d+)')
 
 
-def decode_store_payload(payload):
+def decode_store_payload(payload, *, raw=False):
     return msgpack.unpackb(base64.b64decode(payload + '=' * (-len(payload) % 4),
-                                          altchars=b'-_', validate=True), raw=False)
+                                          altchars=b'-_', validate=True), raw=raw)
 
 
 def audit(work, expected, submissions, cursors, node_count):
