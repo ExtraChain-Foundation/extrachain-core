@@ -20,6 +20,8 @@ from shadow_verify import capture_checkpoint, node_dirs
 
 
 class Endurance(Cycle):
+    JOIN_PEER = 6
+
     def __init__(self, args):
         super().__init__(args)
         self.wave = 0
@@ -178,8 +180,8 @@ class Endurance(Cycle):
                    committee_tip=tip, target=tip + 1)
         environment = dict(self.environment, EXC_BIND_IP='127.0.0.8', EXC_DFS_BYTES='0')
         environment.pop('EXC_FUND_NODES', None)
-        self.join = self.start([str(self.binary), 'join', 'data', '127.0.0.7', str(tip + 1),
-                                str(self.args.port + 27), str(self.args.port + 26)],
+        self.join = self.start([str(self.binary), 'join', 'data', f'127.0.0.{self.JOIN_PEER + 1}', str(tip + 1),
+                                str(self.args.port + 27), str(self.args.port + 20 + self.JOIN_PEER)],
                                self.work / 'fresh-join.log', self.home(7), environment)
 
     def finish_join(self):
@@ -239,7 +241,11 @@ class Endurance(Cycle):
             self.send(index, signal.SIGCONT)
             self.stopped.remove(index)
         elif kind == 1:
-            index = self.leader()
+            if self.wave == 1 and self.environment.get('EXC_SHADOW_RESTART_JOIN_PEER') == '1':
+                index = self.JOIN_PEER
+                self.event('restart-join-peer', node=index)
+            else:
+                index = self.leader()
             self.stop_member(index, hard=True)
             self.hold_until(time.monotonic() + 6)
             self.start_member(index)

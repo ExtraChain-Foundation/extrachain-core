@@ -28,6 +28,22 @@ class RestartReadinessTest(unittest.TestCase):
         self.run.event = Mock()
         self.run.home = lambda index: self.work / f'home-{index}'
 
+    def test_forced_join_peer_restart_only_affects_first_join(self):
+        self.run.environment = {'EXC_SHADOW_RESTART_JOIN_PEER': '1'}
+        self.run.leader = Mock(return_value=2)
+        self.run.stop_member = Mock()
+        self.run.start_member = Mock()
+        self.run.hold_until = Mock()
+        with patch('shadow_endurance.audit', return_value={'submitted': 1, 'nodes': []}):
+            self.run.fault()
+            self.run.leader.assert_not_called()
+            self.run.stop_member.assert_called_once_with(6, hard=True)
+            self.run.start_member.assert_called_once_with(6)
+            self.run.wave = 5
+            self.run.fault()
+            self.run.leader.assert_called_once()
+            self.run.start_member.assert_called_with(2)
+
     def test_persisted_data_does_not_make_a_restarting_member_ready(self):
         for index in range(7):
             (self.run.barrier / f'node-{index}').write_text('ready')
