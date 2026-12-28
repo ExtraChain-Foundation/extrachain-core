@@ -357,6 +357,14 @@ namespace ExtraChain::Consensus {
         known_nonce_frontier_.clear();
         applied_checkpoint_   = applied_checkpoint.value();
         missing_batches_after_.reset();
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        const auto verified_rotations = initialize_mining_state();
+        if (!verified_rotations.has_value()) {
+            consensus_.reset();
+            intent_store_.reset();
+            return std::unexpected(verified_rotations.error());
+        }
+#endif
         const auto reconciled = reconcile_finalized_checkpoint();
         if (!reconciled.has_value() && reconciled.error() == ConsensusError::DataUnavailable) {
             missing_batches_after_ =
@@ -554,8 +562,14 @@ namespace ExtraChain::Consensus {
         pending_proposals_.clear();
         orphan_batches_.clear();
         ancestor_requests_.clear();
-        last_sync_request_ = { };
+        last_sync_request_    = {};
+        stalled_sync_since_   = std::chrono::steady_clock::now();
+        stalled_sync_height_  = 0;
+        stalled_sync_retries_ = 0;
         last_sync_peer_.clear();
+        sync_unsent_        = false;
+        empty_sync_height_  = 0;
+        empty_sync_answers_ = 0;
         voting_enabled_ = false;
         voting_paused_  = false;
     }
@@ -738,6 +752,14 @@ namespace ExtraChain::Consensus {
             if (status == MessageStatus::Response && value.has_value()) {
                 receive_storage_answer(value.value());
             }
+            break;
+        }
+        case MessageType::ConsensusStorageReady: {
+            if (status != MessageStatus::NoStatus || serialized.size() > PackedReadiness::MaximumBytes)
+                break;
+            const auto value = MessagePack::deserialize<PackedReadiness>(serialized);
+            if (value.has_value())
+                receive_storage_readiness(value.value(), responder.node_id().actor_id, peer_identifier);
             break;
         }
         case MessageType::ConsensusBootstrapRequest: {
@@ -1456,7 +1478,12 @@ namespace ExtraChain::Consensus {
             return;
         }
         next_tidy_       = now + std::chrono::minutes(10);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // Rotation replay needs the proofs of each epoch even on a full DAG in an app profile.
+        const bool app   = false;
+#else
         const bool app   = node_.runtime_profile() != RuntimeProfile::FullNode;
+#endif
         auto       below = current - 1;
         if (app) {
             // A start replays the mining state from the one on disk: the epochs from it on stay
@@ -1511,16 +1538,19 @@ namespace ExtraChain::Consensus {
         });
     }
 
-    // Names the parts of the state that a proposal commits differently from this node
-    static void explain_state_difference(const std::expected<StateCommitmentV2, ConsensusError>& state,
-                                  const Proposal&                                         proposal) {
+    static std::expected<void, ConsensusError> check_state_commitment(
+        const std::expected<StateCommitmentV2, ConsensusError>& state,
+        const Proposal&                                         proposal) {
         if (!state.has_value()) {
             eWarning("[Shadow] The state of the proposal at height {} cannot be built here: {}",
                      proposal.header.height,
                      std::to_underlying(state.error()));
-            return;
+            return std::unexpected(state.error());
         }
-        const auto& mine  = state.value();
+        const auto& mine = state.value();
+        if (hash_state_commitment(mine) == proposal.header.state_commitment) {
+            return {};
+        }
         const auto& their = proposal.state;
         std::string fields;
         const auto  differs = [&](bool different, std::string_view name) {
@@ -1538,6 +1568,7 @@ namespace ExtraChain::Consensus {
         eWarning("[Shadow] The proposal at height {} commits another state here: {}",
                  proposal.header.height,
                  fields.empty() ? "the commitment hash only" : fields);
+        return std::unexpected(ConsensusError::InvalidRoot);
     }
 
     std::optional<std::uint64_t> pipelined_sync_height(const ShadowSyncResponse& response,
@@ -1545,10 +1576,10 @@ namespace ExtraChain::Consensus {
         if (response.proofs.size() != MaximumShadowSyncProofs
             || response.proofs.front().finalized_proposal.header.height != finalized_height + 1)
             return std::nullopt;
-        const auto last = response.proofs.back().finalized_proposal.header.height;
-        if (last != finalized_height + MaximumShadowSyncProofs)
+        const auto& last = response.proofs.back().finalized_proposal.header;
+        if (last.height != finalized_height + MaximumShadowSyncProofs || last.height == last.last_height)
             return std::nullopt;
-        return last;
+        return last.height;
     }
 
     // Half the timeout ended before the window of a proposer closed, and the votes of a view split; a fifth is left
@@ -1704,6 +1735,9 @@ namespace ExtraChain::Consensus {
                 return;
             }
             ++expected_height;
+            if (response.epoch != consensus_->engine().validators().document().epoch) {
+                break;
+            }
         }
         const auto reconciled = reconcile_finalized_checkpoint();
         if (!reconciled.has_value()) {
@@ -1721,9 +1755,12 @@ namespace ExtraChain::Consensus {
         if (finalized_height > initial_height + 1) {
             synced_page_ = std::chrono::steady_clock::now();
         }
-        if (!response.proofs.empty() && peer_identifier == last_sync_peer_ && finalized_height > initial_height
-            && pipelined != finalized_height) {
-            request_sync_from(peer_identifier, true);
+        const bool changed_epoch = response.epoch != consensus_->engine().validators().document().epoch;
+        // A peer that served the closing proof may also have the next epoch. Any outstanding prefetch
+        // belongs to the old epoch, and applying the proof may have selected a different peer.
+        if (finalized_height > initial_height
+            && (changed_epoch || (peer_identifier == last_sync_peer_ && pipelined != finalized_height))) {
+            request_sync_from(peer_identifier, true, finalized_height);
         } else if (response.proofs.empty() && !response.certified_tip.has_value()
                    && peer_identifier == last_sync_peer_) {
             // Neither a proof nor a tip: the peer has later heights but could not serve the next one. A phone
@@ -2580,15 +2617,20 @@ namespace ExtraChain::Consensus {
         if (height != stalled_sync_height_) {
             stalled_sync_height_ = height;
             stalled_sync_since_  = now;
+            stalled_sync_retries_ = 0;
         }
-        // A request lost at activation, or a node behind by an epoch that its peers no longer authenticate, had
-        // nothing that asked again: a validator stopped at height 1882 for good
-        if ((missing_batches_after_.has_value() || now - stalled_sync_since_ >= std::chrono::minutes(1))
-            && now - last_sync_request_ >= std::chrono::seconds(30)) {
-            request_sync_from({});
-        } else if (sync_unsent_
-                   && !node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY).empty()) {
+        constexpr std::array RetryDelays {
+            std::chrono::seconds(4),
+            std::chrono::seconds(8),
+            std::chrono::seconds(16),
+            std::chrono::seconds(30),
+        };
+        if (sync_unsent_
+            && !node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY).empty()) {
             request_sync_from({}, false, std::nullopt, true);
+        } else if (now - std::max(stalled_sync_since_, last_sync_request_) >= RetryDelays[stalled_sync_retries_]) {
+            request_sync_from({}, false, std::nullopt, stalled_sync_retries_ != 0);
+            stalled_sync_retries_ = std::min(stalled_sync_retries_ + 1, RetryDelays.size() - 1);
         }
     }
 
@@ -2645,7 +2687,9 @@ namespace ExtraChain::Consensus {
         }
         missing_batches_after_ = applied_checkpoint_.has_value() ? applied_checkpoint_.value().height : after;
         // A peer that had none of them is not asked again at once
-        request_sync_from(staged == 0 ? std::string_view {} : peer_identifier, true, missing_batches_after_);
+        request_sync_from(staged == 0 ? std::string_view {} : peer_identifier,
+                          staged != 0,
+                          missing_batches_after_);
     }
 
     bool ConsensusService::apply_timeout_certificate(const TimeoutCertificate& certificate) {
@@ -3590,18 +3634,19 @@ namespace ExtraChain::Consensus {
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (!(page_progress && peer_identifier == last_sync_peer_)
-            && now - last_sync_request_ < std::chrono::seconds(2)) {
+        if (!page_progress && now - last_sync_request_ < std::chrono::seconds(2)) {
             return;
         }
+        const auto  connected = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
         std::string selected(peer_identifier);
         if (selected.empty() || selected == node_.node_identifier()) {
-            auto peers = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
-            std::erase_if(peers, [&](const auto& peer) {
-                return std::ranges::none_of(consensus_->engine().validators().active(),
-                                            [&](const auto& validator) {
-                                                return validator.node_identifier == peer;
-                                            });
+            auto peers = connected;
+            std::erase(peers, node_.node_identifier());
+            // A node outside our validator set can still serve proofs from an epoch it has already left.
+            std::ranges::stable_partition(peers, [&](const auto& peer) {
+                return std::ranges::any_of(consensus_->engine().validators().active(), [&](const auto& validator) {
+                    return validator.node_identifier == peer;
+                });
             });
             if (peers.empty()) {
                 for (const auto& validator : consensus_->engine().validators().active())
@@ -3629,7 +3674,7 @@ namespace ExtraChain::Consensus {
         };
         // A relay envelope is checked against the set of the sender's epoch: a validator behind by an epoch was
         // heard by nobody. A connected peer is asked directly, and answers the same way
-        const auto connected = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
+        last_sync_request_ = now;
         if (std::ranges::find(connected, selected) != connected.end()) {
             Responder responder(node_.network());
             responder.add_identifier(selected);
@@ -3643,13 +3688,10 @@ namespace ExtraChain::Consensus {
             responder.add_identifier(selected);
             node_.network()->send_message(
                 request, MessageType::ConsensusSyncRequest, SendMode::Focused, MessageStatus::Request, responder);
-            // Not connected and no relay: at start a phone asked a validator before any socket opened, and the 2 s
-            // this request held back covered the first peer that connected; the next try came a minute later
             sync_unsent_ = true;
             return;
         }
-        sync_unsent_       = false;
-        last_sync_request_ = now;
+        sync_unsent_ = false;
     }
 
     bool ConsensusService::catching_up() const {
@@ -4653,9 +4695,9 @@ namespace ExtraChain::Consensus {
                                                       proposal.header.section_root,
                                                       proposal.header.height,
                                                       proposal.parent_certificate);
-            if (!state.has_value() || hash_state_commitment(state.value()) != proposal.header.state_commitment) {
-                explain_state_difference(state, proposal);
-                return std::unexpected(ConsensusError::InvalidRoot);
+            const auto commitment = check_state_commitment(state, proposal);
+            if (!commitment.has_value()) {
+                return commitment;
             }
             return admit_batch_intents(proposal, stored.value());
         }
@@ -4685,9 +4727,9 @@ namespace ExtraChain::Consensus {
                                                   proposal.header.section_root,
                                                   proposal.header.height,
                                                   proposal.parent_certificate);
-        if (!state.has_value() || hash_state_commitment(state.value()) != proposal.header.state_commitment) {
-            explain_state_difference(state, proposal);
-            return std::unexpected(ConsensusError::InvalidRoot);
+        const auto commitment = check_state_commitment(state, proposal);
+        if (!commitment.has_value()) {
+            return commitment;
         }
         const auto admitted = admit_batch_intents(proposal, local.value());
         if (!admitted.has_value()) {
@@ -5173,6 +5215,22 @@ namespace ExtraChain::Consensus {
         if (finalized_mining_.value().header_hash != hash_header(last.header)) {
             return std::unexpected(ConsensusError::DataUnavailable);
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        auto rotation = derive_safe_epoch_rotation(
+            start, consensus_->engine().validators().document(), next, last, finalized_mining_.value().state);
+        if (!rotation.has_value())
+            return std::unexpected(rotation.error());
+        if (rotation.value().carried)
+            eWarning("[Shadow] Epoch {} carries {} stake-backed participants from epoch {}",
+                     next.epoch + 1,
+                     rotation.value().validators.validators.size(),
+                     next.epoch);
+        if (rotation.value().validators.rules_version > next.rules_version)
+            eWarning("[Shadow] Epoch {} moves to consensus rules {}",
+                     next.epoch + 1,
+                     rotation.value().validators.rules_version);
+        return std::move(rotation.value().validators);
+#else
         auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(
             stake_participants(finalized_mining_.value().state, next.epoch + 1, last.header.logical_time));
         if (participants.value().empty()) {
@@ -5201,6 +5259,7 @@ namespace ExtraChain::Consensus {
                                       start.stake.epoch_duration_ms);
         set.rules_version = rules;
         return set;
+#endif
     }
 
     bool ConsensusService::rules_known_locked() const {
@@ -5248,7 +5307,11 @@ namespace ExtraChain::Consensus {
         if (!after_next.has_value()) {
             return std::unexpected(after_next.error());
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        return consensus_->start_next_epoch(std::move(after_next.value()), &finalized_mining_.value().state);
+#else
         return consensus_->start_next_epoch(std::move(after_next.value()));
+#endif
     }
 
     std::expected<bool, ConsensusError> ConsensusService::advance_epoch() {

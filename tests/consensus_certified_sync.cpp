@@ -3,6 +3,8 @@
 #include "consensus_cluster.h"
 #include "open_consensus_support.h"
 #include "core/extrachain_node.h"
+#include "network/isocket_service.h"
+#include "network/network_service.h"
 #include "utils/db_connector.h"
 
 namespace ExtraChain::Consensus {
@@ -31,6 +33,16 @@ namespace ExtraChain::Consensus {
         static std::string& sync_peer(ConsensusService& service) {
             return service.last_sync_peer_;
         }
+        static void recent_sync_request(ConsensusService& service, const std::string& peer) {
+            service.last_sync_peer_    = peer;
+            service.last_sync_request_ = std::chrono::steady_clock::now();
+        }
+        static void retry_after(ConsensusService& service, std::chrono::seconds elapsed) {
+            const auto sent             = std::chrono::steady_clock::now() - elapsed;
+            service.stalled_sync_since_ = sent;
+            service.last_sync_request_  = sent;
+            service.retry_stalled_sync();
+        }
         // A candidate and its batch arrive from a validator
         static void candidate(ConsensusService& service, const Proposal& proposal, const SectionBatchData& batch) {
             std::lock_guard lock(service.mutex_);
@@ -49,6 +61,183 @@ namespace ExtraChain::Consensus {
     };
 } // namespace ExtraChain::Consensus
 using namespace ConsensusCluster;
+
+namespace {
+    class SyncSocket final : public SocketService {
+    public:
+        SyncSocket(PeerContext& context, const std::string& identifier)
+            : SocketService(context) {
+            identifier_ = identifier;
+            peer_meta_.capabilities.insert(std::string(SHADOW_CONSENSUS_CAPABILITY));
+            activated_.store(true);
+            mode_ = SocketMode::Full;
+        }
+
+        bool is_active() const override {
+            return activated_.load();
+        }
+        std::string protocol_string() const override {
+            return "sync-test";
+        }
+        Network::Protocol protocol() const override {
+            return Network::Protocol::WebSocket;
+        }
+        std::uint16_t port() const override {
+            return 0;
+        }
+        std::uint16_t server_port() const override {
+            return 0;
+        }
+        void flush() override {
+        }
+        void send_message(std::span<const std::uint8_t> bytes, Priority) override {
+            TEST_REQUIRE(bytes.size() >= crypto_sign_BYTES);
+            const auto body = MessagePack::deserialize<MessageBody>(
+                std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size() - crypto_sign_BYTES));
+            TEST_REQUIRE(body.has_value());
+            if (body.value().message_type == MessageType::ConsensusSyncRequest) {
+                requests.push_back(MessagePack::deserialize<ShadowSyncRequest>(body.value().data).value());
+            }
+        }
+
+        std::vector<ShadowSyncRequest> requests;
+    };
+
+    void check_epoch_sync(ExtraChain::Core::ExtraChainNode& node, const std::filesystem::path& directory) {
+        Committee committee(std::vector<std::uint64_t>(4, 1));
+        committee.set_epoch_duration(1);
+        auto& dag = *node.dag();
+        committee.set_boundary_root(dag.read_control(SectionId(0)).value().control);
+        const auto start = committee.start();
+        const auto path  = directory / "epoch-sync";
+        TEST_REQUIRE(ShadowConsensus::write_start_document(path, start).has_value());
+        auto target = ShadowConsensus::load(path, start.network_id);
+        TEST_REQUIRE(target.has_value());
+        ConsensusService service(node, path);
+        ConsensusStateTestFixture::attach(service, std::move(target.value()));
+
+        Directory                                     stores("epoch-sync-validators");
+        std::vector<std::unique_ptr<ConsensusEngine>> validators;
+        for (std::size_t index = 0; index < committee.size(); ++index) {
+            validators.push_back(committee.engine(index, stores.file(std::to_string(index))));
+        }
+        OpenConsensus::MiningTrack mining(start);
+        const auto                 next_set_hash = hash_validator_set(start_validator_sets(start).value().second);
+        std::optional<Proposal>    parent;
+        SectionBatchData           previous_batch;
+        SectionBatchData           closing_batch;
+        for (std::uint64_t height = 1; height <= 3; ++height) {
+            auto&      leader = *validators[committee.leader(height)];
+            const auto first  = SectionId((height - 1) * ShadowSectionInterval + 1);
+            const auto last   = SectionId(height * ShadowSectionInterval);
+            const auto built  = parent.has_value()
+                                    ? dag.build_shadow_intent_batch(first,
+                                                                   last,
+                                                                   parent.value().header.logical_time,
+                                                                    {},
+                                                                   MaximumShadowBatchBytes,
+                                                                    {},
+                                                                   previous_batch.sections.back().second,
+                                                                   parent.value().header.section_root)
+                                    : dag.build_shadow_batch(first, last, {});
+            TEST_REQUIRE(built.has_value());
+            StateCommitmentV2 state {
+                .network_id = start.network_id,
+                .epoch      = 1,
+                .height     = height,
+                .previous_state_commitment =
+                    parent.has_value() ? parent.value().header.state_commitment : std::string {},
+                .section_root            = dag.shadow_batch_section_root(built.value()).value(),
+                .account_state_root      = "accounts",
+                .contract_state_root     = "contracts",
+                .token_registry_root     = "tokens",
+                .mining_state_root       = mining.root_after(built.value(), !parent.has_value()),
+                .validator_set_hash      = committee.view().hash(),
+                .next_validator_set_hash = next_set_hash,
+            };
+            const auto proposal = leader.make_proposal(built.value().manifest, state);
+            TEST_REQUIRE(proposal.has_value());
+            const SectionBatchData batch { .header_hash = hash_header(proposal.value().header),
+                                           .manifest    = proposal.value().batch,
+                                           .sections    = built.value().sections };
+            if (height == 1) {
+                TEST_REQUIRE_EQ(proposal.value().header.last_height, height);
+                closing_batch = batch;
+            }
+            std::optional<QuorumCertificate> certificate;
+            for (auto& engine : validators) {
+                store_block(*engine, proposal.value(), batch);
+                const auto vote = engine->accept_proposal(proposal.value());
+                TEST_REQUIRE(vote.has_value());
+                const auto accepted = leader.accept_vote(vote.value());
+                TEST_REQUIRE(accepted.has_value());
+                if (accepted.value().certificate.has_value()) {
+                    certificate = accepted.value().certificate;
+                }
+            }
+            for (auto& engine : validators) {
+                TEST_REQUIRE(engine->accept_certificate(certificate.value()).has_value());
+            }
+            parent         = proposal.value();
+            previous_batch = batch;
+        }
+        const auto proofs = validators.front()->finality_proofs_after(0, MaximumShadowSyncProofs);
+        TEST_REQUIRE(proofs.has_value() && proofs.value().size() == 1);
+        const ShadowSyncResponse response { .network_id = start.network_id,
+                                            .epoch      = 1,
+                                            .proofs     = proofs.value(),
+                                            .batches    = { closing_batch } };
+        auto                     source    = std::make_shared<SyncSocket>(*node.network(), "peer");
+        const auto               validator = committee.view().find(committee.id(0))->node_identifier;
+        auto                     other     = std::make_shared<SyncSocket>(*node.network(), validator);
+        {
+            auto connections = *node.network()->connections();
+            connections->insert(source);
+            connections->insert(other);
+        }
+        // The outstanding request went to a different peer. A closing proof alone can switch the epoch.
+        ConsensusStateTestFixture::recent_sync_request(service, other->identifier());
+        auto invalid = response;
+        invalid.proofs.front().decision_certificate.signatures.front().front() ^= 1;
+        ConsensusStateTestFixture::receive(service, invalid);
+        TEST_REQUIRE(source->requests.empty());
+        TEST_REQUIRE(!ConsensusStateTestFixture::respond(service,
+                                                         ShadowSyncRequest { .network_id       = start.network_id,
+                                                                             .epoch            = 2,
+                                                                             .finalized_height = 1 })
+                          .has_value());
+        ConsensusStateTestFixture::receive(service, response);
+        TEST_REQUIRE_EQ(source->requests.size(), std::size_t(1));
+        TEST_REQUIRE_EQ(source->requests.front().epoch, std::uint64_t(2));
+        TEST_REQUIRE_EQ(source->requests.front().finalized_height, std::uint64_t(1));
+        ConsensusStateTestFixture::receive(service, response);
+        TEST_REQUIRE_EQ(source->requests.size(), std::size_t(1));
+        TEST_REQUIRE(other->requests.empty());
+
+        service.retry_stalled_sync();
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(3));
+        TEST_REQUIRE(other->requests.empty());
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(5));
+        TEST_REQUIRE_EQ(other->requests.size(), std::size_t(1));
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(5));
+        TEST_REQUIRE_EQ(source->requests.size(), std::size_t(1));
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(9));
+        TEST_REQUIRE_EQ(source->requests.size(), std::size_t(2));
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(17));
+        TEST_REQUIRE_EQ(other->requests.size(), std::size_t(2));
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(20));
+        TEST_REQUIRE_EQ(source->requests.size(), std::size_t(2));
+        ConsensusStateTestFixture::retry_after(service, std::chrono::seconds(31));
+        TEST_REQUIRE_EQ(source->requests.size(), std::size_t(3));
+        TEST_REQUIRE_EQ(source->requests.back().epoch, std::uint64_t(2));
+        TEST_REQUIRE_EQ(source->requests.back().finalized_height, std::uint64_t(1));
+        {
+            auto connections = *node.network()->connections();
+            connections->erase(source);
+            connections->erase(other);
+        }
+    }
+} // namespace
 
 // A node that lost certified blocks above the last final one must get them from a sync response. It
 // cannot vote for their children without them, and the blocks cannot become final without its vote.
@@ -345,6 +534,19 @@ int main() {
             observer.deactivate();
         }
     }
+    node->cleanUp();
+    node.reset();
+    const auto epoch_directory = directory / "epoch-node";
+    TEST_REQUIRE(std::filesystem::create_directory(epoch_directory));
+    std::filesystem::current_path(epoch_directory);
+    node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+    node->process();
+    node->dag()->set_mode(DagMode::Full);
+    node->account_controller()->create_profile("epoch-sync-profile", ActorType::User, owner);
+    node->dag()->set_current_section(SectionId(0));
+    TEST_REQUIRE(node->dag()->cache().write_cached_balances({}, SectionId(0)));
+    TEST_REQUIRE(node->dag()->generate_hash_from_section(SectionId(0), Force::None, Force::None).has_value());
+    check_epoch_sync(*node, epoch_directory);
     node->cleanUp();
     node.reset();
     std::filesystem::current_path(original);

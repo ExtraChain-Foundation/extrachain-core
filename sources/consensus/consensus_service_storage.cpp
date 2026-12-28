@@ -30,7 +30,11 @@
 #include "core/extrachain_node.h"
 #include "managers/account_controller.h"
 #include "network/message_body.h"
+#include "network/network_service.h"
 #include "network/responder.h"
+#include "storage_check_schedule.h"
+#include "storage_readiness.h"
+#include "storage_request_schedule.h"
 #include "utils/exc_utils.h"
 
 namespace ExtraChain::Consensus {
@@ -113,10 +117,11 @@ namespace ExtraChain::Consensus {
         std::uint64_t                                        checked_round = 0;
         std::chrono::steady_clock::time_point                next_state;
         std::map<std::string, PendingCheck>                  pending;
-        std::optional<std::chrono::steady_clock::time_point> declared;
+        StorageRequestSchedule                               declaration;
         bool                                                 unowned_logged = false;
-        // When this node last sent StakeActive.
-        std::optional<std::chrono::steady_clock::time_point> active_sent;
+        StorageRequestSchedule                               activity;
+        StorageReadiness                                     readiness;
+        std::optional<std::uint64_t>                         last_readiness_sent;
 
         // Shared with the worker, under `mutex`.
         std::mutex                        mutex;
@@ -369,6 +374,20 @@ namespace ExtraChain::Consensus {
                 results.push_back(CheckResult { check.participant, check.round, check.vrf_proof, passed });
         }
 
+        bool readable(const PackingKey& key, std::uint64_t units) {
+            {
+                std::lock_guard lock(mutex);
+                if (units == 0 || !packing_key.has_value() || packing_key.value() != key || packed < units)
+                    return false;
+            }
+            const auto unit_bytes = static_cast<std::uint64_t>(key.lanes) * Packing::LaneBytes;
+            if (unit_bytes < Packing::BlockBytes)
+                return false;
+            const auto last_block = unit_bytes / Packing::BlockBytes - 1;
+            return read_blocks(PackedTarget { 0, { last_block } }).has_value()
+                   && (units == 1 || read_blocks(PackedTarget { units - 1, { last_block } }).has_value());
+        }
+
         // Service side: reads the blocks of a challenge from the unit file.
         std::optional<std::vector<std::string>> read_blocks(const PackedTarget& target) {
             {
@@ -543,10 +562,12 @@ namespace ExtraChain::Consensus {
         storage_task_->schedule_after(TickInterval);
         auto&      work   = *storage_;
         const auto steady = std::chrono::steady_clock::now();
-        if (steady >= work.next_state) {
+        const auto periodic = steady >= work.next_state;
+        const auto syncing  = catching_up();
+        if (periodic)
             work.next_state = steady + StateInterval;
-            plan_storage_work(steady);
-        }
+        if (periodic || work.activity.retry_due(steady, syncing) || work.declaration.retry_due(steady, syncing))
+            plan_storage_work(steady, periodic, syncing);
 
         // A challenge without an answer in time fails.
         for (auto check = work.pending.begin(); check != work.pending.end();) {
@@ -601,45 +622,58 @@ namespace ExtraChain::Consensus {
         }
     }
 
-    void ConsensusService::plan_storage_work(std::chrono::steady_clock::time_point steady) {
+    void ConsensusService::plan_storage_work(std::chrono::steady_clock::time_point steady,
+                                             bool                                  periodic,
+                                             bool                                  syncing) {
+        auto&      work  = *storage_;
         const auto state = finalized_mining_state();
-        if (!state.has_value())
+        if (!state.has_value()) {
+            const auto unavailable = std::unexpected(ConsensusError::NotReady);
+            if (work.activity.retry_due(steady, syncing))
+                work.activity.record_attempt(steady, unavailable, syncing);
+            if (work.declaration.retry_due(steady, syncing))
+                work.declaration.record_attempt(steady, unavailable, syncing);
             return;
+        }
         const auto own = own_stake(state.value());
         if (!own.has_value()) {
-            if (storage_->configured != 0 && !storage_->unowned_logged) {
-                storage_->unowned_logged = true;
+            work.activity.clear_retry();
+            work.declaration.clear_retry();
+            if (work.configured != 0 && !work.unowned_logged) {
+                work.unowned_logged = true;
                 const auto& account      = node_.account_controller()->system_actor();
                 const auto  entry        = account.empty() ? state.value().stakes.end()
                                                            : state.value().stakes.find(account.id().to_string());
                 eWarning("[Storage] {} units are configured, but nothing is packed: the system account {} {}",
-                         storage_->configured,
+                         work.configured,
                          account.empty() ? std::string("is not loaded") : account.id().to_string(),
                          entry == state.value().stakes.end() ? "has no stake"
                                                              : "has the stake of another validator identifier");
             }
             return;
         }
-        auto&       work           = *storage_;
         const auto& stake          = state.value().stake;
         const auto& [actor, entry] = own.value();
 
         // A stake without a request for InactiveEpochs epochs has no weight: the node says each half epoch
         // that it is online. A node without RandomX sends it too.
-        const auto half = std::chrono::milliseconds(std::max<std::uint64_t>(stake.epoch_duration_ms / 2, 1));
-        if (entry.release_time == 0 && now_ms() >= entry.active_time + static_cast<std::uint64_t>(half.count())
-            && (!work.active_sent.has_value() || steady - work.active_sent.value() >= half / 2)) {
-            work.active_sent = steady;
+        const auto half   = std::chrono::milliseconds(std::max<std::uint64_t>(stake.epoch_duration_ms / 2, 1));
+        const auto active_due = entry.release_time == 0
+                                && now_ms() >= entry.active_time + static_cast<std::uint64_t>(half.count());
+        if (!active_due)
+            work.activity.clear_retry();
+        else if (work.activity.ready(steady, half / 2, periodic, syncing)) {
             // It also says the highest consensus rules that this build knows; version 1 is the empty metadata
             const auto signal = RulesVersion > 1 ? std::to_string(RulesVersion) : std::string();
-            const auto sent = submit_storage_request(IntentOperation::StakeActive, signal);
-            // A node behind has the state of an old height, and the first second of an epoch has no state yet:
-            // the next try goes through
-            if (!sent.has_value() && (catching_up() || sent.error() == ConsensusError::NotReady)) {
-                eLog("[Stake] StakeActive was not sent: {}", std::to_underlying(sent.error()));
-            } else if (!sent.has_value()) {
+            const auto sent         = submit_storage_request(IntentOperation::StakeActive, signal);
+            const auto was_deferred = work.activity.deferred();
+            work.activity.record_attempt(steady, sent, syncing);
+            if (sent.has_value() && was_deferred)
+                eLog("[Stake] StakeActive was sent after a retry");
+            else if (work.activity.deferred() && !was_deferred)
+                eLog("[Stake] StakeActive was deferred: {}", std::to_underlying(sent.error()));
+            else if (!sent.has_value() && !work.activity.deferred())
                 eWarning("[Stake] StakeActive was not sent: {}", std::to_underlying(sent.error()));
-            }
         }
 
         // Packing and the declaration of the own units.
@@ -652,7 +686,7 @@ namespace ExtraChain::Consensus {
         {
             std::lock_guard worker(work.mutex);
             packed = work.packed;
-            if (!work.packing && !work.unavailable
+            if (periodic && !work.packing && !work.unavailable
                 && (work.packing_key != key || work.packing_target != work.configured)) {
                 work.packing        = true;
                 work.packing_key    = key;
@@ -664,21 +698,58 @@ namespace ExtraChain::Consensus {
             work.post([&work, key, target = work.configured] {
                 work.pack(key, target);
             });
-        if (packed == work.configured && entry.storage_units != work.configured
-            && (!work.declared.has_value() || steady - work.declared.value() > DeclarationInterval)) {
-            work.declared = steady;
-            const auto sent =
-                submit_storage_request(IntentOperation::StorageUnits, std::to_string(work.configured));
-            if (!sent.has_value())
+        if (packed != work.configured || entry.storage_units == work.configured)
+            work.declaration.clear_retry();
+        else if (work.declaration.ready(steady, DeclarationInterval, periodic, syncing)) {
+            const auto sent = submit_storage_request(IntentOperation::StorageUnits, std::to_string(work.configured));
+            const auto was_deferred = work.declaration.deferred();
+            work.declaration.record_attempt(steady, sent, syncing);
+            if (sent.has_value())
+                eLog("[Storage] {} packed units are declared", work.configured);
+            else if (work.declaration.deferred() && !was_deferred)
+                eLog("[Storage] The declaration of {} units was deferred: {}",
+                     work.configured,
+                     std::to_underlying(sent.error()));
+            else if (!work.declaration.deferred())
                 eWarning("[Storage] The declaration of {} units was not sent: {}",
                          work.configured,
                          std::to_underlying(sent.error()));
-            else
-                eLog("[Storage] {} packed units are declared", work.configured);
+        }
+
+        if (!periodic)
+            return;
+
+        const auto time  = now_ms();
+        const auto round = storage_round(stake, time);
+        const auto epoch = consensus_->engine().validators().document().epoch;
+        if (epoch > stake.bootstrap_epochs
+            && (!work.last_readiness_sent.has_value() || round > work.last_readiness_sent.value())
+            && active_stake_coins(state.value(), entry) != 0
+            && storage_readiness_target(state.value(), entry, time) && work.readable(key, entry.storage_units)) {
+            const auto connected =
+                node_.network()->active_full_peers_with_capability(SHADOW_STORAGE_READY_CAPABILITY);
+            Responder responder(node_.network());
+            for (const auto& [other, participant] : state.value().stakes) {
+                const auto& node = participant.record.node_identifier;
+                if (other != actor.to_string() && std::ranges::binary_search(connected, node)
+                    && active_stake_coins(state.value(), participant) != 0)
+                    responder.add_identifier(node);
+            }
+            if (!responder.identifiers().empty()) {
+                const PackedReadiness notice { state.value().network, actor, entry.storage_units, round };
+                const auto            sent = node_.network()->send_message(notice,
+                                                                MessageType::ConsensusStorageReady,
+                                                                SendMode::Focused,
+                                                                MessageStatus::NoStatus,
+                                                                responder);
+                if (!sent.empty()) {
+                    work.last_readiness_sent = round;
+                    eLog("[Storage] Sent readiness notice for {} in round {}", actor.to_string(), round);
+                }
+            }
         }
 
         // Checks of the other participants in a new round.
-        const auto round = storage_round(stake, now_ms());
         if (round == work.checked_round || active_stake_coins(state.value(), entry) == 0)
             return;
         work.checked_round = round;
@@ -688,14 +759,7 @@ namespace ExtraChain::Consensus {
         if (!vrf.has_value())
             return;
         const auto limit = std::chrono::milliseconds(stake.check_answer_ms + stake.check_network_ms);
-        struct Candidate {
-            std::uint64_t     seats = 0;
-            std::string       output;
-            ActorId           participant;
-            const StakeEntry* entry = nullptr;
-            std::string       proof;
-        };
-        std::vector<Candidate> candidates;
+        std::vector<StorageCheckCandidate> candidates;
         // A participant this node attested in this round before a restart: it was checked again for 12 s, and
         // the second attestation was refused. The work state also has the attestations not final yet
         const auto  attested_state = mining_work_state();
@@ -728,22 +792,39 @@ namespace ExtraChain::Consensus {
             const auto seats = storage_checker_seats(state.value(), entry, output.value());
             if (seats == 0)
                 continue;
-            candidates.push_back(Candidate { .seats       = seats,
-                                             .output      = output.value(),
-                                             .participant = participant_id.value(),
-                                             .entry       = &participant,
-                                             .proof       = proof.value() });
+            candidates.push_back(StorageCheckCandidate {
+                .seats               = seats,
+                .output              = output.value(),
+                .participant         = participant_id.value(),
+                .entry               = &participant,
+                .proof               = proof.value(),
+                .readiness_available = work.readiness.available(other, participant, round)
+                                       && storage_readiness_target(state.value(), participant, time) });
         }
         if (attested_here != 0)
             eLog("[Storage] Round {}: {} participants are attested here already", round, attested_here);
-        // Within the budget the checks with the most seats go first: they decide the most weight.
         const auto budget = work.check_budget(stake);
         if (candidates.size() > budget) {
-            std::ranges::sort(candidates, [](const Candidate& left, const Candidate& right) {
-                return left.seats != right.seats ? left.seats > right.seats : left.output < right.output;
-            });
             eLog("[Storage] Round {}: {} of {} checks fit the budget", round, budget, candidates.size());
-            candidates.resize(budget);
+            const auto checks = limit_storage_checks(candidates,
+                                                     state.value(),
+                                                     budget,
+                                                     epoch,
+                                                     time,
+                                                     round,
+                                                     entry.record.validator_id,
+                                                     StorageCheckPriority::Readiness,
+                                                     actor.to_string());
+            if (checks.promoted != 0)
+                eLog("[Storage] Round {}: {} checks selected for weight recovery", round, checks.promoted);
+            if (checks.spacing_blocked != 0 || checks.checker_blocked != 0)
+                eLog("[Storage] Round {}: shared recovery blocked {} by spacing and {} by checker assignment",
+                     round, checks.spacing_blocked, checks.checker_blocked);
+            if (checks.readiness_probe.has_value()) {
+                const auto& participant = checks.readiness_probe.value().to_string();
+                work.readiness.used(participant, round);
+                eLog("[Storage] Selected readiness probe for {} in round {}", participant, round);
+            }
         }
         for (const auto& candidate : candidates) {
             PackedChallenge challenge {
@@ -767,6 +848,24 @@ namespace ExtraChain::Consensus {
                          candidate.entry->record.node_identifier,
                          MessageStatus::Request);
         }
+    }
+
+    void ConsensusService::receive_storage_readiness(const PackedReadiness& notice,
+                                                     const ActorId&         authenticated_origin,
+                                                     std::string_view       peer_identifier) {
+        std::lock_guard lock(mutex_);
+        if (!storage_ || !consensus_ || !finalized_mining_.has_value())
+            return;
+        const auto& state = finalized_mining_.value().state;
+        if (consensus_->engine().validators().document().epoch <= state.stake.bootstrap_epochs)
+            return;
+        const auto time  = now_ms();
+        const auto round = storage_round(state.stake, time);
+        if (storage_->readiness.accept(state, notice, authenticated_origin, peer_identifier, time, round))
+            eLog("[Storage] Accepted readiness notice for {} in round {} (notice round {})",
+                 notice.participant.to_string(),
+                 round,
+                 notice.round);
     }
 
     void ConsensusService::receive_storage_challenge(const PackedChallenge& challenge,

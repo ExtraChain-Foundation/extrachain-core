@@ -2185,6 +2185,14 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::DfsFileRemove:
         payload_limit = 4096;
         break;
+    case MessageType::ConsensusStorageReady:
+        if (message_body.status != MessageStatus::NoStatus || message_body.send_type != SendMode::Focused
+            || !access.has_value() || !access.value().capabilities.contains(std::string(SHADOW_STORAGE_READY_CAPABILITY))
+            || message_body.data.size() > ExtraChain::Consensus::PackedReadiness::MaximumBytes
+            || !envelope_actor(message_body.init_sender_id).has_value())
+            return;
+        payload_limit = ExtraChain::Consensus::PackedReadiness::MaximumBytes;
+        break;
     case MessageType::ConsensusIntentOffer:
     case MessageType::ConsensusIntentRequest:
         payload_limit = 8 * 1024;
@@ -2370,6 +2378,7 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::ConsensusRecovery:
     case MessageType::ConsensusStorageChallenge:
     case MessageType::ConsensusStorageAnswer:
+    case MessageType::ConsensusStorageReady:
     case MessageType::ConsensusIntentOffer:
     case MessageType::ConsensusIntentRequest: {
         if (node->consensus() != nullptr) {

@@ -295,6 +295,10 @@ namespace ExtraChain::Consensus {
         std::vector<ValidatorRecord> records;
         std::set<std::string>        keys;
         for (const auto& [actor, entry] : state.stakes) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            if (actor != entry.record.actor_id.to_string())
+                continue;
+#endif
             const auto weight = stake_weight(state, entry, epoch, time);
             if (weight == 0)
                 continue;
@@ -321,6 +325,178 @@ namespace ExtraChain::Consensus {
         }
         return records;
     }
+
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+    namespace {
+        void rotate_by_epoch(std::vector<ValidatorRecord>& records, std::uint64_t epoch) {
+            std::ranges::sort(records, {}, &ValidatorRecord::validator_id);
+            if (!records.empty())
+                std::rotate(records.begin(), records.begin() + epoch % records.size(), records.end());
+        }
+
+        struct ReserveCandidates {
+            std::vector<ValidatorRecord>                stable;
+            std::optional<std::vector<ValidatorRecord>> planned;
+        };
+
+        ReserveCandidates reserve_candidates(std::vector<ValidatorRecord> eligible,
+                                            const ValidatorSet&          next,
+                                            const MiningState&           state,
+                                            std::uint64_t                epoch,
+                                            std::uint64_t                time) {
+            std::map<std::string, const ValidatorRecord*> incumbents;
+            for (const auto& member : next.validators)
+                incumbents.emplace(member.validator_id, &member);
+            const auto incumbent = [&](const ValidatorRecord& record) {
+                const auto existing = incumbents.find(record.validator_id);
+                return existing != incumbents.end()
+                       && validator_binding_payload(*existing->second) == validator_binding_payload(record);
+            };
+            const auto fresh = [&](const ValidatorRecord& record) {
+                const auto& stake = state.stakes.at(record.actor_id.to_string());
+                return saturating_add(stake.active_time, state.stake.epoch_duration_ms) >= time;
+            };
+            std::erase_if(eligible, [&](const auto& record) {
+                return !incumbent(record) && !fresh(record);
+            });
+            rotate_by_epoch(eligible, epoch);
+
+            ReserveCandidates result;
+            const auto append = [&](bool retain) {
+                for (const auto& record : eligible) {
+                    if (result.stable.size() == MaximumReserveRotationCommittee)
+                        break;
+                    if (incumbent(record) == retain)
+                        result.stable.push_back(record);
+                }
+            };
+            append(true);
+            if (result.stable.size() < MaximumReserveRotationCommittee) {
+                append(false);
+                return result;
+            }
+            // Stale activity precedes stake expiry. Keep this interval free of optional churn.
+            if (next.validators.size() != MaximumReserveRotationCommittee
+                || eligible.size() <= MaximumReserveRotationCommittee || !std::ranges::all_of(result.stable, fresh))
+                return result;
+
+            const auto preferred_end = eligible.begin() + MaximumReserveRotationCommittee;
+            const auto incoming = std::find_if_not(eligible.begin(), preferred_end, incumbent);
+            if (incoming == preferred_end)
+                return result;
+            const auto outgoing = std::find_if(preferred_end, eligible.end(), incumbent);
+            result.planned = result.stable;
+            const auto position = std::ranges::find(result.planned.value(), outgoing->validator_id,
+                                                    &ValidatorRecord::validator_id);
+            *position = *incoming;
+            return result;
+        }
+    } // namespace
+#endif
+
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    std::expected<SafeEpochRotation, ConsensusError> derive_safe_epoch_rotation(const StartDocumentV1& start,
+                                                                                const ValidatorSet&    current,
+                                                                                const ValidatorSet&    next,
+                                                                                const Proposal&        last,
+                                                                                const MiningState&     state) {
+        if (state.network != start.network_id || next.epoch == std::numeric_limits<std::uint64_t>::max()
+            || !safe_rotation_weights(next.validators, start.sortition.expected_seats, start.sortition.quorum_seats))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        const auto epoch = next.epoch + 1;
+        const auto seed  = next_seed(hash_start_document(start), next, last);
+        const auto rules = std::max(next.rules_version, next_rules_version(state, current));
+        const auto build = [&](std::vector<ValidatorRecord> records) {
+            auto set = make_validator_set(
+                start.network_id, epoch, std::move(records), seed, start.sortition, start.stake.epoch_duration_ms);
+            set.rules_version = rules;
+            return set;
+        };
+        const auto valid = [&](const ValidatorSet& set) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+            if (!valid_reserve_committee_size(set, start.stake))
+                return false;
+#endif
+            return ValidatorSetView::create(set).has_value();
+        };
+        auto eligible = stake_participants(state, epoch, last.header.logical_time);
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        for (auto& record : eligible)
+            record.weight = 1;
+#endif
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+        if (!valid_reserve_committee_size(next, start.stake))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        const auto limited = reserve_rotation_applies(start.stake, epoch);
+        if (limited) {
+            auto choices = reserve_candidates(std::move(eligible), next, state, epoch, last.header.logical_time);
+            if (choices.planned.has_value()) {
+                auto planned = build(std::move(choices.planned.value()));
+                if (valid(planned))
+                    return SafeEpochRotation { .validators = std::move(planned) };
+            }
+            eligible = std::move(choices.stable);
+        }
+#endif
+        auto candidate = build(std::move(eligible));
+        if (valid(candidate))
+            return SafeEpochRotation { .validators = std::move(candidate) };
+
+        // Briefly missing checks or activity may leave too few proved candidates. The preceding set
+        // supplies a weight ceiling, and the stake still locked against that binding supplies another.
+        std::vector<ValidatorRecord> retained;
+        retained.reserve(next.validators.size());
+        for (auto record : next.validators) {
+            const auto entry = state.stakes.find(record.actor_id.to_string());
+            if (entry == state.stakes.end()
+                || validator_binding_payload(entry->second.record) != validator_binding_payload(record))
+                continue;
+            const auto coins = active_stake_coins(state, entry->second);
+            if (coins == 0)
+                continue;
+            const auto factor = epoch <= state.stake.bootstrap_epochs ? 1 : state.stake.storage_factor;
+            const auto stake_bound = static_cast<unsigned __int128>(coins) * factor;
+            record.weight = static_cast<std::uint64_t>(std::min<unsigned __int128>(record.weight, stake_bound));
+            retained.push_back(std::move(record));
+        }
+#if defined(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
+        if (retained.size() != next.validators.size())
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+#elif defined(EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION)
+        if (limited) {
+            rotate_by_epoch(retained, epoch);
+            auto active = retained;
+            std::erase_if(active, [&](const ValidatorRecord& record) {
+                return !stake_active(state, state.stakes.at(record.actor_id.to_string()), last.header.logical_time);
+            });
+            if (candidate.validators.size() < 4) {
+                auto mixed = candidate.validators;
+                for (const auto& record : active) {
+                    if (mixed.size() == MaximumReserveRotationCommittee)
+                        break;
+                    const auto duplicate = std::ranges::find(mixed, record.validator_id, &ValidatorRecord::validator_id);
+                    if (duplicate == mixed.end())
+                        mixed.push_back(record);
+                }
+                auto supplemented = build(std::move(mixed));
+                if (valid(supplemented))
+                    return SafeEpochRotation { .validators = std::move(supplemented), .carried = true };
+            }
+            if (active.size() > MaximumReserveRotationCommittee)
+                active.resize(MaximumReserveRotationCommittee);
+            auto available = build(std::move(active));
+            if (valid(available))
+                return SafeEpochRotation { .validators = std::move(available), .carried = true };
+            if (retained.size() > MaximumReserveRotationCommittee)
+                retained.resize(MaximumReserveRotationCommittee);
+        }
+#endif
+        auto carried = build(std::move(retained));
+        if (!valid(carried))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        return SafeEpochRotation { .validators = std::move(carried), .carried = true };
+    }
+#endif
 
     std::string stake_release_identity(const ActorId& network, const SectionId& section) {
         const auto value = section.to_int();

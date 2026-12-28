@@ -141,6 +141,8 @@ enum class MessageType {
     ConsensusIntentOffer        = 138, // NoStatus: hashes of the large intents that the sender holds
     ConsensusIntentRequest      = 139, // Request: those of them that the receiver lacks
 
+    ConsensusStorageReady        = 140,
+
     Unknown = 250
 };
 MSGPACK_ADD_ENUM(MessageType)

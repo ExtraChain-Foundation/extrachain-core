@@ -184,7 +184,7 @@ namespace ExtraChain::Core {
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                info_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                luminance_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                light_timer_;
-        std::shared_ptr<ExtraChain::Core::PeriodicTask>                                light_pending_timer_;
+        std::shared_ptr<ExtraChain::Core::PeriodicTask>                                sync_retry_timer_;
         std::shared_ptr<ExtraChain::Core::PeriodicTask>                                migration_timer_;
         std::vector<boost::signals2::scoped_connection>                                core_connections_;
         Event<>                                                                        initialized_event_;
@@ -463,7 +463,7 @@ namespace ExtraChain::Core {
         void timer_luminance_autoremove();
         void timer_info_print();
         void timer_light_refresh();
-        void timer_light_pending();
+        void timer_sync_retry();
         void timer_legacy_migrations();
 
     public:

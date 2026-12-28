@@ -14,6 +14,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <string>
 #include <vector>
@@ -24,6 +25,34 @@
 #include "consensus/vrf.h"
 
 namespace ExtraChain::Consensus {
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+    #if defined(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
+    inline constexpr std::size_t MinimumTwoFaultCommittee       = 7;
+    inline constexpr std::size_t MaximumReserveRotationCommittee = 11;
+    #elif defined(EXTRACHAIN_EXPERIMENTAL_PREAPPROVED)
+    inline constexpr std::size_t MaximumReserveRotationCommittee = 10;
+    #else
+    inline constexpr std::size_t MaximumReserveRotationCommittee = 7;
+    #endif
+
+    [[nodiscard]] constexpr bool reserve_rotation_applies(const StakeParameters& stake,
+                                                           std::uint64_t          epoch) noexcept {
+        return epoch > 2 && epoch > stake.bootstrap_epochs;
+    }
+
+    [[nodiscard]] constexpr bool valid_reserve_committee_size(const ValidatorSet&    set,
+                                                              const StakeParameters& stake) noexcept {
+        return !reserve_rotation_applies(stake, set.epoch) || set.validators.size() <= MaximumReserveRotationCommittee;
+    }
+#endif
+
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    [[nodiscard]] EXTRACHAIN_EXPORT bool safe_rotation_weights(const std::vector<ValidatorRecord>& records,
+                                                               std::uint64_t                       expected_seats,
+                                                               std::uint64_t                       quorum_seats,
+                                                               std::uint64_t                       weight_unit = 1);
+#endif
+
     // The participants of one epoch. Nobody signs the set: each node calculates it from the final
     // stake state, and the state commitment of each block names its hash.
     class EXTRACHAIN_EXPORT ValidatorSetView {
@@ -49,7 +78,9 @@ namespace ExtraChain::Consensus {
                                                 std::uint64_t          view,
                                                 std::string_view       proof) const;
         // Below the expected seats each unit of weight is a seat, so the quorum is the same share of the weight.
-        [[nodiscard]] bool        has_quorum(std::uint64_t seats) const noexcept;
+        [[nodiscard]] bool has_quorum(std::uint64_t seats) const noexcept;
+        [[nodiscard]] bool has_quorum(std::uint64_t                 seats,
+                                      std::span<const std::uint8_t> signer_bitmap) const noexcept;
         // Drops the checked proofs of this view and of its copies: the epoch is over
         void                      forget_seats() const;
         [[nodiscard]] std::size_t remembered_seats() const;

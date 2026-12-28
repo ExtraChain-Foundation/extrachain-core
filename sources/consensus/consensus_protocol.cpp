@@ -902,6 +902,10 @@ namespace ExtraChain::Consensus {
             return false;
         }
         std::set<ActorId> actors;
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        if (!safe_rotation_weights(start.participants, sortition.expected_seats, sortition.quorum_seats, NativeCoinUnits))
+            return false;
+#endif
         const bool        records = std::ranges::all_of(start.participants, [&](const ValidatorRecord& record) {
             return record.weight >= std::max<std::uint64_t>(stake.minimum_stake_units, 1)
                    && actors.insert(record.actor_id).second && verify_validator_record(record, start.network_id);

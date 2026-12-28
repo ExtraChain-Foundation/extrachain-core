@@ -565,7 +565,8 @@ while :; do
     fi
     # Chaos kills: a run passes on the survivors when every sender that has not
     # finalized is dead and no more than ALLOWED_DEAD of them died.
-    if [ "$ALLOWED_DEAD" -gt 0 ]; then
+    if [ "$ALLOWED_DEAD" -gt 0 ] && [ "$controller_done" -eq 1 ] \
+       && [ "$(( $(date +%s) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
         dead_senders=0; unfinished_alive=0
         for index in $(seq 0 $((SENDERS - 1))); do
             grep -q "finalized intents=$PER_SENDER" "$WORK/node-$index.log" 2>/dev/null && continue

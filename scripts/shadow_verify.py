@@ -28,6 +28,18 @@ except ImportError:
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 
 
+def finalized_height(data_dir, section):
+    """Require one durable finality proof at the observed DAG tip, including archived batches."""
+    heights = []
+    for database in sorted((Path(data_dir).resolve() / 'consensus').glob('safety*.sqlite')):
+        with closing(sqlite3.connect(f'{database.as_uri()}?mode=ro', uri=True, timeout=1)) as connection:
+            heights.extend(row[0] for row in connection.execute(
+                'SELECT height FROM consensus_finality_proofs WHERE last_section = ?', (section,)))
+    if len(heights) != 1 or not isinstance(heights[0], int) or heights[0] < 1:
+        raise ValueError(f'Expected one finalized height at section {section} in {data_dir}')
+    return heights[0]
+
+
 def finalized_rows(data_dir, section):
     """Whole finalized batches at the section, and archived ones (hash only): a node keeps
     only the latest batches whole and archives older ones to their manifests. Each epoch has its
@@ -255,17 +267,7 @@ def main():
 
     tips = {name: max(h) for name, h in per_node.items() if h}
     spread = max(tips.values()) - min(tips.values())
-    # The nodes are killed one after another, so whoever dies last commits another
-    # checkpoint or two in the meantime — a spread of a few checkpoints is shutdown
-    # skew, not divergence. A checkpoint covers a fixed span of sections, so read
-    # that span from the tips the nodes actually stopped at.
-    distinct = sorted(set(tips.values()))
-    gaps = [b - a for a, b in zip(distinct, distinct[1:])]
-    span = min(gaps) if gaps else 0
-    checkpoints_behind = spread // span if span else 0
-    print(f"height spread: {spread} sections"
-          + (f" ≈ {checkpoints_behind} checkpoint(s) of {span}" if span else "")
-          + f" (tips {min(tips.values())}..{max(tips.values())})")
+    print(f"section spread: {spread} (tips {min(tips.values())}..{max(tips.values())})")
     if args.checkpoint is not None:
         # Live equality replaces shutdown timing as the progress check; content and
         # coverage checks still apply to all common sections, including later sections.
@@ -276,9 +278,19 @@ def main():
         except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error) as error:
             ok = False
             print(f'  ! shutdown checkpoint: {error}')
-    elif checkpoints_behind > 3:
-        ok = False
-        print("  ! more than 3 checkpoints apart — nodes are not tracking the same tip")
+    else:
+        # Sequential shutdown can leave a short suffix. The gap between two section
+        # tips says nothing about how many finalized batches separate them.
+        try:
+            heights = {name: finalized_height(path, tips[name]) for name, path in homes}
+            low, high = min(heights.values()), max(heights.values())
+            print(f"finalized height spread: {high - low} (heights {low}..{high})")
+            if high - low > 3:
+                ok = False
+                print(f"  ! more than 3 checkpoints apart: {heights}")
+        except (ValueError, sqlite3.Error) as error:
+            ok = False
+            print(f"  ! cannot verify finalized heights: {error}")
 
     print("\n--- intents ---")
     for name, path in homes:

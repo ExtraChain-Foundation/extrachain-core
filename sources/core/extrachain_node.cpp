@@ -355,8 +355,9 @@ namespace ExtraChain::Core {
             periodic_task(std::chrono::milliseconds(MINING_TIMER_TICK), &ExtraChainNode::timer_reward_request);
         info_timer_       = periodic_task(std::chrono::seconds(10), &ExtraChainNode::timer_info_print);
         light_timer_      = periodic_task(std::chrono::seconds(10), &ExtraChainNode::timer_light_refresh);
-        // A light client learns that its transfer is final from the next snapshot: while one waits it asks often
-        light_pending_timer_ = periodic_task(std::chrono::seconds(2), &ExtraChainNode::timer_light_pending);
+        sync_retry_timer_ = PeriodicTask::create(serial_executor(), std::chrono::seconds(2), [this] {
+            timer_sync_retry();
+        });
         luminance_timer_  = periodic_task(std::chrono::seconds(30), &ExtraChainNode::timer_luminance_autoremove);
         // An import of many holders goes in hundreds of parts, one after the other.
         migration_timer_  = periodic_task(std::chrono::seconds(2), &ExtraChainNode::timer_legacy_migrations);
@@ -438,12 +439,12 @@ namespace ExtraChain::Core {
             migration_timer_->start();
         } else {
             light_timer_->start();
-            light_pending_timer_->start();
             // A client that was mining when it closed mines again
             if (dag_->mode() == DagMode::Full) {
                 reward_timer_->start();
             }
         }
+        sync_retry_timer_->start();
 
         connect_signals();
 
@@ -497,8 +498,8 @@ namespace ExtraChain::Core {
         if (light_timer_) {
             light_timer_->stop();
         }
-        if (light_pending_timer_) {
-            light_pending_timer_->stop();
+        if (sync_retry_timer_) {
+            sync_retry_timer_->stop();
         }
     }
 
@@ -516,7 +517,7 @@ namespace ExtraChain::Core {
         luminance_timer_.reset();
         migration_timer_.reset();
         light_timer_.reset();
-        light_pending_timer_.reset();
+        sync_retry_timer_.reset();
         if (dmm_)
             dmm_->prepare_shutdown();
         if (consensus_service_) {
@@ -1384,13 +1385,13 @@ namespace ExtraChain::Core {
             // In the background the client asks for nothing: a snapshot carries every balance of the network
             if (activity == RuntimeActivity::Background) {
                 light_timer_->stop();
-                if (light_pending_timer_)
-                    light_pending_timer_->stop();
+                if (sync_retry_timer_)
+                    sync_retry_timer_->stop();
             } else {
                 if (!light_timer_->active())
                     light_timer_->start();
-                if (light_pending_timer_ && !light_pending_timer_->active())
-                    light_pending_timer_->start();
+                if (sync_retry_timer_ && !sync_retry_timer_->active())
+                    sync_retry_timer_->start();
             }
         }
         if (activity == RuntimeActivity::Background) {
@@ -2929,7 +2930,6 @@ namespace ExtraChain::Core {
             return;
         }
         // A client that mines runs the full DAG without the node watchdog: it retries the waiting documents here
-        consensus_service_->retry_stalled_sync();
         if (consensus_service_->activation_pending()) {
             boost::asio::post(serial_executor(), [this] {
                 if (consensus_service_ && consensus_service_->activation_pending()) {
@@ -2939,9 +2939,13 @@ namespace ExtraChain::Core {
         }
     }
 
-    void ExtraChainNode::timer_light_pending() {
-        if (dag_ != nullptr && consensus_service_ && dag_->mode() == DagMode::Light
-            && consensus_service_->light_refresh_due()) {
+    void ExtraChainNode::timer_sync_retry() {
+        if (dag_ == nullptr || !consensus_service_) {
+            return;
+        }
+        if (dag_->mode() != DagMode::Light) {
+            consensus_service_->retry_stalled_sync();
+        } else if (consensus_service_->light_refresh_due()) {
             dag_->start_check();
         }
     }
@@ -2952,7 +2956,7 @@ namespace ExtraChain::Core {
         }
 #ifdef IS_APP_CLIENT
         // A full node of the application build has no DAG watchdog thread, and nothing else rebuilt a lost balance
-        // cache, retried a pending activation or a stalled finality sync: its tick runs here
+        // cache or retried a pending activation: its tick runs here
         boost::asio::post(serial_executor(), [this] {
             dagWatchdogTick();
         });
@@ -3336,7 +3340,6 @@ namespace ExtraChain::Core {
         if (consensus_service_) {
             replace_displaced_intents();
             consensus_service_->resend_local_intents();
-            consensus_service_->retry_stalled_sync();
         }
     }
 

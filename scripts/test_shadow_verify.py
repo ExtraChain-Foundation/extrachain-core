@@ -68,6 +68,38 @@ class ShutdownCheckpointTest(unittest.TestCase):
         with closing(sqlite3.connect(Path(self.homes[-1][1]) / relative)) as database, database:
             database.execute(sql)
 
+    def set_two_tips(self, gap):
+        for index, (_, path) in enumerate(self.homes):
+            lag = gap if index else 0
+            home = Path(path)
+            with closing(sqlite3.connect(home / 'dag/hot/HotSections.db')) as db, db:
+                db.execute('DELETE FROM sections WHERE section > 200')
+                db.executemany('INSERT INTO sections VALUES (?, ?)',
+                               [(section, '{"transactions": []}') for section in range(201, 201 + lag * 20)])
+            database = next((home / 'consensus').glob('safety*.sqlite'))
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute('ALTER TABLE consensus_finality_proofs ADD COLUMN height INTEGER')
+                db.execute('UPDATE consensus_finality_proofs SET height = ?, last_section = ?',
+                           (80 + lag, 200 + lag * 20))
+
+    def test_two_distinct_tips_72_heights_apart_fail(self):
+        self.set_two_tips(72)
+        self.assertEqual(self.verify(checkpoint=False), 1)
+
+    def test_three_heights_of_shutdown_skew_pass(self):
+        self.set_two_tips(3)
+        self.assertEqual(self.verify(checkpoint=False), 0)
+
+    def test_four_heights_of_shutdown_skew_fail(self):
+        self.set_two_tips(4)
+        self.assertEqual(self.verify(checkpoint=False), 1)
+
+    def test_missing_tip_proof_fails(self):
+        self.set_two_tips(0)
+        self.assertEqual(self.verify(checkpoint=False), 0)
+        self.mutate('dag/hot/HotSections.db', "INSERT INTO sections VALUES (201, '{}')")
+        self.assertEqual(self.verify(checkpoint=False), 1)
+
     def test_retains_shared_checkpoint_with_valid_shutdown_suffixes(self):
         self.assertEqual(self.verify(checkpoint=False), 1)
         self.assertEqual(self.verify(), 0)

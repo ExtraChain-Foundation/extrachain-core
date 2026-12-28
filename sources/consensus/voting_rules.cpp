@@ -58,7 +58,7 @@ namespace ExtraChain::Consensus {
                 }
                 total += seats[index];
             }
-            if (!validators.has_quorum(total)) {
+            if (!validators.has_quorum(total, bitmap)) {
                 return std::nullopt;
             }
             return signers;

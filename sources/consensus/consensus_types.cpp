@@ -23,7 +23,15 @@ namespace ExtraChain::Consensus {
     namespace {
         constexpr std::string_view ValidatorIdDomain        = "EXC_CONSENSUS_VALIDATOR_ID_V1";
         constexpr std::string_view ValidatorDomain          = "EXC_CONSENSUS_VALIDATOR_BINDING_V1";
+#if defined(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
+        constexpr std::string_view ValidatorSetDomain = "EXC_CONSENSUS_VALIDATOR_SET_TWO_FAULT_V1";
+#elif defined(EXTRACHAIN_EXPERIMENTAL_FLEX_QUORUM)
+        constexpr std::string_view ValidatorSetDomain = "EXC_CONSENSUS_VALIDATOR_SET_FLEX_QUORUM_V1";
+#elif defined(EXTRACHAIN_EXPERIMENTAL_PREAPPROVED)
+        constexpr std::string_view ValidatorSetDomain = "EXC_CONSENSUS_VALIDATOR_SET_PREAPPROVED_V1";
+#else
         constexpr std::string_view ValidatorSetDomain       = "EXC_CONSENSUS_VALIDATOR_SET_V1";
+#endif
         constexpr std::string_view HeaderDomain             = "EXC_CONSENSUS_HEADER_V1";
         constexpr std::string_view BatchDomain              = "EXC_SHADOW_BATCH_V1";
         constexpr std::string_view TransactionLeafDomain    = "EXC_SHADOW_TRANSACTION_LEAF_V2";
@@ -31,8 +39,19 @@ namespace ExtraChain::Consensus {
         constexpr std::string_view TransactionEmptyDomain   = "EXC_SHADOW_TRANSACTION_EMPTY_V2";
         constexpr std::string_view DataRootDomain           = "EXC_SHADOW_DATA_ROOT_V1";
         constexpr std::string_view ProposalDomain           = "EXC_CONSENSUS_PROPOSAL_V1";
+#if defined(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
+        constexpr std::string_view VoteDomain        = "EXC_CONSENSUS_VOTE_TWO_FAULT_V1";
+        constexpr std::string_view TimeoutVoteDomain = "EXC_SHADOW_TIMEOUT_VOTE_TWO_FAULT_V1";
+#elif defined(EXTRACHAIN_EXPERIMENTAL_FLEX_QUORUM)
+        constexpr std::string_view VoteDomain        = "EXC_CONSENSUS_VOTE_FLEX_QUORUM_V1";
+        constexpr std::string_view TimeoutVoteDomain = "EXC_SHADOW_TIMEOUT_VOTE_FLEX_QUORUM_V1";
+#elif defined(EXTRACHAIN_EXPERIMENTAL_PREAPPROVED)
+        constexpr std::string_view VoteDomain        = "EXC_CONSENSUS_VOTE_V1";
+        constexpr std::string_view TimeoutVoteDomain = "EXC_SHADOW_TIMEOUT_VOTE_PREAPPROVED_V1";
+#else
         constexpr std::string_view VoteDomain               = "EXC_CONSENSUS_VOTE_V1";
         constexpr std::string_view TimeoutVoteDomain        = "EXC_SHADOW_TIMEOUT_VOTE_V1";
+#endif
         constexpr std::string_view CertificateDomain        = "EXC_CONSENSUS_CERTIFICATE_V1";
         constexpr std::string_view TimeoutCertificateDomain = "EXC_SHADOW_TIMEOUT_CERTIFICATE_V1";
         constexpr std::string_view ChallengeDomain          = "EXC_CONSENSUS_AUTH_CHALLENGE_V1";

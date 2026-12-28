@@ -11,8 +11,10 @@
 #include <unordered_map>
 #include <mutex>
 #include "consensus/validator_set.h"
+#include "consensus/mining_policy.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <set>
 #include <tuple>
@@ -51,6 +53,38 @@ namespace ExtraChain::Consensus {
         }
     } // namespace
 
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    bool safe_rotation_weights(const std::vector<ValidatorRecord>& records,
+                               std::uint64_t                       expected_seats,
+                               std::uint64_t                       quorum_seats,
+                               std::uint64_t                       weight_unit) {
+    #ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        return records.size() >= MinimumTwoFaultCommittee && records.size() <= MaximumCommitteeSize
+               && expected_seats == 7'500 && quorum_seats == 5'049 && weight_unit != 0
+               && std::ranges::all_of(records, [weight_unit](const auto& record) {
+                      return record.weight == weight_unit;
+                  });
+    #else
+        if (records.size() < 4 || expected_seats == 0 || quorum_seats <= expected_seats / 2
+            || quorum_seats > expected_seats || weight_unit == 0)
+            return false;
+        std::uint64_t total = 0;
+        std::uint64_t largest = 0;
+        for (const auto& record : records) {
+            const auto weight = record.weight / weight_unit;
+            if (weight == 0 || weight > expected_seats - total)
+                return false;
+            total += weight;
+            largest = std::max(largest, weight);
+        }
+        // With all weight assigned to voting seats, the scaled quorum is exact in every view.
+        const auto quorum = (static_cast<unsigned __int128>(total) * quorum_seats + expected_seats - 1)
+                            / expected_seats;
+        return largest < quorum && total - largest >= quorum;
+    #endif
+    }
+#endif
+
     bool verify_validator_record(const ValidatorRecord& record, const ActorId& network_id) {
         const auto consensus_key = ByteArray::fromBase64(record.consensus_public_key);
         const auto vrf_key       = raw_vrf_key(record.vrf_public_key);
@@ -85,6 +119,10 @@ namespace ExtraChain::Consensus {
         for (const auto& validator : active_) {
             total_weight_ += validator.weight;
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        // Any two quorums must share more than two voters to include at least one honest voter.
+        quorum_seats_ = (total_weight_ + 2) / 2 + 1;
+#else
         // Four participants of 1 ExC have 4 seats in all: a fixed quorum of 5,049 would stop the chain
         quorum_seats_ = validators_.quorum_seats;
         if (total_weight_ < validators_.expected_seats) {
@@ -93,6 +131,7 @@ namespace ExtraChain::Consensus {
                                 / validators_.expected_seats;
             quorum_seats_ = static_cast<std::uint64_t>(scaled);
         }
+#endif
     }
 
     std::expected<ValidatorSetView, ConsensusError> ValidatorSetView::create(ValidatorSet validators) {
@@ -101,6 +140,10 @@ namespace ExtraChain::Consensus {
             || !valid_committee_size(validators.validators.size())) {
             return std::unexpected(ConsensusError::InvalidValidatorSet);
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        if (!safe_rotation_weights(validators.validators, validators.expected_seats, validators.quorum_seats))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+#endif
         std::set<std::string> validator_ids;
         std::set<ActorId>     actor_ids;
         std::set<std::string> node_identifiers;
@@ -214,6 +257,39 @@ namespace ExtraChain::Consensus {
 
     bool ValidatorSetView::has_quorum(std::uint64_t seats) const noexcept {
         return seats >= quorum_seats_;
+    }
+
+    bool ValidatorSetView::has_quorum(std::uint64_t                 seats,
+                                      std::span<const std::uint8_t> signer_bitmap) const noexcept {
+        if (has_quorum(seats))
+            return true;
+#ifdef EXTRACHAIN_EXPERIMENTAL_PREAPPROVED
+        const auto size = active_.size();
+        if (validators_.epoch <= 24 || validators_.expected_seats != 7'500 || validators_.quorum_seats != 5'049
+            || (size != 9 && size != 10) || total_weight_ != size || seats != 6 || signer_bitmap.size() != 2
+            || (signer_bitmap[1] >> (size - 8)) != 0
+            || std::popcount(signer_bitmap[0]) + std::popcount(signer_bitmap[1]) != 6) {
+            return false;
+        }
+        if (size == 9)
+            return true;
+    #ifdef EXTRACHAIN_EXPERIMENTAL_FLEX_QUORUM
+        // Two six-member quorums among ten share at least two members, so this assumes at most one Byzantine member.
+        return true;
+    #else
+        // The reserve is common to every six-member quorum in an epoch.
+        const auto first_reserve = ((validators_.epoch - 25) / 16 * 3) % size;
+        for (std::size_t offset = 0; offset < 3; ++offset) {
+            const auto index = (first_reserve + offset) % size;
+            if ((signer_bitmap[index / 8] & (1U << (index % 8))) == 0)
+                return false;
+        }
+        return true;
+    #endif
+#else
+        static_cast<void>(signer_bitmap);
+        return false;
+#endif
     }
 
     std::optional<SortitionTicket> draw_seats(const ValidatorSetView& validators,
@@ -331,15 +407,21 @@ namespace ExtraChain::Consensus {
         // The second seed has no block before it: it comes from the first one alone.
         const auto second_seed =
             Utils::calculate_hash(std::string(SeedDomain) + start.seed, Utils::HashAlgorithm::Blake3);
+        auto participants = start.participants;
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // The start document locks base units. Voting uses whole coins just as later bootstrap epochs do.
+        for (auto& participant : participants)
+            participant.weight /= NativeCoinUnits;
+#endif
         auto first  = make_validator_set(start.network_id,
                                         1,
-                                        start.participants,
+                                        participants,
                                         start.seed,
                                         start.sortition,
                                         start.stake.epoch_duration_ms);
         auto second = make_validator_set(start.network_id,
                                          2,
-                                         start.participants,
+                                         std::move(participants),
                                          second_seed,
                                          start.sortition,
                                          start.stake.epoch_duration_ms);

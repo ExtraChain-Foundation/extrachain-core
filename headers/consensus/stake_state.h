@@ -95,6 +95,20 @@ namespace ExtraChain::Consensus {
                                                     std::uint64_t      epoch,
                                                     std::uint64_t      time);
 
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    struct SafeEpochRotation {
+        ValidatorSet validators;
+        bool         carried = false;
+    };
+
+    [[nodiscard]] EXTRACHAIN_EXPORT std::expected<SafeEpochRotation, ConsensusError> derive_safe_epoch_rotation(
+        const StartDocumentV1& start,
+        const ValidatorSet&    current,
+        const ValidatorSet&    next,
+        const Proposal&        last,
+        const MiningState&     state);
+#endif
+
     // The stake of one account as an operator sees it.
     struct StakeStatus {
         StakeEntry entry;

@@ -29,6 +29,7 @@ inline constexpr std::string_view DAG_TX_BATCH_CAPABILITY     = "dag_tx_batch_v1
 inline constexpr std::string_view TOKEN_MIGRATION_CAPABILITY  = "contract_token_migration_v1";
 inline constexpr std::string_view DAG_REPAIR_CAPABILITY       = "dag_repair_v1";
 inline constexpr std::string_view SHADOW_RELAY_CAPABILITY     = "shadow_relay_v1";
+inline constexpr std::string_view SHADOW_STORAGE_READY_CAPABILITY = "shadow_storage_ready_v1";
 inline constexpr std::string_view WALLET_HISTORY_CAPABILITY   = "wallet_history_v1";
 inline constexpr std::string_view TRANSFER_FEED_CAPABILITY       = "transfer_feed_v1";
 inline constexpr std::string_view SHADOW_INTENT_OFFER_CAPABILITY = "shadow_intent_offer_v1";

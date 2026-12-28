@@ -418,7 +418,10 @@ namespace ExtraChain::Consensus {
         void start_storage_work();
         void stop_storage_work();
         void storage_tick();
-        void plan_storage_work(std::chrono::steady_clock::time_point steady);
+        void plan_storage_work(std::chrono::steady_clock::time_point steady, bool periodic, bool catching_up);
+        void receive_storage_readiness(const PackedReadiness& notice,
+                                       const ActorId&         authenticated_origin,
+                                       std::string_view       peer_identifier);
         [[nodiscard]] std::optional<std::pair<ActorId, StakeEntry>> own_stake(const MiningState& state) const;
         std::expected<std::string, ConsensusError> submit_storage_request(IntentOperation operation,
                                                                           std::string     metadata);
@@ -590,6 +593,7 @@ namespace ExtraChain::Consensus {
         bool check_deferred_batch(const std::string& header_hash);
         std::chrono::steady_clock::time_point                         last_sync_request_ {};
         std::uint64_t                                                 stalled_sync_height_ = 0;
+        std::size_t                                                   stalled_sync_retries_ = 0;
         std::chrono::steady_clock::time_point stalled_sync_since_ = std::chrono::steady_clock::now();
         std::string                                                   last_sync_peer_;
         // A request that no connected peer or relay could take: asked again once a peer connects

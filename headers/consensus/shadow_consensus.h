@@ -19,6 +19,9 @@
 #include "consensus/consensus_engine.h"
 
 namespace ExtraChain::Consensus {
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    struct MiningState;
+#endif
 
     // The keys of a participant: the consensus key signs, and the VRF seed draws the seats.
     struct IdentityDocument {
@@ -84,7 +87,12 @@ namespace ExtraChain::Consensus {
         // The last block of the epoch is final: the next epoch starts. `after_next` are the participants
         // of the epoch after it, from the stake state of that last block. False while the last block is
         // not final.
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        std::expected<bool, ConsensusError> start_next_epoch(ValidatorSet        after_next,
+                                                             const MiningState* state = nullptr);
+#else
         std::expected<bool, ConsensusError> start_next_epoch(ValidatorSet after_next);
+#endif
         // The hash of the next participants that the final blocks of this epoch name, when this node took others:
         // it holds another proposal of the last block of the previous epoch, and the next epoch cannot start.
         [[nodiscard]] std::optional<std::string> disputed_next_validators() const;

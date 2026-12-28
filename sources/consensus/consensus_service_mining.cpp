@@ -311,9 +311,16 @@ namespace ExtraChain::Consensus {
         std::uint64_t   snapshot_height = 0;
         const auto      path            = directory_ / MiningSnapshotFile;
         std::error_code error;
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // A tip snapshot authenticates the current stake, but not the stake at each recorded rotation.
+        constexpr bool exists = false;
+        const auto starts = consensus_->epoch_starts();
+        std::size_t verified_rotations = 0;
+#else
         const bool      exists = std::filesystem::exists(path, error);
         if (error)
             return std::unexpected(ConsensusError::StorageFailure);
+#endif
         // The snapshot is derived state. One that no longer matches this node's finality (a consensus store reset
         // under it, a copy from another node) stopped every checkpoint for good; rebuilt from the installed
         // history as when it is missing, it costs one replay
@@ -407,6 +414,20 @@ namespace ExtraChain::Consensus {
             }
             if (proposal.state.mining_state_root != mining_state_root(snapshot.state))
                 return std::unexpected(ConsensusError::InvalidRoot);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            const auto epoch = proposal.header.epoch;
+            if (epoch != 0 && epoch < starts.size() && proposal.header.height == proposal.header.last_height) {
+                const auto& previous = starts[epoch - 1];
+                const auto& transition = starts[epoch];
+                const auto rotation = derive_safe_epoch_rotation(
+                    consensus_->start(), previous.validators, previous.next_validators, proposal, snapshot.state);
+                if (!rotation.has_value() || !transition.previous_end.has_value()
+                    || hash_header(transition.previous_end.value().finalized_proposal.header) != hash_header(proposal.header)
+                    || hash_validator_set(rotation.value().validators) != hash_validator_set(transition.next_validators))
+                    return std::unexpected(ConsensusError::InvalidValidatorSet);
+                ++verified_rotations;
+            }
+#endif
             snapshot.header_hash = hash_header(proposal.header);
             snapshot_height      = proposal.header.height;
             if (proposal.header.height == applied_checkpoint_.value().height) {
@@ -415,6 +436,10 @@ namespace ExtraChain::Consensus {
                 break;
             }
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        if (verified_rotations + 1 != starts.size())
+            return std::unexpected(ConsensusError::InvalidEpoch);
+#endif
         if (!snapshot.header_hash.empty()) {
             const auto bytes = MessagePack::serialize(snapshot);
             if (bytes.size() > MaximumMiningSnapshotBytes || !FileIo::write_atomic(path, bytes).has_value())

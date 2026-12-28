@@ -103,6 +103,16 @@ namespace ExtraChain::Consensus {
             || (state.start.has_value() && state.start.value().network_id != state.network_id)) {
             return std::unexpected(ConsensusError::InvalidProof);
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+        if (state.start.has_value()) {
+            const auto& stake = state.start.value().stake;
+            if (!valid_reserve_committee_size(state.active_validators, stake)
+                || !std::ranges::all_of(state.recent_epochs, [&](const auto& epoch) {
+                       return valid_reserve_committee_size(epoch.validators, stake);
+                   }))
+                return std::unexpected(ConsensusError::InvalidProof);
+        }
+#endif
         auto verifier = create(std::move(state.active_validators), std::move(state.active_bootstrap));
         if (!verifier.has_value()) {
             return std::unexpected(verifier.error());
@@ -221,9 +231,23 @@ namespace ExtraChain::Consensus {
             && (start.validators.epoch_duration_ms != start_.value().stake.epoch_duration_ms
                 || start.next_validators.epoch_duration_ms != start_.value().stake.epoch_duration_ms))
             return std::unexpected(ConsensusError::InvalidEpoch);
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+        if (start_.has_value()
+            && (!valid_reserve_committee_size(start.validators, start_.value().stake)
+                || !valid_reserve_committee_size(start.next_validators, start_.value().stake)))
+            return std::unexpected(ConsensusError::InvalidEpoch);
+#endif
         const auto& end  = start.previous_end.value();
         const auto& last = end.finalized_proposal;
         const auto  set  = ValidatorSetView::create(start.validators);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        if (!ValidatorSetView::create(start.next_validators).has_value()
+            || start.next_validators.network_id != active_.document().network_id
+            || start.next_validators.expected_seats != active_.document().expected_seats
+            || start.next_validators.quorum_seats != active_.document().quorum_seats
+            || start.next_validators.proposal_seats != active_.document().proposal_seats)
+            return std::unexpected(ConsensusError::InvalidEpoch);
+#endif
         const auto  start_hash = start_.has_value() ? hash_start_document(start_.value()) : std::string {};
         // The final last block names the participants (make_epoch_bootstrap): the ones this client derived may come
         // from another proposal of the previous last block

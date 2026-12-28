@@ -617,14 +617,18 @@ namespace ExtraChain::Consensus {
         }
         auto& votes = votes_[vote.header_hash];
         votes.insert_or_assign(vote.validator_id, vote);
+        if (!identity_.has_value() || proposal->second.proposer_id != identity_.value().validator_id) {
+            return result;
+        }
         std::uint64_t seats = 0;
         for (const auto& [_, counted] : votes) {
             seats += counted.seats;
         }
-        if (!identity_.has_value() || proposal->second.proposer_id != identity_.value().validator_id
-            || !validators_.has_quorum(seats)) {
+#ifndef EXTRACHAIN_EXPERIMENTAL_PREAPPROVED
+        if (!validators_.has_quorum(seats)) {
             return result;
         }
+#endif
 
         QuorumCertificate certificate {
             .protocol_version = ProtocolVersion,
@@ -645,6 +649,9 @@ namespace ExtraChain::Consensus {
             certificate.signatures.push_back(found->second.signature);
             certificate.sortition_proofs.push_back(found->second.sortition_proof);
             certificate.seats.push_back(found->second.seats);
+        }
+        if (!validators_.has_quorum(seats, certificate.signer_bitmap)) {
+            return result;
         }
         if (!verify_certificate(certificate)) {
             return std::unexpected(ConsensusError::InvalidCertificate);
@@ -694,8 +701,9 @@ namespace ExtraChain::Consensus {
             certificate.seats.push_back(found->second.seats);
             seats += found->second.seats;
         }
-        return validators_.has_quorum(seats) ? std::optional<TimeoutCertificate>(std::move(certificate))
-                                              : std::nullopt;
+        return validators_.has_quorum(seats, certificate.signer_bitmap)
+                   ? std::optional<TimeoutCertificate>(std::move(certificate))
+                   : std::nullopt;
     }
 
     std::expected<void, ConsensusError> ConsensusEngine::accept_timeout_certificate(

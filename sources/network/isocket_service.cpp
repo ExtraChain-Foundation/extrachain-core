@@ -339,6 +339,7 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(DAG_REPAIR_CAPABILITY),
                                                 std::string(SHADOW_CONSENSUS_CAPABILITY),
                                                 std::string(SHADOW_RELAY_CAPABILITY),
+                                                std::string(SHADOW_STORAGE_READY_CAPABILITY),
                                                 std::string(WALLET_HISTORY_CAPABILITY),
                                                 std::string(TRANSFER_FEED_CAPABILITY),
                                                 std::string(SHADOW_INTENT_OFFER_CAPABILITY),

@@ -116,6 +116,20 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(state.error());
             return *state.value();
         }
+        static void require_commitment_errors(ConsensusService& service, const Proposal& proposal) {
+            std::lock_guard lock(service.mutex_);
+            auto            projected = std::exchange(service.projected_mining_, {});
+            auto            kept      = std::exchange(service.kept_states_, {});
+            auto&           section   = service.finalized_mining_.value().state.section;
+            ++section;
+            const auto bad_parent = service.validate_proposal(proposal);
+            --section;
+            const auto bad_root       = service.validate_proposal(proposal);
+            service.projected_mining_ = std::move(projected);
+            service.kept_states_      = std::move(kept);
+            TEST_REQUIRE(!bad_parent.has_value() && bad_parent.error() == ConsensusError::InvalidParent);
+            TEST_REQUIRE(!bad_root.has_value() && bad_root.error() == ConsensusError::InvalidRoot);
+        }
         static bool kept_states_bounded(ConsensusService& service) {
             std::lock_guard lock(service.mutex_);
             return service.staged_mining_.size() <= 8 && service.projected_mining_.size() <= 8;
@@ -754,6 +768,9 @@ int main() {
         }
         TEST_REQUIRE(engine->observe_proposal(proposal).has_value());
         TEST_REQUIRE(engine->stage_batch(batch).has_value());
+        if (height == 1) {
+            ConsensusStateTestFixture::require_commitment_errors(service, proposal);
+        }
         ConsensusStateTestFixture::receive_observer_proposal(service,
                                                              proposal,
                                                              view,
@@ -1287,6 +1304,10 @@ int main() {
     // or a short one that ends the history, asks for nothing more.
     TEST_REQUIRE(pipelined_sync_height(duplicate_page, 0) == std::optional<std::uint64_t>(MaximumShadowSyncProofs));
     TEST_REQUIRE(!pipelined_sync_height(duplicate_page, 1).has_value());
+    auto  closing_page = duplicate_page;
+    auto& end          = closing_page.proofs.back().finalized_proposal.header;
+    end.last_height    = end.height;
+    TEST_REQUIRE(!pipelined_sync_height(closing_page, 0).has_value());
     auto short_page = duplicate_page;
     short_page.proofs.pop_back();
     TEST_REQUIRE(!pipelined_sync_height(short_page, 0).has_value());

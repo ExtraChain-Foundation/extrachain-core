@@ -62,6 +62,10 @@ namespace ExtraChain::Consensus {
             const auto entry = value.stakes.find(participant.actor_id.to_string());
             if (entry == value.stakes.end())
                 return std::unexpected(ConsensusError::InvalidValidator);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            if (entry->second.penalized)
+                return std::unexpected(ConsensusError::InvalidValidator);
+#endif
             const auto& record = entry->second.record;
             if (entry->second.release_time != 0 || entry->second.units != participant.weight
                 || record.validator_id != participant.validator_id

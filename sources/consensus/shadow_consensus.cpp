@@ -15,6 +15,10 @@
 #include <fmt/format.h>
 
 #include "consensus/builtin_start_documents.h"
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    #include "consensus/mining_state.h"
+    #include "consensus/stake_state.h"
+#endif
 #include "consensus/safety_store.h"
 #include "consensus/voting_rules.h"
 #include "utils/exc_logs.h"
@@ -248,6 +252,11 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::InvalidEpoch);
             }
             const auto& first = history.front();
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            if (!ValidatorSetView::create(first.validators).has_value()
+                || !ValidatorSetView::create(first.next_validators).has_value())
+                return std::unexpected(ConsensusError::InvalidEpoch);
+#endif
             if (first.previous_end.has_value()
                 || hash_validator_set(first.validators) != hash_validator_set(sets.value().first)
                 || hash_validator_set(first.next_validators) != hash_validator_set(sets.value().second)
@@ -260,6 +269,15 @@ namespace ExtraChain::Consensus {
                 const auto& previous = history[index - 1];
                 const auto& entry    = history[index];
                 const auto  view     = ValidatorSetView::create(previous.validators);
+#ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
+                if (!valid_reserve_committee_size(entry.next_validators, start.stake))
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+#endif
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+                if (!ValidatorSetView::create(entry.validators).has_value()
+                    || !ValidatorSetView::create(entry.next_validators).has_value())
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+#endif
                 if (!view.has_value() || !entry.previous_end.has_value()
                     || hash_validator_set(entry.validators) != hash_validator_set(previous.next_validators)
                     || !same_parameters(entry.next_validators, start)
@@ -293,11 +311,14 @@ namespace ExtraChain::Consensus {
 
         // The start document of the network that this build joins, as resources/consensus has it.
         std::optional<StartDocumentV1> carried_start_document() {
-#if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
-            const auto& bytes = Builtin::test_network_start;
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            return std::nullopt;
 #else
+    #if !defined(NDEBUG) || defined(EXTRACHAIN_TEST_NETWORK)
+            const auto& bytes = Builtin::test_network_start;
+    #else
             const auto& bytes = Builtin::main_network_start;
-#endif
+    #endif
             if (bytes.empty())
                 return std::nullopt;
             static const auto document = [&]() -> std::optional<StartDocumentV1> {
@@ -308,6 +329,7 @@ namespace ExtraChain::Consensus {
                 return std::move(decoded.value());
             }();
             return document;
+#endif
         }
     } // namespace
 
@@ -576,7 +598,12 @@ namespace ExtraChain::Consensus {
         return engine_->accept_certificate(certificate);
     }
 
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    std::expected<bool, ConsensusError> ShadowConsensus::start_next_epoch(ValidatorSet        after_next,
+                                                                         const MiningState* stake_state) {
+#else
     std::expected<bool, ConsensusError> ShadowConsensus::start_next_epoch(ValidatorSet after_next) {
+#endif
         const auto& state = engine_->safety_state();
         if (state.finalized_height == 0) {
             return false;
@@ -596,6 +623,16 @@ namespace ExtraChain::Consensus {
         }
 
         const auto& current = epoch_history_.back();
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        if (stake_state == nullptr || stake_state->section != last.header.dag_section
+            || mining_state_root(*stake_state) != last.state.mining_state_root)
+            return std::unexpected(ConsensusError::InvalidRoot);
+        const auto rotation = derive_safe_epoch_rotation(
+            start_, current.validators, current.next_validators, last, *stake_state);
+        if (!rotation.has_value()
+            || hash_validator_set(after_next) != hash_validator_set(rotation.value().validators))
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+#endif
         if (!same_parameters(after_next, start_) || after_next.epoch != current.next_validators.epoch + 1
             || after_next.seed != next_seed(hash_start_document(start_), current.next_validators, last)) {
             return std::unexpected(ConsensusError::InvalidValidatorSet);
@@ -641,6 +678,9 @@ namespace ExtraChain::Consensus {
     }
 
     std::optional<std::string> ShadowConsensus::disputed_next_validators() const {
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        return std::nullopt;
+#else
         const auto& state = engine_->safety_state();
         if (state.finalized_height == 0 || epoch_history_.size() < 2) {
             return std::nullopt;
@@ -655,9 +695,15 @@ namespace ExtraChain::Consensus {
             return std::nullopt;
         }
         return last.state.next_validator_set_hash;
+#endif
     }
 
     std::expected<void, ConsensusError> ShadowConsensus::replace_current_start(const EpochStartV1& start) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // A peer's proof commits the set hash but does not prove the stake used to derive it.
+        static_cast<void>(start);
+        return std::unexpected(ConsensusError::InvalidEpoch);
+#else
         const auto named = disputed_next_validators();
         if (!named.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
@@ -684,6 +730,7 @@ namespace ExtraChain::Consensus {
         }
         epoch_history_ = std::move(history);
         return {};
+#endif
     }
 
     const ConsensusEngine& ShadowConsensus::engine() const noexcept {

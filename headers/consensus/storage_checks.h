@@ -81,6 +81,17 @@ namespace ExtraChain::Consensus {
         MSGPACK_DEFINE(request_id, blocks)
     };
 
+    struct PackedReadiness {
+        static constexpr std::size_t MaximumBytes = 256;
+
+        ActorId       network;
+        ActorId       participant;
+        std::uint64_t units = 0;
+        std::uint64_t round = 0;
+
+        MSGPACK_DEFINE(network, participant, units, round)
+    };
+
     // The metadata of a StorageAttest request. The sender is the stake account of the checker.
     struct PackedAttestation {
         ActorId       participant;
