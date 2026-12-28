@@ -55,6 +55,8 @@ namespace ExtraChain::Consensus {
         constexpr std::uint64_t ProposalWindowShare = 2;
         // How often a closed window looks again for the batch of a lower rank that is still in validation
         constexpr std::uint64_t ProposalPollMs = 50;
+        // While it waits, it asks one more connected validator for that batch this often
+        constexpr std::uint64_t LateBatchAskMs = 200;
 
         // reset_timeout adds up to 250 ms of jitter; one more second covers delivery. A validator
         // that has not voted for this long is past its own timeout, so a certificate resent after
@@ -3892,29 +3894,71 @@ namespace ExtraChain::Consensus {
         }
     }
 
-    void ConsensusService::request_batch(const Proposal& proposal, std::string_view peer_identifier) {
-        SectionBatchRequest request {
-            .protocol_version = ProtocolVersion,
-            .network_id       = proposal.header.network_id,
-            .epoch            = proposal.header.epoch,
-            .header_hash      = hash_header(proposal.header),
-        };
-        // A relayed proposal names its author, and an observer is connected to some validators only: the request
-        // went nowhere about once a height. A connected validator holds the batch as well
-        std::string target(peer_identifier);
-        const auto  connected = node_.network() != nullptr ? node_.network()->active_connection_identifiers()
-                                                           : std::vector<std::string> {};
-        if (std::ranges::find(connected, target) == connected.end()) {
-            for (const auto& validator : consensus_->engine().validators().active()) {
-                if (validator.node_identifier != node_.node_identifier()
-                    && std::ranges::find(connected, validator.node_identifier) != connected.end()) {
-                    target = validator.node_identifier;
-                    break;
-                }
-            }
+    std::vector<std::string> ConsensusService::connected_validators() const {
+        std::vector<std::string> result;
+        if (node_.network() == nullptr)
+            return result;
+        const auto connected = node_.network()->active_connection_identifiers();
+        for (const auto& validator : consensus_->engine().validators().active()) {
+            if (validator.node_identifier != node_.node_identifier()
+                && std::ranges::find(connected, validator.node_identifier) != connected.end())
+                result.push_back(validator.node_identifier);
         }
+        return result;
+    }
+
+    void ConsensusService::request_batch(const Proposal& proposal, std::string_view peer_identifier) {
+        // A relayed proposal names its author, and an observer is connected to some validators only: the request
+        // went nowhere about once a height. A connected validator holds the batch as well. A voter reaches the
+        // author through the relay: the connected one often lacks a new block too. Eight voters behind one node
+        // lost a view in four
+        std::string target(peer_identifier);
+        const auto  peers = node_.network() != nullptr ? node_.network()->active_connection_identifiers()
+                                                       : std::vector<std::string> {};
+        if (!active_validator() && std::ranges::find(peers, target) == peers.end()) {
+            const auto connected = connected_validators();
+            if (!connected.empty())
+                target = connected.front();
+        }
+        send_batch_request(proposal.header, target);
+    }
+
+    void ConsensusService::send_batch_request(const ConsensusHeader& header, const std::string& target) {
+        const SectionBatchRequest request {
+            .protocol_version = ProtocolVersion,
+            .network_id       = header.network_id,
+            .epoch            = header.epoch,
+            .header_hash      = hash_header(header),
+        };
         challenge_before_request(target);
         send_to_peer(request, MessageType::ConsensusBatchRequest, target, MessageStatus::Request);
+    }
+
+    void ConsensusService::ask_again_for_lowest_batch() {
+        if (!lowest_seen_rank_.has_value())
+            return;
+        const auto& lowest = lowest_seen_rank_.value();
+        const auto  found  = std::ranges::find_if(pending_proposals_, [&](const auto& item) {
+            return item.second.header.view == lowest.view && item.second.proposer_id == lowest.proposer;
+        });
+        if (found == pending_proposals_.end() || consensus_->engine().has_batch(found->first))
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        if (late_batch_.header_hash != found->first) {
+            late_batch_        = LateBatch { .header_hash = found->first };
+            const auto* author = consensus_->engine().validators().find(lowest.proposer);
+            if (author != nullptr)
+                late_batch_.asked.insert(author->node_identifier);
+        } else if (now - late_batch_.asked_at < std::chrono::milliseconds(LateBatchAskMs)) {
+            return;
+        }
+        for (const auto& identifier : connected_validators()) {
+            if (late_batch_.asked.insert(identifier).second) {
+                late_batch_.asked_at = now;
+                send_batch_request(found->second.header, identifier);
+                return;
+            }
+        }
     }
 
     void ConsensusService::offer_proposal(const Proposal& proposal, std::string_view peer_identifier) {
@@ -3978,6 +4022,8 @@ namespace ExtraChain::Consensus {
             const auto limit = std::chrono::milliseconds(lower_rank_wait_ms(
                 view_timeout_ms(consensus_->configuration(), consensus_->engine().timer_doublings())));
             if (std::chrono::steady_clock::now() - view_opened_ < limit) {
+                // The votes split when a part of the nodes gives up on this block
+                ask_again_for_lowest_batch();
                 proposal_window_task_->schedule_after(std::chrono::milliseconds(ProposalPollMs));
                 return;
             }

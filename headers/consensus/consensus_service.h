@@ -273,6 +273,12 @@ namespace ExtraChain::Consensus {
         void                                propose_checkpoint();
         void                                discard_stale_checkpoints(std::uint64_t next_section);
         void request_batch(const Proposal& proposal, std::string_view peer_identifier);
+        void send_batch_request(const ConsensusHeader& header, const std::string& target);
+        // The block with the lowest rank of the view is still missing when the window closes: asks the next
+        // validator
+        void ask_again_for_lowest_batch();
+        // The other validators this node is connected to, by their node identifiers
+        [[nodiscard]] std::vector<std::string> connected_validators() const;
         /// Stop voting over a failure that may pass — a write that did not land, a
         /// checkpoint we could not apply yet. Unlike halt_voting() the pacemaker
         /// keeps running, so the node retries instead of needing a restart.
@@ -635,6 +641,12 @@ namespace ExtraChain::Consensus {
             std::string   proposer;
         };
         std::optional<SeenRank>                                       lowest_seen_rank_;
+        struct LateBatch {
+            std::string                           header_hash;
+            std::set<std::string>                 asked;
+            std::chrono::steady_clock::time_point asked_at {};
+        };
+        LateBatch                                                     late_batch_;
         std::shared_ptr<Core::DeadlineTask>                           proposal_window_task_;
         std::shared_ptr<Core::DeadlineTask>                           intent_batch_task_;
         // The large intents that a peer was asked for, and who else offered them
