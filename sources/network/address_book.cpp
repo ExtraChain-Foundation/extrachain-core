@@ -21,6 +21,7 @@ namespace Network {
         constexpr std::size_t   MaximumHostSize  = 253;
         constexpr std::int64_t  FirstRetryMs     = 5'000;
         constexpr std::int64_t  LongestRetryMs   = 600'000;
+        constexpr std::int64_t  AloneRetryMs     = 20'000;
         constexpr std::uint32_t LongestRetryStep = 7;
         constexpr std::size_t   MaximumFileSize  = 4 * 1024 * 1024;
 
@@ -193,12 +194,17 @@ namespace Network {
         changed_ = true;
     }
 
-    void AddressBook::attempted(const PeerEndpoint& endpoint, std::int64_t now_ms) {
+    void AddressBook::attempted(const PeerEndpoint& endpoint, std::int64_t now_ms, bool alone) {
         std::lock_guard lock(mutex_);
         const auto      found = entries_.find(endpoint);
         if (found == entries_.end())
             return;
-        auto& entry           = found->second;
+        auto& entry = found->second;
+        if (alone && entry.tried) {
+            entry.next_attempt_ms = now_ms + AloneRetryMs;
+            changed_              = true;
+            return;
+        }
         entry.failures        = std::min(entry.failures + 1, MaximumFailures);
         entry.next_attempt_ms = now_ms + retry_delay(entry.failures);
         changed_              = true;
@@ -213,6 +219,17 @@ namespace Network {
         entry.tried      = false;
         if (count(false) > MaximumNew || (!range.empty() && count_in_range(false, range) > NewPerRange))
             entries_.erase(found);
+    }
+
+    void AddressBook::forget_waits() {
+        std::lock_guard lock(mutex_);
+        for (auto& [endpoint, entry] : entries_) {
+            if (entry.tried && (entry.failures != 0 || entry.next_attempt_ms != 0)) {
+                entry.failures        = 0;
+                entry.next_attempt_ms = 0;
+                changed_              = true;
+            }
+        }
     }
 
     void AddressBook::succeeded(const PeerEndpoint& endpoint, std::string_view identifier, std::int64_t now_ms) {

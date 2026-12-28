@@ -162,6 +162,8 @@ private:
     ExtraChain::Core::Event<RuntimeActivity>::Connection      runtime_activity_connection_;
 
     mutable Network::AddressBook address_book_ { ".address_book" };
+    // The last look found no connected peer
+    bool alone_ = false;
 
     SafePtr<std::map<std::string, std::pair<std::string, CacheTime>>>           messages_;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                             reconnect_timer_;

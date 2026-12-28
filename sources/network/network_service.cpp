@@ -605,6 +605,14 @@ void NetworkService::reconnection() {
         }
     }
 
+    // After 17 minutes without the network each address waited up to 11 minutes for its next attempt, also after a
+    // restart: a phone that opened the application saw nobody
+    const bool alone = connected_identifiers.empty();
+    if (alone && !alone_) {
+        address_book_.forget_waits();
+    }
+    alone_ = alone;
+
     int free_slots = max_connections() - open_connections;
     for (const auto &endpoint :
          address_book_.due(Network::AddressBook::MaximumTried + Network::AddressBook::MaximumNew, now)) {
@@ -622,7 +630,7 @@ void NetworkService::reconnection() {
             && connected_identifiers.contains(entry.value().identifier)) {
             continue;
         }
-        address_book_.attempted(endpoint, now);
+        address_book_.attempted(endpoint, now, alone);
         request_endpoint(endpoint.host, endpoint.port);
         --free_slots;
     }

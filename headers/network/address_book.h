@@ -82,7 +82,10 @@ namespace Network {
         bool save();
 
         void learned(const PeerEndpoint& endpoint);
-        void attempted(const PeerEndpoint& endpoint, std::int64_t now_ms);
+        // `alone`: nobody is connected, so a failure can be of this device or of the whole network
+        void attempted(const PeerEndpoint& endpoint, std::int64_t now_ms, bool alone = false);
+        // Tried addresses are due at once, whatever failed before
+        void forget_waits();
         void succeeded(const PeerEndpoint& endpoint, std::string_view identifier, std::int64_t now_ms);
         // A host of another network is never a way into this one
         void forget_host(std::string_view host);

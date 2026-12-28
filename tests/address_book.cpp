@@ -117,6 +117,41 @@ int main() {
         TEST_REQUIRE_EQ(book.find(endpoint("1.1.1.1")).value().failures, std::uint32_t(0));
     });
 
+    tests.run("without a connection a tried address waits 20 seconds and keeps its place", [] {
+        AddressBook book;
+        book.succeeded(endpoint("1.1.1.1"), Identifier, 0);
+        std::int64_t now = 0;
+        for (std::uint32_t attempt = 0; attempt < 3 * AddressBook::MaximumFailures; ++attempt) {
+            book.attempted(endpoint("1.1.1.1"), now, true);
+            TEST_REQUIRE(book.due(8, now + 10'000).empty());
+            now += 20'000;
+            TEST_REQUIRE_EQ(book.due(8, now).size(), std::size_t(1));
+        }
+        TEST_REQUIRE(book.find(endpoint("1.1.1.1")).value().tried);
+        TEST_REQUIRE_EQ(book.shareable(8, "").size(), std::size_t(1));
+
+        // A new address that never worked still goes
+        book.learned(endpoint("2.2.2.2"));
+        for (std::uint32_t attempt = 0; attempt < AddressBook::MaximumFailures; ++attempt)
+            book.attempted(endpoint("2.2.2.2"), 0, true);
+        TEST_REQUIRE(!book.find(endpoint("2.2.2.2")).has_value());
+    });
+
+    tests.run("the waits of tried addresses can be forgotten", [] {
+        AddressBook book;
+        book.succeeded(endpoint("1.1.1.1"), Identifier, 0);
+        book.learned(endpoint("2.2.2.2"));
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            book.attempted(endpoint("1.1.1.1"), 0);
+            book.attempted(endpoint("2.2.2.2"), 0);
+        }
+        TEST_REQUIRE(book.due(8, 60'000).empty());
+        book.forget_waits();
+        const auto due = book.due(8, 0);
+        TEST_REQUIRE(due.size() == 1 && due.front().host == "1.1.1.1");
+        TEST_REQUIRE_EQ(book.find(endpoint("2.2.2.2")).value().failures, std::uint32_t(5));
+    });
+
     tests.run("tried addresses come first", [] {
         AddressBook book;
         for (int index = 0; index < 20; ++index)
