@@ -358,9 +358,22 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
          first_saved_section_,
          cache_.section());
 
+    bool startup_incident_recorded = true;
+    if (mode_ == DagMode::Full && recovery_journal_->available()) {
+        if (const auto invalid = invalid_recent_storage(); invalid.has_value()) {
+            eCritical("[Dag] Local section storage failed startup verification at section {}", invalid.value());
+            startup_incident_recorded = recovery_journal_
+                                            ->record(invalid.value(),
+                                                     invalid.value(),
+                                                     "local-section-integrity",
+                                                     "dag-startup")
+                                            .has_value();
+        }
+    }
+
     const auto incidents = recovery_journal_->pending();
-    if (!recovery_journal_->available()) {
-        set_state_projection(StateProjectionStatus::Failed, cache_.section(), "recovery-journal-unavailable");
+    if (!recovery_journal_->available() || !startup_incident_recorded) {
+        set_state_projection(StateProjectionStatus::Failed, SectionId(-1), "recovery-journal-unavailable");
     } else if (!incidents.empty()) {
         auto verified_section = cache_.section();
         for (const auto &incident : incidents) {
@@ -1891,6 +1904,10 @@ bool Dag::save_transaction(const Transaction &transaction) {
     auto section = this->read_section(transaction.section());
 
     if (!section.has_value()) {
+        if (exists_section_file(transaction.section())) {
+            eWarning("[Dag] Refuse to overwrite unreadable section {}", transaction.section());
+            return false;
+        }
         const bool changes_existing_history = transaction.section() <= current_section_.load();
         // Create new section
         Section section { .id = transaction.section(), .transactions = { transaction } };
@@ -2318,10 +2335,62 @@ void Dag::reset_progressive_audit() {
     static_cast<void>(Utils::write_settings(settings));
 }
 
+std::optional<SectionId> Dag::invalid_recent_storage() const {
+    if (first_saved_section_ < SectionId(0)) {
+        return std::nullopt;
+    }
+
+    const auto tip        = current_section_.load();
+    const auto floor      = std::max(first_saved_section_, tip - SectionId(HOT_PACK_LAG - 1));
+    const auto boundary   = align_down20(floor);
+    const auto start      = std::max(first_saved_section_, boundary);
+    auto       interval   = start;
+    std::string hashes;
+    std::optional<std::string> previous_control;
+    for (auto id = start; id <= tip; ++id) {
+        const auto section = read_section(id);
+        if (!section.has_value() && exists_section_file(id)) {
+            return id;
+        }
+        if (section.has_value()
+            && std::ranges::any_of(section.value().transactions, [&](const Transaction &transaction) {
+                   const auto hash = transaction.hash();
+                   return transaction.section() != id
+                          || (hash != transaction.calculate_hash() && hash != transaction.calculate_hash_hex());
+               })) {
+            return id;
+        }
+
+        // Older stores omit empty sections. Closed controls still identify a missing nonempty section.
+        const auto input = section.has_value() && !section.value().transactions.empty()
+                               ? id.to_string() + section.value().calculate_hash()
+                               : id.to_string();
+        hashes += Utils::calculate_hash(input);
+
+        if (!is_aligned20(id)) {
+            continue;
+        }
+        const auto stored = section.has_value() ? section.value().control : std::nullopt;
+        if (stored.has_value() && (id == SectionId(0) || previous_control.has_value())) {
+            auto expected = Utils::calculate_hash(hashes);
+            if (previous_control.has_value()) {
+                expected = Utils::calculate_hash(previous_control.value() + expected);
+            }
+            if (stored.value() != network_control(id, expected)) {
+                return interval;
+            }
+        }
+        previous_control = stored;
+        hashes.clear();
+        interval = id + SectionId(1);
+    }
+    return std::nullopt;
+}
+
 std::optional<SectionId> Dag::invalid_control_in_window(const SectionId &from, const SectionId &to) {
     for (SectionId control_id = align_down20(from); control_id <= to; control_id += CONTROL_INTERVAL) {
-        const auto stored = read_control(control_id);
-        if (!stored.has_value()) {
+        const auto stored = read_section(control_id);
+        if (!stored.has_value() || !stored.value().control.has_value()) {
             return control_id;
         }
 
@@ -2339,13 +2408,13 @@ std::optional<SectionId> Dag::invalid_control_in_window(const SectionId &from, c
 
         auto expected = Utils::calculate_hash(section_hashes);
         if (control_id != SectionId(0)) {
-            const auto previous = read_control(control_id - CONTROL_INTERVAL);
-            if (!previous.has_value()) {
+            const auto previous = read_section(control_id - CONTROL_INTERVAL);
+            if (!previous.has_value() || !previous.value().control.has_value()) {
                 return interval_from;
             }
-            expected = Utils::calculate_hash(previous->control + expected);
+            expected = Utils::calculate_hash(previous.value().control.value() + expected);
         }
-        if (stored->control != network_control(control_id, expected)) {
+        if (stored.value().control.value() != network_control(control_id, expected)) {
             return interval_from;
         }
     }

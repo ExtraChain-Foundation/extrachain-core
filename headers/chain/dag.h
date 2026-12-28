@@ -1150,6 +1150,7 @@ private:
     void                     commit_progressive_audit();
     void                     clear_pending_progressive_audit();
     void                     reset_progressive_audit();
+    std::optional<SectionId> invalid_recent_storage() const;
     std::optional<SectionId> invalid_control_in_window(const SectionId &from, const SectionId &to);
     std::optional<std::map<SectionId, std::string>> collect_repair_vote(
         const std::pair<SectionId, SectionId>  &range,

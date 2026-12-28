@@ -8,8 +8,10 @@
 
 #include "chain/actor.h"
 #include "chain/chain_index.h"
+#include "chain/control_index.h"
 #include "chain/dag.h"
 #include "chain/dag_recovery.h"
+#include "chain/hot_section_store.h"
 #include "consensus/consensus_protocol.h"
 #include "core/extrachain_node.h"
 #include "managers/account_controller.h"
@@ -36,9 +38,94 @@ namespace {
         MessageType message_type = MessageType::Custom;
         std::size_t responses    = 0;
     };
+
+    void verify_storage_startup(std::string_view scenario, const std::filesystem::path &home) {
+        std::filesystem::current_path(home);
+        auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+        node->process();
+        const auto projection = node->dag()->state_projection();
+        DagRecoveryJournal journal(ChainConst::DAG_RECOVERY_DATABASE);
+        const auto incidents = journal.pending();
+        if (scenario == "clean") {
+            TEST_REQUIRE_EQ(projection.status, StateProjectionStatus::Ready);
+            TEST_REQUIRE(incidents.empty());
+        } else {
+            TEST_REQUIRE_EQ(projection.status, StateProjectionStatus::RepairPending);
+            TEST_REQUIRE_EQ(projection.reason, std::string("local-section-integrity"));
+            TEST_REQUIRE_EQ(incidents.size(), std::size_t(1));
+            const SectionId damaged_section(scenario == "control" ? 1 : 21);
+            TEST_REQUIRE_EQ(incidents.front().first_section, damaged_section);
+            TEST_REQUIRE_EQ(incidents.front().last_section, damaged_section);
+        }
+
+        if (scenario == "unreadable-tail") {
+            Transaction transaction;
+            transaction.set_section(SectionId(21));
+            TEST_REQUIRE(!node->dag()->save_transaction(transaction));
+            TEST_REQUIRE(!node->dag()->read_section(SectionId(21)).has_value());
+        }
+        node->cleanUp();
+    }
+
+    void check_storage_restarts(const std::filesystem::path &executable, const std::filesystem::path &test_path) {
+        const auto original_path = std::filesystem::current_path();
+        const auto control_zero  = Utils::calculate_hash(Utils::calculate_hash("0"));
+        std::string section_hashes;
+        for (auto id = SectionId(1); id <= SectionId(20); ++id) {
+            section_hashes += Utils::calculate_hash(id.to_string());
+        }
+        const auto control_twenty = Utils::calculate_hash(control_zero + Utils::calculate_hash(section_hashes));
+
+        Actor<KeyPrivate> sender;
+        sender.create(ActorType::User);
+        Transaction transaction;
+        transaction.set_sender(sender.id());
+        transaction.set_receiver(sender.id());
+        transaction.set_token(sender.id());
+        transaction.set_type(TransactionType::Reward);
+        transaction.set_section(SectionId(21));
+        transaction.set_amount(BigNumberFloat("1.00"));
+        TEST_REQUIRE(transaction.sign(sender));
+        const auto corrupted = [&] {
+            auto copy = transaction;
+            copy.set_amount(BigNumberFloat("2.00"));
+            return copy;
+        }();
+
+        for (const std::string scenario : { "clean", "control", "unreadable-tail", "altered-tail" }) {
+            const auto home = test_path / scenario;
+            std::filesystem::create_directories(home);
+            std::filesystem::current_path(home);
+            {
+                HotSectionStore store(std::filesystem::path(ChainConst::DAG_HOT_FOLDER) / "HotSections.db");
+                ControlIndex    index(nullptr);
+                const Section   genesis { .id = SectionId(0), .control = control_zero };
+                const Section   boundary { .id = SectionId(20),
+                                           .control = scenario == "control" ? std::string(64, 'b')
+                                                                            : control_twenty };
+                const Section   tip { .id = SectionId(21),
+                                      .transactions = { scenario == "altered-tail" ? corrupted : transaction } };
+                TEST_REQUIRE(store.commit_batch(
+                    { { genesis.id, Json::serialize(genesis) },
+                      { boundary.id, Json::serialize(boundary) },
+                      { tip.id, scenario == "unreadable-tail" ? "malformed" : Json::serialize(tip) } },
+                    std::pair { genesis.id, tip.id }));
+                index.put(genesis.id, control_zero);
+                index.put(boundary.id, control_twenty);
+            }
+            const auto command = '"' + executable.string() + "\" --verify-storage-startup " + scenario + " \""
+                                 + home.string() + '"';
+            TEST_REQUIRE_EQ(std::system(command.c_str()), 0);
+        }
+        std::filesystem::current_path(original_path);
+    }
 } // namespace
 
 int main(int argc, char *argv[]) {
+    if (argc == 4 && std::string_view(argv[1]) == "--verify-storage-startup") {
+        verify_storage_startup(argv[2], argv[3]);
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--verify-cache-restart") {
         std::filesystem::current_path(argv[2]);
         auto recovered = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
@@ -62,6 +149,7 @@ int main(int argc, char *argv[]) {
         std::filesystem::temp_directory_path() / ("extrachain-dag-recovery-" + Utils::generate_random_hex(8));
     std::filesystem::create_directories(test_path);
     std::filesystem::current_path(test_path);
+    check_storage_restarts(executable_path, test_path);
 
     Actor<KeyPrivate> actor;
     actor.create(ActorType::User);
