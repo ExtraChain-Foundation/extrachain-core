@@ -396,7 +396,10 @@ public:
 
     std::optional<Actor<KeyPublic>> envelope_actor(const ActorId& actor_id);
 
-    bool verify_envelope(const MessageBody& message_body, std::string_view sign, const std::string& identifier);
+    bool verify_envelope(const MessageBody&      message_body,
+                         std::string_view        sign,
+                         const std::string&      identifier,
+                         const Actor<KeyPublic>* handshake_actor = nullptr);
 
     void message_received(const std::string& message, const std::string& ip, const std::string& identifier);
 
@@ -470,6 +473,7 @@ public:
     void              set_public_ip(const std::string& newPublic_ip, const std::string& reporter = {});
 
     [[nodiscard]] ActorId     local_network_id() const override;
+    [[nodiscard]] bool                                  defer_network_id_adoption() const override;
     void                      adopt_network_id(const ActorId& network_id) override;
     [[nodiscard]] std::string local_node_identifier() const override;
     [[nodiscard]] DfsMode     local_dfs_mode() const override;

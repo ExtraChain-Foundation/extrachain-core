@@ -11,6 +11,7 @@
 #include "consensus/shadow_consensus.h"
 
 #include <chrono>
+#include <fstream>
 
 #include <fmt/format.h>
 
@@ -24,12 +25,15 @@
 #include "utils/exc_logs.h"
 #include "utils/file_io.h"
 #include "utils/hash.h"
+#include "utils/msgpack_limits.h"
 #include "utils/serialization.h"
 
 namespace ExtraChain::Consensus {
     namespace {
         constexpr std::string_view IdentityFile      = "identity.msgpack";
         constexpr std::string_view StartDocumentFile = "start.msgpack";
+        constexpr std::size_t      MaximumStartDocumentBytes   = 24 * 1024 * 1024;
+        constexpr std::size_t      MaximumStartDocumentObjects = 128 * 1024;
         constexpr std::string_view EpochHistoryFile  = "epoch-history.msgpack";
         // The hash of the epoch history this node checked or wrote: each start checked again the proof of every
         // epoch end, 4.7 s of a phone at epoch 97 and an epoch more each hour
@@ -115,6 +119,46 @@ namespace ExtraChain::Consensus {
         }
 
         constexpr std::string_view StartHashFile = "start-document.hash";
+
+        std::expected<std::string, ConsensusError> read_bounded_file(const std::filesystem::path& path,
+                                                                     std::size_t                  maximum_bytes) {
+            std::ifstream input(path, std::ios::binary | std::ios::ate);
+            if (!input)
+                return std::unexpected(ConsensusError::StorageUnavailable);
+            const auto size = input.tellg();
+            if (size < 0)
+                return std::unexpected(ConsensusError::StorageFailure);
+            if (size > static_cast<std::streamoff>(maximum_bytes))
+                return std::unexpected(ConsensusError::DataTooLarge);
+            std::string bytes(static_cast<std::size_t>(size), '\0');
+            input.seekg(0);
+            if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))
+                || input.peek() != std::char_traits<char>::eof() || input.bad())
+                return std::unexpected(ConsensusError::StorageFailure);
+            return bytes;
+        }
+
+        std::expected<StartDocumentV1, ConsensusError> read_pinned_start(const std::filesystem::path& directory,
+                                                                         const ActorId&               network_id) {
+            const auto bytes = read_bounded_file(directory / StartDocumentFile, MaximumStartDocumentBytes);
+            if (!bytes.has_value())
+                return std::unexpected(bytes.error());
+            return verify_pinned_start(bytes.value(), network_id);
+        }
+
+        std::expected<bool, ConsensusError> pinned_profile_marker(const std::filesystem::path& directory) {
+            const auto      marker = directory / StartHashFile;
+            std::error_code error;
+            const auto      exists = std::filesystem::exists(marker, error);
+            if (error)
+                return std::unexpected(ConsensusError::StorageFailure);
+            if (!exists)
+                return false;
+            const auto stored = read_bounded_file(marker, pinned_start_hash().size());
+            if (!stored.has_value() || stored.value() != pinned_start_hash())
+                return std::unexpected(ConsensusError::InvalidEpoch);
+            return true;
+        }
 
         // The hash of the start document that the epoch history of the folder begins with
         std::optional<std::string> history_start(const std::filesystem::path& directory,
@@ -282,27 +326,28 @@ namespace ExtraChain::Consensus {
                    && validators.epoch_duration_ms == start.stake.epoch_duration_ms;
         }
 
+        bool matches_initial_epoch(const StartDocumentV1& start, const EpochStartV1& first) {
+            const auto sets = start_validator_sets(start);
+            if (!sets.has_value())
+                return false;
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            if (!ValidatorSetView::create(first.validators).has_value()
+                || !ValidatorSetView::create(first.next_validators).has_value())
+                return false;
+#endif
+            return !first.previous_end.has_value()
+                   && hash_validator_set(first.validators) == hash_validator_set(sets.value().first)
+                   && hash_validator_set(first.next_validators) == hash_validator_set(sets.value().second)
+                   && hash_epoch_bootstrap(first.bootstrap)
+                          == hash_epoch_bootstrap(make_start_bootstrap(start, sets.value().first));
+        }
+
         // Each entry continues the previous one: the final last block of the previous epoch names the
         // participants of this one, and its proof holds under the previous participants.
         std::expected<void, ConsensusError> verify_history(const StartDocumentV1&           start,
                                                            const std::vector<EpochStartV1>& history) {
-            const auto sets = start_validator_sets(start);
-            if (!sets.has_value() || history.empty()) {
+            if (history.empty() || !matches_initial_epoch(start, history.front()))
                 return std::unexpected(ConsensusError::InvalidEpoch);
-            }
-            const auto& first = history.front();
-#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-            if (!ValidatorSetView::create(first.validators).has_value()
-                || !ValidatorSetView::create(first.next_validators).has_value())
-                return std::unexpected(ConsensusError::InvalidEpoch);
-#endif
-            if (first.previous_end.has_value()
-                || hash_validator_set(first.validators) != hash_validator_set(sets.value().first)
-                || hash_validator_set(first.next_validators) != hash_validator_set(sets.value().second)
-                || hash_epoch_bootstrap(first.bootstrap)
-                       != hash_epoch_bootstrap(make_start_bootstrap(start, sets.value().first))) {
-                return std::unexpected(ConsensusError::InvalidEpoch);
-            }
             const auto start_hash = hash_start_document(start);
             for (std::size_t index = 1; index < history.size(); ++index) {
                 const auto& previous = history[index - 1];
@@ -370,6 +415,32 @@ namespace ExtraChain::Consensus {
         }
     } // namespace
 
+    std::string_view pinned_start_hash() {
+        return Builtin::start_document_hash;
+    }
+
+    std::expected<StartDocumentV1, ConsensusError> verify_pinned_start(std::string_view bytes,
+                                                                       const ActorId&   network_id) {
+        if (pinned_start_hash().empty())
+            return std::unexpected(ConsensusError::InvalidProtocol);
+        if (bytes.size() > MaximumStartDocumentBytes)
+            return std::unexpected(ConsensusError::DataTooLarge);
+        if (!MessagePack::has_bounded_structure(bytes, MaximumStartDocumentObjects, MaximumCommitteeSize, 16))
+            return std::unexpected(ConsensusError::InvalidProtocol);
+        auto start = MessagePack::deserialize<StartDocumentV1>(bytes);
+        if (!start.has_value() || MessagePack::serialize(start.value()) != bytes)
+            return std::unexpected(ConsensusError::InvalidProtocol);
+        if (!network_id.is_zero() && start.value().network_id != network_id)
+            return std::unexpected(ConsensusError::InvalidNetwork);
+        if (hash_start_document(start.value()) != pinned_start_hash())
+            return std::unexpected(ConsensusError::InvalidRoot);
+        // start_validator_sets also runs verify_start_document.
+        const auto sets = start_validator_sets(start.value());
+        if (!sets.has_value())
+            return std::unexpected(sets.error());
+        return std::move(start.value());
+    }
+
     std::optional<StartDocumentV1> builtin_start_document(const ActorId& network_id) {
         auto document = carried_start_document();
         if (!document.has_value() || document.value().network_id != network_id)
@@ -394,6 +465,12 @@ namespace ExtraChain::Consensus {
 
     std::optional<StartDocumentV1> ShadowConsensus::start_document(const std::filesystem::path& directory,
                                                                    const ActorId&               network_id) {
+        if (!pinned_start_hash().empty()) {
+            auto installed = read_pinned_start(directory, network_id);
+            if (!installed.has_value())
+                return std::nullopt;
+            return std::move(installed.value());
+        }
         if (auto builtin = builtin_start_document(network_id); builtin.has_value()) {
             return builtin;
         }
@@ -407,6 +484,23 @@ namespace ExtraChain::Consensus {
 
     std::expected<ActorId, ConsensusError> ShadowConsensus::installed_network(
         const std::filesystem::path& directory) {
+        if (!pinned_start_hash().empty()) {
+            const auto start = read_pinned_start(directory, ActorId {});
+            if (!start.has_value())
+                return std::unexpected(start.error());
+            const auto marker = pinned_profile_marker(directory);
+            if (!marker.has_value())
+                return std::unexpected(marker.error());
+            std::error_code error;
+            if (std::filesystem::exists(directory / EpochHistoryFile, error)) {
+                const auto history = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
+                if (!history.has_value() || history->empty() || !matches_initial_epoch(*start, history->front()))
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+            }
+            if (error)
+                return std::unexpected(ConsensusError::StorageFailure);
+            return start.value().network_id;
+        }
         const auto start = read_document<StartDocumentV1>(directory / StartDocumentFile);
         if (!start.has_value()) {
             // A node that has not learned its network yet takes the network of the built-in document.
@@ -422,24 +516,40 @@ namespace ExtraChain::Consensus {
         const std::filesystem::path&       directory,
         const ActorId&                     network_id,
         ConsensusEngine::ProposalValidator proposal_validator) {
-        auto start = start_document(directory, network_id);
-        if (!start.has_value()) {
-            return std::unexpected(ConsensusError::StorageUnavailable);
-        }
-        const auto start_hash = hash_start_document(start.value());
+        const auto pinned = !pinned_start_hash().empty();
+        auto       start  = [&]() -> std::expected<StartDocumentV1, ConsensusError> {
+            if (pinned)
+                return read_pinned_start(directory, network_id);
+            auto document = start_document(directory, network_id);
+            if (!document.has_value())
+                return std::unexpected(ConsensusError::StorageUnavailable);
+            return std::move(document.value());
+        }();
+        if (!start.has_value())
+            return std::unexpected(start.error());
+
+        const auto start_hash       = hash_start_document(start.value());
+        bool       write_pin_marker = false;
+        if (pinned) {
+            const auto marker = pinned_profile_marker(directory);
+            if (!marker.has_value())
+                return std::unexpected(marker.error());
+            write_pin_marker = !marker.value();
+        } else {
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-        const auto known = history_start(directory, start.value(), start_hash);
-        if (!matches_local_start(directory, start.value(), known, start_hash)) {
-            eWarning("[Shadow] Start document does not match local history or final state");
-            return std::unexpected(ConsensusError::InvalidEpoch);
-        }
+            const auto known = history_start(directory, start.value(), start_hash);
+            if (!matches_local_start(directory, start.value(), known, start_hash)) {
+                eWarning("[Shadow] Start document does not match local history or final state");
+                return std::unexpected(ConsensusError::InvalidEpoch);
+            }
 #endif
-        set_aside_foreign_files(directory, start.value().network_id);
+            set_aside_foreign_files(directory, start.value().network_id);
 #ifndef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-        const auto known = history_start(directory, start.value(), start_hash);
+            const auto known = history_start(directory, start.value(), start_hash);
 #endif
-        if (!set_aside_old_chain(directory, start.value(), known, start_hash))
-            return std::unexpected(ConsensusError::StorageFailure);
+            if (!set_aside_old_chain(directory, start.value(), known, start_hash))
+                return std::unexpected(ConsensusError::StorageFailure);
+        }
         std::vector<EpochStartV1> history;
         std::optional<std::string> history_hash;
         bool                       checked = false;
@@ -456,6 +566,8 @@ namespace ExtraChain::Consensus {
             history_hash = Utils::calculate_hash(bytes.value());
             const auto mark = FileIo::read_all(directory / CheckedHistoryFile);
             checked         = mark.has_value() && mark.value() == history_hash.value();
+            if (pinned && checked && (history.empty() || !matches_initial_epoch(start.value(), history.front())))
+                return std::unexpected(ConsensusError::InvalidEpoch);
         } else {
             const auto sets = start_validator_sets(start.value());
             if (!sets.has_value()) {
@@ -497,6 +609,8 @@ namespace ExtraChain::Consensus {
         if (!initialized.has_value()) {
             return std::unexpected(initialized.error());
         }
+        if (write_pin_marker && !FileIo::write_atomic(directory / StartHashFile, start_hash).has_value())
+            return std::unexpected(ConsensusError::StorageFailure);
         return std::unique_ptr<ShadowConsensus>(new ShadowConsensus(directory,
                                                                     std::move(start.value()),
                                                                     std::move(engine),
@@ -561,10 +675,39 @@ namespace ExtraChain::Consensus {
     std::expected<void, ConsensusError> ShadowConsensus::write_start_document(
         const std::filesystem::path& directory,
         const StartDocumentV1&       start) {
-        if (!verify_start_document(start) || builtin_start_document(start.network_id).has_value()) {
+        const auto      pinned = !pinned_start_hash().empty();
+        std::error_code error;
+        if (pinned) {
+            const auto verified = verify_pinned_start(MessagePack::serialize(start), start.network_id);
+            if (!verified.has_value())
+                return std::unexpected(verified.error());
+            const auto marker = pinned_profile_marker(directory);
+            if (!marker.has_value())
+                return std::unexpected(marker.error());
+
+            const auto installed = std::filesystem::exists(directory / StartDocumentFile, error);
+            if (error)
+                return std::unexpected(ConsensusError::StorageFailure);
+            if (installed) {
+                const auto existing = read_pinned_start(directory, start.network_id);
+                if (!existing.has_value())
+                    return std::unexpected(existing.error());
+                return {};
+            }
+
+            const auto history_path = directory / EpochHistoryFile;
+            const auto has_history  = std::filesystem::exists(history_path, error);
+            if (error)
+                return std::unexpected(ConsensusError::StorageFailure);
+            if (has_history) {
+                const auto history = read_document<std::vector<EpochStartV1>>(history_path);
+                if (!history.has_value() || history.value().empty()
+                    || !matches_initial_epoch(start, history.value().front()))
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+            }
+        } else if (!verify_start_document(start) || builtin_start_document(start.network_id).has_value()) {
             return std::unexpected(ConsensusError::InvalidProtocol);
         }
-        std::error_code error;
         std::filesystem::create_directories(directory, error);
         if (error) {
             return std::unexpected(ConsensusError::StorageUnavailable);

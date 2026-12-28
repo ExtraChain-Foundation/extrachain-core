@@ -49,6 +49,42 @@ namespace {
         if (scenario == "clean") {
             TEST_REQUIRE_EQ(projection.status, StateProjectionStatus::Ready);
             TEST_REQUIRE(incidents.empty());
+
+            using ExtraChain::Consensus::ConsensusError;
+            const auto absent = node->dag()->verify_shadow_boundary(SectionId(20), "root");
+            TEST_REQUIRE(!absent.has_value());
+            TEST_REQUIRE_EQ(absent.error(), ConsensusError::BootstrapIncomplete);
+
+            Actor<KeyPrivate> signer;
+            signer.create(ActorType::User);
+            Transaction tx;
+            tx.set_sender(signer.id());
+            tx.set_receiver(signer.id());
+            tx.set_token(signer.id());
+            tx.set_type(TransactionType::Genesis);
+            tx.set_section(SectionId(0));
+            TEST_REQUIRE(tx.sign(signer));
+            const Section   genesis { .id = SectionId(0), .transactions = { tx }, .control = "stale-control" };
+            HotSectionStore store(std::filesystem::path(ChainConst::DAG_HOT_FOLDER) / "HotSections.db");
+            TEST_REQUIRE(store.put(genesis.id, Json::serialize(genesis)));
+
+            const auto  zero = Utils::calculate_hash(Utils::calculate_hash("0" + genesis.calculate_hash()));
+            std::string hashes;
+            for (auto id = SectionId(1); id <= SectionId(20); ++id) {
+                hashes += Utils::calculate_hash(id.to_string());
+            }
+            const auto root = Utils::calculate_hash(zero + Utils::calculate_hash(hashes));
+            TEST_REQUIRE(node->dag()->verify_shadow_boundary(SectionId(20), root).has_value());
+            const auto partial = node->dag()->verify_shadow_boundary(SectionId(40), root);
+            TEST_REQUIRE(!partial.has_value());
+            TEST_REQUIRE_EQ(partial.error(), ConsensusError::BootstrapIncomplete);
+
+            tx.set_timestamp(tx.timestamp() + 1);
+            TEST_REQUIRE(
+                store.put(genesis.id, Json::serialize(Section { .id = genesis.id, .transactions = { tx } })));
+            const auto damaged = node->dag()->verify_shadow_boundary(SectionId(20), root);
+            TEST_REQUIRE(!damaged.has_value());
+            TEST_REQUIRE_EQ(damaged.error(), ConsensusError::InvalidRoot);
         } else {
             TEST_REQUIRE_EQ(projection.status, StateProjectionStatus::RepairPending);
             TEST_REQUIRE_EQ(projection.reason, std::string("local-section-integrity"));

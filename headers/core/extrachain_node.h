@@ -485,6 +485,7 @@ namespace ExtraChain::Core {
         void dagSyncCheck();
         /** @brief Start Shadow certification, or wait while the legacy history is short of the boundary. */
         void activate_consensus();
+        void start_peer_sync(const std::string& ip, const std::string& identifier);
         /** @brief Light and full modes run the consensus differently: a new DAG mode restarts it */
         void restart_consensus();
 

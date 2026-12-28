@@ -91,7 +91,9 @@ Then it writes `consensus/start.msgpack` into each participant directory.
 ## 4. Distribute and start
 
 Copy `homes/v<i>/consensus/start.msgpack` to `consensus/` inside participant `i`'s data directory.
-Each observer receives only `start.msgpack`. To make clients that need no document, put the same
+For [public clients with a pinned hash](RESERVE_ROTATION.md#public-clients-with-a-pinned-start-hash),
+seed independent Full nodes and let observers fetch the verified document.
+For manual distribution, each observer receives only `start.msgpack`. To make clients that need no document, put the same
 file into `resources/consensus/test-network/start.msgpack` of the Core build. Check each copy:
 
 ```sh

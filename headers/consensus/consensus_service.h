@@ -204,6 +204,11 @@ namespace ExtraChain::Consensus {
         void               resend_local_intents();
         // Asks a validator again when the final height has not moved for a minute or final heights lack batches
         void               retry_stalled_sync();
+        [[nodiscard]] bool waiting_for_start() const noexcept {
+            return waiting_for_start_.load();
+        }
+        // Called on the node serial executor at login and on the sync timer.
+        bool prepare_pinned_start();
         // An observer asks for and checks the batch of a candidate once a certificate or a later block names it: a
         // phone took about three candidates a height and applied one. On in the applications, off on nodes; empty
         // is that
@@ -509,6 +514,16 @@ namespace ExtraChain::Consensus {
         bool                                                          light_base_lost_ = false;
         mutable BalanceJournal                                        balance_journal_;
         std::filesystem::path                                         directory_;
+        std::atomic_bool                                              waiting_for_start_ { false };
+        std::string                                                   start_request_peer_;
+        std::string                                                   start_request_id_;
+        std::chrono::steady_clock::time_point                         start_retry_at_ {};
+        std::chrono::steady_clock::time_point                         start_reply_at_ {};
+        void                                                          receive_start_document(MessageType        type,
+                                                                                             MessageStatus      status,
+                                                                                             const std::string& serialized,
+                                                                                             const Responder&   responder,
+                                                                                             std::string_view   peer);
         std::unique_ptr<ShadowConsensus>                              consensus_;
         // Activation DAG section of installed Finality documents that are not active yet.
         std::optional<std::uint64_t>                                  pending_activation_section_;

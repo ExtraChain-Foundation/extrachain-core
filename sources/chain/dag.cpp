@@ -601,6 +601,9 @@ void Dag::schedule_watchdog_tick() {
 
 void Dag::watchdog_tick() {
     watchdog_tick_pending_.store(false);
+    if (waiting_for_start()) {
+        return;
+    }
     if (!started_.load()) {
         return;
     }
@@ -843,13 +846,18 @@ void Dag::close_legacy_admission() noexcept {
     legacy_admission_closed_.store(true, std::memory_order_release);
 }
 
+bool Dag::waiting_for_start() const noexcept {
+    const auto *consensus = node->consensus();
+    return consensus != nullptr && consensus->waiting_for_start();
+}
+
 bool Dag::legacy_admission_closed() const noexcept {
-    return legacy_admission_closed_.load(std::memory_order_acquire)
+    return waiting_for_start() || legacy_admission_closed_.load(std::memory_order_acquire)
            || shadow_transition_sealed_.load(std::memory_order_acquire);
 }
 
 bool Dag::should_queue_network_transaction() {
-    return mode_ == DagMode::Full
+    return !waiting_for_start() && mode_ == DagMode::Full
            && (status_ == DagStatus::Ready || cached_txs_size() < node->runtime_limits().sync_transactions);
 }
 
@@ -885,7 +893,8 @@ StateProjectionSnapshot Dag::state_projection() const {
 }
 
 bool Dag::state_projection_ready() const {
-    return state_projection_status_.load(std::memory_order_acquire) == StateProjectionStatus::Ready;
+    return !waiting_for_start()
+           && state_projection_status_.load(std::memory_order_acquire) == StateProjectionStatus::Ready;
 }
 
 SectionId Dag::first_saved_section() {
@@ -1440,6 +1449,64 @@ std::optional<Section> Dag::read_section_unlocked(const SectionId &section_id, b
     return std::nullopt;
 }
 
+std::expected<void, ExtraChain::Consensus::ConsensusError> Dag::verify_shadow_boundary(
+    const SectionId &boundary,
+    std::string_view expected_root) const {
+    using ExtraChain::Consensus::ConsensusError;
+
+    if (boundary < SectionId(0) || !is_aligned20(boundary) || expected_root.empty()) {
+        return std::unexpected(ConsensusError::InvalidRoot);
+    }
+    const auto revision = history_revision();
+    if (current_section_.load() < boundary) {
+        return std::unexpected(ConsensusError::BootstrapIncomplete);
+    }
+
+    std::string                  control;
+    std::map<SectionId, Section> sections;
+    SectionId                    read_through(-1);
+    for (SectionId start(0); start <= boundary;) {
+        const auto  end = control_interval_end(start);
+        std::string hashes;
+        for (auto id = start; id <= end; ++id) {
+            if (id > read_through) {
+                read_through = std::min(boundary, id + Pack::SECTIONS_PER_FRAME - 1);
+                sections     = read_section_batch(id, read_through);
+            }
+            const auto section = sections.find(id);
+            if (section == sections.end() && exists_section_file(id)) {
+                return std::unexpected(ConsensusError::DataUnavailable);
+            }
+            const bool empty = section == sections.end() || section->second.transactions.empty();
+            if (id == SectionId(0) && empty) {
+                return std::unexpected(ConsensusError::BootstrapIncomplete);
+            }
+            if (!empty && std::ranges::any_of(section->second.transactions, [&](const Transaction &transaction) {
+                    const auto hash = transaction.hash();
+                    return transaction.section() != id
+                           || (hash != transaction.calculate_hash() && hash != transaction.calculate_hash_hex());
+                })) {
+                return std::unexpected(ConsensusError::InvalidRoot);
+            }
+
+            // Legacy stores may omit empty sections. The pinned control still commits to each position.
+            const auto input = empty ? id.to_string() : id.to_string() + section->second.calculate_hash();
+            hashes += Utils::calculate_hash(input);
+        }
+        auto interval = Utils::calculate_hash(hashes);
+        control =
+            network_control(end, start == SectionId(0) ? interval : Utils::calculate_hash(control + interval));
+        start = end + SectionId(1);
+    }
+    if (revision != history_revision()) {
+        return std::unexpected(ConsensusError::NotReady);
+    }
+    if (control != expected_root) {
+        return std::unexpected(ConsensusError::InvalidRoot);
+    }
+    return {};
+}
+
 std::expected<SectionId, ExtraChain::Consensus::ConsensusError> Dag::prepare_shadow_activation(
     std::optional<SectionId> requested_boundary) {
     using ExtraChain::Consensus::ConsensusError;
@@ -1614,6 +1681,9 @@ bool Dag::exists_section_file(const SectionId &section_id) const {
 }
 
 std::optional<bool> Dag::write_section(const Section &section) {
+    if (waiting_for_start()) {
+        return std::nullopt;
+    }
     // Deliberately no flush_admission() here: this is called with save_mutex_ already
     // held (save_transaction takes it around the whole read-insert-write cycle), and
     // waiting for the admission queue to drain while holding it is a deadlock.
@@ -1889,6 +1959,9 @@ SectionDiff Dag::calculate_section_diff(const Section &old_section, const Sectio
 }
 
 bool Dag::save_transaction(const Transaction &transaction) {
+    if (waiting_for_start()) {
+        return false;
+    }
     // Quiet the admission pipeline BEFORE taking save_mutex_, never while holding it:
     // the admission worker itself calls save_transaction and so waits for this very
     // mutex, and waiting for it to drain from inside the lock deadlocks both. This used
@@ -1987,6 +2060,9 @@ bool Dag::save_transaction(const Transaction &transaction) {
 }
 
 bool Dag::local_remove_transaction(const SectionId &section_id, const std::string &hash) {
+    if (waiting_for_start()) {
+        return false;
+    }
     cache_.invalidate_live_balances();
     std::lock_guard<std::recursive_mutex> save_lock(save_mutex_);
     auto                                  section = this->read_section(section_id);
@@ -4168,6 +4244,9 @@ std::optional<std::pair<SectionId, std::string>> Dag::search_duplicate_by_sender
 //
 
 void Dag::start_sync() {
+    if (waiting_for_start()) {
+        return;
+    }
     std::lock_guard sync_lock(sync_last_info_mutex_);
     if (status_ == DagStatus::Sync) {
         return;
@@ -4209,6 +4288,9 @@ void Dag::start_sync() {
 }
 
 void Dag::start_check() {
+    if (waiting_for_start()) {
+        return;
+    }
     if (mode_ == DagMode::Light) {
         Responder  peers(node->network());
         const auto known = node->network()->active_full_peer_identifiers();
@@ -4564,6 +4646,9 @@ void Dag::fit_file_sync_batch(std::size_t sections, std::size_t bytes) {
 }
 
 void Dag::network_file_sections_response(const std::string &compressed, const Responder &responder) {
+    if (waiting_for_start()) {
+        return;
+    }
     // The sync timeout is deliberately NOT cancelled here.
     //
     // It used to be, as the first statement of this function — before any of the
@@ -5019,6 +5104,9 @@ void Dag::request_file_sections(const SectionId &from,
                                 const SectionId &to,
                                 const Responder &responder,
                                 bool             repair_response) {
+    if (waiting_for_start()) {
+        return;
+    }
     if (mode_ == DagMode::Light) {
         eLog("[Dag] Skip file sections request: light mode");
         return;
@@ -5055,7 +5143,7 @@ bool Dag::matches_light_response(const Responder &responder) const {
 }
 
 void Dag::request_light(const Responder &responder, bool again) {
-    if (mode_ != DagMode::Light || responder.identifiers().empty()) {
+    if (waiting_for_start() || mode_ != DagMode::Light || responder.identifiers().empty()) {
         return;
     }
     const auto request = responder.with_new_message_id();
@@ -5162,6 +5250,9 @@ void Dag::network_request_legacy_light(const Responder &responder) {
 }
 
 void Dag::network_response_light(const std::string &serialized, const Responder &responder) {
+    if (waiting_for_start()) {
+        return;
+    }
     using namespace ExtraChain::Consensus;
     if (mode_ != DagMode::Light || serialized.empty() || serialized.size() > MaximumBalanceSnapshotBytes) {
         return;
@@ -5949,6 +6040,9 @@ void Dag::start_pack_sync(const Responder &responder) {
 }
 
 void Dag::network_pack_list_response(const PackList &list, const Responder &responder) {
+    if (waiting_for_start()) {
+        return;
+    }
     if (!pack_registry_)
         return;
 
@@ -6350,6 +6444,9 @@ void Dag::clear_pack_history_dirty() {
 }
 
 void Dag::network_pack_data_response(const PackData &data, const Responder &responder) {
+    if (waiting_for_start()) {
+        return;
+    }
     if (!pack_registry_)
         return;
 
@@ -6688,6 +6785,9 @@ void Dag::request_cache_snapshot(const Responder &responder) {
 // -----------------------------------------------------------------------------
 
 void Dag::try_pack_hot() {
+    if (waiting_for_start()) {
+        return;
+    }
     if (!pack_registry_)
         return;
     // A light chain holds the genesis and loose sections, no history: each start tried pack 0 and was refused
@@ -7641,6 +7741,9 @@ std::optional<std::string> Dag::hash_interval(const SectionId &from, const Secti
 }
 
 void Dag::start_control(Force force, Force qt_signals) {
+    if (waiting_for_start()) {
+        return;
+    }
     // for tests
     // generate_hash();
     // return;
@@ -7808,6 +7911,9 @@ void Dag::network_request_control_section(const DagControlRangeRequest &control_
 
 void Dag::network_control_range_response(const DagControlRangeResponse &control_response,
                                          const Responder               &responder) {
+    if (waiting_for_start()) {
+        return;
+    }
     const bool correlated = search_control_ && !search_control_message_id_.empty()
                             && responder.message_id() == search_control_message_id_;
     if (!correlated) {

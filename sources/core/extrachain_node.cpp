@@ -1052,10 +1052,38 @@ namespace ExtraChain::Core {
         return renames;
     }
 
+    void ExtraChainNode::start_peer_sync(const std::string& ip, const std::string& identifier) {
+        eLog("[WS] Start sync...");
+
+        if (!actors_broadcast_.empty()) {
+            auto actors_broadcast = actors_broadcast_;
+            actors_broadcast_.clear();
+
+            for (const auto& actor : actors_broadcast) {
+                network()->send_broadcast(actor, MessageType::NewActor);
+            }
+        }
+
+        Responder responder(network_service_.get());
+        responder.add_identifier(identifier);
+        actor_index_->request_actors_from(responder);
+
+        if (!actor_index_->is_prepare()) {
+            identifiers_after_actors_sync_.insert({ ip, identifier });
+            return;
+        }
+
+        dag_->start_check();
+
+        dfs_->sync(identifier);
+    }
+
     void ExtraChainNode::activate_consensus() {
         if (!consensus_service_) {
             return;
         }
+        if (consensus_service_->waiting_for_start() && !consensus_service_->prepare_pinned_start())
+            return;
         if (actor_index_->network_id().is_zero() && dag_->mode() != DagMode::Light) {
             // Before its genesis section the node only learns where the history without proofs ends; the
             // pending activation is then retried as the history grows
@@ -2945,6 +2973,20 @@ namespace ExtraChain::Core {
         if (dag_ == nullptr || !consensus_service_) {
             return;
         }
+        if (consensus_service_->waiting_for_start()) {
+            if (!consensus_service_->prepare_pinned_start())
+                return;
+            activate_consensus();
+            for (const auto& peer : network_service_->active_connection_identifiers()) {
+                const auto meta = network_service_->peer_meta_for(peer);
+                if (meta.has_value()
+                    && (meta->handshake_network_id.is_zero() || meta->handshake_network_id == network_id()))
+                    start_peer_sync({}, peer);
+            }
+            if (dag_->mode() == DagMode::Light)
+                dag_->start_check();
+            return;
+        }
         if (dag_->mode() != DagMode::Light) {
             consensus_service_->retry_stalled_sync();
         } else if (consensus_service_->light_refresh_due()) {
@@ -3156,29 +3198,8 @@ namespace ExtraChain::Core {
 
         core_connections_.emplace_back(network_service_->socket_activated_event().subscribe(
             [this](const std::string& ip, const std::string& identifier) {
-                eLog("[WS] Start sync...");
-
-                if (!actors_broadcast_.empty()) {
-                    auto actors_broadcast = actors_broadcast_;
-                    actors_broadcast_.clear();
-
-                    for (const auto& actor : actors_broadcast) {
-                        network()->send_broadcast(actor, MessageType::NewActor);
-                    }
-                }
-
-                Responder responder(network_service_.get());
-                responder.add_identifier(identifier);
-                actor_index_->request_actors_from(responder);
-
-                if (!actor_index_->is_prepare()) {
-                    identifiers_after_actors_sync_.insert({ ip, identifier });
-                    return;
-                }
-
-                dag_->start_check();
-
-                dfs_->sync(identifier);
+                if (!consensus_service_ || !consensus_service_->waiting_for_start())
+                    start_peer_sync(ip, identifier);
             }));
 
         core_connections_.emplace_back(network_service_->socket_ready_event().subscribe([this]() {

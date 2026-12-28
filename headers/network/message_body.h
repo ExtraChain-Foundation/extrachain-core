@@ -142,6 +142,8 @@ enum class MessageType {
     ConsensusIntentRequest      = 139, // Request: those of them that the receiver lacks
 
     ConsensusStorageReady        = 140,
+    ConsensusStartRequest        = 141,
+    ConsensusStartResponse       = 142,
 
     Unknown = 250
 };

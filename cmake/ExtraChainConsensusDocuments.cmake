@@ -1,8 +1,20 @@
-# The start documents that a build carries, as byte arrays: test-network/start.msgpack for a test build and
-# main-network/start.msgpack for a release build. A node of that network needs no document in its profile.
+# A public network build can pin the canonical start hash and obtain the document at runtime.
+set(EXTRACHAIN_START_DOCUMENT_HASH "" CACHE STRING
+    "Optional hash_start_document value (64 lowercase hexadecimal characters)")
+# Builds without a pin can carry the start documents as byte arrays.
 set(EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT "" CACHE FILEPATH
     "Optional start.msgpack for a SAFE_ROTATION test network")
 function(extrachain_generate_start_documents output_root documents_root)
+  set(pin "${EXTRACHAIN_START_DOCUMENT_HASH}")
+  if(NOT pin STREQUAL "")
+    string(LENGTH "${pin}" pin_length)
+    if(NOT pin_length EQUAL 64 OR NOT pin MATCHES "^[0-9a-f]+$")
+      message(FATAL_ERROR "EXTRACHAIN_START_DOCUMENT_HASH must contain 64 lowercase hexadecimal characters")
+    endif()
+    if(NOT "${EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT}" STREQUAL "")
+      message(FATAL_ERROR "EXTRACHAIN_START_DOCUMENT_HASH and EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT are mutually exclusive")
+    endif()
+  endif()
   if(NOT "${EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT}" STREQUAL "")
     if(NOT EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION OR NOT EXTRACHAIN_TEST_NETWORK)
       message(FATAL_ERROR "An experimental start document requires SAFE_ROTATION and EXTRACHAIN_TEST_NETWORK")
@@ -15,9 +27,12 @@ function(extrachain_generate_start_documents output_root documents_root)
       message(FATAL_ERROR "The experimental start document is empty")
     endif()
   endif()
-  set(content "#pragma once\n#include <array>\n// Generated from ${documents_root}\nnamespace ExtraChain::Consensus::Builtin {\n")
+  set(content "#pragma once\n#include <array>\n#include <string_view>\nnamespace ExtraChain::Consensus::Builtin {\n")
+  string(APPEND content "inline constexpr std::string_view start_document_hash = \"${pin}\";\n")
   foreach(network IN ITEMS test-network main-network experimental)
-    if(network STREQUAL "experimental")
+    if(NOT pin STREQUAL "")
+      set(document "")
+    elseif(network STREQUAL "experimental")
       set(document "${EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT}")
     else()
       set(document "${documents_root}/${network}/start.msgpack")

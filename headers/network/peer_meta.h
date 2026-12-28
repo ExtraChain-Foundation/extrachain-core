@@ -25,10 +25,13 @@
 #include <string>
 #include <string_view>
 
+#include "chain/actor.h"
+
 inline constexpr std::string_view DAG_TX_BATCH_CAPABILITY     = "dag_tx_batch_v1";
 inline constexpr std::string_view TOKEN_MIGRATION_CAPABILITY  = "contract_token_migration_v1";
 inline constexpr std::string_view DAG_REPAIR_CAPABILITY       = "dag_repair_v1";
 inline constexpr std::string_view SHADOW_RELAY_CAPABILITY     = "shadow_relay_v1";
+inline constexpr std::string_view SHADOW_START_CAPABILITY         = "shadow_start_v1";
 inline constexpr std::string_view SHADOW_STORAGE_READY_CAPABILITY = "shadow_storage_ready_v1";
 inline constexpr std::string_view WALLET_HISTORY_CAPABILITY   = "wallet_history_v1";
 inline constexpr std::string_view TRANSFER_FEED_CAPABILITY       = "transfer_feed_v1";
@@ -74,6 +77,8 @@ struct PeerMeta {
     DfsMode                    dfs_mode = DfsMode::Full;
     bool                       authenticated   = false;
     bool                       update_required = false;
+    std::optional<Actor<KeyPublic>> handshake_actor;
+    ActorId                         handshake_network_id;
     // socket_mode lives on SocketService itself — not duplicated here to avoid
     // dragging the Qt-heavy isocket_service.h into every handler that reads PeerMeta.
 
@@ -118,5 +123,10 @@ struct PeerMeta {
 
     bool supports_shadow_consensus() const {
         return !update_required && capabilities.contains(std::string(SHADOW_CONSENSUS_CAPABILITY));
+    }
+
+    bool supports_shadow_start() const {
+        return authenticated && supports_shadow_consensus()
+               && capabilities.contains(std::string(SHADOW_START_CAPABILITY));
     }
 };

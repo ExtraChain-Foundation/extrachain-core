@@ -11,6 +11,8 @@ using namespace ExtraChain;
 using namespace ExtraChain::Consensus;
 
 int main(int argc, char** argv) {
+    if (!pinned_start_hash().empty())
+        return 77;
     TEST_REQUIRE(sodium_init() >= 0);
     TestSupport::Runner tests;
     tests.run("experimental network discovery without an installed start", [&] {

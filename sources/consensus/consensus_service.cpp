@@ -248,7 +248,8 @@ namespace ExtraChain::Consensus {
 
     ConsensusService::ConsensusService(Core::ExtraChainNode& node, std::filesystem::path directory)
         : node_(node)
-        , directory_(std::move(directory)) {
+        , directory_(std::move(directory))
+        , waiting_for_start_(!pinned_start_hash().empty()) {
     }
 
     ConsensusService::~ConsensusService() {
@@ -295,6 +296,12 @@ namespace ExtraChain::Consensus {
                 || (observer && state.verified_section != boundary)
                 || !node_.dag()->read_control(boundary).has_value()) {
                 return std::unexpected(ConsensusError::BootstrapIncomplete);
+            }
+            if (!pinned_start_hash().empty()) {
+                const auto verified =
+                    node_.dag()->verify_shadow_boundary(boundary, loaded.value()->start().boundary_section_root);
+                if (!verified.has_value())
+                    return std::unexpected(verified.error());
             }
         }
         consensus_    = std::move(loaded.value());
@@ -496,6 +503,10 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::deactivate() {
         std::lock_guard lock(mutex_);
+        waiting_for_start_.store(!pinned_start_hash().empty());
+        start_request_peer_.clear();
+        start_request_id_.clear();
+        start_retry_at_ = {};
         // The last final state: when the chain stopped, a continuation start document carries it.
         if (consensus_ && finalized_mining_.has_value() && !finalized_mining_.value().header_hash.empty()) {
             const ContinuationV1 final_state {
@@ -615,6 +626,106 @@ namespace ExtraChain::Consensus {
         return store.reset_finalized_state();
     }
 
+    bool ConsensusService::prepare_pinned_start() {
+        if (!waiting_for_start())
+            return true;
+        std::lock_guard lock(mutex_);
+        const auto      now = std::chrono::steady_clock::now();
+        if (now < start_retry_at_)
+            return false;
+        start_retry_at_ = now + std::chrono::seconds(2);
+        // Keep legacy admission closed while no authenticated activation boundary is known.
+        if (node_.dag()->mode() != DagMode::Light)
+            node_.dag()->close_legacy_admission();
+        std::error_code error;
+        if (std::filesystem::exists(directory_ / "start.msgpack", error)) {
+            const auto installed = ShadowConsensus::installed_network(directory_);
+            const auto local     = node_.network_id();
+            if (!installed.has_value() || (!local.is_zero() && local != installed.value())) {
+                eWarning("[Shadow] Existing start does not match the pinned network; preserving the profile");
+                start_retry_at_ = now + std::chrono::minutes(1);
+                return false;
+            }
+            if (local.is_zero())
+                node_.actor_index()->set_network_id(installed.value());
+            start_request_peer_.clear();
+            start_request_id_.clear();
+            waiting_for_start_.store(false);
+            return true;
+        }
+        if (error || !node_.network())
+            return false;
+        auto peers = node_.network()->active_full_peers_with_capability(SHADOW_START_CAPABILITY);
+        if (peers.empty())
+            return false;
+        std::ranges::sort(peers);
+        auto next           = std::ranges::upper_bound(peers, start_request_peer_);
+        start_request_peer_ = next == peers.end() ? peers.front() : *next;
+        auto target         = Responder(node_.network()).with_new_message_id();
+        target.add_identifier(start_request_peer_);
+        start_request_id_ = target.message_id();
+        start_retry_at_   = now + std::chrono::seconds(8);
+        if (node_.network()
+                ->send_message(std::string(pinned_start_hash()),
+                               MessageType::ConsensusStartRequest,
+                               SendMode::Focused,
+                               MessageStatus::Request,
+                               target)
+                .empty()) {
+            start_request_id_.clear();
+            start_retry_at_ = now + std::chrono::seconds(2);
+        }
+        return false;
+    }
+
+    void ConsensusService::receive_start_document(MessageType        type,
+                                                  MessageStatus      status,
+                                                  const std::string& serialized,
+                                                  const Responder&   responder,
+                                                  std::string_view   peer) {
+        constexpr std::size_t MaximumBytes = 24 * 1024 * 1024;
+        if (peer.empty() || responder.message_id().empty())
+            return;
+        std::lock_guard lock(mutex_);
+        const auto      now = std::chrono::steady_clock::now();
+        if (type == MessageType::ConsensusStartRequest) {
+            if (status != MessageStatus::Request || !consensus_ || serialized.size() > 128
+                || now < start_reply_at_)
+                return;
+            const auto requested = MessagePack::deserialize<std::string>(serialized);
+            if (!requested.has_value() || requested->size() != 64)
+                return;
+            start_reply_at_ = now + std::chrono::milliseconds(250);
+            if (*requested != hash_start_document(consensus_->start()))
+                return;
+            const auto bytes = MessagePack::serialize(consensus_->start());
+            if (bytes.size() <= MaximumBytes)
+                responder.send_response(bytes,
+                                        MessageType::ConsensusStartResponse,
+                                        SendMode::Focused,
+                                        MessageStatus::Response);
+            return;
+        }
+        if (status != MessageStatus::Response || !waiting_for_start() || peer != start_request_peer_
+            || responder.message_id() != start_request_id_ || now >= start_retry_at_
+            || serialized.size() > MaximumBytes + 5)
+            return;
+        start_request_id_.clear();
+        start_retry_at_  = {};
+        const auto bytes = MessagePack::deserialize<std::string>(serialized);
+        if (!bytes.has_value() || bytes->size() > MaximumBytes)
+            return;
+        auto document = verify_pinned_start(*bytes, node_.network_id());
+        if (!document.has_value())
+            return;
+        if (!ShadowConsensus::write_start_document(directory_, *document).has_value()) {
+            eWarning("[Shadow] Cannot install the pinned start in the existing profile");
+            return;
+        }
+        // The sync timer reopens the durable copy and starts both full and light nodes.
+        eInfo("[Shadow] Installed the pinned network start from a peer");
+    }
+
     void ConsensusService::receive_network_message(MessageType        type,
                                                    MessageStatus      status,
                                                    const std::string& serialized,
@@ -624,6 +735,13 @@ namespace ExtraChain::Consensus {
         if (!meta.has_value() || !meta.value().supports_shadow_consensus()) {
             return;
         }
+        if (type == MessageType::ConsensusStartRequest || type == MessageType::ConsensusStartResponse) {
+            if (meta.value().supports_shadow_start())
+                receive_start_document(type, status, serialized, responder, peer_identifier);
+            return;
+        }
+        if (waiting_for_start())
+            return;
         if (type == MessageType::ConsensusRelay) {
             if (!meta.value().capabilities.contains(std::string(SHADOW_RELAY_CAPABILITY))
                 || serialized.size() > RelayTransport::MaximumBytes + 4096) {
@@ -2718,6 +2836,11 @@ namespace ExtraChain::Consensus {
         std::error_code error;
         if (std::filesystem::exists(directory_ / "light-client.msgpack", error)) {
             auto loaded = LightClientVerifier::load(directory_ / "light-client.msgpack");
+            if (loaded.has_value() && !pinned_start_hash().empty()) {
+                const auto& snapshot = loaded->snapshot();
+                if (!snapshot.start.has_value() || hash_start_document(*snapshot.start) != pinned_start_hash())
+                    return std::unexpected(ConsensusError::InvalidNetwork);
+            }
             if (loaded.has_value() && !node_.network_id().is_zero()
                 && loaded.value().snapshot().active_validators.network_id != node_.network_id())
                 return std::unexpected(ConsensusError::InvalidNetwork);

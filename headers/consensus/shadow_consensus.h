@@ -46,24 +46,29 @@ namespace ExtraChain::Consensus {
     // The start document that Core contains for a network.
     EXTRACHAIN_EXPORT std::optional<StartDocumentV1> builtin_start_document(const ActorId& network_id);
 
+    // Empty in builds that carry no public network pin.
+    [[nodiscard]] EXTRACHAIN_EXPORT std::string_view pinned_start_hash();
+    [[nodiscard]] EXTRACHAIN_EXPORT std::expected<StartDocumentV1, ConsensusError> verify_pinned_start(
+        std::string_view bytes,
+        const ActorId&   network_id);
+
     class EXTRACHAIN_EXPORT ShadowConsensus {
     public:
-        // The start document of the network: the one in Core, or a test network's start.msgpack.
+        // The start document of the network, from Core or the profile's start.msgpack.
         static std::optional<StartDocumentV1> start_document(const std::filesystem::path& directory,
                                                              const ActorId&               network_id);
         static std::expected<std::unique_ptr<ShadowConsensus>, ConsensusError> load(
             const std::filesystem::path&       directory,
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
-        // The network of an installed test start document: a node that has no genesis section yet still
-        // knows from it which network it joins.
+        // The network of the installed or carried start document, before the node learns its genesis.
         static std::expected<ActorId, ConsensusError> installed_network(const std::filesystem::path& directory);
 
         static std::expected<void, ConsensusError> write_identity(const std::filesystem::path& directory,
                                                                   const IdentityDocument&      identity);
         // New keys of a participant: a vote key and a VRF key that only this node has.
         static IdentityDocument make_identity();
-        // Only for a test network: a network in Core uses the document Core contains.
+        // Installs an authenticated pinned document or an explicitly configured local test document.
         static std::expected<void, ConsensusError> write_start_document(const std::filesystem::path& directory,
                                                                         const StartDocumentV1&       start);
 

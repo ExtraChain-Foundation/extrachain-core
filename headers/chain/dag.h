@@ -653,6 +653,9 @@ public:
     [[nodiscard]] std::uint64_t history_revision() const noexcept {
         return history_revision_.load(std::memory_order_acquire);
     }
+    std::expected<void, ExtraChain::Consensus::ConsensusError> verify_shadow_boundary(
+        const SectionId &boundary,
+        std::string_view expected_root) const;
     std::expected<SectionId, ExtraChain::Consensus::ConsensusError> prepare_shadow_activation(
         std::optional<SectionId> requested_boundary = std::nullopt);
     std::expected<ExtraChain::Consensus::SectionBatchData, ExtraChain::Consensus::ConsensusError>
@@ -1150,6 +1153,7 @@ private:
     void                     commit_progressive_audit();
     void                     clear_pending_progressive_audit();
     void                     reset_progressive_audit();
+    bool                     waiting_for_start() const noexcept;
     std::optional<SectionId> invalid_recent_storage() const;
     std::optional<SectionId> invalid_control_in_window(const SectionId &from, const SectionId &to);
     std::optional<std::map<SectionId, std::string>> collect_repair_vote(

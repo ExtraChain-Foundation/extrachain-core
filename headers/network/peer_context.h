@@ -39,6 +39,9 @@ public:
 
     [[nodiscard]] virtual ActorId                  local_network_id() const                             = 0;
     virtual void                                   adopt_network_id(const ActorId& network_id)          = 0;
+    [[nodiscard]] virtual bool                     defer_network_id_adoption() const {
+        return false;
+    }
     [[nodiscard]] virtual std::string              local_node_identifier() const                        = 0;
     [[nodiscard]] virtual std::optional<Actor<KeyPublic>>       local_system_actor() const                    = 0;
     [[nodiscard]] virtual std::string                           local_node_nonce() const                      = 0;

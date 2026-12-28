@@ -88,6 +88,7 @@ int main(int argc, char* argv[]) {
         std::printf(
             "usage: %s serve <home> [listen-port] [dfs-payload-bytes] | "
             "serve-light <home> [listen-port] | "
+            "pin-client <home> <light|full> <peer-ip|-> <listen-port> <peer-port> | "
             "join <home> <peer-ip> <target-section> [listen-port] [peer-port] "
             "[dfs-owner] [dfs-name] [dfs-payload-bytes] | "
             "committee <home> <seed|joiner> <index> <listen-port> <first-port> "
@@ -150,6 +151,15 @@ int main(int argc, char* argv[]) {
         std::printf("%s\n", best_node.c_str());
         return 0;
     }
+    if (mode == "pin-client"
+        && (argc != 7 || (std::string_view(argv[3]) != "light" && std::string_view(argv[3]) != "full"))) {
+        std::fprintf(stderr,
+                     "usage: %s pin-client <home> <light|full> <peer-ip|-> <listen-port> <peer-port>\n",
+                     argv[0]);
+        return 64;
+    }
+    const bool pin_reopen = mode == "pin-client" && std::string_view(argv[4]) == "-";
+
     std::uint16_t     listen_port = 17593;
     if ((mode == "serve" || mode == "serve-light") && argc > 3) {
         listen_port = static_cast<std::uint16_t>(std::atoi(argv[3]));
@@ -158,6 +168,8 @@ int main(int argc, char* argv[]) {
     } else if (mode == "light" && argc > 4) {
         listen_port = static_cast<std::uint16_t>(std::atoi(argv[4]));
     } else if (mode == "committee" && argc > 5) {
+        listen_port = static_cast<std::uint16_t>(std::atoi(argv[5]));
+    } else if (mode == "pin-client") {
         listen_port = static_cast<std::uint16_t>(std::atoi(argv[5]));
     }
 
@@ -201,6 +213,21 @@ int main(int argc, char* argv[]) {
         Utils::write_settings(settings);
     }
 
+    if (mode == "pin-client") {
+        using namespace ExtraChain::Consensus;
+        const bool present = std::filesystem::is_regular_file("consensus/start.msgpack");
+        if (pinned_start_hash().empty() || present != pin_reopen) {
+            std::fprintf(stderr,
+                         "[node-run] pin-client needs a pinned build and the expected local start state\n");
+            return 65;
+        }
+        auto settings     = Utils::read_settings();
+        settings.dag_mode = std::string_view(argv[3]) == "light" ? DagMode::Light : DagMode::Full;
+        settings.gateway  = pin_reopen ? std::nullopt : std::optional(std::string(argv[4]) + ":" + argv[6]);
+        if (!Utils::write_settings(settings))
+            return 73;
+    }
+
     const char* bind_ip = std::getenv("EXC_BIND_IP");
     if (mode == "committee" && bind_ip != nullptr && argc > 6) {
         auto              settings   = Utils::read_settings();
@@ -228,6 +255,64 @@ int main(int argc, char* argv[]) {
                                                                    bind_ip == nullptr ? std::string {}
                                                                                       : std::string(bind_ip));
     node->process();
+
+    if (mode == "pin-client") {
+        using namespace ExtraChain::Consensus;
+        const auto expected_mode = std::string_view(argv[3]) == "light" ? DagMode::Light : DagMode::Full;
+        if (node->dag()->mode() != expected_mode || !node->consensus()->waiting_for_start()) {
+            std::fprintf(stderr, "[node-run] pin-client did not enter the requested mode waiting for the start\n");
+            node->cleanUp();
+            return 65;
+        }
+        const auto login_hash = joiner_login_hash();
+        if (pin_reopen) {
+            node->network()->go_offline();
+            const auto login = node->login(login_hash);
+            if (!login.has_value()) {
+                std::fprintf(stderr,
+                             "[node-run] pin-client reopen login failed (%d)\n",
+                             static_cast<int>(login.error()));
+                node->cleanUp();
+                return 2;
+            }
+        } else {
+            node->account_controller()->create_profile(login_hash, ActorType::User);
+        }
+
+        const auto peer_port = static_cast<std::uint16_t>(std::atoi(argv[6]));
+        const auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+        for (auto next_dial = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() < deadline;
+             std::this_thread::sleep_for(std::chrono::milliseconds(100))) {
+            if (!node->consensus()->waiting_for_start()) {
+                if (expected_mode == DagMode::Full && !node->consensus()->active())
+                    continue;
+                const auto network  = node->network_id();
+                const auto accepted = ShadowConsensus::start_document("consensus", network);
+                if (network.is_zero() || !accepted.has_value()
+                    || hash_start_document(accepted.value()) != pinned_start_hash()
+                    || (pin_reopen && node->network()->active_connections_count() != 0)) {
+                    std::fprintf(stderr, "[node-run] pin-client failed to reopen the verified network start\n");
+                    node->cleanUp();
+                    return 65;
+                }
+                std::printf("[node-run] pinned start ready phase=%s mode=%s network=%s hash=%s\n",
+                            pin_reopen ? "reopen" : "fetch",
+                            argv[3],
+                            network.to_string().c_str(),
+                            std::string(pinned_start_hash()).c_str());
+                node->cleanUp();
+                return 0;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (!pin_reopen && now >= next_dial && node->network()->active_connections_count() == 0) {
+                node->network()->request_endpoint(argv[4], peer_port, true, expected_mode == DagMode::Light);
+                next_dial = now + std::chrono::seconds(2);
+            }
+        }
+        std::fprintf(stderr, "[node-run] pin-client timed out awaiting the verified network start\n");
+        node->cleanUp();
+        return 1;
+    }
 
     if (mode == "light") {
         using namespace ExtraChain::Consensus;

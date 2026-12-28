@@ -189,15 +189,16 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
                               : handshake.identifier;
     dfs_mode_socket_ = handshake.dfs_mode;
     peer_meta_       = PeerMeta {
-        .version         = handshake.version,
-        .node_version    = handshake.node_version,
-        .dag_version     = handshake.dag_version,
-        .dfs_version     = std::nullopt,
-        .capabilities    = handshake.capabilities.value_or(std::set<std::string> { }),
-        .dfs_mode        = handshake.dfs_mode,
-        .authenticated   = !legacy,
-        .update_required = legacy || !handshake.capabilities.has_value()
+              .version         = handshake.version,
+              .node_version    = handshake.node_version,
+              .dag_version     = handshake.dag_version,
+              .dfs_version     = std::nullopt,
+              .capabilities    = handshake.capabilities.value_or(std::set<std::string> {}),
+              .dfs_mode        = handshake.dfs_mode,
+              .authenticated   = !legacy,
+              .update_required = legacy || !handshake.capabilities.has_value()
                            || !handshake.capabilities.value().contains(std::string(SHADOW_CONSENSUS_CAPABILITY)),
+              .handshake_actor = legacy ? std::nullopt : std::optional(handshake.system_actor),
     };
 
     if (peer_meta_.update_required) {
@@ -227,8 +228,10 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
         return false;
     }
 
+    peer_meta_.handshake_network_id = remote_network.value();
     const auto local_network = context_.local_network_id();
-    if (!legacy && local_network.is_zero() && !remote_network.value().is_zero()) {
+    if (!legacy && !context_.defer_network_id_adoption() && local_network.is_zero()
+        && !remote_network.value().is_zero()) {
         context_.adopt_network_id(remote_network.value());
     }
     if (!local_network.is_zero() && !remote_network.value().is_zero() && local_network != remote_network.value()) {
@@ -339,6 +342,7 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(DAG_REPAIR_CAPABILITY),
                                                 std::string(SHADOW_CONSENSUS_CAPABILITY),
                                                 std::string(SHADOW_RELAY_CAPABILITY),
+                                                std::string(SHADOW_START_CAPABILITY),
                                                 std::string(SHADOW_STORAGE_READY_CAPABILITY),
                                                 std::string(WALLET_HISTORY_CAPABILITY),
                                                 std::string(TRANSFER_FEED_CAPABILITY),

@@ -30,9 +30,45 @@ ctest --test-dir build/tests-two-fault --output-on-failure -R '^(two-fault-rotat
 
 Use a dedicated build directory, network ID and node data directories for each independent experiment. Use the same profile when configuring validators and verifiers for that network. The six-of-ten rule in `flex` assumes at most one Byzantine voter.
 
+## Public clients with a pinned start hash
+
+Use the approved start document once to obtain the canonical commitment with
+`extrachain-shadowctl verify-start /path/to/start.msgpack`. Independently compare
+`start_document_hash`, network ID, initial committee and activation boundary before
+choosing the release pin. A file checksum or a network ID cannot replace this value.
+
+```bash
+cmake -S . -B build/public -C cmake/profiles/two-fault.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+  -DEXTRACHAIN_START_DOCUMENT_HASH="${APPROVED_START_HASH:?missing approved hash}"
+```
+
+The pin consists of 64 lowercase hexadecimal characters. Pinned builds leave both
+embedded arrays empty. Setting an explicit experimental document simultaneously
+is an error. Without either option, existing profiles keep their original defaults.
+
+Seed several independent Full nodes with the approved document. They must activate
+consensus and advertise `shadow_start_v1`. A new client still needs reachable peer
+addresses. It requests the document directly from one eligible peer at a time,
+rotating after an unanswered request. If all copies disappear, new clients wait.
+The handshake alone cannot select the public network.
+
+Full and Light clients validate the response, network identity, canonical start
+hash and initial validator sets before caching `consensus/start.msgpack` locally.
+The document limit is 24 MiB. Keep the local copy for offline restarts. A conflicting
+local profile requires investigation and is never automatically replaced.
+Full nodes check the legacy DAG boundary during initial activation. Normal epoch
+transitions keep the same pin. A new continuation changes the commitment even if
+the network ID stays the same. Rehearse that migration separately on stopped copies.
+
+For a pinned tests build, set `EXTRACHAIN_PINNED_START_FIXTURE` to an absolute path
+to the matching test document, place the expected hash in a sibling file with
+the same stem and the extension `.hash`, and run `ctest -R '^pinned-start$' --output-on-failure`
+in the build directory.
+
 ## Embed an experimental test network
 
-A SAFE_ROTATION build without an explicit document still needs a start document in the profile.
+A SAFE_ROTATION build without a pin or explicit document still needs a start document in the profile.
 To build for a specific test network, use the same options and file for the application and tests.
 Use an absolute path. Clear the cached path with `-DEXTRACHAIN_EXPERIMENTAL_START_DOCUMENT=`
 when returning to profile-only discovery.
@@ -113,3 +149,19 @@ The two-fault rotation suite checks signed Prepare and Timeout decisions for eve
 Use the combined DAG and DFS validation procedure in [STAND.md](STAND.md). For overlapping outages, record both current and scheduled sets, the active votes still reachable, the finality height at each node, and the time to regain voting weight. Check stopped finality proofs at matching heights and compare epoch histories before declaring convergence. A matching chain height alone does not establish restored voting weight.
 
 These experiments do not constitute release acceptance. Follow [TESTING.md](TESTING.md) for the full release criteria.
+
+## Peer bootstrap integration test on Linux
+
+Use a synthetic start generated from a funded stand seed. The seed must have the
+same boundary as the document. The test prepares a private copy and runs in a
+loopback-only network namespace. The Full client must activate before it exits.
+Both clients must fetch identical bytes and reopen their own copy offline.
+
+```bash
+export PIN_TEST_OUTPUT=/absolute/path/to/existing/logs
+export PIN_TEST_NODE=/absolute/path/to/pinned/extrachain-node-run
+export PIN_TEST_BUNDLE=/absolute/path/to/fixture-build/extrachain-shadow-bundle
+export PIN_TEST_SEED=/absolute/path/to/funded-25000
+export EXTRACHAIN_PINNED_START_FIXTURE=/absolute/path/to/test-start.msgpack
+bash scripts/test_pinned_start.sh
+```

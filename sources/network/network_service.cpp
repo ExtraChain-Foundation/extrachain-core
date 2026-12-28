@@ -22,6 +22,7 @@
 #include "chain/actor_index.h"
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
+#include "consensus/shadow_consensus.h"
 #include "contracts/contract_transaction.h"
 #include "dfs/dfs_service.h"
 #include "managers/data_mining_manager.h"
@@ -70,6 +71,28 @@ namespace {
     constexpr std::size_t MaximumSharedAddresses = 64;
     // Below this size a payload cannot grow into much memory
     constexpr std::size_t UnboundedPayload = 64 * 1024;
+    constexpr std::size_t MaximumStartRequestBytes  = 128;
+    constexpr std::size_t MaximumStartResponseBytes = 24 * 1024 * 1024 + 5;
+
+    bool is_shadow_start(MessageType type) {
+        return type == MessageType::ConsensusStartRequest || type == MessageType::ConsensusStartResponse;
+    }
+
+    bool peer_matches_network(const PeerMeta &meta, const ActorId &local_network) {
+        return local_network.is_zero() || meta.handshake_network_id.is_zero()
+               || local_network == meta.handshake_network_id;
+    }
+
+    bool valid_shadow_start(MessageType type, SendMode mode, MessageStatus status, std::string_view data) {
+        const bool request = type == MessageType::ConsensusStartRequest;
+        if (mode != SendMode::Focused || status != (request ? MessageStatus::Request : MessageStatus::Response)
+            || data.empty() || data.size() > (request ? MaximumStartRequestBytes : MaximumStartResponseBytes)) {
+            return false;
+        }
+        const auto marker = static_cast<unsigned char>(data.front());
+        return ((marker >= 0xa0 && marker <= 0xbf) || (marker >= 0xd9 && marker <= 0xdb))
+               && MessagePack::has_bounded_structure(data, 1, 0, 0);
+    }
 
     // The host of an IPv4 address, and the network an IPv6 host is given as a whole
     std::string address_block(const std::string &ip) {
@@ -145,7 +168,7 @@ std::vector<SocketService::Ptr> NetworkService::connection_snapshot() const {
 std::optional<PeerMeta> NetworkService::peer_meta_for(const std::string &identifier) const {
     const auto connections = connection_snapshot();
     for (const auto &svc : connections) {
-        if (svc->identifier() == identifier) {
+        if (svc->is_active() && svc->identifier() == identifier) {
             return svc->peer_meta();
         }
     }
@@ -165,7 +188,7 @@ bool NetworkService::compares_catalog_rows(const std::string &identifier) const 
 
 bool NetworkService::peer_keeps_chain(const std::string &identifier) const {
     return std::ranges::any_of(connection_snapshot(), [&](const auto &service) {
-        return service->identifier() == identifier && service->keeps_chain();
+        return service->is_active() && service->identifier() == identifier && service->keeps_chain();
     });
 }
 
@@ -272,6 +295,10 @@ void NetworkService::set_public_ip(const std::string &reported_ip, const std::st
 
 ActorId NetworkService::local_network_id() const {
     return node->actor_index()->network_id();
+}
+
+bool NetworkService::defer_network_id_adoption() const {
+    return !ExtraChain::Consensus::pinned_start_hash().empty();
 }
 
 void NetworkService::adopt_network_id(const ActorId &network_id) {
@@ -1206,6 +1233,25 @@ std::string NetworkService::send_message_send(const std::string &data_serialized
                                               SendMode           send_mode,
                                               MessageStatus      status,
                                               const Responder   &responder) {
+    if (!is_shadow_start(type) && node->consensus() != nullptr && node->consensus()->waiting_for_start()) {
+        return {};
+    }
+    if (is_shadow_start(type)) {
+        if (!valid_shadow_start(type, send_mode, status, data_serialized)
+            || (!data_serialized_legacy.empty()
+                && !valid_shadow_start(type, send_mode, status, data_serialized_legacy))
+            || responder.identifiers().size() != 1
+            || (status == MessageStatus::Response && (responder.message_id().empty() || !local_keeps_chain()))) {
+            return {};
+        }
+        const auto &identifier = *responder.identifiers().begin();
+        const auto  meta       = peer_meta_for(identifier);
+        if (!meta.has_value() || !meta.value().supports_shadow_start()
+            || !peer_matches_network(meta.value(), local_network_id())
+            || (status == MessageStatus::Request && !peer_keeps_chain(identifier))) {
+            return {};
+        }
+    }
     auto &main_actor = node->account_controller()->system_actor();
 
     // Build two parallel outer envelopes: canonical (decimal wire) and legacy (hex wire).
@@ -1337,9 +1383,14 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
                                               MessageType        message_type,
                                               MessageStatus      status_info,
                                               PeerSelection      peer_selection) {
+    if (!is_shadow_start(message_type) && node->consensus() != nullptr && node->consensus()->waiting_for_start()) {
+        return;
+    }
     if (!is_active_connection_exists()) {
         // Cache canonical payload — if connection later comes back, peer version is unknown.
-        save_to_cache(serialized_message, send_mode, receiver_identifier);
+        if (!is_shadow_start(message_type)) {
+            save_to_cache(serialized_message, send_mode, receiver_identifier);
+        }
         return;
     }
 
@@ -1398,6 +1449,7 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         || message_type == MessageType::ConsensusIntentRequest;
     const bool high_priority_shadow_control =
         message_type == MessageType::ConsensusBootstrapRequest || message_type == MessageType::ConsensusRecovery
+        || message_type == MessageType::ConsensusStartRequest
         || (message_type == MessageType::ConsensusRelay && non_serialized_message.data.size() <= 1024 * 1024);
     if (message_type == MessageType::NewActor || message_type == MessageType::DagTransactionResult
         || message_type == MessageType::DagIntervalHash || message_type == MessageType::DagSyncLastInfo
@@ -1425,12 +1477,13 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
                                        priority);
     };
 
+    const auto network_id = local_network_id();
     if (send_mode == SendMode::NeighboursRandom || send_mode == SendMode::OneNeighbourRandom) {
         std::vector<SocketService::Ptr> active_identifiers;
         const int                       randoms = send_mode == SendMode::NeighboursRandom ? 3 : 1;
 
         for (const auto &service : connections) {
-            if (service->is_active()
+            if (service->is_active() && peer_matches_network(service->peer_meta(), network_id)
                 && (!service->peer_meta().update_required
                     || restricted_message_allowed(message_type, non_serialized_message.status, false))) {
                 active_identifiers.push_back(service);
@@ -1475,13 +1528,19 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
     int sent_to          = 0;
 
     for (const auto &service : connections) {
-        if (service->peer_meta().update_required
-            && !restricted_message_allowed(message_type, non_serialized_message.status, false))
-            continue;
         if (!service->is_active()) {
             ++skipped_inactive;
             continue;
         }
+        if (!peer_matches_network(service->peer_meta(), network_id)
+            || (is_shadow_start(message_type)
+                && (!service->peer_meta().supports_shadow_start()
+                    || (status_info == MessageStatus::Request && !service->keeps_chain())))) {
+            continue;
+        }
+        if (service->peer_meta().update_required
+            && !restricted_message_allowed(message_type, non_serialized_message.status, false))
+            continue;
 
         // A peer awaiting an update is held to a light socket, yet the host may still address it with Custom
         const bool restricted_custom = message_type == MessageType::Custom && service->peer_meta().update_required
@@ -1969,11 +2028,19 @@ std::vector<std::string> NetworkService::restricted_peers() const {
 std::vector<std::string> NetworkService::active_full_peers_with_capability(std::string_view capability) const {
     std::vector<std::string> identifiers;
     const auto               connections_snapshot = connection_snapshot();
+    const auto               network_id           = local_network_id();
+    const bool               start                = capability == SHADOW_START_CAPABILITY;
     identifiers.reserve(connections_snapshot.size());
     for (const auto &service : connections_snapshot) {
-        if (service == nullptr || !service->is_active() || service->mode() != SocketMode::Full
-            || !service->keeps_chain() || service->peer_meta().update_required
-            || !service->peer_meta().capabilities.contains(std::string(capability))) {
+        if (service == nullptr || !service->is_active() || !service->keeps_chain()
+            || !peer_matches_network(service->peer_meta(), network_id)) {
+            continue;
+        }
+        const auto &meta = service->peer_meta();
+        // A light client can use a light link to a peer that holds the full chain.
+        if (start ? !meta.supports_shadow_start()
+                  : service->mode() != SocketMode::Full || meta.update_required
+                        || !meta.capabilities.contains(std::string(capability))) {
             continue;
         }
         if (!service->identifier().empty()) {
@@ -2088,11 +2155,15 @@ void NetworkService::retry_envelopes(const ActorId &actor_id) {
     retrying_envelopes_ = false;
 }
 
-bool NetworkService::verify_envelope(const MessageBody &message_body,
-                                     std::string_view   sign,
-                                     const std::string &identifier) {
+bool NetworkService::verify_envelope(const MessageBody      &message_body,
+                                     std::string_view        sign,
+                                     const std::string      &identifier,
+                                     const Actor<KeyPublic> *handshake_actor) {
     std::optional<Actor<KeyPublic>> origin;
-    if (message_body.message_type == MessageType::NewActor || message_body.message_type == MessageType::Actor) {
+    if (handshake_actor != nullptr) {
+        origin = *handshake_actor;
+    } else if (message_body.message_type == MessageType::NewActor
+               || message_body.message_type == MessageType::Actor) {
         // These carry the actor they are signed with; the id has to match the origin.
         auto carried = MessagePack::deserialize<Actor<KeyPublic>>(message_body.data);
         if (carried.has_value() && carried.value().has_valid_id()
@@ -2170,10 +2241,36 @@ void NetworkService::message_received(const std::string &message,
     }
 
     MessageBody message_body = std::move(message_body_expected).value();
-    const auto  access       = peer_meta_for(identifier);
-    if (access.has_value() && access.value().update_required
-        && !restricted_message_allowed(message_body.message_type, message_body.status, true))
+    const bool  start        = is_shadow_start(message_body.message_type);
+    if (!start && node->consensus() != nullptr && node->consensus()->waiting_for_start()) {
         return;
+    }
+    const auto access = peer_meta_for(identifier);
+    if (access.has_value()
+        && (!peer_matches_network(access.value(), local_network_id())
+            || (access.value().update_required
+                && !restricted_message_allowed(message_body.message_type, message_body.status, true)))) {
+        return;
+    }
+    const Actor<KeyPublic> *handshake_actor = nullptr;
+    if (start) {
+        if (!access.has_value() || !access.value().supports_shadow_start()
+            || !access.value().handshake_actor.has_value() || message_body.init_sender_identifier != identifier
+            || message_body.init_sender_id != access.value().handshake_actor.value().id()
+            || message_body.sender_id != message_body.init_sender_id
+            || (message_body.message_type == MessageType::ConsensusStartResponse && !peer_keeps_chain(identifier))
+            || (message_body.message_type == MessageType::ConsensusStartRequest && !local_keeps_chain())
+            || !valid_shadow_start(message_body.message_type,
+                                   message_body.send_type,
+                                   message_body.status,
+                                   message_body.data)
+            || (message_body.status == MessageStatus::Request
+                && !broadcast_budget_.accept(identifier, message.size()))) {
+            return;
+        }
+        // The start document can be needed before the normal actor index sync.
+        handshake_actor = &access.value().handshake_actor.value();
+    }
     const auto  bounded_identifier = [](const std::string &value) {
         return value.size() <= 64;
     };
@@ -2212,7 +2309,7 @@ void NetworkService::message_received(const std::string &message,
         break;
     }
     // A list of empty elements takes 24 times its size once it is read: 72 MB asked for 1.8 GB
-    if (payload_limit == 0 && message_body.data.size() > UnboundedPayload) {
+    if (!start && payload_limit == 0 && message_body.data.size() > UnboundedPayload) {
         const auto elements = UnboundedPayload + message_body.data.size() / 8;
         if (!MessagePack::has_bounded_structure(message_body.data, elements, elements, 16)) {
             eLog("[NetworkService] A {} of {} bytes is built to fill the memory: dropped",
@@ -2239,8 +2336,8 @@ void NetworkService::message_received(const std::string &message,
         && node->consensus()->should_drop_duplicate_relay(message_body.data)) {
         return;
     }
-    if (!verify_envelope(message_body, sign, identifier)) {
-        if (!envelope_actor(message_body.init_sender_id).has_value()) {
+    if (!verify_envelope(message_body, sign, identifier, handshake_actor)) {
+        if (!start && !envelope_actor(message_body.init_sender_id).has_value()) {
             std::lock_guard lock(envelope_actors_mutex_);
             const auto      now = std::chrono::steady_clock::now();
             std::erase_if(pending_envelopes_, [&](const PendingEnvelope &pending) {
@@ -2293,7 +2390,7 @@ void NetworkService::message_received(const std::string &message,
                           node->runtime_limits().cached_transactions);
         }
         schedule_cache_cleanup();
-    } else if (status == MessageStatus::Response) {
+    } else if (status == MessageStatus::Response && !start) {
         auto network_forwarded_messages_locked = *forwarded_messages_;
         auto searchRes                         = network_forwarded_messages_locked->find(message_id);
         if (searchRes != network_forwarded_messages_locked->end()) {
@@ -2311,8 +2408,6 @@ void NetworkService::message_received(const std::string &message,
             return;
         }
     }
-
-    const NetworkPackageStorage package_data(message_body, identifier, std::string(sign));
 
     Responder responder(this);
     responder.set_message_id(message_id);
@@ -2345,6 +2440,16 @@ void NetworkService::message_received(const std::string &message,
     // forces its own scope, so leaving this active across the switch is safe.
     WireFormat::Scope wire_scope(WireFormat::wire());
 
+    if (start) {
+        // The inner document uses the canonical on-disk encoding on every link.
+        WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+        if (node->consensus() != nullptr) {
+            node->consensus()->receive_network_message(type, status, serialized, responder, identifier);
+        }
+        return;
+    }
+
+    const NetworkPackageStorage package_data(message_body, identifier, std::string(sign));
     if (type == MessageType::DagTransaction && is_migration_protocol_transaction(serialized)) {
         const auto meta = peer_meta_for(identifier);
         if (!meta.has_value() || !meta->supports_token_migration()) {
