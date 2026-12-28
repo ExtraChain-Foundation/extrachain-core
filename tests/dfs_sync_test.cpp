@@ -159,18 +159,17 @@ int main() {
         return row.value();
     };
     const auto merge = [&](const ActorId &who, std::vector<Dfs::DirRow> rows) {
-        std::ranges::sort(rows, { }, &Dfs::DirRow::file_id);
-        auto response = from_peer;
-        response.set_message_id(dirs.request_catalog_rows({ .owners = { who } }, from_peer));
+        std::ranges::sort(rows, {}, &Dfs::DirRow::file_id);
+        auto       response = from_peer;
+        const auto answered = std::make_shared<std::atomic_bool>(false);
+        response.set_message_id(dirs.request_catalog_rows({ .owners = { who } }, from_peer, answered));
         TEST_REQUIRE(!response.message_id().empty());
-        const auto before = node->dfs()->staged_startup_response_count();
         dirs.network_response_dir_rows(MessagePack::serialize(Dfs::CatalogRowsPage { .rows = std::move(rows) }),
                                        response);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (node->dfs()->staged_startup_response_count() == before
-               && std::chrono::steady_clock::now() < deadline)
+        while (!answered->load() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        TEST_REQUIRE(node->dfs()->staged_startup_response_count() > before);
+        TEST_REQUIRE(answered->load());
     };
 
     const std::string f1 = Utils::generate_random_hex(64);
