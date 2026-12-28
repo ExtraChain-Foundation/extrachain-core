@@ -122,6 +122,10 @@ namespace {
             identifier_ = std::move(identifier);
             activated_.store(true);
         }
+        void authenticate(const Actor<KeyPublic>& actor) {
+            peer_meta_.authenticated   = true;
+            peer_meta_.handshake_actor = actor;
+        }
         void join_full_peer(std::string identifier, const ActorId& network) {
             peer_meta_.handshake_network_id = network;
             mode_                           = SocketMode::Full;
@@ -458,19 +462,22 @@ int main() {
             // The mode of a peer can change while the link lives
             auto peer = std::make_shared<Socket>(*node->network());
             peer->join(std::string(64, 'e'));
+            Actor<KeyPrivate> direct;
+            direct.create(ActorType::User);
+            peer->authenticate(direct.to_public());
             {
                 auto connections = *node->network()->connections();
                 connections->insert(peer);
             }
-            const auto mode = [&](bool keeps) {
+            const auto mode = [&](bool keeps, const Actor<KeyPrivate>& signer) {
                 const auto body      = make_init_message(MessagePack::serialize(keeps),
                                                     SendMode::Focused,
                                                     MessageType::ChainMode,
                                                     MessageStatus::NoStatus,
-                                                    source.id(),
+                                                    direct.id(),
                                                     "",
                                                     peer->identifier());
-                const auto signature = source.key().sign(ByteArray(body.calculate_hash()).toBytes()).value();
+                const auto signature = signer.key().sign(ByteArray(body.calculate_hash()).toBytes()).value();
                 node->network()->message_received(body.serialize() + ByteArray(signature).toString(),
                                                   "127.0.0.1",
                                                   peer->identifier());
@@ -480,9 +487,11 @@ int main() {
                 return std::ranges::find(peers, peer->identifier()) != peers.end();
             };
             TEST_REQUIRE(listed());
-            mode(false);
+            mode(false, source);
+            TEST_REQUIRE(peer->keeps_chain() && listed());
+            mode(false, direct);
             TEST_REQUIRE(peer->keeps_chain() == waiting && listed() == waiting);
-            mode(true);
+            mode(true, direct);
             TEST_REQUIRE(peer->keeps_chain() && listed());
             auto connections = *node->network()->connections();
             connections->erase(peer);

@@ -2270,8 +2270,15 @@ void NetworkService::message_received(const std::string &message,
                 && !broadcast_budget_.accept(identifier, message.size()))) {
             return;
         }
-        // The start document can be needed before the normal actor index sync.
         handshake_actor = &access.value().handshake_actor.value();
+    } else if (access.has_value() && access->authenticated && access->handshake_actor.has_value()
+               && message_body.init_sender_identifier == identifier
+               && message_body.init_sender_id == access->handshake_actor->id()
+               && message_body.sender_id == message_body.init_sender_id) {
+        // Losing the initial peer can leave both sides without the other's actor record.
+        // Verify a direct envelope with its authenticated link key until the index catches up.
+        // A forwarded origin still needs its own independent key.
+        handshake_actor = &access->handshake_actor.value();
     }
     const auto  bounded_identifier = [](const std::string &value) {
         return value.size() <= 64;
