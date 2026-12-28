@@ -4735,7 +4735,8 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
         }
 
         const auto expected_range = pending_sync_range(responder, file_sync->to, true);
-        if (!expected_range.has_value() || std::ranges::any_of(file_sync->sections, [&](const auto &section) {
+        if (!expected_range.has_value() || file_sync->to != limit_file_sync_target(file_sync->to)
+            || std::ranges::any_of(file_sync->sections, [&](const auto &section) {
                 return section.section_id < expected_range.value().first
                        || section.section_id > expected_range.value().second;
             })) {
@@ -5037,10 +5038,7 @@ void Dag::network_file_sections_response(const std::string &compressed, const Re
 
         update_range();
 
-        if (file_sync->last_section > sync_last_index_) {
-            sync_last_index_ = file_sync->last_section;
-            sync_start_event_.publish(current_section_.load(), sync_last_index_);
-        }
+        update_file_sync_target(file_sync->last_section);
 
         if (file_sync->to >= sync_last_index_ - 1) {
             hot_gap_request_.reset();
@@ -5112,6 +5110,11 @@ void Dag::request_file_sections(const SectionId &from,
         return;
     }
 
+    const auto last = limit_file_sync_target(to);
+    if (from > last) {
+        return;
+    }
+
     // SectionRange carries ids as bare strings outside the BigNumber wire path,
     // so encode them in the wire format (hex during the legacy transition) to
     // match what legacy peers send and parse. Decode mirrors this in the handler.
@@ -5119,10 +5122,10 @@ void Dag::request_file_sections(const SectionId &from,
     auto encode   = [wire_hex](const SectionId &s) {
         return wire_hex ? s.to_hex_string() : s.to_string();
     };
-    auto       range = SectionRange { .first = from == -1 ? std::string("0") : encode(from), .last = encode(to) };
+    const auto range = SectionRange { .first = from == -1 ? std::string("0") : encode(from), .last = encode(last) };
     auto       responder_new = responder.with_new_message_id();
     const auto priority      = repair_response ? SyncRequestPriority::Repair : SyncRequestPriority::Tip;
-    if (!track_pending_sync_response(responder_new, from, to, true, repair_response, priority)) {
+    if (!track_pending_sync_response(responder_new, from, last, true, repair_response, priority)) {
         eWarning("[Dag] Skip file section request because the pending response table is full");
         schedule_sync_check();
         return;
@@ -5454,6 +5457,19 @@ std::optional<SectionId> Dag::pending_activation_boundary() const {
     return SectionId(boundary.value());
 }
 
+SectionId Dag::limit_file_sync_target(const SectionId &target) const {
+    const auto boundary = pending_activation_boundary();
+    return boundary.has_value() ? std::min(target, boundary.value()) : target;
+}
+
+void Dag::update_file_sync_target(const SectionId &peer_tip) {
+    const auto target = limit_file_sync_target(std::max(sync_last_index_, peer_tip));
+    if (target != sync_last_index_) {
+        sync_last_index_ = target;
+        sync_start_event_.publish(current_section_.load(), sync_last_index_);
+    }
+}
+
 std::optional<SectionId> Dag::shadow_activation() const {
     if (node->consensus() == nullptr) {
         return std::nullopt;
@@ -5751,12 +5767,9 @@ void Dag::handle_sync_request() {
         }
     }
 
-    sync_last_index_ = nodes_by_block.front().second;
     // A node with pending Shadow documents takes legacy history only up to the activation
     // boundary. Later sections need finality proofs, which it verifies after activation.
-    if (const auto boundary = pending_activation_boundary(); boundary.has_value()) {
-        sync_last_index_ = std::min(sync_last_index_, boundary.value());
-    }
+    sync_last_index_ = limit_file_sync_target(nodes_by_block.front().second);
 
     // A control mismatch can be a consequence of a missing section. Fetch the
     // section first; accepting a peer control before its source data would hide

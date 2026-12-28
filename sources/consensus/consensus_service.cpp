@@ -639,15 +639,18 @@ namespace ExtraChain::Consensus {
             node_.dag()->close_legacy_admission();
         std::error_code error;
         if (std::filesystem::exists(directory_ / "start.msgpack", error)) {
-            const auto installed = ShadowConsensus::installed_network(directory_);
             const auto local     = node_.network_id();
-            if (!installed.has_value() || (!local.is_zero() && local != installed.value())) {
+            const auto installed = ShadowConsensus::pinned_profile_start(directory_, local);
+            if (!installed.has_value()) {
                 eWarning("[Shadow] Existing start does not match the pinned network; preserving the profile");
                 start_retry_at_ = now + std::chrono::minutes(1);
                 return false;
             }
             if (local.is_zero())
-                node_.actor_index()->set_network_id(installed.value());
+                node_.actor_index()->set_network_id(installed.value().network_id);
+            // The authenticated boundary governs file sync even if engine initialization fails.
+            if (node_.dag()->mode() == DagMode::Full)
+                pending_activation_section_ = installed.value().activation_dag_section;
             start_request_peer_.clear();
             start_request_id_.clear();
             waiting_for_start_.store(false);

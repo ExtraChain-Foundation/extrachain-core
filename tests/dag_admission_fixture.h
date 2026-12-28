@@ -17,6 +17,17 @@ public:
         dag.repair_control_chain();
     }
 
+    static void request_file_sections(Dag& dag, const SectionId& from, const SectionId& to,
+                                      const Responder& responder) {
+        dag.request_file_sections(from, to, responder);
+    }
+
+    static SectionId update_file_sync_target(Dag& dag, const SectionId& previous, const SectionId& peer_tip) {
+        dag.sync_last_index_ = previous;
+        dag.update_file_sync_target(peer_tip);
+        return dag.sync_last_index_;
+    }
+
     static bool expect_repair(Dag& dag, const Responder& responder, const SectionId& from, const SectionId& to) {
         return dag.track_pending_sync_response(responder, from, to, true, true, Dag::SyncRequestPriority::Repair);
     }

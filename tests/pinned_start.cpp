@@ -1,7 +1,11 @@
 #include "consensus/builtin_start_documents.h"
+#include "consensus/consensus_service.h"
 #include "consensus/shadow_consensus.h"
 #include "consensus/validator_set.h"
 #include "consensus_cluster.h"
+#include "core/extrachain_node.h"
+#include "dag_admission_fixture.h"
+#include "network/network_runtime.h"
 #include "test_support.h"
 #include "utils/file_io.h"
 #include "utils/serialization.h"
@@ -23,6 +27,21 @@ namespace {
         TEST_REQUIRE(!result.has_value());
         TEST_REQUIRE_EQ(result.error(), error);
     }
+
+    class FileRequestCapture final : public ResponseSender {
+    public:
+        std::string send_response(const std::string& data, MessageType type, SendMode,
+                                  MessageStatus status, const Responder&) override {
+            TEST_REQUIRE_EQ(type, MessageType::DagFileSections);
+            TEST_REQUIRE_EQ(status, MessageStatus::Request);
+            const auto decoded = MessagePack::deserialize<SectionRange>(data);
+            TEST_REQUIRE(decoded.has_value());
+            requests.push_back(decoded.value());
+            return {};
+        }
+
+        std::vector<SectionRange> requests;
+    };
 
     StartDocumentV1 different_start(StartDocumentV1 start) {
         start.seed.front() = start.seed.front() == 'a' ? 'b' : 'a';
@@ -102,6 +121,44 @@ int main() {
             TEST_REQUIRE_EQ(FileIo::read_all(marker).value(), pinned_start_hash());
             TEST_REQUIRE(std::filesystem::exists(directory / "safety-epoch-1.sqlite"));
         }
+    });
+    tests.run("keep the pinned file sync boundary when engine initialization fails", [&] {
+        const auto original = std::filesystem::current_path();
+        const ConsensusCluster::Directory stores("pinned-start-pending-boundary");
+        std::filesystem::current_path(stores.file("profile").parent_path());
+        auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, false, 0);
+        node->network_runtime().stop();
+        node->process();
+        const auto boundary = start.activation_dag_section - ShadowSectionInterval;
+
+        TEST_REQUIRE(ShadowConsensus::write_start_document("consensus", start).has_value());
+        TEST_REQUIRE(FileIo::write_atomic("consensus/identity.msgpack", "broken identity").has_value());
+        TEST_REQUIRE(node->consensus()->prepare_pinned_start());
+        TEST_REQUIRE(!node->consensus()->waiting_for_start());
+        TEST_REQUIRE_EQ(node->network_id(), network);
+        TEST_REQUIRE_EQ(node->consensus()->pending_activation_boundary(), std::optional { boundary });
+
+        const auto activation = node->consensus()->activate(network);
+        TEST_REQUIRE(!activation.has_value());
+        TEST_REQUIRE(!node->consensus()->active());
+        node->consensus()->note_pending_activation();
+        TEST_REQUIRE_EQ(node->consensus()->pending_activation_boundary(), std::optional { boundary });
+
+        FileRequestCapture capture;
+        Responder responder(&capture);
+        responder.add_identifier("test-peer");
+        const auto last = SectionId(boundary);
+        const auto past = last + SectionId(1);
+        TEST_REQUIRE_EQ(DagAdmissionTestFixture::update_file_sync_target(*node->dag(), last, past), last);
+        TEST_REQUIRE_EQ(DagAdmissionTestFixture::update_file_sync_target(*node->dag(), past, past), last);
+        DagAdmissionTestFixture::request_file_sections(*node->dag(), last, past, responder);
+        TEST_REQUIRE_EQ(capture.requests.size(), std::size_t(1));
+        TEST_REQUIRE_EQ(capture.requests.front().last, last.to_string());
+        DagAdmissionTestFixture::request_file_sections(*node->dag(), past, past, responder);
+        TEST_REQUIRE_EQ(capture.requests.size(), std::size_t(1));
+
+        node->cleanUp();
+        std::filesystem::current_path(original);
     });
     tests.run("refuse a different installed document without replacing it", [&] {
         const ConsensusCluster::Directory stores("pinned-start-foreign-document");

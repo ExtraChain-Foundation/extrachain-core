@@ -482,23 +482,31 @@ namespace ExtraChain::Consensus {
         return installed.value();
     }
 
+    std::expected<StartDocumentV1, ConsensusError> ShadowConsensus::pinned_profile_start(
+        const std::filesystem::path& directory, const ActorId& network_id) {
+        auto start = read_pinned_start(directory, network_id);
+        if (!start.has_value())
+            return std::unexpected(start.error());
+        const auto marker = pinned_profile_marker(directory);
+        if (!marker.has_value())
+            return std::unexpected(marker.error());
+        std::error_code error;
+        if (std::filesystem::exists(directory / EpochHistoryFile, error)) {
+            const auto history = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
+            if (!history.has_value() || history->empty() || !matches_initial_epoch(*start, history->front()))
+                return std::unexpected(ConsensusError::InvalidEpoch);
+        }
+        if (error)
+            return std::unexpected(ConsensusError::StorageFailure);
+        return start;
+    }
+
     std::expected<ActorId, ConsensusError> ShadowConsensus::installed_network(
         const std::filesystem::path& directory) {
         if (!pinned_start_hash().empty()) {
-            const auto start = read_pinned_start(directory, ActorId {});
+            const auto start = pinned_profile_start(directory, ActorId {});
             if (!start.has_value())
                 return std::unexpected(start.error());
-            const auto marker = pinned_profile_marker(directory);
-            if (!marker.has_value())
-                return std::unexpected(marker.error());
-            std::error_code error;
-            if (std::filesystem::exists(directory / EpochHistoryFile, error)) {
-                const auto history = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
-                if (!history.has_value() || history->empty() || !matches_initial_epoch(*start, history->front()))
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-            }
-            if (error)
-                return std::unexpected(ConsensusError::StorageFailure);
             return start.value().network_id;
         }
         const auto start = read_document<StartDocumentV1>(directory / StartDocumentFile);

@@ -121,6 +121,12 @@ namespace {
             identifier_ = std::move(identifier);
             activated_.store(true);
         }
+        void join_full_peer(std::string identifier, const ActorId& network) {
+            peer_meta_.handshake_network_id = network;
+            mode_                           = SocketMode::Full;
+            set_keeps_chain(true);
+            join(std::move(identifier));
+        }
         void send_message(std::span<const std::uint8_t> bytes, Priority) override {
             if (bytes.size() < crypto_sign_BYTES)
                 return;
@@ -496,6 +502,35 @@ int main() {
         {
             auto connections = *node->network()->connections();
             connections->erase(restricted);
+        }
+    }
+    {
+        const auto network = node->account_controller()->system_actor().id();
+        Actor<KeyPrivate> foreign_network;
+        foreign_network.create(ActorType::User);
+
+        auto correct = std::make_shared<Socket>(*node->network());
+        correct->join_full_peer(std::string(64, 'd'), network);
+        std::vector<std::shared_ptr<Socket>> peers { correct };
+        for (char name : { 'a', 'b', 'c' }) {
+            auto foreign = std::make_shared<Socket>(*node->network());
+            foreign->join_full_peer(std::string(64, name), foreign_network.id());
+            peers.push_back(std::move(foreign));
+        }
+        {
+            auto connections = *node->network()->connections();
+            connections->insert(peers.begin(), peers.end());
+        }
+        TEST_REQUIRE_EQ(node->network()->active_full_peer_identifiers().size(), peers.size());
+
+        node->actor_index()->set_network_id(network);
+        const auto sources = node->network()->active_full_peer_identifiers();
+        TEST_REQUIRE_EQ(sources, std::vector<std::string> { correct->identifier() });
+        {
+            auto connections = *node->network()->connections();
+            for (const auto& peer : peers) {
+                connections->erase(peer);
+            }
         }
     }
     const auto identifier = node->node_identifier();

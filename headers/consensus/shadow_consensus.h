@@ -61,6 +61,9 @@ namespace ExtraChain::Consensus {
             const std::filesystem::path&       directory,
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
+        // A pinned start whose network and commitment match any existing profile state.
+        static std::expected<StartDocumentV1, ConsensusError> pinned_profile_start(
+            const std::filesystem::path& directory, const ActorId& network_id);
         // The network of the installed or carried start document, before the node learns its genesis.
         static std::expected<ActorId, ConsensusError> installed_network(const std::filesystem::path& directory);
 

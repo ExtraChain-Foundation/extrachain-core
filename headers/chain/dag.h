@@ -1269,6 +1269,8 @@ private:
      * @brief The last legacy section that a Full node takes while its Shadow activation is pending
      */
     std::optional<SectionId> pending_activation_boundary() const;
+    SectionId limit_file_sync_target(const SectionId &target) const;
+    void update_file_sync_target(const SectionId &peer_tip);
 
     /** @brief The first section that installed Finality documents govern, pending or active */
     std::optional<SectionId> shadow_activation() const;

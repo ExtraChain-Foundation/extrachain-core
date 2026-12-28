@@ -2002,10 +2002,12 @@ std::vector<std::string> NetworkService::active_data_peer_identifiers() const {
 std::vector<std::string> NetworkService::active_full_peer_identifiers() const {
     std::vector<std::string> identifiers;
     const auto               connections_snapshot = connection_snapshot();
+    const auto               network_id           = local_network_id();
     identifiers.reserve(connections_snapshot.size());
     for (const auto &service : connections_snapshot) {
         if (service == nullptr || !service->is_active() || service->mode() != SocketMode::Full
-            || !service->keeps_chain() || service->identifier().empty()) {
+            || !service->keeps_chain() || service->identifier().empty()
+            || !peer_matches_network(service->peer_meta(), network_id)) {
             continue;
         }
         identifiers.push_back(service->identifier());
