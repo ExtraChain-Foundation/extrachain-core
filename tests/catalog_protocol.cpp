@@ -96,12 +96,12 @@ int main() {
         dirs.network_response_dir_rows(MessagePack::serialize(page), target(peer, id));
     };
     const auto drain = [&] {
-        const auto id = dirs.request_catalog_rows({ }, target("barrier"));
+        const auto ack = std::make_shared<std::atomic_bool>(false);
+        const auto id  = dirs.request_catalog_rows({}, target("barrier"), ack);
         TEST_REQUIRE(!id.empty());
-        const auto before = dfs.staged_startup_response_count();
-        send({ }, id, "barrier");
+        send({}, id, "barrier");
         wait([&] {
-            return dfs.staged_startup_response_count() > before;
+            return ack->load();
         });
     };
     const auto request = [&] {
@@ -179,16 +179,17 @@ int main() {
                      .name
                  == third.name);
 
-    const auto digest_id = dirs.request_catalog_digest({ owner.id() }, target("digest-peer"));
+    const auto digest_ack = std::make_shared<std::atomic_bool>(false);
+    const auto digest_id  = dirs.request_catalog_digest({ owner.id() }, target("digest-peer"), digest_ack);
     TEST_REQUIRE(!digest_id.empty());
-    const auto reply = MessagePack::serialize(Dfs::Packets::CatalogDigestReply { });
+    const auto reply = MessagePack::serialize(Dfs::Packets::CatalogDigestReply {});
     dirs.network_response_digest(reply, target("digest-peer", "000000000000003"));
     dirs.network_response_digest(reply, target("other-peer", digest_id));
     drain();
-    TEST_REQUIRE(!dirs.digest_answered("digest-peer"));
+    TEST_REQUIRE(!digest_ack->load());
     dirs.network_response_digest(reply, target("digest-peer", digest_id));
     drain();
-    TEST_REQUIRE(dirs.digest_answered("digest-peer"));
+    TEST_REQUIRE(digest_ack->load());
 
     // Vectors of the old network this node does not keep: a digest verified two signatures of each every time,
     // and four clients asking a validator at once held it for a second
