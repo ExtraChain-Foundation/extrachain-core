@@ -2,9 +2,35 @@
 
 The normal build keeps its existing quorum rule. Optional committee rules below are for isolated, fresh networks. Build every voting node and verifier on a given test network with the same options. Never change quorum modes on a running network.
 
-## Two-fault configuration
+## CMake build profiles
 
-Enable `EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION`, `EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION` and `EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION`. Leave `EXTRACHAIN_EXPERIMENTAL_PREAPPROVED` and `EXTRACHAIN_EXPERIMENTAL_FLEX_QUORUM` off. The latter is an earlier comparison mode. Its six-of-ten rule assumes at most one Byzantine voter.
+From the repository root, pass the desired profile to CMake with `-C cmake/profiles/<profile>.cmake`. Each profile explicitly sets the five `EXTRACHAIN_EXPERIMENTAL_` options below. A fresh configure without a profile or experimental options uses the standard defaults.
+
+| Profile | `SAFE_ROTATION` | `RESERVE_ROTATION` | `PREAPPROVED` | `FLEX_QUORUM` | `TWO_FAULT_ROTATION` |
+| --- | --- | --- | --- | --- | --- |
+| `standard` | OFF | OFF | OFF | OFF | OFF |
+| `safe` | ON | OFF | OFF | OFF | OFF |
+| `reserve` | ON | ON | OFF | OFF | OFF |
+| `preapproved` | ON | ON | ON | OFF | OFF |
+| `flex` | ON | ON | ON | ON | OFF |
+| `two-fault` | ON | ON | OFF | OFF | ON |
+
+The same profiles work for the library and standalone tests. Example commands use `VCPKG_ROOT` pointing to the vcpkg checkout.
+
+```bash
+cmake -S . -B build/core-standard -C cmake/profiles/standard.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build/core-standard
+
+cmake -S tests -B build/tests-two-fault -C cmake/profiles/two-fault.cmake \
+  -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+cmake --build build/tests-two-fault --target extrachain-two-fault-rotation extrachain-storage-checks
+ctest --test-dir build/tests-two-fault --output-on-failure -R '^(two-fault-rotation|storage-checks)$'
+```
+
+Use a dedicated build directory, network ID and node data directories for each experiment. Use the same profile when configuring validators and verifiers for that network. The six-of-ten rule in `flex` assumes at most one Byzantine voter.
+
+## Two-fault configuration
 
 Use one ExC of starting stake per participant and the 7500/5049 seat parameters. After bootstrap the two-fault experiment gives each qualified participant one vote and selects 7 to 11 voters. Nodes derive candidates from finalized activity, stake and storage records. The next committee already committed by the preceding epoch takes effect before a newly selected replacement can vote. A timeout alone cannot install a reserve.
 
@@ -28,7 +54,7 @@ Storage readiness is an optional peer notification. It contributes no proven sto
 
 ## Verification
 
-Build `extrachain-two-fault-rotation` and `extrachain-storage-checks` in the experimental test build and run CTest with `-R '^(two-fault-rotation|storage-checks)$'`. The rotation suite checks signed Prepare and Timeout decisions for every four-loss subset of ten and eleven voters, quorum intersection, staged loss and standby promotion. Use the normal build for the general small-committee test fixtures. Some use fewer than seven members or stake amounts below one ExC.
+The two-fault rotation suite checks signed Prepare and Timeout decisions for every four-loss subset of ten and eleven voters, quorum intersection, staged loss and standby promotion. Use the normal build for the general small-committee test fixtures. Some use fewer than seven members or stake amounts below one ExC.
 
 Use the combined DAG and DFS validation procedure in [STAND.md](STAND.md). For overlapping outages, record both current and scheduled sets, the active votes still reachable, the finality height at each node, and the time to regain voting weight. Check stopped finality proofs at matching heights and compare epoch histories before declaring convergence. A matching chain height alone does not establish restored voting weight.
 

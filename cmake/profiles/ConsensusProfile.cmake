@@ -1,0 +1,5 @@
+function(extrachain_apply_consensus_profile SAFE_ROTATION RESERVE_ROTATION PREAPPROVED FLEX_QUORUM TWO_FAULT_ROTATION)
+  foreach(option IN ITEMS SAFE_ROTATION RESERVE_ROTATION PREAPPROVED FLEX_QUORUM TWO_FAULT_ROTATION)
+    set("EXTRACHAIN_EXPERIMENTAL_${option}" "${${option}}" CACHE BOOL "Experimental consensus profile option" FORCE)
+  endforeach()
+endfunction()
