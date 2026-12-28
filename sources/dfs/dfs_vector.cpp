@@ -756,11 +756,11 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
     DbConnector db(file_path_);
     if (!db.open()) {
         eWarning("[DfsVector] local_add refused, cannot open {}", file_path_.string());
-        return std::unexpected(DfsVectorError::Adding);
+        return std::unexpected(DfsVectorError::WriteUnavailable);
     }
 
     if (!db.query("BEGIN IMMEDIATE")) {
-        return std::unexpected(DfsVectorError::Adding);
+        return std::unexpected(DfsVectorError::WriteUnavailable);
     }
     Dfs::VectorIndex index(db, field);
     if (!index.root().has_value()) {
@@ -823,9 +823,13 @@ std::expected<bool, DfsVectorError> DfsVector::persist_row(DbRow &row, bool loca
             return std::unexpected(DfsVectorError::Adding);
         }
     }
-    if (!verify_signature(canonical) || !index.update(canonical.at(field)).has_value() || !db.query("COMMIT")) {
+    if (!verify_signature(canonical)) {
         db.query("ROLLBACK");
         return std::unexpected(DfsVectorError::Adding);
+    }
+    if (!index.update(canonical.at(field)).has_value() || !db.query("COMMIT")) {
+        db.query("ROLLBACK");
+        return std::unexpected(DfsVectorError::WriteUnavailable);
     }
     Dfs::VectorIndex::note_change();
     row = std::move(canonical);

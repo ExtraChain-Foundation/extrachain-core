@@ -98,6 +98,21 @@ int main() {
     while (accepted < 33 && std::chrono::steady_clock::now() < next_deadline)
         std::this_thread::sleep_for(10ms);
     TEST_REQUIRE_EQ(accepted.load(), 33u);
+
+    TEST_REQUIRE(blocker.query("BEGIN IMMEDIATE"));
+    const auto delayed = make_row(33);
+    TEST_REQUIRE(node->dfs()->network_vector_add(owner.id(), file.file_id, delayed, std::string(64, 'a'), [&] {
+        ++accepted;
+    }));
+    std::this_thread::sleep_for(5500ms);
+    TEST_REQUIRE_EQ(accepted.load(), 33u);
+    TEST_REQUIRE(blocker.query("ROLLBACK"));
+    const auto retry_deadline = std::chrono::steady_clock::now() + 5s;
+    while (accepted < 34 && std::chrono::steady_clock::now() < retry_deadline)
+        std::this_thread::sleep_for(10ms);
+    TEST_REQUIRE_EQ(accepted.load(), 34u);
+    TEST_REQUIRE_EQ(vector.index_root().value().tree.rows, std::uint64_t(34));
+
     std::promise<void> entered, resume, drained;
     const auto         release = resume.get_future().share();
     boost::asio::post(node->serial_executor(), [&] {

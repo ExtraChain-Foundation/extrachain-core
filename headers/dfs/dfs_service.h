@@ -159,7 +159,6 @@ private:
     std::atomic_uint64_t m_totalDfsSize { 0 };
     std::mutex           size_state_mutex_;
 
-    std::atomic_uint64_t                                         staged_startup_response_count_ { 0 };
     std::atomic_bool                                             reconcile_scheduled_ { false };
     std::size_t                                                  reconcile_round_ = 0;
     std::mutex                                                   delayed_tasks_mutex_;
@@ -256,8 +255,8 @@ public:
     void                               answer_file_states();
     void answer_file_state(const ActorId &owner_id, const std::string &file_id, const Responder &responder);
     // Actors whose dirs were explicitly requested via refresh_actors() (e.g. chat owner-actors
-    // after read_chats). Feeds startup_sync_actors(): without it the Selective filter in
-    // network_response_dir_rows drops the response. Mutex-guarded: written from the node
+    // after read_chats). Feeds startup_sync_actors(): without it the Selective filter
+    // drops their catalog rows. Mutex-guarded: written from the node
     // thread, read from the DFS pool.
     mutable std::mutex requested_sync_actors_mutex_;
     std::set<ActorId>  requested_sync_actors_;
@@ -360,13 +359,6 @@ public:
         return dfs_mode_;
     }
 
-    std::uint64_t staged_startup_response_count() const {
-        return staged_startup_response_count_.load(std::memory_order_relaxed);
-    }
-
-    void mark_startup_sync_response() {
-        staged_startup_response_count_.fetch_add(1, std::memory_order_relaxed);
-    }
     void schedule_delayed(std::chrono::steady_clock::duration delay, std::function<void()> callback) {
         schedule_after(delay, std::move(callback));
     }
@@ -778,6 +770,7 @@ public:
 
 private:
     void send_file_request(const ActorId &owner_id, const std::string &file_id, bool forced);
+    void request_catalog_actors(const std::string &identifier, const std::vector<ActorId> &actors, bool fallback);
 
     DirsManager dirs_manager_;
     LoadManager load_manager_;

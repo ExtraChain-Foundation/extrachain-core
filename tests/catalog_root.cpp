@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "chain/actor.h"
+#include "chain/actor_index.h"
 #include "core/extrachain_node.h"
 #include "dfs/dfs_service.h"
 #include "dfs/dfs_utils.h"
@@ -98,6 +99,10 @@ int main() {
     auto node = std::make_unique<ExtraChain::Core::ExtraChainNode>(false, true, 0);
     node->process();
     node->account_controller()->create_profile("catalog-root", ActorType::User, owner);
+    node->dfs()->set_mode(DfsMode::Selective);
+    Actor<KeyPrivate> deferred;
+    deferred.create(ActorType::User);
+    TEST_REQUIRE(!node->dfs()->refresh_actors({ deferred.id() }));
     auto      &dirs     = node->dfs_service()->dirs_manager();
     const auto database = dirs.get_db_instance();
 
@@ -155,7 +160,8 @@ int main() {
         auto connections = *node->network()->connections();
         connections->insert(peer);
     }
-    const auto request_id = dirs.request_catalog_digest({}, target("root-peer"));
+    const auto answered   = std::make_shared<std::atomic_bool>(false);
+    const auto request_id = dirs.request_catalog_digest({}, target("root-peer"), answered);
     TEST_REQUIRE(!request_id.empty());
     const auto asked = capture.take(1);
     TEST_REQUIRE(asked.front().first == MessageType::DfsSyncDigest);
@@ -220,7 +226,17 @@ int main() {
     const auto narrowed = MessagePack::deserialize<CatalogDigestRequest>(next.front().second).value();
     TEST_REQUIRE(narrowed.root.empty() && narrowed.groups == std::vector<std::uint16_t> { 0xab });
     TEST_REQUIRE_EQ(narrowed.owners.size(), group.size());
-    TEST_REQUIRE(dirs.digest_answered("root-peer"));
+    TEST_REQUIRE(answered->load());
+
+    const auto scoped_answered = std::make_shared<std::atomic_bool>(false);
+    const auto scoped_id       = dirs.request_catalog_digest({ owner.id() }, target("root-peer"), scoped_answered);
+    TEST_REQUIRE(!scoped_id.empty());
+    TEST_REQUIRE(capture.take(1).front().first == MessageType::DfsSyncDigest);
+    TEST_REQUIRE(!scoped_answered->load());
+    dirs.network_response_digest(MessagePack::serialize(CatalogDigestReply {}), target("root-peer", scoped_id));
+    dirs.network_request_digest(request, target("barrier-peer"));
+    TEST_REQUIRE(capture.take(1).front().first == MessageType::DfsSyncDigestReply);
+    TEST_REQUIRE(scoped_answered->load());
 
     // Requests that contradict themselves get no answer; the last one shows that nothing came before it
     dirs.network_request_digest({ .owners = group, .groups = { 0xac } }, target("asking-peer"));
@@ -238,6 +254,41 @@ int main() {
                      .value()
                      .mismatched.size()
                  == 2);
+
+    Actor<KeyPrivate> outside;
+    outside.create(ActorType::User);
+    const auto signed_row = [&](const Actor<KeyPrivate> &signer) {
+        TEST_REQUIRE(node->actor_index()->save_actor(signer.to_public()).has_value());
+        Dfs::DirRow row;
+        row.actor_id          = signer.id();
+        row.owner_id          = signer.id();
+        row.file_id           = Utils::generate_random_hex(64);
+        row.hash              = Utils::calculate_hash("selective");
+        row.name              = "selective";
+        row.size              = 9;
+        row.created           = 1;
+        row.metadata_revision = 1;
+        row.last_modified     = 1;
+        row.type              = Dfs::FileType::File;
+        row.state             = Dfs::FileState::Known;
+        row.sign              = signer.key().sign(row.calculate_hash(signer.id())).value();
+        return row;
+    };
+    const auto           wanted   = signed_row(deferred);
+    const auto           excluded = signed_row(outside);
+    Dfs::CatalogRowsPage page { .rows = { wanted, excluded } };
+    std::ranges::sort(page.rows, std::less<ActorId> {}, &Dfs::DirRow::owner_id);
+    const auto page_answered = std::make_shared<std::atomic_bool>(false);
+    const auto page_id       = dirs.request_catalog_rows({}, target("root-peer"), page_answered);
+    TEST_REQUIRE(!page_id.empty());
+    TEST_REQUIRE(capture.take(1).front().first == MessageType::DfsSyncDirRows);
+    dirs.network_response_dir_rows(MessagePack::serialize(page), target("root-peer", page_id));
+    dirs.network_request_digest(request, target("barrier-peer"));
+    TEST_REQUIRE(capture.take(1).front().first == MessageType::DfsSyncDigestReply);
+    TEST_REQUIRE(page_answered->load());
+    using Dfs::Tables::DirsFile::ActorSpace::get_dir_row;
+    TEST_REQUIRE(get_dir_row(database, wanted.owner_id, wanted.file_id).has_value());
+    TEST_REQUIRE(!get_dir_row(database, excluded.owner_id, excluded.file_id).has_value());
 
     {
         auto connections = *node->network()->connections();

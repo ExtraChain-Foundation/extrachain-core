@@ -51,9 +51,14 @@ public:
 
     void        stop();
     void        temp_sync_all(const std::string &identifier);
-    void        temp_sync_actors(const std::string &identifier, const std::vector<ActorId> &actors);
-    std::string request_catalog_rows(const Dfs::CatalogRowsRequest &request, const Responder &target);
-    std::string request_catalog_digest(const std::vector<ActorId> &allowed, const Responder &target);
+    std::shared_ptr<const std::atomic_bool> temp_sync_actors(const std::string          &identifier,
+                                                             const std::vector<ActorId> &actors);
+    std::string                             request_catalog_rows(const Dfs::CatalogRowsRequest    &request,
+                                                                 const Responder                  &target,
+                                                                 std::shared_ptr<std::atomic_bool> answered = {});
+    std::string                             request_catalog_digest(const std::vector<ActorId>       &allowed,
+                                                                   const Responder                  &target,
+                                                                   std::shared_ptr<std::atomic_bool> answered = {});
     void        network_request_catalog_rows(const Dfs::CatalogRowsRequest &request, const Responder &responder);
     void        network_response_dir_rows(std::string_view data, const Responder &responder);
     void        network_request_legacy_files(const std::vector<ActorId> &owners, const Responder &responder);
@@ -69,7 +74,8 @@ public:
     // The digests of the whole catalog, shared by all requests: each used to read every row and open every
     // vector, which took a fifth of a second for one client
     std::shared_ptr<const CatalogDigests> current_digests(bool contents = true);
-    void sync_digest(const std::string& identifier, const std::vector<ActorId>& allowed);
+    std::shared_ptr<const std::atomic_bool> sync_digest(const std::string          &identifier,
+                                                        const std::vector<ActorId> &allowed);
     void network_request_digest(const Dfs::Packets::CatalogDigestRequest& request, const Responder& responder);
     void network_response_digest(std::string_view data, const Responder &responder);
     // A node that does not keep every vector names those that it holds: all of them to a new peer, then a few in
@@ -80,10 +86,6 @@ public:
                                      const Responder                             &target);
     void        network_request_held_vectors(std::string_view data, const Responder &responder);
     void        network_response_held_vectors(std::string_view data, const Responder &responder);
-    // Whether the peer behind this connection identifier has answered a digest request.
-    // Per peer, not a global counter: a node with mixed peers gets replies from the new
-    // ones within the fallback window, and a global counter would hide the silent old one.
-    bool digest_answered(const std::string &identifier);
 
 private:
     void old_dfs_to_new_dfs_converter();
@@ -111,9 +113,6 @@ private:
     // The time that the digests may still take while the catalog keeps changing
     std::chrono::duration<double>         digest_allowance_ { 0 };
     std::chrono::steady_clock::time_point digest_allowance_at_;
-
-    std::mutex            digest_mutex_;
-    std::set<std::string>             digest_answered_;
 
     // Rows of the old network as their owners signed them; a row without the hash is refused
     bool legacy_row(Dfs::DirRow &row);

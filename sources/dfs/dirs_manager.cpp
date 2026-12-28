@@ -134,6 +134,7 @@ struct DirsManager::CatalogWork {
         Dfs::CatalogRowsRequest               request;
         std::chrono::steady_clock::time_point expires;
         bool                                  in_flight = false;
+        std::shared_ptr<std::atomic_bool>     answered;
     };
     explicit CatalogWork(boost::asio::any_io_executor executor)
         : strand(boost::asio::make_strand(executor)) {
@@ -147,7 +148,11 @@ struct DirsManager::CatalogWork {
     std::size_t                                       group_cursor = 0;
     std::map<std::string, std::int64_t>               held_cursor;
     std::atomic_bool                                  stopped { false };
-    bool track(const std::string &id, Kind kind, const std::string &peer, const Dfs::CatalogRowsRequest &request) {
+    bool                                              track(const std::string                &id,
+                                                            Kind                              kind,
+                                                            const std::string                &peer,
+                                                            const Dfs::CatalogRowsRequest    &request,
+                                                            std::shared_ptr<std::atomic_bool> answered = {}) {
         std::lock_guard lock(mutex);
         const auto      now = std::chrono::steady_clock::now();
         std::erase_if(pending, [&](const auto &entry) {
@@ -165,7 +170,10 @@ struct DirsManager::CatalogWork {
         }
         if (same_peer >= 8)
             return false;
-        return pending.emplace(id, Pending { kind, peer, request, now + std::chrono::seconds(30) }).second;
+        return pending
+            .emplace(id,
+                     Pending { kind, peer, request, now + std::chrono::seconds(30), false, std::move(answered) })
+            .second;
     }
     std::optional<Pending> begin(const std::string &id, Kind kind, const std::string &peer) {
         std::lock_guard lock(mutex);
@@ -526,11 +534,6 @@ bool DirsManager::legacy_row(Dfs::DirRow &row) {
     return true;
 }
 
-bool DirsManager::digest_answered(const std::string &identifier) {
-    std::lock_guard lock(digest_mutex_);
-    return digest_answered_.contains(identifier);
-}
-
 namespace {
     bool catalog_peer(const Responder &responder) {
         return responder.identifiers().size() == 1 && !responder.identifiers().begin()->empty()
@@ -622,14 +625,16 @@ std::vector<ActorId> DirsManager::bounded_scope(const std::string &peer, const s
     return result;
 }
 
-std::string DirsManager::request_catalog_rows(const Dfs::CatalogRowsRequest &request, const Responder &target) {
+std::string DirsManager::request_catalog_rows(const Dfs::CatalogRowsRequest    &request,
+                                              const Responder                  &target,
+                                              std::shared_ptr<std::atomic_bool> answered) {
     if (!catalog_peer(target) || !Dfs::valid_catalog_request(request))
         return { };
     auto canonical = request;
     std::sort(canonical.owners.begin(), canonical.owners.end());
     const auto peer      = *target.identifiers().begin();
     const auto responder = target.with_new_message_id();
-    if (!work_->track(responder.message_id(), CatalogWork::Kind::Rows, peer, canonical))
+    if (!work_->track(responder.message_id(), CatalogWork::Kind::Rows, peer, canonical, std::move(answered)))
         return { };
     WireFormat::Scope scope(WireFormat::wire());
     if (responder.send_response(canonical, MessageType::DfsSyncDirRows, SendMode::Focused, MessageStatus::Request)
@@ -640,14 +645,20 @@ std::string DirsManager::request_catalog_rows(const Dfs::CatalogRowsRequest &req
     return responder.message_id();
 }
 
-std::string DirsManager::request_catalog_digest(const std::vector<ActorId> &allowed, const Responder &target) {
+std::string DirsManager::request_catalog_digest(const std::vector<ActorId>       &allowed,
+                                                const Responder                  &target,
+                                                std::shared_ptr<std::atomic_bool> answered) {
     if (!catalog_peer(target) || !Dfs::valid_catalog_request({ .owners = allowed }))
         return { };
     auto owners = allowed;
     std::sort(owners.begin(), owners.end());
     const auto peer      = *target.identifiers().begin();
     const auto responder = target.with_new_message_id();
-    if (!work_->track(responder.message_id(), CatalogWork::Kind::Digest, peer, { .owners = owners }))
+    if (!work_->track(responder.message_id(),
+                      CatalogWork::Kind::Digest,
+                      peer,
+                      { .owners = owners },
+                      std::move(answered)))
         return { };
     // A phone keeps few vectors, and a digest with the contents of all never matched: the phone and the node sent
     // each other every row of the owners of such vectors twice a minute, 25 MB an hour each way
@@ -728,10 +739,14 @@ std::string DirsManager::request_group_digests(const std::vector<ActorId>     &a
     return responder.message_id();
 }
 
-void DirsManager::sync_digest(const std::string &identifier, const std::vector<ActorId> &allowed) {
+std::shared_ptr<const std::atomic_bool> DirsManager::sync_digest(const std::string          &identifier,
+                                                                 const std::vector<ActorId> &allowed) {
     Responder target(node->network());
     target.add_identifier(identifier);
-    request_catalog_digest(bounded_scope(identifier, allowed), target);
+    auto answered = std::make_shared<std::atomic_bool>(false);
+    if (request_catalog_digest(bounded_scope(identifier, allowed), target, answered).empty())
+        return {};
+    return answered;
 }
 
 void DirsManager::temp_sync_all(const std::string &identifier) {
@@ -740,12 +755,16 @@ void DirsManager::temp_sync_all(const std::string &identifier) {
     request_catalog_rows({ }, target);
 }
 
-void DirsManager::temp_sync_actors(const std::string &identifier, const std::vector<ActorId> &actors) {
+std::shared_ptr<const std::atomic_bool> DirsManager::temp_sync_actors(const std::string          &identifier,
+                                                                      const std::vector<ActorId> &actors) {
     if (actors.empty())
-        return;
+        return {};
     Responder target(node->network());
     target.add_identifier(identifier);
-    request_catalog_rows({ .owners = bounded_scope(identifier, actors) }, target);
+    auto answered = std::make_shared<std::atomic_bool>(false);
+    if (request_catalog_rows({ .owners = bounded_scope(identifier, actors) }, target, answered).empty())
+        return {};
+    return answered;
 }
 
 void DirsManager::network_request_catalog_rows(const Dfs::CatalogRowsRequest &request,
@@ -920,7 +939,8 @@ void DirsManager::network_response_dir_rows(std::string_view data, const Respond
         if (ticket->stopped())
             return;
         state->finish(responder.message_id());
-        node->dfs()->mark_startup_sync_response();
+        if (pending.answered)
+            pending.answered->store(true);
         if (page.value().next.has_value())
             request_catalog_rows({ .owners = pending.request.owners, .after = page.value().next.value() },
                                  responder);
@@ -1059,13 +1079,8 @@ void DirsManager::network_response_digest(std::string_view data, const Responder
                 return;
             owners.push_back(digest.owner_id);
         }
-        {
-            std::lock_guard lock(digest_mutex_);
-            if (digest_answered_.size() >= 128)
-                digest_answered_.clear();
-            digest_answered_.insert(pending.peer);
-        }
-        node->dfs()->mark_startup_sync_response();
+        if (pending.answered)
+            pending.answered->store(true);
         if (!reply.groups.empty()) {
             // The new request is for the same scope: this one must be over
             state->finish(responder.message_id());

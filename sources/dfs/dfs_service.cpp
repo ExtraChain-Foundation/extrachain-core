@@ -2388,9 +2388,36 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         });
         return false;
     }
-    auto work = [this, owner_id, file_id, row, timestamp, ticket, on_accepted = std::move(on_accepted)]() mutable {
+    auto work = [this,
+                 owner_id,
+                 file_id,
+                 row,
+                 timestamp,
+                 ticket,
+                 on_accepted =
+                     std::move(on_accepted)](auto &again, unsigned retries, bool written) mutable -> void {
         if (ticket->stopped())
             return;
+        const auto retry = [&](bool persisted) {
+            if (retries == 0) {
+                eWarning("[Dfs] Vector row storage still unavailable: {} / {}", owner_id, file_id);
+                schedule_after(std::chrono::seconds(1), [this, owner_id, file_id] {
+                    request_vector_content(owner_id, file_id);
+                });
+                return;
+            }
+            schedule_after(std::chrono::seconds(1), [this, again, retries, persisted]() mutable {
+                boost::asio::post(vector_write_budget_->strand,
+                                  ExtraChain::Core::Runtime::guard_handler("vector row retry",
+                                                                           [again = std::move(again),
+                                                                            retries,
+                                                                            persisted]() mutable {
+                                                                               again(again,
+                                                                                     retries - 1,
+                                                                                     persisted);
+                                                                           }));
+            });
+        };
         auto res = make_vector(owner_id, file_id);
         if (!res.has_value()) {
             auto repair = [this, owner_id, file_id, ticket] {
@@ -2418,12 +2445,21 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
             }
             return;
         }
-        const auto result = dfs_vector.local_add(row, true);
-        if (!result.has_value() || !result.value())
-            return;
+        if (!written) {
+            const auto result = dfs_vector.local_add(row, true);
+            if (!result.has_value()) {
+                if (result.error() == DfsVectorError::WriteUnavailable)
+                    retry(false);
+                return;
+            }
+            if (!result.value())
+                return;
+        }
         auto stored = store_vector_state(dfs_vector, owner_id, file_id, timestamp);
-        if (!stored.has_value())
+        if (!stored.has_value()) {
+            retry(true);
             return;
+        }
         dir_row = std::move(stored.value());
         if (row.at("status") == "1")
             notify_vector_row_added(owner_id, dir_row, row);
@@ -2442,7 +2478,10 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
         }
     };
     boost::asio::post(vector_write_budget_->strand,
-                      ExtraChain::Core::Runtime::guard_handler("vector row ingress", std::move(work)));
+                      ExtraChain::Core::Runtime::guard_handler("vector row ingress",
+                                                               [work = std::move(work)]() mutable {
+                                                                   work(work, 2, false);
+                                                               }));
     return true;
 }
 
@@ -3515,23 +3554,22 @@ void DfsService::sync(const std::string &identifier, bool round) {
             // can use the same authenticated page protocol to recover.
             // Asked first: the scan of files below takes seconds on a node with many vectors
             const auto allowed = mode() == DfsMode::Selective ? startup_sync_actors() : std::vector<ActorId> { };
-            dirs_manager_.sync_digest(identifier, allowed);
+            const auto answered = dirs_manager_.sync_digest(identifier, allowed);
             if (!dirs_manager_.sync_held_vectors(identifier, !round) && round) {
                 check_legacy_vectors();
             }
 
             // A phone that starts takes catalog pages first and answered after 3 s: each such start sent the
             // whole catalog of the phone again and warned on the node
-            constexpr auto digestFallbackDelay = std::chrono::seconds(10);
-            schedule_after(digestFallbackDelay, [this, identifier]() {
-                node->post_storage([this, identifier]() {
-                    if (dirs_manager_.digest_answered(identifier)) {
+            if (answered) {
+                constexpr auto digestFallbackDelay = std::chrono::seconds(10);
+                schedule_after(digestFallbackDelay, [this, identifier, answered] {
+                    if (answered->load())
                         return;
-                    }
-                    eInfo("[Dfs] Catalog digest sync unanswered, full sync: identifier={}", identifier);
+                    eInfo("[Dfs] Catalog digest sync unanswered: identifier={}", identifier);
                     request_catalog(identifier);
                 });
-            });
+            }
         }
 
         // Not once-per-process: a file left in a non-final state (peer had it only
@@ -3679,28 +3717,24 @@ void DfsService::request_catalog(const std::string &identifier) {
             return;
         }
 
-        auto       actors           = startup_sync_actors();
-        const auto responses_before = staged_startup_response_count();
+        request_catalog_actors(identifier, startup_sync_actors(), true);
+    });
+}
 
-        eLog("[Dfs] Staged startup sync: identifier={}, actors={}", identifier, actors.size());
-        dirs_manager_.temp_sync_actors(identifier, actors);
+void DfsService::request_catalog_actors(const std::string          &identifier,
+                                        const std::vector<ActorId> &actors,
+                                        bool                        fallback) {
+    const auto answered = dirs_manager_.temp_sync_actors(identifier, actors);
+    if (!answered || !fallback)
+        return;
 
-        // 3s: prod nodes without staged support don't respond at all, and every clean
-        // sync used to pay this timeout in full (was 15s).
-        constexpr auto stagedFallbackDelay = std::chrono::seconds(3);
-        schedule_after(stagedFallbackDelay, [this, identifier, responses_before]() {
-            node->post_storage([this, identifier, responses_before]() {
-                if (mode() != DfsMode::Selective) {
-                    return;
-                }
-
-                if (staged_startup_response_count() != responses_before) {
-                    return;
-                }
-
-                eWarning("[Dfs] Staged startup sync fallback to full sync: identifier={}", identifier);
-                dirs_manager_.temp_sync_all(identifier);
-            });
+    constexpr auto stagedFallbackDelay = std::chrono::seconds(3);
+    schedule_after(stagedFallbackDelay, [this, identifier, answered] {
+        node->post_storage([this, identifier, answered] {
+            if (answered->load())
+                return;
+            eWarning("[Dfs] Scoped catalog request unanswered, full sync: identifier={}", identifier);
+            dirs_manager_.temp_sync_all(identifier);
         });
     });
 }
@@ -3717,14 +3751,7 @@ bool DfsService::refresh_actors(const std::vector<ActorId> &actors) {
         return false;
     }
 
-    auto identifiers = node->network()->active_data_peer_identifiers();
-    if (identifiers.empty()) {
-        eLog("[Dfs] Targeted actor refresh deferred: no active connections");
-        return false;
-    }
-
-    // Otherwise the Selective filter in network_response_dir_rows would drop the response to this
-    // request.
+    // Retain the scope even while offline so the next connection asks for these actors.
     bool has_new_actors = false;
     {
         std::lock_guard lock(requested_sync_actors_mutex_);
@@ -3733,35 +3760,22 @@ bool DfsService::refresh_actors(const std::vector<ActorId> &actors) {
         }
     }
 
-    std::vector<ActorId> requestedActors(uniqueActors.begin(), uniqueActors.end());
-    const auto           responses_before = staged_startup_response_count();
-    node->post_storage([this, identifiers = std::move(identifiers), actors = std::move(requestedActors)]() {
+    auto identifiers = node->network()->active_data_peer_identifiers();
+    if (identifiers.empty()) {
+        eLog("[Dfs] Targeted actor refresh deferred: no active connections");
+        return false;
+    }
+
+    node->post_storage([this,
+                        identifiers = std::move(identifiers),
+                        actors      = std::vector<ActorId>(uniqueActors.begin(), uniqueActors.end()),
+                        has_new_actors] {
         for (const auto &identifier : identifiers) {
             eLog("[Dfs] Targeted actor refresh: identifier={}, actors={}", identifier, actors.size());
-            dirs_manager_.temp_sync_actors(identifier, actors);
+            // A periodic refresh of an existing actor should not pull the whole catalog.
+            request_catalog_actors(identifier, actors, has_new_actors);
         }
     });
-
-    // Prod nodes without staged support ignore the targeted request (same as in sync()).
-    // If no staged response arrives within 3s, request a full sync: network_response_dir_rows
-    // will filter the response, and the requested actors are already in allowed.
-    // Only for new actors: periodic refreshes (raccoon from ClientController) without new
-    // actors shouldn't have to pull the full ~600-actor dump every time.
-    if (has_new_actors) {
-        constexpr auto stagedFallbackDelay = std::chrono::seconds(3);
-        schedule_after(stagedFallbackDelay, [this, responses_before]() {
-            node->post_storage([this, responses_before]() {
-                if (staged_startup_response_count() != responses_before) {
-                    return;
-                }
-                auto identifiers = node->network()->active_data_peer_identifiers();
-                for (const auto &identifier : identifiers) {
-                    eWarning("[Dfs] Targeted actor refresh fallback to full sync: identifier={}", identifier);
-                    dirs_manager_.temp_sync_all(identifier);
-                }
-            });
-        });
-    }
     return true;
 }
 

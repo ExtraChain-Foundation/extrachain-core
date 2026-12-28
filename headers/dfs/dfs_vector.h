@@ -36,7 +36,8 @@ enum class DfsVectorError {
     Adding,
     Updating,
     Deleting,
-    IncorrectEncryption
+    IncorrectEncryption,
+    WriteUnavailable
 };
 
 class DfsVector {
