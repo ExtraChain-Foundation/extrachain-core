@@ -898,18 +898,37 @@ namespace ExtraChain::Consensus {
             || sortition.quorum_seats > sortition.expected_seats || stake.epoch_duration_ms == 0
             || stake.penalty_basis_points > 10'000 || stake.storage_factor == 0
             || !valid_committee_size(start.participants.size())
-            || (start.mining_policy.has_value() && !mining_policy_total(start.mining_policy.value()).has_value())) {
+            || (start.mining_policy.has_value()
+                && !mining_policy_total(start.mining_policy.value()).has_value())) {
             return false;
         }
-        std::set<ActorId> actors;
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-        if (!safe_rotation_weights(start.participants, sortition.expected_seats, sortition.quorum_seats, NativeCoinUnits))
+        if (!safe_rotation_weights(start.participants,
+                                   sortition.expected_seats,
+                                   sortition.quorum_seats,
+                                   NativeCoinUnits))
             return false;
-#endif
+        // Apply the same binding and key uniqueness rules during discovery as during activation.
+        auto voters = start.participants;
+        for (auto& voter : voters) {
+            if (voter.weight < stake.minimum_stake_units)
+                return false;
+            voter.weight /= NativeCoinUnits;
+        }
+        const bool records = ValidatorSetView::create(make_validator_set(start.network_id,
+                                                                         1,
+                                                                         std::move(voters),
+                                                                         start.seed,
+                                                                         sortition,
+                                                                         stake.epoch_duration_ms))
+                                 .has_value();
+#else
+        std::set<ActorId> actors;
         const bool        records = std::ranges::all_of(start.participants, [&](const ValidatorRecord& record) {
             return record.weight >= std::max<std::uint64_t>(stake.minimum_stake_units, 1)
                    && actors.insert(record.actor_id).second && verify_validator_record(record, start.network_id);
         });
+#endif
         return records && (!start.continuation.has_value() || continued_mining_state(start).has_value());
     }
 

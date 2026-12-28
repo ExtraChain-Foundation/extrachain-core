@@ -130,32 +130,65 @@ namespace ExtraChain::Consensus {
             return std::string("unknown");
         }
 
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // Never retire a local voting history just because a binary carries another start for the same ID.
+        bool matches_local_start(const std::filesystem::path&      directory,
+                                 const StartDocumentV1&            start,
+                                 const std::optional<std::string>& history,
+                                 const std::string&                hash) {
+            const auto      marker = directory / StartHashFile;
+            const auto      stored = FileIo::read_all(marker);
+            std::error_code error;
+            if (!stored.has_value() && (std::filesystem::exists(marker, error) || error))
+                return false;
+            if (stored.has_value() && stored.value().empty())
+                return false;
+            if (stored.has_value() && stored.value() == hash)
+                return !history.has_value() || history.value() == hash;
+            if (history.has_value() && history.value() == hash)
+                return !stored.has_value();
+            const auto final_path = directory / FinalStateFile;
+            if (!stored.has_value() && !history.has_value() && !std::filesystem::exists(final_path, error)
+                && !error)
+                return true;
+            if (!start.continuation.has_value())
+                return false;
+            const auto& carried = start.continuation.value();
+            const auto  local   = read_document<ContinuationV1>(final_path);
+            return local.has_value()
+                   && (!stored.has_value() || stored.value() == carried.previous_start_document_hash)
+                   && local->previous_start_document_hash == carried.previous_start_document_hash
+                   && local->previous_final_header_hash == carried.previous_final_header_hash
+                   && local->state == carried.state;
+        }
+#endif
+
         // A new start document of the same network (a continuation after a stop) starts a new chain: the
         // files of the old chain have the same names, and the start stops on them. They go into a folder
         // beside them; the keys of the participant stay, because its stake record names them. A folder
         // without the hash file names its chain by its epoch history, or has no chain yet.
-        void set_aside_old_chain(const std::filesystem::path& directory, const StartDocumentV1& start) {
+        bool set_aside_old_chain(const std::filesystem::path& directory,
+                                 const StartDocumentV1&       start,
+                                 std::optional<std::string>   known,
+                                 const std::string&           start_hash) {
             std::error_code error;
-            const auto      start_hash = hash_start_document(start);
-            const auto      marker     = directory / StartHashFile;
+            const auto      marker = directory / StartHashFile;
             // The epoch history names its chain better than the hash file: a build that wrote the file over
             // an old chain left a hash of the new document beside the old history
-            std::optional<std::string> known = history_start(directory, start, start_hash);
             if (!known.has_value())
                 if (const auto stored = FileIo::read_all(marker); stored.has_value())
                     known = stored.value();
             if (known.has_value() && known.value() == start_hash)
-                return;
+                return true;
             if (known.has_value() && !known.value().empty()) {
                 const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::system_clock::now().time_since_epoch())
                                      .count();
                 const auto aside =
                     directory / fmt::format("set-aside-start-{}-{}", known.value().substr(0, 16), now);
-                std::filesystem::create_directories(aside, error);
-                if (error) {
+                if (!std::filesystem::create_directories(aside, error)) {
                     eWarning("[Shadow] The files of the old chain cannot be set aside: {}", error.message());
-                    return;
+                    return false;
                 }
                 for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
                     const auto name = entry.path().filename().string();
@@ -164,14 +197,20 @@ namespace ExtraChain::Consensus {
                     std::filesystem::rename(entry.path(), aside / entry.path().filename(), error);
                     if (error) {
                         eWarning("[Shadow] {} was not set aside: {}", name, error.message());
-                        error.clear();
+                        return false;
                     }
                 }
+                if (error)
+                    return false;
                 eWarning("[Shadow] A new start document of this network: the files of the old chain are in {}",
                          aside.string());
             }
-            if (!FileIo::write_atomic(marker, start_hash).has_value())
+            std::filesystem::create_directories(directory, error);
+            if (error || !FileIo::write_atomic(marker, start_hash).has_value()) {
                 eWarning("[Shadow] {} was not written", marker.string());
+                return false;
+            }
+            return true;
         }
 
         // An update in place leaves the files of protocol 8 in the folder. They have the same names as the
@@ -387,8 +426,20 @@ namespace ExtraChain::Consensus {
         if (!start.has_value()) {
             return std::unexpected(ConsensusError::StorageUnavailable);
         }
+        const auto start_hash = hash_start_document(start.value());
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        const auto known = history_start(directory, start.value(), start_hash);
+        if (!matches_local_start(directory, start.value(), known, start_hash)) {
+            eWarning("[Shadow] Start document does not match local history or final state");
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        }
+#endif
         set_aside_foreign_files(directory, start.value().network_id);
-        set_aside_old_chain(directory, start.value());
+#ifndef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        const auto known = history_start(directory, start.value(), start_hash);
+#endif
+        if (!set_aside_old_chain(directory, start.value(), known, start_hash))
+            return std::unexpected(ConsensusError::StorageFailure);
         std::vector<EpochStartV1> history;
         std::optional<std::string> history_hash;
         bool                       checked = false;
