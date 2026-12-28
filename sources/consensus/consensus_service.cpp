@@ -2620,7 +2620,7 @@ namespace ExtraChain::Consensus {
             stalled_sync_retries_ = 0;
         }
         constexpr std::array RetryDelays {
-            std::chrono::seconds(4),
+            std::chrono::seconds(8),
             std::chrono::seconds(8),
             std::chrono::seconds(16),
             std::chrono::seconds(30),
