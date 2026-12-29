@@ -205,10 +205,15 @@ namespace Network {
             changed_              = true;
             return;
         }
+        // The first attempt after a link: it worked until now
+        if (entry.tried && entry.failures == 0)
+            entry.last_success_ms = now_ms;
         entry.failures        = std::min(entry.failures + 1, MaximumFailures);
         entry.next_attempt_ms = now_ms + retry_delay(entry.failures);
         changed_              = true;
-        if (entry.failures < MaximumFailures)
+        // A node that was off for 45 minutes was forgotten for good by all that dialed it
+        if (entry.failures < MaximumFailures
+            || (entry.tried && now_ms - entry.last_success_ms < KeptWithoutAnswerMs))
             return;
         if (!entry.tried) {
             entries_.erase(found);

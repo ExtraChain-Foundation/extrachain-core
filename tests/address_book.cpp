@@ -109,8 +109,16 @@ int main() {
     tests.run("a tried address that stops working becomes new, and a success makes it tried again", [] {
         AddressBook book;
         book.succeeded(endpoint("1.1.1.1"), Identifier, 0);
-        for (std::uint32_t attempt = 0; attempt < AddressBook::MaximumFailures; ++attempt)
-            book.attempted(endpoint("1.1.1.1"), 0);
+        // A node may be off for days: it keeps its place and is asked every ten minutes
+        std::int64_t now = 1'000'000;
+        for (std::uint32_t attempt = 0; attempt < 5 * AddressBook::MaximumFailures; ++attempt) {
+            book.attempted(endpoint("1.1.1.1"), now);
+            TEST_REQUIRE_EQ(book.due(8, now + 600'000).size(), std::size_t(1));
+            now += 600'000;
+        }
+        TEST_REQUIRE(book.find(endpoint("1.1.1.1")).value().tried);
+        TEST_REQUIRE(book.shareable(8, "").empty());
+        book.attempted(endpoint("1.1.1.1"), 1'000'000 + AddressBook::KeptWithoutAnswerMs);
         TEST_REQUIRE(!book.find(endpoint("1.1.1.1")).value().tried);
         book.succeeded(endpoint("1.1.1.1"), Identifier, 5);
         TEST_REQUIRE(book.find(endpoint("1.1.1.1")).value().tried);

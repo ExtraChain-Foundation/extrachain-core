@@ -73,6 +73,8 @@ namespace Network {
         static constexpr std::size_t   TriedPerRange   = 32;
         static constexpr std::size_t   NewPerRange     = 64;
         static constexpr std::uint32_t MaximumFailures = 8;
+        // How long a tried address keeps its place without an answer
+        static constexpr std::int64_t KeptWithoutAnswerMs = 7LL * 24 * 60 * 60 * 1000;
 
         explicit AddressBook(std::filesystem::path path = {});
 
