@@ -2694,7 +2694,8 @@ void DfsService::network_remove_stored_file(const ActorId     &owner_id,
                                             const std::string &file_id,
                                             const Signature   &sign,
                                             std::uint64_t      last_modified) {
-    accept_catalog_row(owner_id, Dfs::catalog_tombstone(owner_id, file_id, last_modified, sign));
+    static_cast<void>(
+        accept_catalog_row(owner_id, Dfs::catalog_tombstone(owner_id, file_id, last_modified, sign)));
 }
 
 std::expected<void, bool> DfsService::remove_local_file(const ActorId &owner_id, const std::string &file_id) {
@@ -2840,7 +2841,7 @@ std::vector<std::expected<Dfs::CatalogUpdate, std::string>> DfsService::accept_c
         const auto &owner_id = rows[index].owner_id;
         if (!update.changed) {
             if (update.current.state == Dfs::FileState::Removed)
-                remove_local_file(owner_id, rows[index].file_id);
+                static_cast<void>(remove_local_file(owner_id, rows[index].file_id));
         } else if (update.current.state == Dfs::FileState::Removed) {
             // Persist the signed deletion before touching the payload. A delayed
             // download cannot change this terminal catalog state.

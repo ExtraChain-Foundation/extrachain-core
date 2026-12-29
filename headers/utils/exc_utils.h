@@ -54,6 +54,10 @@
 #include "utils/exc_magic.h"
 #include <magic_enum/magic_enum.hpp>
 #include <magic_enum/magic_enum_iostream.hpp>
+// Version 0.10 moved the bitwise operators out of the main header
+#if __has_include(<magic_enum/magic_enum_bitwise.hpp>)
+    #include <magic_enum/magic_enum_bitwise.hpp>
+#endif
 using namespace magic_enum::ostream_operators;
 using namespace magic_enum::bitwise_operators;
 
