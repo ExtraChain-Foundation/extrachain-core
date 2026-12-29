@@ -94,8 +94,15 @@ namespace {
             TransferFeed again(directory / "feed" / "Transfers.db");
             TEST_REQUIRE(again.next() == 200 && again.total() == total);
         }
+        TEST_REQUIRE(feed.whole() && feed.skip_to(5000) && feed.next() == 5000 && !feed.whole());
+        TEST_REQUIRE(feed.total() == total && feed.rows(mine, token, 0, 4999, 50).size() == 1);
+        TEST_REQUIRE(feed.apply({ .from = 5000, .next = 5001, .rows = { row(5000, mine, other, 6000) } }));
+        {
+            TransferFeed skipped(directory / "feed" / "Transfers.db");
+            TEST_REQUIRE(skipped.next() == 5001 && !skipped.whole());
+        }
         feed.clear();
-        TEST_REQUIRE(feed.next() == 0 && feed.total() == TransferTotal {});
+        TEST_REQUIRE(feed.next() == 0 && feed.total() == TransferTotal {} && feed.whole());
         TEST_REQUIRE(feed.apply({ .next = 1 }));
     }
 
@@ -324,6 +331,13 @@ int main() {
             cache.network_transfers_response(page, node_answers);
         };
 
+        // Until a snapshot tells where the present is, nobody is asked
+        cache.request(wallet.id(), token, false, 0);
+        TEST_REQUIRE(list().value().empty());
+        for (const auto &[_, socket] : peers) {
+            TEST_REQUIRE(socket->take().empty());
+        }
+        dag.set_current_section(SectionId(250));
         cache.request(wallet.id(), token, false, 0);
         auto peer = asked();
         TEST_REQUIRE(!peer.empty());
@@ -355,19 +369,27 @@ int main() {
         answer(asked(), pages[2]);
         TEST_REQUIRE(list().value().size() == 25);
 
-        // One node with another total changes nothing, two in a row do: everything is taken again
+        // One node with another total changes nothing. After two in a row the client goes on from the present:
+        // the rows it has stay, and no node is asked for old ones
         const auto differs = [&] {
             cache.request_newer(wallet.id(), token, false, opened->front().transaction.timestamp());
             answer(asked(), { .from = 252, .next = 252, .checked = true, .count = 7, .sum = 7 });
         };
+        dag.set_current_section(SectionId(300));
         differs();
         differs();
         std::this_thread::sleep_for(300ms);
         cache.request(wallet.id(), token, false, 0);
-        TEST_REQUIRE(!list(300ms).has_value());
-        answer(asked(), pages[0]);
-        answer(asked(), pages[1]);
         TEST_REQUIRE(list().value().size() == 25);
+        answer(asked(), { .from = 300, .next = 301 });
+        TEST_REQUIRE(!list(300ms).has_value());
+
+        // After a long pause it does not take what it missed
+        dag.set_current_section(SectionId(5'000'000));
+        cache.request(wallet.id(), token, false, 0);
+        TEST_REQUIRE(list().value().size() == 25);
+        answer(asked(), { .from = 5'000'000, .next = 5'000'001 });
+        TEST_REQUIRE(!list(300ms).has_value());
 
         connection.disconnect();
         {

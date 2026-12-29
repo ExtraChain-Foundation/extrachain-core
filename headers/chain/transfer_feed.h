@@ -86,6 +86,10 @@ public:
     [[nodiscard]] std::uint64_t next() const;
     // The whole page or nothing of it: it has to follow what is here, and every row has to read as a transaction
     bool                                        apply(const TransferFeedPage &page);
+    // Goes on from this section. The rows that are here stay, and what lies between is never asked for
+    bool skip_to(std::uint64_t section);
+    // False once something was skipped: a node counts all transfers in its total
+    [[nodiscard]] bool                          whole() const;
     [[nodiscard]] TransferTotal                 total() const;
     [[nodiscard]] std::vector<WalletHistoryRow> rows(const ActorId &actor,
                                                      const TokenId &token,
@@ -102,5 +106,6 @@ private:
     std::filesystem::path                file_;
     mutable std::mutex                   mutex_;
     mutable std::unique_ptr<DbConnector> database_;
-    mutable std::uint64_t                next_ = 0;
+    mutable std::uint64_t                next_  = 0;
+    mutable bool                         whole_ = true;
 };

@@ -95,7 +95,7 @@ public:
     void index_ready();
     // A full node answers an older light client from its index
     void network_request(const WalletHistoryRequest &request, const Responder &responder);
-    // A light client keeps the transfers of the whole network and asks full nodes for the new ones
+    // A light client keeps the new transfers of the whole network and asks full nodes for them, not for old ones
     void network_transfers_request(const TransferFeedRequest &request, const Responder &responder);
     void network_transfers_response(const TransferFeedPage &page, const Responder &responder);
     void clear();
@@ -137,6 +137,7 @@ private:
     std::vector<TransactionInfo> own_transfers(const HistoryRequest &request) const;
     void                         show_transfers(const HistoryRequest &request);
     TransferFeedPage             transfers_page(const TransferFeedRequest &request);
+    bool                         near_present();
     void                         ask_transfers(int attempt, int pages);
     void                         accept_transfers(const TransferFeedPage &page, const TransferRound &round);
     void                         differs_from(const std::string &peer);
@@ -155,13 +156,13 @@ private:
     bool                                                                         round_news_ = false;
     std::shared_ptr<ExtraChain::Core::DeadlineTask>                              round_timer_;
     // The total is compared with a node other than the one the last rows came from. Two nodes in a row that have
-    // something else are right: the feed starts again, at most once an hour
+    // something else are right: the feed goes on from the present and is compared no more
     bool                                                 total_due_ = true;
     std::string                                          rows_from_;
     std::string                                          differs_;
     std::optional<std::chrono::steady_clock::time_point> restarted_;
     SnapshotLag                                          snapshot_lag_;
-    // Whole pages do not change, and every new client asks for the same ones from the first section
+    // Whole pages do not change, and older clients ask for the same ones from the first section
     std::map<std::uint64_t, TransferFeedPage> transfer_pages_;
     // A page costs a node under a millisecond, a mining wallet's page with its rewards hidden some ten: four
     // at a time for one peer, and a queue the node clears within the five seconds a client waits

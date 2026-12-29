@@ -39,6 +39,7 @@ namespace {
     constexpr const char *CreateReceivers =
         "CREATE INDEX IF NOT EXISTS transfers_receiver ON transfers(receiver, timestamp)";
     constexpr const char *CreatePosition = "CREATE TABLE IF NOT EXISTS position (next INTEGER NOT NULL)";
+    constexpr const char *CreateSkipped  = "CREATE TABLE IF NOT EXISTS skipped (section INTEGER NOT NULL)";
 
     std::optional<std::uint64_t> whole_number(std::string_view value) {
         std::uint64_t number = 0;
@@ -96,13 +97,14 @@ DbConnector *TransferFeed::database() const {
     auto database = std::make_unique<DbConnector>(file_);
     if (!database->open() || database->select("PRAGMA journal_mode=WAL").empty()
         || !database->query("PRAGMA synchronous=NORMAL") || !database->query(CreateTransfers)
-        || !database->query(CreateSenders) || !database->query(CreateReceivers)
-        || !database->query(CreatePosition)) {
+        || !database->query(CreateSenders) || !database->query(CreateReceivers) || !database->query(CreatePosition)
+        || !database->query(CreateSkipped)) {
         eWarning("[TransferFeed] {} does not open", file_.string());
         return nullptr;
     }
     const auto position = database->select("SELECT next FROM position");
     next_               = position.empty() ? 0 : column(position.front(), "next");
+    whole_              = database->select("SELECT section FROM skipped LIMIT 1").empty();
     database_           = std::move(database);
     return database_.get();
 }
@@ -154,6 +156,28 @@ bool TransferFeed::apply(const TransferFeedPage &page) {
     }
     next_ = page.next;
     return true;
+}
+
+bool TransferFeed::skip_to(std::uint64_t section) {
+    std::lock_guard lock(mutex_);
+    auto           *database = this->database();
+    if (database == nullptr || section >= MaximumInteger || !database->query("BEGIN IMMEDIATE")) {
+        return false;
+    }
+    if (!database->insert("skipped", { { "section", std::to_string(section) } })
+        || !database->query("DELETE FROM position")
+        || !database->insert("position", { { "next", std::to_string(section) } }) || !database->query("COMMIT")) {
+        static_cast<void>(database->query("ROLLBACK"));
+        return false;
+    }
+    next_  = section;
+    whole_ = false;
+    return true;
+}
+
+bool TransferFeed::whole() const {
+    std::lock_guard lock(mutex_);
+    return database() != nullptr && whole_;
 }
 
 TransferTotal TransferFeed::total() const {
@@ -228,8 +252,9 @@ void TransferFeed::clear() {
     }
     if (database->query("BEGIN IMMEDIATE")) {
         if (database->query("DELETE FROM transfers") && database->query("DELETE FROM position")
-            && database->query("COMMIT")) {
-            next_ = 0;
+            && database->query("DELETE FROM skipped") && database->query("COMMIT")) {
+            next_  = 0;
+            whole_ = true;
         } else {
             static_cast<void>(database->query("ROLLBACK"));
         }

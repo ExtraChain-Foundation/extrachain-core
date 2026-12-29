@@ -241,10 +241,21 @@ void TransactionCache::show_transfers(const HistoryRequest &request) {
     ask_transfers(0, 0);
 }
 
+// The history of a large network is more than a phone should take. It asks for what it missed within a day, and
+// the first time or after a longer pause only for what comes from now on
+bool TransactionCache::near_present() {
+    constexpr std::int64_t MaximumMissedSections = 1'000'000; // about a day of blocks
+    const auto             current               = node->dag()->current_section();
+    // Before the first snapshot this client does not know where the present is
+    return current >= SectionId(0)
+           && (current - SectionId(feed_.next()) <= SectionId(MaximumMissedSections)
+               || feed_.skip_to(static_cast<std::uint64_t>(current.data())));
+}
+
 // Another node each time, and once more when the first is silent
 void TransactionCache::ask_transfers(int attempt, int pages) {
     const auto peers = node->network()->active_full_peers_with_capability(TRANSFER_FEED_CAPABILITY);
-    if (peers.empty()) {
+    if (peers.empty() || !near_present()) {
         finish_transfers();
         return;
     }
@@ -254,7 +265,7 @@ void TransactionCache::ask_transfers(int attempt, int pages) {
         std::lock_guard lock(waiting_mutex_);
         const auto     &peer = peers[round_turn_++ % peers.size()];
         round_        = TransferRound { .peer = peer, .from = request.from, .attempt = attempt, .pages = pages };
-        request.check = total_due_;
+        request.check        = total_due_ && feed_.whole();
         target.add_identifier(peer);
         if (!round_timer_) {
             round_timer_ = ExtraChain::Core::DeadlineTask::create(node->serial_executor(), [this] {
@@ -370,8 +381,9 @@ void TransactionCache::differs_from(const std::string &peer) {
         total_due_ = true;
         rows_from_.clear();
     }
-    eInfo("[TransactionCache] Two nodes have other transfers than this client: it takes them again");
-    feed_.clear();
+    eInfo("[TransactionCache] Two nodes have other transfers than this client: it goes on from the present");
+    const auto current = std::max(SectionId(0), node->dag()->current_section());
+    static_cast<void>(feed_.skip_to(static_cast<std::uint64_t>(current.data())));
 }
 
 void TransactionCache::finish_transfers() {
