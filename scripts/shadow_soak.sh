@@ -86,7 +86,7 @@ fi
 # The harness must outlive the nodes' own window, otherwise their scheduled exit
 # races our deadline and a normal end-of-run looks like a crash.
 DEADLINE_S="${EXC_SHADOW_DEADLINE_S:-$((RUN_SECONDS + 120))}"
-# Validators are nodes 0..COMMITTEE_SIZE-1; one more node, if present, observes.
+# Nodes 0..COMMITTEE_SIZE-1 have a stake; the others, if present, observe.
 COMMITTEE_SIZE="${EXC_SHADOW_COMMITTEE_SIZE:-7}"
 export EXC_SHADOW_COMMITTEE_SIZE="$COMMITTEE_SIZE"
 NODE_COUNT="${EXC_SHADOW_NODE_COUNT:-$COMMITTEE_SIZE}"
@@ -403,8 +403,8 @@ summary() {
 [ -d "$SEED/dag" ] || fail "seed DAG is absent: $SEED"
 [[ "$COMMITTEE_SIZE" =~ ^[0-9]+$ ]] && [ "$COMMITTEE_SIZE" -ge 4 ] && [ "$COMMITTEE_SIZE" -le 19 ] \
     || fail "COMMITTEE_SIZE must be 4..19 (one loopback address and port per node)"
-[ "$NODE_COUNT" -eq "$COMMITTEE_SIZE" ] || [ "$NODE_COUNT" -eq $((COMMITTEE_SIZE + 1)) ] \
-    || fail "NODE_COUNT must be COMMITTEE_SIZE or COMMITTEE_SIZE + 1"
+[ "$NODE_COUNT" -ge "$COMMITTEE_SIZE" ] && [ "$NODE_COUNT" -le $((COMMITTEE_SIZE + 64)) ] \
+    || fail "NODE_COUNT must be COMMITTEE_SIZE to COMMITTEE_SIZE + 64"
 [ "$SENDERS" -ge 1 ] && [ "$SENDERS" -le "$NODE_COUNT" ] || fail "SENDERS must be 1..$NODE_COUNT"
 [ "$PER_SENDER" -le 64 ] || fail "PER_SENDER above 64 hits maximum_nonce_gap; use more senders instead"
 
@@ -461,10 +461,10 @@ for index in $(seq 0 $((NODE_COUNT - 1))); do
 done
 "$BUNDLE" "${NODE_HOMES[0]}" "${NODE_HOMES[@]:0:$COMMITTEE_SIZE}" >"$WORK/bundle.log" 2>&1 \
     || { tail -40 "$WORK/bundle.log" >&2; fail "Shadow bundle creation failed"; }
-if [ "$NODE_COUNT" -gt "$COMMITTEE_SIZE" ]; then
-    mkdir -p "${NODE_HOMES[$COMMITTEE_SIZE]}/consensus"
-    cp "${NODE_HOMES[0]}/consensus/start.msgpack" "${NODE_HOMES[$COMMITTEE_SIZE]}/consensus/"
-fi
+for ((index = COMMITTEE_SIZE; index < NODE_COUNT; ++index)); do
+    mkdir -p "${NODE_HOMES[$index]}/consensus"
+    cp "${NODE_HOMES[0]}/consensus/start.msgpack" "${NODE_HOMES[$index]}/consensus/"
+done
 log "boundary=$PREPARED start=$(sed -n 's/.*start=\([0-9a-f]*\).*/\1/p' "$WORK/bundle.log")"
 
 fi
