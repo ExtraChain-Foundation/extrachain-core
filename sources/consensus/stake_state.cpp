@@ -11,6 +11,7 @@
 #include "utils/exc_utils.h"
 #include "utils/msgpack_limits.h"
 #include "utils/serialization.h"
+#include "utils/uint128.h"
 
 namespace ExtraChain::Consensus {
     namespace {
@@ -223,7 +224,7 @@ namespace ExtraChain::Consensus {
             || !valid_evidence(evidence.value(), state.network, entry->second.record))
             return std::unexpected(ConsensusError::InvalidProof);
         // The penalty is never released: it leaves the supply.
-        const auto penalty = static_cast<std::uint64_t>(static_cast<unsigned __int128>(entry->second.units)
+        const auto penalty = static_cast<std::uint64_t>(static_cast<UInt128>(entry->second.units)
                                                         * state.stake.penalty_basis_points / 10'000);
         entry->second.units -= penalty;
         entry->second.penalized = true;
@@ -265,8 +266,8 @@ namespace ExtraChain::Consensus {
         std::uint64_t known = 0;
         for (auto version = weight.rbegin(); version != weight.rend() && version->first > current; ++version) {
             known += version->second;
-            const auto scaled_known = static_cast<unsigned __int128>(known) * validators.expected_seats;
-            const auto scaled_total = static_cast<unsigned __int128>(total) * validators.quorum_seats;
+            const auto scaled_known = static_cast<UInt128>(known) * validators.expected_seats;
+            const auto scaled_total = static_cast<UInt128>(total) * validators.quorum_seats;
             if (scaled_known >= scaled_total)
                 return version->first;
         }
@@ -498,8 +499,8 @@ namespace ExtraChain::Consensus {
                 continue;
     #ifndef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
             const auto factor = epoch <= state.stake.bootstrap_epochs ? 1 : state.stake.storage_factor;
-            const auto stake_bound = static_cast<unsigned __int128>(coins) * factor;
-            record.weight = static_cast<std::uint64_t>(std::min<unsigned __int128>(record.weight, stake_bound));
+            const auto stake_bound = static_cast<UInt128>(coins) * factor;
+            record.weight          = static_cast<std::uint64_t>(std::min<UInt128>(record.weight, stake_bound));
     #endif
             retained.push_back(std::move(record));
         }

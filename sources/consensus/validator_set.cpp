@@ -23,6 +23,7 @@
 #include "utils/exc_utils.h"
 #include "utils/exc_utils_base64.h"
 #include "utils/serialization.h"
+#include "utils/uint128.h"
 
 namespace ExtraChain::Consensus {
     namespace {
@@ -78,8 +79,7 @@ namespace ExtraChain::Consensus {
             largest = std::max(largest, weight);
         }
         // With all weight assigned to voting seats, the scaled quorum is exact in every view.
-        const auto quorum = (static_cast<unsigned __int128>(total) * quorum_seats + expected_seats - 1)
-                            / expected_seats;
+        const auto quorum = (static_cast<UInt128>(total) * quorum_seats + expected_seats - 1) / expected_seats;
         return largest < quorum && total - largest >= quorum;
     #endif
     }
@@ -126,9 +126,9 @@ namespace ExtraChain::Consensus {
         // Four participants of 1 ExC have 4 seats in all: a fixed quorum of 5,049 would stop the chain
         quorum_seats_ = validators_.quorum_seats;
         if (total_weight_ < validators_.expected_seats) {
-            const auto scaled = (static_cast<unsigned __int128>(total_weight_) * validators_.quorum_seats
-                                 + validators_.expected_seats - 1)
-                                / validators_.expected_seats;
+            const auto scaled =
+                (static_cast<UInt128>(total_weight_) * validators_.quorum_seats + validators_.expected_seats - 1)
+                / validators_.expected_seats;
             quorum_seats_ = static_cast<std::uint64_t>(scaled);
         }
 #endif

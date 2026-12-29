@@ -140,6 +140,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/utils/fs_path.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/utils/file_io.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/utils/hash.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/utils/uint128.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/utils/db_connector.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/utils/db_connector_strict.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/utils/db_schema.h

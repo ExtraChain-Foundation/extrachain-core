@@ -23,6 +23,7 @@
 #include "utils/exc_utils.h"
 #include "utils/msgpack_limits.h"
 #include "utils/serialization.h"
+#include "utils/uint128.h"
 
 namespace ExtraChain::Consensus {
     namespace {
@@ -143,8 +144,8 @@ namespace ExtraChain::Consensus {
     std::uint64_t proven_storage_units(const StakeEntry& entry, const StakeParameters& stake) {
         if (entry.storage_units == 0)
             return 0;
-        unsigned __int128 checked = 0;
-        unsigned __int128 passed  = 0;
+        UInt128 checked = 0;
+        UInt128 passed  = 0;
         for (const auto& [_, round] : entry.storage_checks) {
             checked += round.checked;
             passed += round.passed;
