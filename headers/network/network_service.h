@@ -341,6 +341,8 @@ public:
     void go_offline();
     void process();
     void reconnection();
+    // The network of the device has just changed or the user waits: without a peer no address keeps its pause
+    void reconnect_now();
     // Addresses this node keeps away from: no dial or reconnection goes there and a link to one is dropped
     void set_avoided_peers(const std::set<std::string>& ips);
     bool is_avoided_peer(const std::string& ip) const;

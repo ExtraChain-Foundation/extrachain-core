@@ -665,6 +665,18 @@ void NetworkService::reconnection() {
     schedule_reconnection(node->runtime_activity() == RuntimeActivity::Background ? 60000 : 30000);
 }
 
+void NetworkService::reconnect_now() {
+    dispatch_serial([this] {
+        // The attempts during the change have failed, and each address waited 30 seconds after it
+        if (std::ranges::none_of(connection_snapshot(), [](const auto &connection) {
+                return !connection->is_closed() && connection->is_active();
+            })) {
+            address_book_.forget_waits();
+        }
+        reconnection();
+    });
+}
+
 void NetworkService::learn_address(std::string_view listed, std::string_view sender_ip) {
     const auto endpoint = Network::parse_endpoint(listed, ExtraChain::Core::DefaultPeerPort);
     if (!endpoint.has_value() || failed_ips_.contains(endpoint.value().host)

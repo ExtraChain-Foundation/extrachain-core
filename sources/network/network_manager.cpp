@@ -28,7 +28,7 @@ NetworkManager::NetworkManager(ExtraChain::Core::ExtraChainNode* node,
         [this, node](QtNetworkStatusAdapter::Status status) {
             boost::asio::post(node->serial_executor(), [this, status] {
                 if (network_status().update(status) && status == QtNetworkStatusAdapter::Status::Online) {
-                    reconnection();
+                    reconnect_now();
                 }
             });
         },
