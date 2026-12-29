@@ -349,7 +349,7 @@ namespace ExtraChain::Consensus {
             eInfo("[Shadow] Nonces of {} senders from a light snapshot went back to the full state",
                   light_nonces.value());
         }
-        const auto committed_nonces = intent_store_->load_committed_nonces();
+        auto committed_nonces = intent_store_->load_committed_nonces();
         if (!committed_nonces.has_value()) {
             consensus_.reset();
             intent_store_.reset();
@@ -361,7 +361,32 @@ namespace ExtraChain::Consensus {
             intent_store_.reset();
             return std::unexpected(applied_checkpoint.error());
         }
-        committed_nonces_     = committed_nonces.value();
+        const auto& continuation = consensus_->start().continuation;
+        if (continuation.has_value() && !continuation.value().nonces.empty()) {
+            const auto& baseline = continuation.value().nonces;
+            if (!applied_checkpoint.value().has_value() && committed_nonces.value().empty()) {
+                const auto initialized = intent_store_->initialize_continuation_nonces(baseline);
+                if (!initialized.has_value()) {
+                    consensus_.reset();
+                    intent_store_.reset();
+                    return std::unexpected(initialized.error());
+                }
+                committed_nonces = intent_store_->load_committed_nonces();
+            }
+            const auto consistent = committed_nonces.has_value()
+                                    && (applied_checkpoint.value().has_value()
+                                            ? std::ranges::all_of(baseline, [&](const auto& item) {
+                                                  const auto it = committed_nonces.value().find(item.first);
+                                                  return it != committed_nonces.value().end() && it->second >= item.second;
+                                              })
+                                            : committed_nonces.value() == baseline);
+            if (!consistent) {
+                consensus_.reset();
+                intent_store_.reset();
+                return std::unexpected(ConsensusError::InvalidNonce);
+            }
+        }
+        committed_nonces_     = std::move(committed_nonces.value());
         nonce_frontier_.reset();
         known_nonce_frontier_.clear();
         applied_checkpoint_   = applied_checkpoint.value();
@@ -508,11 +533,14 @@ namespace ExtraChain::Consensus {
         start_request_id_.clear();
         start_retry_at_ = {};
         // The last final state: when the chain stopped, a continuation start document carries it.
-        if (consensus_ && finalized_mining_.has_value() && !finalized_mining_.value().header_hash.empty()) {
+        if (consensus_ && finalized_mining_.has_value() && !finalized_mining_.value().header_hash.empty()
+            && applied_checkpoint_.has_value()
+            && applied_checkpoint_.value().header_hash == finalized_mining_.value().header_hash) {
             const ContinuationV1 final_state {
                 .previous_start_document_hash = hash_start_document(consensus_->start()),
                 .previous_final_header_hash   = finalized_mining_.value().header_hash,
                 .state                        = MessagePack::serialize(finalized_mining_.value().state),
+                .nonces                       = committed_nonces_,
             };
             if (!FileIo::write_atomic(directory_ / FinalStateFile, MessagePack::serialize(final_state))
                      .has_value())

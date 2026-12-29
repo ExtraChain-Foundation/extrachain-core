@@ -710,6 +710,15 @@ int main() {
               nonces_after_reset.has_value() && nonces_after_reset.value().empty()
                   && checkpoint_after_reset.has_value() && !checkpoint_after_reset.value().has_value()
                   && receipt_after_reset.has_value() && receipt_after_reset.value().has_value());
+        const auto sender_id = first_envelope.intent.sender;
+        check("continuation rejects a zero nonce",
+              !restarted.initialize_continuation_nonces({ { sender_id, 0 } }).has_value());
+        check("continuation restores the committed nonce",
+              restarted.initialize_continuation_nonces({ { sender_id, 17 } }).has_value()
+                  && restarted.load_committed_nonces().value().at(sender_id) == 17);
+        check("initialization cannot overwrite an existing nonce",
+              !restarted.initialize_continuation_nonces({ { sender_id, 12 } }).has_value()
+                  && restarted.load_committed_nonces().value().at(sender_id) == 17);
     }
     {
         IntentStore historical(store_root / "historical.sqlite");

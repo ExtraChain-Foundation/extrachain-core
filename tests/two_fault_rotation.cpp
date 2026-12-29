@@ -371,7 +371,8 @@ namespace {
         auto resume = [&] {
             const ContinuationV1 final_state { .previous_start_document_hash = hash_start_document(previous),
                                                .previous_final_header_hash   = std::string(64, 'f'),
-                                               .state                        = MessagePack::serialize(state) };
+                                               .state                        = MessagePack::serialize(state),
+                                               .nonces                       = { { actors.front(), 17 } } };
             return make_continuation_start(previous,
                                            final_state,
                                            actors,
@@ -386,6 +387,14 @@ namespace {
         TEST_REQUIRE_EQ(next->activation_height, 1ULL);
         TEST_REQUIRE_EQ(next->participants.size(), members.size());
         TEST_REQUIRE(next->continuation->state == MessagePack::serialize(state));
+        const auto bytes = MessagePack::serialize(next.value());
+        auto decoded = MessagePack::deserialize<StartDocumentV1>(bytes).value();
+        TEST_REQUIRE_EQ(decoded.continuation.value().nonces.at(actors.front()), 17ULL);
+        TEST_REQUIRE_EQ(hash_start_document(decoded), hash_start_document(next.value()));
+        decoded.continuation.value().nonces.at(actors.front()) = 18;
+        TEST_REQUIRE(hash_start_document(decoded) != hash_start_document(next.value()));
+        decoded.continuation.value().nonces.at(actors.front()) = 0;
+        TEST_REQUIRE(!verify_start_document(decoded));
         TEST_REQUIRE_EQ(start_mining_state(next.value()).value().stakes.size(), members.size());
         auto& stake        = state.stakes.at(actors.back().to_string());
         stake.release_time = 1;

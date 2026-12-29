@@ -30,6 +30,7 @@
 #include "chain/dag.h"
 #include "chain/actor_index.h"
 #include "consensus/consensus_protocol.h"
+#include "consensus/intent_store.h"
 #include "consensus/mining_epoch.h"
 #include "consensus/mining_replay.h"
 #include "consensus/shadow_consensus.h"
@@ -252,6 +253,23 @@ int main(int argc, char* argv[]) {
         if (!start.has_value() || !final_state.has_value()) {
             std::fprintf(stderr, "[shadow-bundle] the start document or the final state is invalid\n");
             return 65;
+        }
+        {
+            const auto path = home / "consensus" / "intent-pool.sqlite";
+            std::error_code error;
+            IntentStore store(path);
+            if (!std::filesystem::is_regular_file(path, error) || !store.open().has_value()) {
+                std::fprintf(stderr, "[shadow-bundle] cannot open the stopped intent store\n");
+                return 65;
+            }
+            const auto checkpoint = store.load_applied_checkpoint();
+            const auto nonces     = store.load_committed_nonces();
+            if (!checkpoint.has_value() || !checkpoint.value().has_value()
+                || checkpoint.value().value().header_hash != final_state.value().previous_final_header_hash
+                || !nonces.has_value() || nonces.value() != final_state.value().nonces) {
+                std::fprintf(stderr, "[shadow-bundle] final header or account nonces differ from the stopped store\n");
+                return 65;
+            }
         }
         const char* login = std::getenv("EXC_SHADOW_SEED_LOGIN_HASH");
         if (login == nullptr || !valid_login_hash(login)) {

@@ -212,7 +212,23 @@ namespace ExtraChain::Consensus {
         // The MessagePack bytes of the MiningState after that block.
         std::string state;
 
-        MSGPACK_DEFINE(previous_start_document_hash, previous_final_header_hash, state)
+        std::map<ActorId, std::uint64_t> nonces;
+
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (nonces.empty())
+                msgpack::type::make_define_array(previous_start_document_hash, previous_final_header_hash, state)
+                    .msgpack_pack(packer);
+            else
+                msgpack::type::make_define_array(previous_start_document_hash, previous_final_header_hash, state, nonces)
+                    .msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            nonces.clear();
+            msgpack::type::make_define_array(previous_start_document_hash, previous_final_header_hash, state, nonces)
+                .msgpack_unpack(object);
+        }
     };
 
     // The start of the open consensus of a network. Core contains it, so a node needs no documents.

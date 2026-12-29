@@ -48,8 +48,12 @@ namespace ExtraChain::Consensus {
         const auto&           continuation      = start.continuation.value();
         constexpr std::size_t MaximumStateBytes = 16 * 1024 * 1024;
         if (continuation.previous_start_document_hash.empty() || continuation.previous_final_header_hash.empty()
-            || continuation.state.size() > MaximumStateBytes)
+            || continuation.state.size() > MaximumStateBytes || continuation.nonces.size() > MaximumCommitteeSize)
             return std::unexpected(ConsensusError::InvalidValidatorSet);
+        for (const auto& [sender, nonce] : continuation.nonces) {
+            if (sender.is_zero() || nonce == 0 || nonce > std::numeric_limits<std::int64_t>::max())
+                return std::unexpected(ConsensusError::InvalidNonce);
+        }
         auto state = MessagePack::deserialize<MiningState>(continuation.state);
         if (!state.has_value() || MessagePack::serialize(state.value()) != continuation.state)
             return std::unexpected(ConsensusError::InvalidValidatorSet);
