@@ -119,8 +119,13 @@ When fewer than seven eligible candidates remain, the previous set can carry for
 
 ## Exit and restart in two-fault builds
 
-A voluntary exit excludes the validator from the candidate pool. The previous committee
-can continue if there are too few candidates. The validator must continue to vote while
+A voluntary exit excludes the validator from ordinary selection. If at least seven
+candidates remain but the committee would shrink, fill vacant seats from still
+qualified exiting members in scheduled committee order, up to the previous size
+and the applicable committee cap. Missing activity, insufficient storage and
+penalties cannot qualify a member for this step. With fewer than seven candidates
+the previous committee can continue under the carry rules. An exit alone therefore
+does not reduce an eleven-voter committee to ten. The validator must continue to vote while
 assigned. Its stake and original keys stay bound. Deposits cannot replace a binding.
 The evidence period starts on the first replayed section after the validator has left
 both the current and scheduled committees. The account receives the remaining stake
@@ -131,6 +136,10 @@ Replay uses the two committees of the historical epoch. Entries without an exit 
 their previous encoding. Do not mix builds across this rule change. A network that
 already finalized exits or penalties under the former rules needs a coordinated
 transition and a replay check before deployment.
+
+The vacancy rule changes committee derivation even for earlier two-fault builds
+with delayed release. Use an isolated network until coordinated activation and
+mixed-version rejection are verified. See [release checks](TWO_FAULT_RELEASE.md).
 
 In SAFE_ROTATION builds a changed start must match the local start hash and the last
 saved final state through its continuation. On a mismatch, keep the old voting files

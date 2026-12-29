@@ -312,14 +312,10 @@ namespace ExtraChain::Consensus {
         return saturating_add(entry.active_time, activity_window(state.stake)) >= time;
     }
 
-    std::uint64_t stake_weight(const MiningState& state,
-                               const StakeEntry&  entry,
-                               std::uint64_t      epoch,
-                               std::uint64_t      time) {
-#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
-        if (entry.exit_requested)
-            return 0;
-#endif
+    static std::uint64_t qualifying_weight(const MiningState& state,
+                                           const StakeEntry&  entry,
+                                           std::uint64_t      epoch,
+                                           std::uint64_t      time) {
         const auto& stake = state.stake;
         const auto  coins = stake_active(state, entry, time) ? active_stake_coins(state, entry) : 0;
         if (coins == 0 || epoch <= stake.bootstrap_epochs)
@@ -329,6 +325,17 @@ namespace ExtraChain::Consensus {
                 ? std::numeric_limits<std::uint64_t>::max()
                 : coins * stake.storage_factor;
         return std::min(proven_storage_units(entry, stake), bound);
+    }
+
+    std::uint64_t stake_weight(const MiningState& state,
+                               const StakeEntry&  entry,
+                               std::uint64_t      epoch,
+                               std::uint64_t      time) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        if (entry.exit_requested)
+            return 0;
+#endif
+        return qualifying_weight(state, entry, epoch, time);
     }
 
     std::vector<ValidatorRecord> stake_participants(const MiningState& state,
@@ -478,6 +485,25 @@ namespace ExtraChain::Consensus {
                     return SafeEpochRotation { .validators = std::move(planned) };
             }
             eligible = std::move(choices.stable);
+        }
+#endif
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        // Fill vacancies before shrinking an otherwise viable committee for voluntary exits.
+        // Below the minimum the full carry checks still apply.
+        const auto target = limited ? std::min(next.validators.size(), MaximumReserveRotationCommittee)
+                                    : next.validators.size();
+        if (eligible.size() >= MinimumTwoFaultCommittee && eligible.size() < target) {
+            for (const auto& member : next.validators) {
+                const auto entry = state.stakes.find(member.actor_id.to_string());
+                if (entry == state.stakes.end() || !entry->second.exit_requested
+                    || validator_binding_payload(entry->second.record) != validator_binding_payload(member))
+                    continue;
+                if (qualifying_weight(state, entry->second, epoch, last.header.logical_time) == 0)
+                    continue;
+                eligible.push_back(member);
+                if (eligible.size() == target)
+                    break;
+            }
         }
 #endif
         auto candidate = build(std::move(eligible));

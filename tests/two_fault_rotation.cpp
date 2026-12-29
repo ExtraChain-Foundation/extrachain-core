@@ -608,6 +608,28 @@ namespace {
         });
         TEST_REQUIRE(reserve != all.end());
 
+        const auto saved = state;
+        const auto& departing = selected.validators.front();
+        const IntentEnvelope request { TransactionIntentV2 { .network_id = network,
+                                                             .sender     = departing.actor_id,
+                                                             .receiver   = network,
+                                                             .amount     = "0",
+                                                             .operation  = IntentOperation::StakeExit },
+                                       "" };
+        TEST_REQUIRE(apply_stake_request(state, request, boot_time).has_value());
+        const auto next_time = boot_time + (InactiveEpochs + 1) * EpochMs;
+        mark_active(state, next_time, selected_ids);
+        const auto waiting = derive(second, selected, next_time);
+        TEST_REQUIRE_EQ(identities(waiting), selected_ids);
+        const StakeReleaseCommittees scheduled { selected, waiting };
+        TEST_REQUIRE(release_stakes(state, next_time, &scheduled).empty());
+        TEST_REQUIRE_EQ(state.stakes.at(departing.actor_id.to_string()).release_time, 0ULL);
+        mark_active(state, next_time, all);
+        auto expected = all;
+        expected.erase(departing.validator_id);
+        TEST_REQUIRE_EQ(identities(derive(selected, waiting, next_time)), expected);
+        state = saved;
+
         const auto lost      = *selected_ids.begin();
         auto       remaining = all;
         remaining.erase(lost);
