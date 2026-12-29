@@ -418,17 +418,19 @@ void TransactionCache::network_transfers_request(const TransferFeedRequest &requ
     if (responder.identifiers().size() != 1) {
         return;
     }
-    const auto ticket = history_budget_.reserve(*responder.identifiers().begin(), 64 * 1024);
+    auto ticket = history_budget_.reserve(*responder.identifiers().begin(), 64 * 1024);
     if (!ticket) {
         return;
     }
-    node->post_storage([this, request, responder, ticket] {
-        if (!ticket->stopped()) {
-            responder.send_response(transfers_page(request),
-                                    MessageType::DagTransfers,
-                                    SendMode::Focused,
-                                    MessageStatus::Response);
+    node->post_storage([this, request, responder, ticket = std::move(ticket)]() mutable {
+        if (ticket->stopped()) {
+            return;
         }
+        const auto page = transfers_page(request);
+        // A peer has room for one question, and it asks for the next page as soon as this one comes: that question
+        // was dropped without an answer when it was faster than the end of this task
+        ticket.reset();
+        responder.send_response(page, MessageType::DagTransfers, SendMode::Focused, MessageStatus::Response);
     });
 }
 
