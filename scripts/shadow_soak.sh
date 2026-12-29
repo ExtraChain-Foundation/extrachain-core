@@ -538,12 +538,15 @@ if [ "${EXC_SHADOW_EXTERNAL_CONTROL:-0}" = "1" ]; then
     done
 fi
 touch "$BARRIER/go"
-committee_started=$(( $(date +%s) ))
+# Use the same elapsed clock as shadow_endurance.py even if the guest wall clock steps.
+monotonic_seconds() { python3 -S -c 'import time; print(int(time.monotonic()))'; }
+
+committee_started=$(monotonic_seconds)
 log "committee started, deadline ${DEADLINE_S}s"
 
 # Watch instead of blocking on wait(): the interesting outcomes (all intents
 # finalized / InvalidRoot / voting stalled) are all visible while the nodes run.
-deadline=$(( $(date +%s) + DEADLINE_S ))
+deadline=$(( committee_started + DEADLINE_S ))
 verdict=""
 while :; do
     done_nodes=0
@@ -559,14 +562,14 @@ while :; do
         controller_done=0
     fi
     if [ "$done_nodes" -eq "$SENDERS" ] && [ "$controller_done" -eq 1 ] \
-       && [ "$(( $(date +%s) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
+       && [ "$(( $(monotonic_seconds) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
         verdict="pass"
         break
     fi
     # Chaos kills: a run passes on the survivors when every sender that has not
     # finalized is dead and no more than ALLOWED_DEAD of them died.
     if [ "$ALLOWED_DEAD" -gt 0 ] && [ "$controller_done" -eq 1 ] \
-       && [ "$(( $(date +%s) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
+       && [ "$(( $(monotonic_seconds) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
         dead_senders=0; unfinished_alive=0
         for index in $(seq 0 $((SENDERS - 1))); do
             grep -q "finalized intents=$PER_SENDER" "$WORK/node-$index.log" 2>/dev/null && continue
@@ -592,7 +595,7 @@ while :; do
     alive=0
     for index in $(seq 0 $((NODE_COUNT - 1))); do kill -0 "$(node_pid "$index")" 2>/dev/null && alive=$((alive + 1)); done
     if [ "$alive" -eq 0 ]; then verdict="exited"; break; fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then verdict="deadline"; break; fi
+    if [ "$(monotonic_seconds)" -ge "$deadline" ]; then verdict="deadline"; break; fi
     sleep 5
 done
 
@@ -614,7 +617,7 @@ fi
 # Publication and cross-writes must finish before the recovery audit starts.
 if { [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; } \
    && { [ "$VECTOR_ROWS" -gt 0 ] || [ "$DFS_BYTES" -gt 0 ] || [ "$HISTORY_ROWS" -gt 0 ]; }; then
-    load_deadline=$(( $(date +%s) + ${EXC_SHADOW_LOAD_SECONDS:-300} ))
+    load_deadline=$(( $(monotonic_seconds) + ${EXC_SHADOW_LOAD_SECONDS:-300} ))
     [ "$load_deadline" -le "$deadline" ] || load_deadline="$deadline"
     while :; do
         loaded=1
@@ -631,7 +634,7 @@ if { [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; } \
             log "all surviving nodes finished load; checking replication"
             break
         fi
-        if [ "$(date +%s)" -ge "$load_deadline" ]; then
+        if [ "$(monotonic_seconds)" -ge "$load_deadline" ]; then
             verdict="load-incomplete"
             break
         fi
@@ -644,7 +647,7 @@ fi
 # until all nodes retain the agreed checkpoint. Without a recorded checkpoint,
 # require equal current finalized counts before the stopped-data audits.
 if [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; then
-    convergence_deadline=$(( $(date +%s) + RECOVERY_SECONDS ))
+    convergence_deadline=$(( $(monotonic_seconds) + RECOVERY_SECONDS ))
     if [ "${EXC_SHADOW_EXTERNAL_CONTROL:-0}" = "1" ]; then
         # Fault recovery uses the remaining portion of its total 300-second budget.
         convergence_deadline="$deadline"
@@ -684,7 +687,7 @@ if [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; then
                     --nodes "$NODE_COUNT" --expected "$TOTAL_INTENTS" > "$WORK/live-receipts.json" 2>&1 && break
             fi
         fi
-        if [ "$(date +%s)" -ge "$convergence_deadline" ]; then
+        if [ "$(monotonic_seconds)" -ge "$convergence_deadline" ]; then
             # Name the thing that is actually still missing at the deadline.
             verdict="convergence"
             [ "$converged" -eq 1 ] && verdict="dfs-incomplete"
