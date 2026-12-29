@@ -102,10 +102,7 @@ std::string Dfs::DirRow::calculate_legacy_hash(const ActorId &owner_id) const {
         blake3_hasher_update(&hasher, std::string("removed").data(), std::string("removed").size());
     }
 
-    uint8_t output[BLAKE3_OUT_LEN];
-    blake3_hasher_finalize(&hasher, output, BLAKE3_OUT_LEN);
-
-    return fmt::format("{:02x}", fmt::join(std::span(output, BLAKE3_OUT_LEN), ""));
+    return Utils::finished_hash(hasher);
 }
 
 // Every described field of the row of that time in its order, without the hash and the signature. The creator
@@ -129,9 +126,7 @@ std::string Dfs::DirRow::calculate_original_hash() const {
     append(std::to_string(std::to_underlying(type)));
     append(std::to_string(int(encryption)));
     append(std::to_string(std::to_underlying(FileState::Ready)));
-    uint8_t output[BLAKE3_OUT_LEN];
-    blake3_hasher_finalize(&hasher, output, BLAKE3_OUT_LEN);
-    return fmt::format("{:02x}", fmt::join(std::span(output, BLAKE3_OUT_LEN), ""));
+    return Utils::finished_hash(hasher);
 }
 
 std::vector<DbRow> Dfs::Tables::DirsFile::ActorSpace::getFileDataByName(const std::shared_ptr<DbConnector> db,

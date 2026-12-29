@@ -32,6 +32,10 @@ namespace Utils {
         std::size_t   size,
         HashAlgorithm hash_algorithm = HashAlgorithm::Blake3);
 
+    // The hash of all that the hasher took, in hex. A format call for each byte took more time than the hash
+    // itself
+    EXTRACHAIN_EXPORT std::string finished_hash(const blake3_hasher &hasher);
+
     namespace detail {
         template <typename T>
         void update_hasher(blake3_hasher &hasher, const T &value) {
@@ -75,15 +79,7 @@ namespace Utils {
             detail::update_hasher(hasher, value);
         }
 
-        std::uint8_t output[BLAKE3_OUT_LEN];
-        blake3_hasher_finalize(&hasher, output, BLAKE3_OUT_LEN);
-
-        std::string hash;
-        hash.reserve(BLAKE3_OUT_LEN * 2);
-        for (const std::uint8_t byte : output) {
-            hash += fmt::format("{:02x}", byte);
-        }
-        return hash;
+        return finished_hash(hasher);
     }
 
     template <typename T>

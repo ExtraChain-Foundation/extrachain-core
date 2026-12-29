@@ -1,11 +1,21 @@
 #include "utils/hash.h"
 
 #include <cstdio>
-#include <span>
 #include <vector>
 
-#include <fmt/ranges.h>
 #include <hash-library/sha3.h>
+
+std::string Utils::finished_hash(const blake3_hasher &hasher) {
+    std::uint8_t hash[BLAKE3_OUT_LEN];
+    blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
+    constexpr char digits[] = "0123456789abcdef";
+    std::string    text(BLAKE3_OUT_LEN * 2, '0');
+    for (std::size_t index = 0; index < BLAKE3_OUT_LEN; ++index) {
+        text[index * 2]     = digits[hash[index] >> 4];
+        text[index * 2 + 1] = digits[hash[index] & 15];
+    }
+    return text;
+}
 
 std::string Utils::calculate_hash_bytes(const char *data, std::size_t size, HashAlgorithm hash_algorithm) {
     if (hash_algorithm == HashAlgorithm::Sha3_512) {
@@ -20,9 +30,7 @@ std::string Utils::calculate_hash_bytes(const char *data, std::size_t size, Hash
     blake3_hasher_init(&hasher);
     blake3_hasher_update(&hasher, data, size);
 
-    std::uint8_t hash[BLAKE3_OUT_LEN];
-    blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
-    return fmt::format("{:02x}", fmt::join(std::span(hash, BLAKE3_OUT_LEN), ""));
+    return finished_hash(hasher);
 }
 
 std::string Utils::calculate_hash(const std::string &data, HashAlgorithm hash_algorithm) {
@@ -60,7 +68,5 @@ std::expected<std::string, Utils::FileHashError> Utils::calculate_hash_file(cons
     }
     std::fclose(file);
 
-    std::uint8_t hash[BLAKE3_OUT_LEN];
-    blake3_hasher_finalize(&hasher, hash, BLAKE3_OUT_LEN);
-    return fmt::format("{:02x}", fmt::join(std::span(hash, BLAKE3_OUT_LEN), ""));
+    return finished_hash(hasher);
 }

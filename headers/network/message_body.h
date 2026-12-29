@@ -200,15 +200,7 @@ struct MessageBody {
 
         blake3_hasher_update(&hasher, data.data(), data.size());
 
-        uint8_t output[BLAKE3_OUT_LEN];
-        blake3_hasher_finalize(&hasher, output, BLAKE3_OUT_LEN);
-
-        std::string hash;
-        hash.reserve(BLAKE3_OUT_LEN * 2);
-        for (const auto byte : output) {
-            hash += fmt::format("{:02x}", byte);
-        }
-        return hash;
+        return Utils::finished_hash(hasher);
     }
 
     std::string serialize() const {
