@@ -1457,8 +1457,8 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
         || message_type == MessageType::ConsensusCertificate || message_type == MessageType::ConsensusTimeoutVote
         || message_type == MessageType::ConsensusTimeoutCertificate
         || message_type == MessageType::ConsensusBatchRequest || message_type == MessageType::ConsensusSyncRequest
-        || message_type == MessageType::ConsensusIntentOffer
-        || message_type == MessageType::ConsensusIntentRequest;
+        || message_type == MessageType::ConsensusIntentOffer || message_type == MessageType::ConsensusIntentRequest
+        || message_type == MessageType::ConsensusRelayOffer || message_type == MessageType::ConsensusRelayRequest;
     const bool high_priority_shadow_control =
         message_type == MessageType::ConsensusBootstrapRequest || message_type == MessageType::ConsensusRecovery
         || message_type == MessageType::ConsensusStartRequest
@@ -2321,6 +2321,8 @@ void NetworkService::message_received(const std::string &message,
         break;
     case MessageType::ConsensusIntentOffer:
     case MessageType::ConsensusIntentRequest:
+    case MessageType::ConsensusRelayOffer:
+    case MessageType::ConsensusRelayRequest:
         payload_limit = 8 * 1024;
         break;
     case MessageType::DfsVectorCreation:
@@ -2514,7 +2516,9 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::ConsensusStorageAnswer:
     case MessageType::ConsensusStorageReady:
     case MessageType::ConsensusIntentOffer:
-    case MessageType::ConsensusIntentRequest: {
+    case MessageType::ConsensusIntentRequest:
+    case MessageType::ConsensusRelayOffer:
+    case MessageType::ConsensusRelayRequest: {
         if (node->consensus() != nullptr) {
             node->consensus()->receive_network_message(type, status, serialized, responder, identifier);
         }

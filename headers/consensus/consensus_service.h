@@ -30,6 +30,7 @@
 #include "consensus/balance_snapshot.h"
 #include "consensus/batch_body.h"
 #include "consensus/mining_replay.h"
+#include "consensus/relay_fetches.h"
 #include "consensus/relay_transport.h"
 #include "consensus/intent_store.h"
 #include "consensus/shadow_consensus.h"
@@ -249,10 +250,16 @@ namespace ExtraChain::Consensus {
             std::string request_id;
         };
         RelayTransport              relay_transport_;
+        RelayFetches                relay_fetches_;
         std::optional<RelayContext> relay_context_;
         std::optional<std::string>  authenticated_sender(std::string_view identifier) const;
         void                        receive_relay(const RelayEnvelope& envelope, std::string_view peer_identifier);
         bool send_relay(MessageType type, MessageStatus status, std::string payload, std::string destination = {});
+        void forward_relay(const RelayEnvelope& envelope, const RelayDelivery& delivery);
+        void send_envelope(const RelayEnvelope& envelope, const std::vector<std::string>& peers);
+        void receive_relay_offer(const RelayOffer& offer, std::string_view peer_identifier);
+        void receive_relay_request(const std::vector<std::string>& ids, std::string_view peer_identifier);
+        void request_offered_relays();
         void dispatch_message(MessageType        type,
                               MessageStatus      status,
                               const std::string& serialized,
@@ -675,6 +682,7 @@ namespace ExtraChain::Consensus {
         };
         std::map<std::string, IntentFetch>                            intent_fetches_;
         std::shared_ptr<Core::DeadlineTask>                           intent_fetch_task_;
+        std::shared_ptr<Core::DeadlineTask>                           relay_fetch_task_;
         std::vector<boost::signals2::scoped_connection>               connections_;
         Core::Event<const FinalizedCheckpoint&>                       finalized_event_;
         Core::Event<const ShadowBootstrapResponse&, std::string_view> bootstrap_event_;

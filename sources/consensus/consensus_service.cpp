@@ -437,6 +437,10 @@ namespace ExtraChain::Consensus {
         intent_fetch_task_    = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
             retry_intent_fetches();
         });
+        relay_fetch_task_     = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
+            std::lock_guard lock(mutex_);
+            request_offered_relays();
+        });
         start_storage_work();
         connections_.emplace_back(node_.network()->socket_activated_event().subscribe(
             [this](const std::string&, const std::string& identifier) {
@@ -559,6 +563,11 @@ namespace ExtraChain::Consensus {
         }
         intent_fetch_task_.reset();
         intent_fetches_.clear();
+        if (relay_fetch_task_) {
+            relay_fetch_task_->cancel();
+        }
+        relay_fetch_task_.reset();
+        relay_fetches_.clear();
         consensus_.reset();
         pending_activation_section_.reset();
         applied_checkpoint_.reset();
@@ -860,6 +869,20 @@ namespace ExtraChain::Consensus {
             const auto value = MessagePack::deserialize<std::vector<std::string>>(serialized);
             if (status == MessageStatus::Request && value.has_value()) {
                 receive_intent_request(value.value(), peer_identifier);
+            }
+            break;
+        }
+        case MessageType::ConsensusRelayOffer: {
+            const auto value = MessagePack::deserialize<RelayOffer>(serialized);
+            if (status == MessageStatus::NoStatus && value.has_value()) {
+                receive_relay_offer(value.value(), peer_identifier);
+            }
+            break;
+        }
+        case MessageType::ConsensusRelayRequest: {
+            const auto value = MessagePack::deserialize<std::vector<std::string>>(serialized);
+            if (status == MessageStatus::Request && value.has_value()) {
+                receive_relay_request(value.value(), peer_identifier);
             }
             break;
         }

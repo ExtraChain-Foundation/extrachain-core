@@ -144,6 +144,8 @@ enum class MessageType {
     ConsensusStorageReady        = 140,
     ConsensusStartRequest        = 141,
     ConsensusStartResponse       = 142,
+    ConsensusRelayOffer          = 143, // NoStatus: a relayed envelope that the sender holds
+    ConsensusRelayRequest        = 144, // Request: those of them that the receiver lacks
 
     Unknown = 250
 };

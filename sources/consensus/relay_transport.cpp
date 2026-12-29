@@ -217,6 +217,10 @@ namespace ExtraChain::Consensus {
             }
         }
         remember(id, envelope.expires_ms);
+        if (offered(envelope)) {
+            hold(id, envelope);
+        }
+        result.id      = id;
         result.deliver = envelope.destination.empty() || envelope.destination == local_identifier;
         if (envelope.destination != local_identifier && envelope.hops + 1 < MaximumHops) {
             // A claimed peer identifier alone cannot select the only delivery path.
@@ -245,7 +249,46 @@ namespace ExtraChain::Consensus {
         seen_expirations_.emplace(expires_ms, id);
     }
 
+    bool RelayTransport::offered(const RelayEnvelope& envelope) {
+        return (envelope.type == MessageType::ConsensusProposal
+                || envelope.type == MessageType::ConsensusCertificate)
+               && envelope.status == MessageStatus::NoStatus && envelope.destination.empty()
+               && envelope.payload.size() >= MinimumOfferedBytes;
+    }
+
+    bool RelayTransport::seen(const std::string& id, std::uint64_t now_ms) const {
+        const auto seen = seen_.find(id);
+        return seen != seen_.end() && seen->second > now_ms;
+    }
+
+    void RelayTransport::hold(const std::string& id, const RelayEnvelope& envelope) {
+        auto& order = held_of_origin_[envelope.origin];
+        order.ids.push_back(id);
+        order.bytes += envelope.payload.size();
+        held_.insert_or_assign(id, Held { envelope, {} });
+        while (order.ids.size() > MaximumHeldEnvelopes
+               || (order.bytes > MaximumHeldBytes && order.ids.size() > 1)) {
+            const auto oldest = held_.find(order.ids.front());
+            order.ids.pop_front();
+            if (oldest != held_.end()) {
+                order.bytes -= oldest->second.envelope.payload.size();
+                held_.erase(oldest);
+            }
+        }
+    }
+
+    const RelayEnvelope* RelayTransport::serve(const std::string& id, std::string_view peer) {
+        const auto held = held_.find(id);
+        if (held == held_.end() || std::ranges::find(held->second.served, peer) != held->second.served.end()) {
+            return nullptr;
+        }
+        held->second.served.emplace_back(peer);
+        return &held->second.envelope;
+    }
+
     void RelayTransport::clear() {
+        held_.clear();
+        held_of_origin_.clear();
         seen_.clear();
         seen_expirations_.clear();
         routes_.clear();

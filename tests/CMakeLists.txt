@@ -385,6 +385,7 @@ set(EXTRACHAIN_HEADER_CHECKS
     contracts/wasm_runtime.h
     consensus/consensus_engine.h
     consensus/relay_transport.h
+    consensus/relay_fetches.h
     consensus/consensus_protocol.h
     consensus/intent_store.h
     consensus/light_client.h
@@ -613,6 +614,12 @@ set_tests_properties(uint128 PROPERTIES TIMEOUT 30)
 add_core_test_executable(extrachain-network-redial network_redial.cpp)
 add_test(NAME network-redial COMMAND extrachain-network-redial)
 set_tests_properties(network-redial PROPERTIES TIMEOUT 60)
+add_core_test_executable(extrachain-relay-fetches relay_fetches.cpp)
+add_test(NAME relay-fetches COMMAND extrachain-relay-fetches)
+set_tests_properties(relay-fetches PROPERTIES TIMEOUT 60)
+add_core_test_executable(extrachain-relay-offers consensus_relay_offers.cpp)
+add_test(NAME relay-offers COMMAND extrachain-relay-offers)
+set_tests_properties(relay-offers PROPERTIES TIMEOUT 60)
 add_core_test_executable(extrachain-intent-offers consensus_intent_offers.cpp)
 add_test(NAME intent-offers COMMAND extrachain-intent-offers)
 set_tests_properties(intent-offers PROPERTIES TIMEOUT 60)
