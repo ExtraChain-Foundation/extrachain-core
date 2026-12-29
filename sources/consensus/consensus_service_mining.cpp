@@ -310,15 +310,19 @@ namespace ExtraChain::Consensus {
         const auto      path            = directory_ / MiningSnapshotFile;
         std::error_code error;
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-        // A tip snapshot authenticates the current stake, but not the stake at each recorded rotation.
-        constexpr bool exists = false;
-        const auto starts = consensus_->epoch_starts();
+        // A tip snapshot authenticates the current stake, but not the stake at each recorded rotation: it is
+        // enough only after this node derived them all. Without it a start took a minute for each hour of the
+        // chain
+        const bool  exists             = consensus_->rotations_derived() && std::filesystem::exists(path, error);
+        const auto  starts             = consensus_->epoch_starts();
         std::size_t verified_rotations = 0;
 #else
         const bool      exists = std::filesystem::exists(path, error);
+#endif
         if (error)
             return std::unexpected(ConsensusError::StorageFailure);
-#endif
+        bool          from_snapshot    = false;
+        std::uint64_t replayed_heights = 0;
         // The snapshot is derived state. One that no longer matches this node's finality (a consensus store reset
         // under it, a copy from another node) stopped every checkpoint for good; rebuilt from the installed
         // history as when it is missing, it costs one replay
@@ -362,10 +366,13 @@ namespace ExtraChain::Consensus {
             if (loaded.has_value()) {
                 snapshot        = loaded.value().first;
                 snapshot_height = loaded.value().second;
+                from_snapshot   = true;
+#ifndef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
             } else if (loaded.error() != ConsensusError::InvalidProof
                        && loaded.error() != ConsensusError::InvalidHeight) {
                 // A damaged or incompatible file is not silently replaced
                 return std::unexpected(loaded.error());
+#endif
             } else {
                 eWarning("[Shadow] The mining snapshot does not match this node's finality (error {}): rebuilding it "
                          "from the installed history",
@@ -440,6 +447,7 @@ namespace ExtraChain::Consensus {
 #endif
             snapshot.header_hash = hash_header(proposal.header);
             snapshot_height      = proposal.header.height;
+            ++replayed_heights;
             if (proposal.header.height == applied_checkpoint_.value().height) {
                 if (snapshot.header_hash != applied_checkpoint_.value().header_hash)
                     return std::unexpected(ConsensusError::InvalidProof);
@@ -447,7 +455,7 @@ namespace ExtraChain::Consensus {
             }
         }
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-        if (verified_rotations + 1 != starts.size())
+        if (!from_snapshot && verified_rotations + 1 != starts.size())
             return std::unexpected(ConsensusError::InvalidEpoch);
 #endif
         if (!snapshot.header_hash.empty()) {
@@ -456,6 +464,14 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::StorageFailure);
             saved_mining_section_ = snapshot.state.section;
         }
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        if (!consensus_->rotations_derived())
+            consensus_->mark_rotations_derived();
+#endif
+        if (replayed_heights != 0)
+            eInfo("[Shadow] The mining state is ready: {} heights replayed from {}",
+                  replayed_heights,
+                  from_snapshot ? "the saved state" : "the start of the chain");
         finalized_mining_ = std::move(snapshot);
         return { };
     }

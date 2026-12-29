@@ -25,6 +25,7 @@
 #include "consensus/safety_store.h"
 #include "consensus/voting_rules.h"
 #include "utils/exc_logs.h"
+#include "utils/exc_utils_base64.h"
 #include "utils/file_io.h"
 #include "utils/hash.h"
 #include "utils/msgpack_limits.h"
@@ -40,6 +41,12 @@ namespace ExtraChain::Consensus {
         // The hash of the epoch history this node checked or wrote: each start checked again the proof of every
         // epoch end, 4.7 s of a phone at epoch 97 and an epoch more each hour
         constexpr std::string_view CheckedHistoryFile = "epoch-history.checked";
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // The epoch history whose rotations this node derived from its own states. A participant signs it with its
+        // own key: a folder copied from somebody else says nothing about that history
+        constexpr std::string_view DerivedRotationsFile   = "epoch-rotations.checked";
+        constexpr std::string_view DerivedRotationsDomain = "extrachain-rotations-derived:";
+#endif
 
         template <typename T>
         std::expected<T, ConsensusError> read_document(const std::filesystem::path& path) {
@@ -621,13 +628,48 @@ namespace ExtraChain::Consensus {
         }
         if (write_pin_marker && !FileIo::write_atomic(directory / StartHashFile, start_hash).has_value())
             return std::unexpected(ConsensusError::StorageFailure);
-        return std::unique_ptr<ShadowConsensus>(new ShadowConsensus(directory,
-                                                                    std::move(start.value()),
-                                                                    std::move(engine),
-                                                                    std::move(history),
-                                                                    std::move(identity.value()),
-                                                                    std::move(proposal_validator)));
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // The sets of the first epoch come from the start document
+        const auto derived_mark = FileIo::read_all(directory / DerivedRotationsFile);
+        const bool derived =
+            history.size() == 1
+            || (history_hash.has_value() && derived_mark.has_value()
+                && (identity.value().has_value()
+                        ? verify_payload(Utils::to_base64(identity.value().value().key.public_key()),
+                                         std::string(DerivedRotationsDomain) + history_hash.value(),
+                                         derived_mark.value())
+                        : derived_mark.value() == history_hash.value()));
+#endif
+        auto shadow = std::unique_ptr<ShadowConsensus>(new ShadowConsensus(directory,
+                                                                           std::move(start.value()),
+                                                                           std::move(engine),
+                                                                           std::move(history),
+                                                                           std::move(identity.value()),
+                                                                           std::move(proposal_validator)));
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        shadow->rotations_derived_ = derived;
+#endif
+        return shadow;
     }
+
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    bool ShadowConsensus::rotations_derived() const noexcept {
+        return rotations_derived_;
+    }
+
+    // Without the file the next start replays the whole chain and derives them again
+    void ShadowConsensus::mark_rotations_derived() {
+        rotations_derived_ = true;
+        auto mark          = Utils::calculate_hash(MessagePack::serialize(epoch_history_));
+        if (identity_.has_value()) {
+            const auto signature = sign_payload(identity_.value().key, std::string(DerivedRotationsDomain) + mark);
+            if (!signature.has_value())
+                return;
+            mark = signature.value();
+        }
+        static_cast<void>(FileIo::write_atomic(directory_ / DerivedRotationsFile, mark));
+    }
+#endif
 
     std::expected<void, ConsensusError> ShadowConsensus::write_identity(const std::filesystem::path& directory,
                                                                         const IdentityDocument&      identity) {
@@ -876,6 +918,11 @@ namespace ExtraChain::Consensus {
         }
         engine_        = std::move(next_engine);
         epoch_history_ = std::move(history);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // The new one was derived above
+        if (rotations_derived_)
+            mark_rotations_derived();
+#endif
         return true;
     }
 

@@ -98,6 +98,11 @@ namespace ExtraChain::Consensus {
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
         std::expected<bool, ConsensusError> start_next_epoch(ValidatorSet        after_next,
                                                              const MiningState* state = nullptr);
+        // Whether this node derived the participants of every recorded epoch from its own states. A proof of an
+        // epoch end names the hash of a set and not the stake behind it
+        [[nodiscard]] bool rotations_derived() const noexcept;
+        // After a replay that derived them all; each next epoch of this node keeps it
+        void mark_rotations_derived();
 #else
         std::expected<bool, ConsensusError> start_next_epoch(ValidatorSet after_next);
 #endif
@@ -140,6 +145,9 @@ namespace ExtraChain::Consensus {
         std::unique_ptr<ConsensusEngine>   engine_;
         // One entry for each epoch from the first one; the last entry is the current epoch.
         std::vector<EpochStartV1>          epoch_history_;
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        bool rotations_derived_ = false;
+#endif
         std::optional<IdentityDocument>    identity_;
         ConsensusEngine::ProposalValidator proposal_validator_;
     };
