@@ -407,8 +407,8 @@ namespace ExtraChain::Consensus {
                 const StakeReleaseCommittees historical { epoch_start.validators, epoch_start.next_validators };
                 committees = &historical;
 #endif
-                const auto replayed = replay_mining_batch(
-                    snapshot.state,
+                auto replayed = replay_mining_batch(
+                    std::move(snapshot.state),
                     consensus_->mining_policy(),
                     batch.value(),
                     [&](auto target) {
@@ -420,7 +420,7 @@ namespace ExtraChain::Consensus {
                     committees);
                 if (!replayed.has_value())
                     return std::unexpected(replayed.error());
-                snapshot.state = replayed.value();
+                snapshot.state = std::move(replayed.value());
             }
             if (proposal.state.mining_state_root != mining_state_root(snapshot.state))
                 return std::unexpected(ConsensusError::InvalidRoot);

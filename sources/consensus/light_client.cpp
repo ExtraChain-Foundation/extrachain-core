@@ -14,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <set>
+#include <utility>
 
 #include "consensus/voting_rules.h"
 #include "utils/exc_utils.h"
@@ -26,6 +27,8 @@ namespace ExtraChain::Consensus {
         static constexpr std::size_t MaximumEntries = 64;
         std::mutex                   mutex;
         std::set<std::string>        proofs;
+        // The ended epoch whose checked seats are kept
+        std::uint64_t ended_epoch = 0;
     };
 
     LightClientVerifier::LightClientVerifier(ValidatorSetView                trusted_set,
@@ -173,9 +176,16 @@ namespace ExtraChain::Consensus {
                 return true;
         }
         const auto valid = Consensus::verify_finality_proof(proof, validators, bootstrap);
-        // Only the active epoch keeps its checked seats: with those of each epoch a node grew by 0.9 MB an hour
-        if (&validators != &active_)
-            validators.forget_seats();
+        // The active epoch and the ended one checked last keep their seats. With those of each epoch a node grew
+        // by 0.9 MB an hour, and without them a replay checked each certificate for three proofs in a row
+        if (&validators != &active_) {
+            std::lock_guard lock(proof_cache_->mutex);
+            const auto      epoch = validators.document().epoch;
+            const auto      last  = std::exchange(proof_cache_->ended_epoch, epoch);
+            if (const auto before = historical_validators_.find(last);
+                last != epoch && before != historical_validators_.end())
+                before->second.validators.forget_seats();
+        }
         if (!valid)
             return false;
         std::lock_guard lock(proof_cache_->mutex);
@@ -283,6 +293,11 @@ namespace ExtraChain::Consensus {
 
     const ValidatorSetView& LightClientVerifier::active_validators() const noexcept {
         return active_;
+    }
+
+    std::size_t LightClientVerifier::remembered_seats(std::uint64_t ended_epoch) const {
+        const auto found = historical_validators_.find(ended_epoch);
+        return found == historical_validators_.end() ? 0 : found->second.validators.remembered_seats();
     }
 
     LightClientStateV2 LightClientVerifier::snapshot() const {

@@ -1092,13 +1092,13 @@ int main() {
               && light_client.value().active_validators().document().epoch == 2);
     check("light client forgets the seats of the ended epoch", first_epoch.remembered_seats() == 0);
     const auto old_proofs = engines.front()->finality_proofs_after(0, 10);
-    check("light client checks the proofs of the ended epoch and keeps nothing of them",
+    check("light client checks the proofs of the ended epoch and keeps their seats for the next ones",
           old_proofs.has_value() && old_proofs.value().size() > 1
               && std::ranges::all_of(old_proofs.value(),
                                      [&](const auto& proof) {
                                          return light_client.value().verify_finality_proof(proof);
                                      })
-              && first_epoch.remembered_seats() == 0);
+              && first_epoch.remembered_seats() > 0);
     auto                   paged = LightClientVerifier::bootstrap(start);
     BootstrapHistoryPageV1 history { .network_id          = network.id(),
                                      .start_document_hash = hash_start_document(start),
@@ -1262,13 +1262,21 @@ int main() {
     const auto  third_view      = ValidatorSetView::create(third_set);
     check("second handover has a valid bootstrap and validator set",
           third_bootstrap.has_value() && third_view.has_value());
-    check("light client starts the third epoch",
-          light_client.value()
-              .start_epoch(EpochStartV1 { .validators      = third_set,
-                                          .next_validators = fourth_set,
-                                          .bootstrap       = third_bootstrap.value(),
-                                          .previous_end    = second_end })
-              .has_value());
+    const EpochStartV1 third_start { .validators      = third_set,
+                                     .next_validators = fourth_set,
+                                     .bootstrap       = third_bootstrap.value(),
+                                     .previous_end    = second_end };
+    check("light client starts the third epoch", light_client.value().start_epoch(third_start).has_value());
+    // A replay of the history checks the proofs of the ended epochs in order
+    const auto replay        = LightClientVerifier::from_checked_history(start, { second_start, third_start });
+    const auto second_proofs = next_engines.front()->finality_proofs_after(9, 1);
+    check("a replay keeps the seats of one ended epoch only",
+          replay.has_value() && old_proofs.has_value() && second_proofs.has_value()
+              && replay.value().verify_finality_proof(old_proofs.value().front())
+              && replay.value().remembered_seats(1) > 0 && replay.value().remembered_seats(2) == 0
+              && second_proofs.value().size() == 1
+              && replay.value().verify_finality_proof(second_proofs.value().front())
+              && replay.value().remembered_seats(1) == 0 && replay.value().remembered_seats(2) > 0);
     check("light client persists trust across two epoch changes",
           light_client.value().save(light_client_state_path).has_value()
               && LightClientVerifier::load(light_client_state_path).has_value());

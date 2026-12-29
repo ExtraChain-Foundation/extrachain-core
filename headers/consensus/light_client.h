@@ -105,6 +105,8 @@ namespace ExtraChain::Consensus {
         // The next epoch: the final last block of the active epoch names the hash of its participants.
         std::expected<void, ConsensusError>   start_epoch(const EpochStartV1& start);
         [[nodiscard]] const ValidatorSetView& active_validators() const noexcept;
+        // How many checked seats of an ended epoch are kept
+        [[nodiscard]] std::size_t             remembered_seats(std::uint64_t ended_epoch) const;
         [[nodiscard]] LightClientStateV2      snapshot() const;
         std::expected<void, ConsensusError>   save(const std::filesystem::path& path) const;
         [[nodiscard]] std::uint64_t           trusted_height() const noexcept;
