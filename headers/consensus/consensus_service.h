@@ -28,6 +28,7 @@
 
 #include "consensus/peer_authenticator.h"
 #include "consensus/balance_snapshot.h"
+#include "consensus/batch_body.h"
 #include "consensus/mining_replay.h"
 #include "consensus/relay_transport.h"
 #include "consensus/intent_store.h"
@@ -105,7 +106,7 @@ namespace ExtraChain::Consensus {
                                    const Responder&           responder,
                                    std::string_view           peer_identifier);
         void remember_rejected_batch(const std::string& header_hash, std::uint64_t finalized);
-        void receive_batch_data(const SectionBatchData& batch, std::string_view peer_identifier);
+        void receive_batch_data(SectionBatchBody body, std::string_view peer_identifier);
         void receive_sync_request(const ShadowSyncRequest& request,
                                   const Responder&         responder,
                                   std::string_view         peer_identifier);
@@ -278,7 +279,7 @@ namespace ExtraChain::Consensus {
         void                                propose_checkpoint();
         void                                discard_stale_checkpoints(std::uint64_t next_section);
         void request_batch(const Proposal& proposal, std::string_view peer_identifier);
-        void send_batch_request(const ConsensusHeader& header, const std::string& target);
+        void send_batch_request(const Proposal& proposal, const std::string& target, bool whole = false);
         // The block with the lowest rank of the view is still missing when the window closes: asks the next
         // validator
         void ask_again_for_lowest_batch();
@@ -586,6 +587,8 @@ namespace ExtraChain::Consensus {
         std::map<std::uint64_t, ShadowCheckpoint>                     pending_checkpoints_;
         std::map<std::uint64_t, SectionBatchData>                     pending_batches_;
         std::map<std::string, Proposal>                               pending_proposals_;
+        /// Bodies with gaps this node could not fill, asked for whole: each once from a peer
+        std::set<std::pair<std::string, std::string>> whole_batches_;
         /// Last time an ancestor batch was asked for, by header hash, and the last
         /// sync request: a lagging node used to re-ask on every reply it got.
         struct AncestorRequest {

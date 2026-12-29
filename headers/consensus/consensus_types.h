@@ -570,8 +570,10 @@ namespace ExtraChain::Consensus {
         ActorId       network_id;
         std::uint64_t epoch = 0;
         std::string   header_hash;
+        // The requests of the block whose metadata the asker has: the answer leaves it out
+        std::vector<std::uint32_t> held;
 
-        MSGPACK_DEFINE(protocol_version, network_id, epoch, header_hash)
+        MSGPACK_DEFINE(protocol_version, network_id, epoch, header_hash, held)
     };
 
     struct ShadowSyncRequest {

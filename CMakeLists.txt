@@ -174,6 +174,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/relay_transport.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_engine.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_protocol.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/batch_body.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/intent_store.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/storage_packing.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/storage_checks.h
@@ -270,6 +271,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/contracts/wasm_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/relay_service.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/intent_offers.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/batch_body.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/relay_transport.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_engine.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_protocol.cpp

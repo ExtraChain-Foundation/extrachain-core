@@ -54,7 +54,8 @@ namespace ExtraChain::Consensus {
                                          const std::string&      peer) {
             const auto voting       = service.voting_enabled_;
             service.voting_enabled_ = true;
-            service.receive_batch_data(batch, peer);
+            service.receive_batch_data(SectionBatchBody { batch.header_hash, batch.manifest, batch.sections, {} },
+                                       peer);
             service.voting_enabled_ = voting;
         }
         // The sender has no connection to this node. Only its relayed message proves who it is.
@@ -1140,7 +1141,9 @@ int main() {
     {
         const auto recovery_peer = view.find(validator_id_for(keys[0].public_key()))->node_identifier;
         ConsensusStateTestFixture::authenticate(service, view, keys[0], recovery_peer);
-        service.receive_batch_data(batches.at(12), recovery_peer);
+        const auto& lost = batches.at(12);
+        service.receive_batch_data(SectionBatchBody { lost.header_hash, lost.manifest, lost.sections, {} },
+                                   recovery_peer);
     }
     TEST_REQUIRE_EQ(service.ready_intents(10, 1024 * 1024).size(), repaired.size());
     const auto restored_nonce = ConsensusStateTestFixture::next_nonce(service, provider.id());

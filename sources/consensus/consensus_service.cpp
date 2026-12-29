@@ -822,9 +822,9 @@ namespace ExtraChain::Consensus {
             break;
         }
         case MessageType::ConsensusBatchData: {
-            const auto value = MessagePack::deserialize<SectionBatchData>(serialized);
+            auto value = MessagePack::deserialize<SectionBatchBody>(serialized);
             if (status == MessageStatus::Response && value.has_value()) {
-                receive_batch_data(value.value(), peer_identifier);
+                receive_batch_data(std::move(value.value()), peer_identifier);
             }
             break;
         }
@@ -1259,14 +1259,19 @@ namespace ExtraChain::Consensus {
                 batch = finalized_batch(proposal.value());
         }
         if (batch.has_value()) {
-            eDebug("[Shadow] Serving batch {} to {}", request.header_hash.substr(0, 12), peer_identifier);
+            const auto body = cut_batch(std::move(batch.value()), request.held, intent_pool_);
+            eDebug("[Shadow] Serving batch {} to {}, {} of {} requests by name",
+                   request.header_hash.substr(0, 12),
+                   peer_identifier,
+                   body.gaps.size(),
+                   body.manifest.transaction_hashes.size());
             if (relay_context_.has_value()) {
-                send_to_peer(batch.value(),
+                send_to_peer(body,
                              MessageType::ConsensusBatchData,
                              std::string(peer_identifier),
                              MessageStatus::Response);
             } else {
-                responder.send_response(batch.value(),
+                responder.send_response(body,
                                         MessageType::ConsensusBatchData,
                                         SendMode::Focused,
                                         MessageStatus::Response);
@@ -1285,12 +1290,32 @@ namespace ExtraChain::Consensus {
         rejected_batches_.insert_or_assign(header_hash, finalized);
     }
 
-    void ConsensusService::receive_batch_data(const SectionBatchData& batch, std::string_view peer_identifier) {
+    void ConsensusService::receive_batch_data(SectionBatchBody body, std::string_view peer_identifier) {
         std::lock_guard lock(mutex_);
         if (!consensus_ || !authenticator_ || !authenticated_sender(peer_identifier).has_value()) {
             return;
         }
-        accept_batch_data(batch, peer_identifier);
+        const auto header_hash = body.header_hash;
+        const auto proposal    = pending_proposals_.find(header_hash);
+        if (proposal == pending_proposals_.end() || consensus_->engine().has_batch(header_hash)) {
+            accept_batch_data(SectionBatchData { .header_hash = header_hash }, peer_identifier);
+            return;
+        }
+        const auto batch =
+            fill_batch(std::move(body), intent_pool_, consensus_->configuration().maximum_batch_bytes);
+        if (!batch.has_value()) {
+            if (whole_batches_.size() >= 64) {
+                whole_batches_.clear();
+            }
+            if (whole_batches_.emplace(header_hash, peer_identifier).second) {
+                eInfo("[Shadow] Batch {} names requests this node lost; asking {} for all of it",
+                      header_hash.substr(0, 12),
+                      peer_identifier.substr(0, 8));
+                send_batch_request(proposal->second, std::string(peer_identifier), true);
+            }
+            return;
+        }
+        accept_batch_data(batch.value(), peer_identifier);
     }
 
     void ConsensusService::accept_batch_data(const SectionBatchData& batch,
@@ -3432,6 +3457,7 @@ namespace ExtraChain::Consensus {
                             .network_id       = consensus_->engine().validators().document().network_id,
                             .epoch            = consensus_->engine().validators().document().epoch,
                             .header_hash      = highest.header_hash,
+                            .held             = held_requests(parent.batch, intent_pool_),
                         },
                         MessageType::ConsensusBatchRequest,
                         MessageStatus::Request);
@@ -3911,6 +3937,7 @@ namespace ExtraChain::Consensus {
                 .network_id       = consensus_->engine().validators().document().network_id,
                 .epoch            = consensus_->engine().validators().document().epoch,
                 .header_hash      = header_hash,
+                .held             = held_requests(proposal.value().batch, intent_pool_),
             },
             MessageType::ConsensusBatchRequest,
             selected,
@@ -4044,15 +4071,16 @@ namespace ExtraChain::Consensus {
             if (!connected.empty())
                 target = connected.front();
         }
-        send_batch_request(proposal.header, target);
+        send_batch_request(proposal, target);
     }
 
-    void ConsensusService::send_batch_request(const ConsensusHeader& header, const std::string& target) {
+    void ConsensusService::send_batch_request(const Proposal& proposal, const std::string& target, bool whole) {
         const SectionBatchRequest request {
             .protocol_version = ProtocolVersion,
-            .network_id       = header.network_id,
-            .epoch            = header.epoch,
-            .header_hash      = hash_header(header),
+            .network_id       = proposal.header.network_id,
+            .epoch            = proposal.header.epoch,
+            .header_hash      = hash_header(proposal.header),
+            .held = whole ? std::vector<std::uint32_t> {} : held_requests(proposal.batch, intent_pool_),
         };
         challenge_before_request(target);
         send_to_peer(request, MessageType::ConsensusBatchRequest, target, MessageStatus::Request);
@@ -4079,7 +4107,7 @@ namespace ExtraChain::Consensus {
         for (const auto& identifier : connected_validators()) {
             if (late_batch_.asked.insert(identifier).second) {
                 late_batch_.asked_at = now;
-                send_batch_request(found->second.header, identifier);
+                send_batch_request(found->second, identifier);
                 return;
             }
         }
