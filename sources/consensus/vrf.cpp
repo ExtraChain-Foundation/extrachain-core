@@ -11,9 +11,12 @@
 #include "consensus/vrf.h"
 
 #include <array>
+#include <cstdint>
 #include <cstring>
 
-#include <boost/multiprecision/cpp_int.hpp>
+#ifdef _MSC_VER
+    #include <intrin.h>
+#endif
 #include <sodium.h>
 
 namespace ExtraChain::Consensus::Vrf {
@@ -81,105 +84,223 @@ namespace ExtraChain::Consensus::Vrf {
         // Field arithmetic modulo p = 2^255 - 19 for map_to_curve. The inputs are public, so the time of a
         // calculation reveals nothing. libsodium maps a hash to a point too, but it selects the sign of the
         // point by its own rule, not by the rule of RFC 9380, and the outputs of the two differ.
+        // General long division took half of the processor time of a node, so the limbs are of 51 bits: the part
+        // above 2^255 comes back multiplied by 19.
         namespace Field {
-            // A fixed width allocates no memory. The largest product has four factors below p (1,020 bits).
-            using Integer = boost::multiprecision::number<
-                boost::multiprecision::cpp_int_backend<1088,
-                                                       1088,
-                                                       boost::multiprecision::signed_magnitude,
-                                                       boost::multiprecision::unchecked,
-                                                       void>>;
+            constexpr std::uint64_t Mask = (std::uint64_t { 1 } << 51) - 1;
 
-            const Integer& p() {
-                static const Integer value = (Integer(1) << 255) - 19;
+#ifdef __SIZEOF_INT128__
+            __extension__ using Wide = unsigned __int128;
+            Wide product(std::uint64_t left, std::uint64_t right) {
+                return static_cast<Wide>(left) * right;
+            }
+            std::uint64_t low_limb(const Wide& value) {
+                return static_cast<std::uint64_t>(value) & Mask;
+            }
+            std::uint64_t above_limb(const Wide& value) {
+                return static_cast<std::uint64_t>(value >> 51);
+            }
+#else
+            struct Wide {
+                std::uint64_t low  = 0;
+                std::uint64_t high = 0;
+
+                Wide operator+(const Wide& other) const {
+                    const auto sum = low + other.low;
+                    return Wide { sum, high + other.high + (sum < low) };
+                }
+            };
+            Wide product(std::uint64_t left, std::uint64_t right) {
+    #ifdef _MSC_VER
+                return Wide { left * right, __umulh(left, right) };
+    #else
+                constexpr std::uint64_t half   = 0xffffffff;
+                const auto              lowest = (left & half) * (right & half);
+                const auto              cross  = (left >> 32) * (right & half) + (lowest >> 32);
+                const auto              other  = (left & half) * (right >> 32) + (cross & half);
+                return Wide { left * right, (left >> 32) * (right >> 32) + (cross >> 32) + (other >> 32) };
+    #endif
+            }
+            std::uint64_t low_limb(const Wide& value) {
+                return value.low & Mask;
+            }
+            std::uint64_t above_limb(const Wide& value) {
+                return value.low >> 51 | value.high << 13;
+            }
+#endif
+            // Each limb stays below 2^52, so a sum of two and a product need no reduction before them
+            struct Element {
+                std::array<std::uint64_t, 5> limbs {};
+            };
+
+            constexpr Element number(std::uint64_t value) {
+                return Element { { value & Mask, value >> 51 } };
+            }
+
+            Element carried(Element value) {
+                auto& limbs = value.limbs;
+                for (std::size_t index = 0; index < 4; ++index) {
+                    limbs[index + 1] += limbs[index] >> 51;
+                    limbs[index] &= Mask;
+                }
+                limbs[0] += 19 * (limbs[4] >> 51);
+                limbs[4] &= Mask;
                 return value;
             }
 
-            Integer reduce(const Integer& value) {
-                Integer result = value % p();
-                return result < 0 ? result + p() : result;
+            Element operator+(const Element& left, const Element& right) {
+                Element sum;
+                for (std::size_t index = 0; index < 5; ++index)
+                    sum.limbs[index] = left.limbs[index] + right.limbs[index];
+                return carried(sum);
             }
 
-            Integer power(const Integer& base, const Integer& exponent) {
-                return boost::multiprecision::powm(reduce(base), exponent, p());
+            // Adds 2p, so no limb goes below zero
+            Element operator-(const Element& left, const Element& right) {
+                Element difference;
+                for (std::size_t index = 0; index < 5; ++index)
+                    difference.limbs[index] =
+                        left.limbs[index] + 2 * (index == 0 ? Mask - 18 : Mask) - right.limbs[index];
+                return carried(difference);
             }
 
-            Integer inverse(const Integer& value) {
-                return power(value, p() - 2);
+            Element operator-(const Element& value) {
+                return Element {} - value;
             }
 
-            bool is_square(const Integer& value) {
-                const auto legendre = power(value, (p() - 1) / 2);
-                return legendre == 0 || legendre == 1;
+            Element operator*(const Element& left, const Element& right) {
+                std::array<Wide, 5> sums {};
+                for (std::size_t one = 0; one < 5; ++one) {
+                    for (std::size_t two = 0; two < 5; ++two) {
+                        const auto place = one + two;
+                        const auto limb  = place < 5 ? right.limbs[two] : 19 * right.limbs[two];
+                        sums[place % 5]  = sums[place % 5] + product(left.limbs[one], limb);
+                    }
+                }
+                Element       result;
+                std::uint64_t carry = 0;
+                for (std::size_t index = 0; index < 5; ++index) {
+                    const auto whole    = sums[index] + product(carry, 1);
+                    result.limbs[index] = low_limb(whole);
+                    carry               = above_limb(whole);
+                }
+                result.limbs[0] += 19 * carry;
+                result.limbs[1] += result.limbs[0] >> 51;
+                result.limbs[0] &= Mask;
+                return result;
             }
 
-            bool sign(const Integer& value) {
-                return static_cast<bool>(reduce(value) & 1);
+            // value^(2^count)
+            Element squared(Element value, int count = 1) {
+                for (int index = 0; index < count; ++index)
+                    value = value * value;
+                return value;
+            }
+
+            // value^(2^250 - 1): the exponents below are all this one with a few more bits
+            Element power_of_ones(const Element& value) {
+                const auto ones_5 =
+                    squared(value, 3) * value * squared(squared(value, 3) * value * squared(value));
+                const auto ones_10  = squared(ones_5, 5) * ones_5;
+                const auto ones_20  = squared(ones_10, 10) * ones_10;
+                const auto ones_40  = squared(ones_20, 20) * ones_20;
+                const auto ones_50  = squared(ones_40, 10) * ones_10;
+                const auto ones_100 = squared(ones_50, 50) * ones_50;
+                const auto ones_200 = squared(ones_100, 100) * ones_100;
+                return squared(ones_200, 50) * ones_50;
+            }
+
+            // The one form below p, little-endian
+            Point bytes(const Element& value) {
+                auto  reduced = carried(carried(value));
+                auto& limbs   = reduced.limbs;
+                // One more p goes away exactly when the value plus 19 reaches 2^255
+                auto over = (limbs[0] + 19) >> 51;
+                for (std::size_t index = 1; index < 5; ++index)
+                    over = (limbs[index] + over) >> 51;
+                limbs[0] += 19 * over;
+                for (std::size_t index = 0; index < 4; ++index) {
+                    limbs[index + 1] += limbs[index] >> 51;
+                    limbs[index] &= Mask;
+                }
+                limbs[4] &= Mask;
+                Point result {};
+                for (std::size_t bit = 0; bit < 255; ++bit)
+                    result[bit / 8] |=
+                        static_cast<unsigned char>((limbs[bit / 51] >> (bit % 51) & 1) << (bit % 8));
+                return result;
+            }
+
+            bool is_zero(const Element& value) {
+                return bytes(value) == Point {};
+            }
+
+            bool sign(const Element& value) {
+                return (bytes(value)[0] & 1) != 0;
+            }
+
+            // value^(p - 2)
+            Element inverse(const Element& value) {
+                return squared(power_of_ones(value), 5) * squared(value, 3) * squared(value) * value;
+            }
+
+            bool is_square(const Element& value) {
+                // value^((p - 1) / 2) is 0, 1 or -1
+                const auto legendre = squared(power_of_ones(value), 4) * squared(value, 2) * squared(value);
+                return is_zero(legendre) || is_zero(legendre - number(1));
             }
 
             // A root of a square: p = 5 (mod 8), so a^((p+3)/8) is a root of a or of -a.
-            Integer square_root(const Integer& value) {
-                static const Integer root_of_minus_one = power(2, (p() - 1) / 4);
-                const auto           a                 = reduce(value);
-                auto                 root              = power(a, (p() + 3) / 8);
-                if (reduce(root * root) != a)
-                    root = reduce(root * root_of_minus_one);
-                return root;
+            Element square_root(const Element& value) {
+                static const Element root_of_minus_one =
+                    squared(power_of_ones(number(2)), 3) * number(8); // 2^((p - 1) / 4)
+                const auto root = squared(power_of_ones(value), 2) * squared(value);
+                return is_zero(root * root - value) ? root : root * root_of_minus_one;
             }
 
-            Integer root_with_sign(const Integer& value, bool odd) {
+            Element root_with_sign(const Element& value, bool odd) {
                 const auto root = square_root(value);
-                return sign(root) == odd ? root : reduce(p() - root);
+                return sign(root) == odd ? root : -root;
             }
 
-            Integer from_big_endian(std::string_view data) {
-                Integer value;
+            Element from_big_endian(std::string_view data) {
+                Element value;
                 for (const auto byte : data)
-                    value = (value << 8) | static_cast<unsigned char>(byte);
-                return reduce(value);
+                    value = value * number(256) + number(static_cast<unsigned char>(byte));
+                return value;
             }
         } // namespace Field
 
-        Point encode(const Field::Integer& x, const Field::Integer& y) {
-            Point bytes {};
-            auto  value = y;
-            for (auto& byte : bytes) {
-                byte = static_cast<unsigned char>(value & 0xff);
-                value >>= 8;
-            }
-            if (Field::sign(x))
-                bytes[31] |= 0x80;
-            return bytes;
-        }
-
         // map_to_curve_elligator2 of RFC 9380 (section 6.7.1) for curve25519, the rational map to edwards25519
         // (section 6.8.2) and clear_cofactor with h_eff = 8.
-        Point map_to_curve(const Field::Integer& u) {
-            static constexpr int J = 486662;
-            using Field::reduce;
-            const auto denominator = reduce(1 + 2 * u * u);
-            auto       x1          = reduce(-J * Field::inverse(denominator));
-            if (x1 == 0)
-                x1 = reduce(-J);
-            const auto curve = [](const Field::Integer& x) {
-                return reduce(x * x * x + J * x * x + x);
+        Point map_to_curve(const Field::Element& u) {
+            using Field::number;
+            constexpr auto J   = number(486662);
+            constexpr auto one = number(1);
+            auto           x1  = -(J * Field::inverse(one + number(2) * u * u));
+            if (Field::is_zero(x1))
+                x1 = -J;
+            const auto curve = [&](const Field::Element& x) {
+                return x * (x * (x + J) + one);
             };
             const auto gx1    = curve(x1);
             const bool square = Field::is_square(gx1);
-            const auto s      = square ? x1 : reduce(-x1 - J);
+            const auto s      = square ? x1 : -x1 - J;
             const auto t      = Field::root_with_sign(square ? gx1 : curve(s), square);
 
             // The identity when a denominator is zero, as in the exceptional case of RFC 9380.
-            Field::Integer x = 0;
-            Field::Integer y = 1;
-            if (t != 0 && reduce(s + 1) != 0) {
-                static const auto c1      = Field::root_with_sign(-486664, false);
-                const auto        inverse = Field::inverse(reduce(t * (s + 1)));
-                x                         = reduce(c1 * s * (s + 1) * inverse);
-                y                         = reduce((s - 1) * t * inverse);
+            Field::Element x;
+            Field::Element y = one;
+            if (!Field::is_zero(t) && !Field::is_zero(s + one)) {
+                static const auto c1      = Field::root_with_sign(-number(486664), false);
+                const auto        inverse = Field::inverse(t * (s + one));
+                x                         = c1 * s * (s + one) * inverse;
+                y                         = (s - one) * t * inverse;
             }
             // The point is on the curve, so the complete addition of libsodium doubles it three times.
-            Point point = encode(x, y);
+            Point point = Field::bytes(y);
+            if (Field::sign(x))
+                point[31] |= 0x80;
             for (int doubling = 0; doubling < 3; ++doubling) {
                 Point doubled {};
                 if (crypto_core_ed25519_add(doubled.data(), point.data(), point.data()) != 0)
