@@ -73,12 +73,12 @@ namespace FileIo {
 #endif
         }
 
-        bool replace(const std::filesystem::path& source, const std::filesystem::path& destination) {
+        bool replace(const std::filesystem::path& source,
+                     const std::filesystem::path& destination,
+                     [[maybe_unused]] const bool  synced) {
 #ifdef _WIN32
-            return MoveFileExW(source.c_str(),
-                               destination.c_str(),
-                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-                   != 0;
+            const DWORD flags = MOVEFILE_REPLACE_EXISTING | (synced ? MOVEFILE_WRITE_THROUGH : 0);
+            return MoveFileExW(source.c_str(), destination.c_str(), flags) != 0;
 #else
             std::error_code error;
             std::filesystem::rename(source, destination, error);
@@ -139,7 +139,7 @@ namespace FileIo {
         if (const auto synced = sync(source); !synced.has_value()) {
             return synced;
         }
-        if (!replace(source, destination)) {
+        if (!replace(source, destination, true)) {
             return std::unexpected(Error::ReplaceFailed);
         }
         if (!sync_parent_directory(destination)) {
@@ -181,7 +181,7 @@ namespace FileIo {
             std::filesystem::remove(temporary, error);
             return std::unexpected(Error::FlushFailed);
         }
-        if (!replace(temporary, path)) {
+        if (!replace(temporary, path, synced)) {
             std::error_code error;
             std::filesystem::remove(temporary, error);
             return std::unexpected(Error::ReplaceFailed);
