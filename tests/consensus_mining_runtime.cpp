@@ -273,10 +273,14 @@ namespace ExtraChain::Consensus {
         static void reset_sync_timer(ConsensusService& service) {
             service.last_sync_request_ = { };
         }
-        static void expire(ConsensusService& service, const std::string& hash) {
+        static void expire_batch(ConsensusService& service, const std::vector<std::string>& hashes) {
+            // The mining worker can fill a nonce gap between two separate removals.
             std::lock_guard lock(service.mutex_);
-            TEST_REQUIRE(service.intent_store_->expire({ hash }).has_value());
-            service.intent_pool_.erase({ hash });
+            TEST_REQUIRE(service.intent_store_->expire(hashes).has_value());
+            service.intent_pool_.erase(hashes);
+        }
+        static void expire(ConsensusService& service, const std::string& hash) {
+            expire_batch(service, { hash });
         }
         // A request that the pool took before the state changed
         static void pool(ConsensusService& service, const IntentEnvelope& envelope, std::string_view public_key) {
@@ -847,8 +851,7 @@ int main() {
                 TEST_REQUIRE(accepted.has_value());
                 queued_requests.push_back(accepted.value());
             }
-            for (const auto& hash : queued_requests)
-                ConsensusStateTestFixture::expire(service, hash);
+            ConsensusStateTestFixture::expire_batch(service, queued_requests);
             TEST_REQUIRE_EQ(ConsensusStateTestFixture::next_nonce(service, provider.id()).value(), 2);
             const StorageDataset resumed_dataset { .bytes = 1, .root = Utils::calculate_hash("resumed-mining") };
             const auto           resumed =
@@ -880,8 +883,7 @@ int main() {
                                               Utils::to_base64(MessagePack::serialize(dataset_id)),
                                               provider);
             TEST_REQUIRE(!blocked_mining.has_value() && blocked_mining.error() == ConsensusError::PoolFull);
-            for (const auto& hash : window_requests)
-                ConsensusStateTestFixture::expire(service, hash);
+            ConsensusStateTestFixture::expire_batch(service, window_requests);
         }
         batches.emplace(height, batch);
         if (height == 9) {
@@ -1086,8 +1088,9 @@ int main() {
                                                                hash_intent(repeated_envelope.intent),
                                                                hash_intent(next_envelope.intent)));
     // The rest goes on without them
-    ConsensusStateTestFixture::expire(service, hash_intent(repeated_envelope.intent));
-    ConsensusStateTestFixture::expire(service, hash_intent(next_envelope.intent));
+    ConsensusStateTestFixture::expire_batch(service,
+                                            { hash_intent(repeated_envelope.intent),
+                                              hash_intent(next_envelope.intent) });
     TEST_REQUIRE(service.ready_intents(10, 1024 * 1024).empty());
     TEST_REQUIRE(std::filesystem::remove(alias_path.native()));
     node->dfs()->notify_local_removed(provider.id(), alias_row.file_id);
