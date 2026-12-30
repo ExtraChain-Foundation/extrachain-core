@@ -83,6 +83,9 @@ namespace ExtraChain::Consensus {
         std::expected<bool, ConsensusError> activate(const ActorId& network_id);
         std::expected<void, ConsensusError> prepare_observer_bootstrap(const ActorId& network_id);
         void                                deactivate();
+        // Before a planned stop: no new proposal, and the view of the last one ends here. The votes of a view go
+        // to the author of its best block, and a node that left with them cost the network a timeout
+        void leave();
         // While deactivated: a client whose DAG starts again from nothing drops the full state derived before,
         // its own and the one the light client wrote; the documents and the light state stay
         std::expected<void, ConsensusError> reset_full_state();
@@ -585,6 +588,7 @@ namespace ExtraChain::Consensus {
         std::optional<std::uint64_t>                                  missing_batches_after_;
         std::unique_ptr<PeerAuthenticator>                            authenticator_;
         std::optional<Proposal>                                       latest_proposal_;
+        bool                                                          leaving_ = false;
         std::optional<QuorumCertificate>                              latest_certificate_;
         std::optional<TimeoutCertificate>                             latest_timeout_certificate_;
         // When the pacemaker last moved; proposal and vote timings are logged against it.
