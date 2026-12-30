@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 #include <sqlite3.h>
@@ -50,6 +51,7 @@
 #include "network/wire_format.h"
 #include "utils/bignumber.h"
 #include "utils/bignumber_float.h"
+#include "utils/compression.h"
 #include "utils/db_connector.h"
 #include "utils/exc_logs.h"
 #include "utils/exc_utils.h"
@@ -534,6 +536,98 @@ public:
             TEST_REQUIRE_EQ(sqlite3_step(query.get()), SQLITE_DONE);
         }
 
+        std::filesystem::remove_all(dir);
+    }
+
+    void hotSectionStoreCompactsMiningMetadata() {
+        const auto dir  = std::filesystem::temp_directory_path() / "exc_hot_section_compact";
+        const auto path = dir / "HotSections.db";
+        std::filesystem::remove_all(dir);
+
+        std::mt19937 generator(42);
+        std::string  block(4096, '\0');
+        for (auto &byte : block)
+            byte = static_cast<char>(generator() & 0xFF);
+        const auto metadata = Utils::to_base64(block + 'X' + block + 'Y' + block);
+        const auto short_tail = Utils::to_base64(block + 'X' + block + 'Y' + block + "ZQ");
+        const auto proof      = R"({"transactions":[{"type":15,"meta":")" + metadata + R"("},{"type":16,"meta":")"
+                                + short_tail + R"("}],"tail":"é"})";
+        const auto normal   = R"({"transactions":[{"type":1,"meta":")" + metadata + R"("}]})";
+        auto       bad_bits   = metadata;
+        bad_bits.back()       = '_';
+        auto ignored_space    = short_tail;
+        ignored_space[64]     = ' ';
+        const auto malformed  = R"({"transactions":[{"type":15,"meta":")" + bad_bits + R"("},{"type":16,"meta":")"
+                                + metadata + '=' + R"("},{"type":15,"meta":")" + ignored_space + R"("}]})";
+        const auto missing    = R"({"transactions":[{"type":15},{"type":1,"meta":")" + metadata + R"("}]})";
+        const std::string magic =
+            "\x89"
+            "EXCHOT\x01";
+        const auto old_frame = Compression::compress(proof);
+        TEST_REQUIRE(old_frame.has_value());
+        {
+            HotSectionStore store(path);
+            TEST_REQUIRE(store.is_open());
+            TEST_REQUIRE(store.put(SectionId(1), proof));
+            TEST_REQUIRE(store.put_many({ { SectionId(2), proof },
+                                          { SectionId(3), normal },
+                                          { SectionId(4), magic },
+                                          { SectionId(5), malformed },
+                                          { SectionId(6), missing } }));
+        }
+        {
+            sqlite3 *raw = nullptr;
+            TEST_REQUIRE_EQ(sqlite3_open(path.string().c_str(), &raw), SQLITE_OK);
+            std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(raw, sqlite3_close);
+            sqlite3_stmt                                      *statement = nullptr;
+            TEST_REQUIRE_EQ(sqlite3_prepare_v2(database.get(),
+                                               "SELECT payload FROM sections ORDER BY section",
+                                               -1,
+                                               &statement,
+                                               nullptr),
+                            SQLITE_OK);
+            std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> query(statement, sqlite3_finalize);
+            for (int section = 1; section <= 6; ++section) {
+                TEST_REQUIRE_EQ(sqlite3_step(query.get()), SQLITE_ROW);
+                const auto            *data = static_cast<const char *>(sqlite3_column_blob(query.get(), 0));
+                const std::string_view stored(data,
+                                              static_cast<std::size_t>(sqlite3_column_bytes(query.get(), 0)));
+                TEST_REQUIRE_EQ(stored.starts_with(magic), section <= 2);
+                if (section <= 2)
+                    TEST_REQUIRE(stored.size() < old_frame.value().size());
+            }
+            TEST_REQUIRE_EQ(sqlite3_step(query.get()), SQLITE_DONE);
+            query.reset();
+            TEST_REQUIRE_EQ(sqlite3_exec(database.get(),
+                                         "INSERT INTO sections SELECT 7,substr(payload,1,8) "
+                                         "FROM sections WHERE section=1",
+                                         nullptr,
+                                         nullptr,
+                                         nullptr),
+                            SQLITE_OK);
+        }
+        {
+            HotSectionStore reopened(path);
+            TEST_REQUIRE_EQ(reopened.get(SectionId(1)), std::optional<std::string>(proof));
+            TEST_REQUIRE_EQ(reopened.get(SectionId(2)), std::optional<std::string>(proof));
+            TEST_REQUIRE_EQ(reopened.get(SectionId(3)), std::optional<std::string>(normal));
+            TEST_REQUIRE_EQ(reopened.get(SectionId(4)), std::optional<std::string>(magic));
+            TEST_REQUIRE_EQ(reopened.get(SectionId(5)), std::optional<std::string>(malformed));
+            TEST_REQUIRE_EQ(reopened.get(SectionId(6)), std::optional<std::string>(missing));
+            TEST_REQUIRE(!reopened.get(SectionId(7)).has_value());
+            const auto range = reopened.read_range(SectionId(1), SectionId(7));
+            TEST_REQUIRE_EQ(range.size(), std::size_t(6));
+            TEST_REQUIRE_EQ(range.at(SectionId(2)), proof);
+        }
+        {
+            const auto pack_path = dir / "mining.pack";
+            TEST_REQUIRE(
+                Pack::write(pack_path, 0, { { SectionId(1), proof }, { SectionId(2), normal } }).has_value());
+            const auto pack = Pack::Reader::open(pack_path);
+            TEST_REQUIRE(pack.has_value());
+            TEST_REQUIRE_EQ(pack.value().read(SectionId(1)), std::optional<std::string>(proof));
+            TEST_REQUIRE_EQ(pack.value().read(SectionId(2)), std::optional<std::string>(normal));
+        }
         std::filesystem::remove_all(dir);
     }
 
@@ -1147,6 +1241,9 @@ int main() {
     });
     runner.run("hot section store revisions", [&] {
         tests.hotSectionStorePersistsAndPrunesRevisions();
+    });
+    runner.run("mining metadata hot store and pack", [&] {
+        tests.hotSectionStoreCompactsMiningMetadata();
     });
     runner.run("hot section large-row migration", [&] {
         tests.hotSectionStoreMigratesLargeRows();

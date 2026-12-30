@@ -62,6 +62,7 @@ find_package(magic_enum CONFIG REQUIRED)
 find_package(unofficial-hash-library CONFIG REQUIRED)
 find_package(msgpack-cxx CONFIG REQUIRED)
 find_package(blake3 CONFIG REQUIRED)
+find_package(simdutf CONFIG REQUIRED)
 find_package(zstd CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 
@@ -523,7 +524,8 @@ target_link_libraries(
   bip3x
   extrachain-wamr
   $<IF:$<TARGET_EXISTS:zstd::libzstd_shared>,zstd::libzstd_shared,zstd::libzstd_static>
-  ZLIB::ZLIB)
+  ZLIB::ZLIB
+  PRIVATE simdutf::simdutf)
 
 if(EXTRACHAIN_BUILD_QT_COMPAT)
   set(EXTRACHAIN_QT_SOURCES

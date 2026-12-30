@@ -10,7 +10,11 @@
 
 #include "chain/hot_section_store.h"
 
+#include <boost/endian/conversion.hpp>
+#include <simdutf.h>
+#include <sodium.h>
 #include <sqlite3.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -23,6 +27,8 @@
 
 namespace {
 
+    using ResetStatement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_reset)>;
+
     std::optional<sqlite3_int64> section_to_i64(const SectionId &section) {
         auto value = section.to_int();
         if (!value.has_value() || *value < 0)
@@ -30,17 +36,155 @@ namespace {
         return static_cast<sqlite3_int64>(*value);
     }
 
-    // Hot sections stay here until a whole pack of them is complete, and mining proofs made
-    // them megabytes of base64 each (2.25 GB per node after an hour on the Ubuntu stand).
-    // Large payloads are kept as a zstd frame; section JSON never starts with the frame
-    // magic, and a payload that does is always stored framed, so the magic is unambiguous.
-    // Older builds cannot read framed rows: going back to one needs a resync of the tail.
+    // A compact row contains a Zstd frame with an original byte count and part count (little-endian u32).
+    // Each part contains a literal length and binary length (u32), then both spans. The last literal is implicit.
+    // The marker is distinct from plain Zstd and raw JSON rows.
     constexpr std::string_view ZstdMagic { "\x28\xb5\x2f\xfd", 4 };
+    constexpr std::string_view CompactMagic {
+        "\x89"
+        "EXCHOT\x01",
+        8
+    };
     constexpr std::size_t      FramedPayloadThreshold = 4 * 1024;
     constexpr std::size_t      FramedPayloadLimit     = 128 * 1024 * 1024;
+    constexpr std::size_t      MinimumMetadataSize      = 1024;
+    constexpr int              MetadataCompressionLevel = 1;
+
+    void append_size(std::string &output, std::size_t size) {
+        char bytes[4];
+        boost::endian::store_little_u32(reinterpret_cast<unsigned char *>(bytes),
+                                        static_cast<std::uint32_t>(size));
+        output.append(bytes, sizeof(bytes));
+    }
+
+    std::uint32_t read_size(std::string_view &input) {
+        const auto size = boost::endian::load_little_u32(reinterpret_cast<const unsigned char *>(input.data()));
+        input.remove_prefix(4);
+        return size;
+    }
+
+    void decode_metadata(std::string_view encoded, std::string &binary) {
+        const auto complete     = encoded.size() / 4 * 4;
+        const auto prefix_size  = complete / 4 * 3;
+        const auto tail         = encoded.substr(complete);
+        const auto decoded_size = prefix_size + tail.size() * 3 / 4;
+        binary.resize_and_overwrite(decoded_size, [&](char *output, std::size_t) -> std::size_t {
+            const auto result =
+                simdutf::base64_to_binary(encoded.data(), complete, output, simdutf::base64_url, simdutf::strict);
+            // Every group must contain four alphabet characters, with no ignored bytes or padding.
+            if (result.error != simdutf::SUCCESS || result.count != prefix_size)
+                return 0;
+            // The strict SIMD decoder requires padding on partial groups. Sodium validates the canonical
+            // unpadded tail, including unused bits, without re-encoding the preceding groups.
+            if (!tail.empty()
+                && sodium_base642bin(reinterpret_cast<unsigned char *>(output + prefix_size),
+                                     decoded_size - prefix_size,
+                                     tail.data(),
+                                     tail.size(),
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     sodium_base64_VARIANT_URLSAFE_NO_PADDING)
+                       != 0)
+                return 0;
+            return decoded_size;
+        });
+    }
+
+    std::optional<std::string> compact_payload(std::string_view payload) {
+        constexpr std::string_view TransactionsKey = "{\"transactions\":[";
+        constexpr std::string_view TypeKey         = "\"type\":";
+        constexpr std::string_view MetadataKey     = "\"meta\":\"";
+        if (!payload.starts_with(TransactionsKey))
+            return std::nullopt;
+
+        std::string parts;
+        std::string binary;
+        std::size_t count    = 0;
+        std::size_t cursor   = 0;
+        std::size_t position = TransactionsKey.size();
+        while ((position = payload.find(TypeKey, position)) != std::string_view::npos) {
+            position += TypeKey.size();
+            if (!payload.substr(position).starts_with("15,") && !payload.substr(position).starts_with("16,"))
+                continue;
+            // These canonical fields contain IDs, the amount and timestamp. This bound also keeps
+            // noncanonical rows without a metadata field from triggering repeated full-row scans.
+            constexpr std::size_t MetadataSearchLimit = 1024;
+            const auto            fields              = payload.substr(position, MetadataSearchLimit);
+            const auto            key                 = fields.find(MetadataKey);
+            if (key == std::string_view::npos || fields.substr(0, key).find('}') != std::string_view::npos)
+                continue;
+            const auto first = position + key + MetadataKey.size();
+            const auto last  = payload.find('"', first);
+            if (last == std::string_view::npos)
+                break;
+            position           = last + 1;
+            const auto encoded = payload.substr(first, last - first);
+            if (encoded.size() < MinimumMetadataSize)
+                continue;
+
+            decode_metadata(encoded, binary);
+            if (binary.empty())
+                continue;
+            if (count == 0) {
+                append_size(parts, payload.size());
+                append_size(parts, 0);
+            }
+            append_size(parts, first - cursor);
+            append_size(parts, binary.size());
+            parts.append(payload.substr(cursor, first - cursor));
+            parts.append(binary);
+            cursor = last;
+            ++count;
+        }
+        if (count == 0)
+            return std::nullopt;
+        boost::endian::store_little_u32(reinterpret_cast<unsigned char *>(parts.data() + 4),
+                                        static_cast<std::uint32_t>(count));
+        parts.append(payload.substr(cursor));
+        auto compressed = Compression::compress(parts, { }, MetadataCompressionLevel);
+        if (!compressed.has_value())
+            return std::nullopt;
+        compressed.value().insert(0, CompactMagic);
+        return std::move(compressed.value());
+    }
+
+    std::optional<std::string> expand_payload(std::string_view parts) {
+        if (parts.size() < 8 || parts.size() > FramedPayloadLimit)
+            return std::nullopt;
+        const auto size  = read_size(parts);
+        const auto count = read_size(parts);
+        if (size > FramedPayloadLimit || count == 0 || count > size / MinimumMetadataSize)
+            return std::nullopt;
+        std::string payload;
+        payload.reserve(size);
+        for (std::uint32_t index = 0; index < count; ++index) {
+            if (parts.size() < 8)
+                return std::nullopt;
+            const auto literal = read_size(parts);
+            const auto binary  = read_size(parts);
+            if (literal > parts.size() || binary > parts.size() - literal || binary == 0)
+                return std::nullopt;
+            const auto encoded   = simdutf::base64_length_from_binary(binary, simdutf::base64_url);
+            const auto remaining = size - payload.size();
+            if (literal > remaining || encoded > remaining - literal || encoded < MinimumMetadataSize)
+                return std::nullopt;
+            payload.append(parts.substr(0, literal));
+            const auto offset = payload.size();
+            payload.resize_and_overwrite(offset + encoded, [&](char *output, std::size_t) {
+                simdutf::binary_to_base64(parts.data() + literal, binary, output + offset, simdutf::base64_url);
+                return offset + encoded;
+            });
+            parts.remove_prefix(literal + binary);
+        }
+        if (parts.size() != size - payload.size())
+            return std::nullopt;
+        payload.append(parts);
+        return payload;
+    }
 
     bool is_framed(std::string_view stored) {
-        return stored.starts_with(ZstdMagic);
+        return stored.starts_with(ZstdMagic) || stored.starts_with(CompactMagic);
     }
 
     std::optional<std::string> encode_payload(const std::string &payload) {
@@ -49,6 +193,11 @@ namespace {
             return must_frame ? std::nullopt : std::optional<std::string>(payload);
         if (!must_frame && payload.size() < FramedPayloadThreshold)
             return payload;
+        if (!must_frame) {
+            auto compacted = compact_payload(payload);
+            if (compacted.has_value() && compacted.value().size() < payload.size())
+                return std::move(compacted.value());
+        }
         auto framed = Compression::compress(payload);
         if (!framed.has_value())
             return must_frame ? std::nullopt : std::optional<std::string>(payload);
@@ -57,16 +206,25 @@ namespace {
         return std::move(framed.value());
     }
 
-    std::optional<std::string> decode_payload(const char *data, int size) {
-        if (!data || size <= 0)
-            return std::nullopt;
-        const std::string_view stored(data, static_cast<std::size_t>(size));
-        if (!is_framed(stored))
-            return std::string(stored);
-        auto payload = Compression::decompress(stored);
+    std::optional<std::string> decode_frame(std::string_view stored) {
+        const bool compacted = stored.starts_with(CompactMagic);
+        if (compacted) {
+            stored.remove_prefix(CompactMagic.size());
+            if (ZSTD_getFrameContentSize(stored.data(), stored.size()) > FramedPayloadLimit
+                || ZSTD_findFrameCompressedSize(stored.data(), stored.size()) != stored.size())
+                return std::nullopt;
+        }
+        thread_local Compression::Context decoder;
+        auto                              payload = decoder.decompress_frame(stored);
         if (!payload.has_value()) {
             eWarning("[HotSectionStore] cannot decompress a stored section");
             return std::nullopt;
+        }
+        if (compacted) {
+            auto expanded = expand_payload(payload.value());
+            if (!expanded.has_value())
+                eWarning("[HotSectionStore] cannot expand a compact section");
+            return expanded;
         }
         return std::move(payload.value());
     }
@@ -328,20 +486,18 @@ std::optional<std::string> HotSectionStore::get(const SectionId &section) const 
     std::optional<std::string> stored;
     {
         std::lock_guard lock(impl_->mutex);
-        sqlite3_reset(impl_->get_stmt);
-        sqlite3_clear_bindings(impl_->get_stmt);
-        sqlite3_bind_int64(impl_->get_stmt, 1, *id);
-        if (sqlite3_step(impl_->get_stmt) == SQLITE_ROW) {
-            const auto *data = static_cast<const char *>(sqlite3_column_blob(impl_->get_stmt, 0));
-            const int   size = sqlite3_column_bytes(impl_->get_stmt, 0);
-            if (data && size > 0)
-                stored.emplace(data, static_cast<std::size_t>(size));
-        }
-        sqlite3_reset(impl_->get_stmt);
+        auto                *statement = impl_->get_stmt;
+        const ResetStatement reset(statement, sqlite3_reset);
+        if (sqlite3_bind_int64(statement, 1, id.value()) != SQLITE_OK || sqlite3_step(statement) != SQLITE_ROW)
+            return std::nullopt;
+        const auto *data = static_cast<const char *>(sqlite3_column_blob(statement, 0));
+        const int   size = sqlite3_column_bytes(statement, 0);
+        if (data && size > 0)
+            stored.emplace(data, static_cast<std::size_t>(size));
     }
-    if (!stored.has_value())
-        return std::nullopt;
-    return decode_payload(stored->data(), static_cast<int>(stored->size()));
+    if (stored.has_value() && is_framed(stored.value()))
+        return decode_frame(stored.value());
+    return stored;
 }
 
 bool HotSectionStore::contains(const SectionId &section) const {
@@ -365,20 +521,25 @@ std::map<SectionId, std::string> HotSectionStore::read_range(const SectionId &fr
         return result;
 
     std::lock_guard lock(impl_->mutex);
-    sqlite3_reset(impl_->range_stmt);
-    sqlite3_clear_bindings(impl_->range_stmt);
-    sqlite3_bind_int64(impl_->range_stmt, 1, *first);
-    sqlite3_bind_int64(impl_->range_stmt, 2, *last);
-    while (sqlite3_step(impl_->range_stmt) == SQLITE_ROW) {
-        const auto  section = sqlite3_column_int64(impl_->range_stmt, 0);
-        const auto *data    = static_cast<const char *>(sqlite3_column_blob(impl_->range_stmt, 1));
-        const int   size    = sqlite3_column_bytes(impl_->range_stmt, 1);
-        if (section < 0)
+    auto                *statement = impl_->range_stmt;
+    const ResetStatement reset(statement, sqlite3_reset);
+    if (sqlite3_bind_int64(statement, 1, first.value()) != SQLITE_OK
+        || sqlite3_bind_int64(statement, 2, last.value()) != SQLITE_OK)
+        return result;
+    while (sqlite3_step(statement) == SQLITE_ROW) {
+        const auto  section = sqlite3_column_int64(statement, 0);
+        const auto *data    = static_cast<const char *>(sqlite3_column_blob(statement, 1));
+        const int   size    = sqlite3_column_bytes(statement, 1);
+        if (section < 0 || !data || size <= 0)
             continue;
-        if (auto payload = decode_payload(data, size); payload.has_value())
-            result.emplace(SectionId(static_cast<long long>(section)), std::move(payload.value()));
+        const std::string_view stored(data, static_cast<std::size_t>(size));
+        const auto             id = static_cast<long long>(section);
+        if (!is_framed(stored)) {
+            result.try_emplace(SectionId(id), stored);
+        } else if (auto payload = decode_frame(stored); payload.has_value()) {
+            result.emplace(SectionId(id), std::move(payload.value()));
+        }
     }
-    sqlite3_reset(impl_->range_stmt);
     return result;
 }
 

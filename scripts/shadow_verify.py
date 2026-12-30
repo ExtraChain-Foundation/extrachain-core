@@ -10,11 +10,13 @@ that rebuilt it and one that is still carrying nullopt after a sync.
 usage: shadow_verify.py <work-dir>
 """
 import argparse
+import base64
 from contextlib import closing
 import hashlib
 import json
 import os
 import sqlite3
+import struct
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -26,6 +28,49 @@ except ImportError:
 
 # The hot store keeps large sections as zstd frames; section JSON never starts with this.
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
+
+HOT_COMPACT_MAGIC = b'\x89EXCHOT\x01'
+HOT_PAYLOAD_LIMIT = 128 * 1024 * 1024
+HOT_METADATA_MINIMUM = 1024
+
+
+def decode_hot_payload(payload):
+    """Restore the original section bytes from either hot-row encoding."""
+    if not isinstance(payload, bytes) or not payload.startswith((ZSTD_MAGIC, HOT_COMPACT_MAGIC)):
+        return payload
+    if zstd is None:
+        raise ValueError('compressed hot sections need Python 3.14 (compression.zstd)')
+    try:
+        if payload.startswith(ZSTD_MAGIC):
+            return zstd.decompress(payload)
+        decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 27})
+        parts = decoder.decompress(payload[len(HOT_COMPACT_MAGIC):], HOT_PAYLOAD_LIMIT + 1)
+    except zstd.ZstdError as error:
+        raise ValueError('invalid Zstd hot section frame') from error
+    if not decoder.eof or decoder.unused_data or not 8 <= len(parts) <= HOT_PAYLOAD_LIMIT:
+        raise ValueError('invalid compressed hot section')
+    size, count = struct.unpack_from('<II', parts)
+    if size > HOT_PAYLOAD_LIMIT or not 0 < count <= size // HOT_METADATA_MINIMUM:
+        raise ValueError('invalid compact hot section header')
+    output = bytearray()
+    cursor = 8
+    for _ in range(count):
+        if cursor + 8 > len(parts):
+            raise ValueError('truncated compact hot section part')
+        literal, binary = struct.unpack_from('<II', parts, cursor)
+        cursor += 8
+        end = cursor + literal + binary
+        encoded = (binary * 4 + 2) // 3
+        if (end > len(parts) or encoded < HOT_METADATA_MINIMUM
+                or len(output) + literal + encoded > size):
+            raise ValueError('invalid compact hot section part')
+        output.extend(parts[cursor:cursor + literal])
+        output.extend(base64.urlsafe_b64encode(parts[cursor + literal:end]).rstrip(b'='))
+        cursor = end
+    if len(output) + len(parts) - cursor != size:
+        raise ValueError('invalid compact hot section length')
+    output.extend(parts[cursor:])
+    return bytes(output)
 
 
 def finalized_height(data_dir, section):
@@ -129,10 +174,10 @@ def section_hashes(data_dir):
 
     hashes = {}
     for section, payload in dst.execute("SELECT section, payload FROM sections"):
-        if isinstance(payload, bytes) and payload.startswith(ZSTD_MAGIC):
-            if zstd is None:
-                raise SystemExit('FAIL: compressed hot sections need Python 3.14 (compression.zstd)')
-            payload = zstd.decompress(payload)
+        try:
+            payload = decode_hot_payload(payload)
+        except ValueError as error:
+            raise SystemExit(f'FAIL: cannot decode hot section {section}: {error}') from None
         try:
             body = json.loads(payload)["transactions"]
             hashes[section] = hashlib.sha256(
