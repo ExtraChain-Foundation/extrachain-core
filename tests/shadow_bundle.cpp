@@ -497,11 +497,22 @@ int main(int argc, char* argv[]) {
     }
     if (mining_test) {
         // Explicit fixtures: 32 ExC, or 1,000 ExC across the long test. Neither is a production schedule.
-        const MiningEmissionSegment segment = long_test_flag == nullptr
-                                                  ? MiningEmissionSegment { 32, NativeCoinUnits }
-                                                  : MiningEmissionSegment { 100'000, NativeCoinUnits / 100 };
+        MiningEmissionSegment segment = long_test_flag == nullptr
+                                            ? MiningEmissionSegment { 32, NativeCoinUnits }
+                                            : MiningEmissionSegment { 100'000, NativeCoinUnits / 100 };
+        // Proofs are most of the chain. Longer epochs with as much more in each pay the same with fewer proofs
+        auto epoch_ms = DefaultMiningEpochMs;
+        if (const char* text = std::getenv("EXC_SHADOW_MINING_EPOCH_MS"); text != nullptr) {
+            epoch_ms = std::strtoull(text, nullptr, 10);
+            if (epoch_ms < DefaultMiningEpochMs || epoch_ms > MaximumMiningPeriodMs) {
+                std::fprintf(stderr,
+                             "[shadow-bundle] EXC_SHADOW_MINING_EPOCH_MS must be from 30000 to 86400000\n");
+                return 64;
+            }
+            segment.units_per_epoch = segment.units_per_epoch * epoch_ms / DefaultMiningEpochMs;
+        }
         // Policy epochs are periods of block time; the schedule starts with the current one.
-        start.mining_policy = MiningEmissionPolicy { now_ms / DefaultMiningEpochMs, { segment } };
+        start.mining_policy = MiningEmissionPolicy { now_ms / epoch_ms, { segment }, epoch_ms };
     }
 
     // The records must be of this network, signed by their keys, and of different accounts, keys, and nodes.
