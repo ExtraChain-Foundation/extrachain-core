@@ -160,14 +160,13 @@ int main() {
         TEST_REQUIRE(!index->save_actor(broken).has_value());
         const auto &victim = strangers[1];
         TEST_REQUIRE(index->save_actor(victim).has_value());
-        std::filesystem::path file;
-        for (const auto &entry : std::filesystem::recursive_directory_iterator(index->folder_path()))
-            if (entry.is_regular_file()
-                && entry.path().filename().string().find(victim.id().to_string()) != std::string::npos)
-                file = entry.path();
-        auto text = FileIo::read_all(file).value();
+        auto text = index->read_by_id(victim.id());
         text.replace(text.find(",0,"), 3, ",77,");
-        TEST_REQUIRE(FileIo::write_atomic(file, text).has_value());
+        {
+            DbConnector rows(index->folder_path() + "actors");
+            TEST_REQUIRE(rows.open());
+            TEST_REQUIRE(rows.update("Actors", { { "data", text } }, { { "id", victim.id().to_string() } }));
+        }
         TEST_REQUIRE(!index->read_actor(victim.id(), ActorGetType::NoRequest).has_value());
         TEST_REQUIRE(index->save_actor(victim).has_value());
         TEST_REQUIRE_EQ(index->read_actor(victim.id(), ActorGetType::NoRequest).value().id(), victim.id());
@@ -202,6 +201,73 @@ int main() {
         answer(*node, restored);
         TEST_REQUIRE(!node->actor_index()->keep_own_actor(restored.front()).has_value());
         TEST_REQUIRE(!unseen().contains(restored.front().id()));
+    }
+    {
+        // The profile of an earlier version: a file for each account and a database without their keys. A crash
+        // left a file without a row, and one file is damaged
+        const auto old     = make_actors(300);
+        const auto path_of = [](const Actor<KeyPublic> &actor) {
+            const auto name = actor.id().to_string();
+            return std::filesystem::path("actors") / name.substr(name.size() - 2) / name;
+        };
+        const auto folders = [] {
+            return std::ranges::count_if(std::filesystem::directory_iterator("actors"), [](const auto &entry) {
+                return entry.is_directory();
+            });
+        };
+        std::vector<Actor<KeyPublic>> before_move;
+        {
+            auto node = start();
+            for (const auto &id : node->actor_index()->read_all_actors_ids())
+                before_move.push_back(node->actor_index()->read_actor(id, ActorGetType::NoRequest).value());
+            TEST_REQUIRE_EQ(folders(), 0);
+        }
+        TEST_REQUIRE(std::filesystem::remove("actors/actors"));
+        {
+            DbConnector rows(std::string("actors/actors"));
+            TEST_REQUIRE(rows.open());
+            TEST_REQUIRE(rows.query("CREATE TABLE Actors (id TEXT PRIMARY KEY NOT NULL, type INT NOT NULL);"));
+            before_move.insert(before_move.end(), old.begin(), old.end());
+            for (const auto &actor : before_move) {
+                std::filesystem::create_directories(path_of(actor).parent_path());
+                TEST_REQUIRE(FileIo::write_unsynced(path_of(actor), actor.toJson()).has_value());
+                if (actor.id() != old.back().id())
+                    TEST_REQUIRE(rows.replace("Actors", { { "id", actor.id().to_string() }, { "type", "0" } }));
+            }
+            TEST_REQUIRE(FileIo::write_unsynced(path_of(old[0]), "damaged").has_value());
+        }
+        const auto readable = [&](ActorIndex &index) {
+            return std::ranges::all_of(before_move, [&](const auto &actor) {
+                const auto read = index.read_actor(actor.id(), ActorGetType::NoRequest);
+                return actor.id() == old[0].id() ? !read.has_value()
+                                                 : read.has_value() && read.value().id() == actor.id();
+            });
+        };
+        {
+            // Stopped before the move is over: what is left stays in the files
+            ActorIndex index(nullptr);
+            TEST_REQUIRE(readable(index));
+        }
+        TEST_REQUIRE(folders() > 100);
+        for (int restart = 0; restart < 2; ++restart) {
+            auto  node  = start();
+            auto *index = node->actor_index();
+            index->move_files();
+            // Each account can be read all the time
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            do {
+                TEST_REQUIRE(readable(*index));
+            } while (folders() != 0 && std::chrono::steady_clock::now() < until);
+            TEST_REQUIRE_EQ(folders(), 0);
+            TEST_REQUIRE_EQ(index->records(), before_move.size());
+            TEST_REQUIRE_EQ(index->read_all_actors_ids().size(), before_move.size());
+            // The damaged one is taken again from a peer
+            if (restart == 1) {
+                TEST_REQUIRE(index->save_actor(old[0]).has_value());
+                TEST_REQUIRE(index->read_actor(old[0].id(), ActorGetType::NoRequest).has_value());
+                TEST_REQUIRE_EQ(index->records(), before_move.size());
+            }
+        }
     }
     std::filesystem::current_path(original);
     std::filesystem::remove_all(directory);

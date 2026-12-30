@@ -33,6 +33,7 @@
 #include "chain/actor_filter.h"
 #include "core/extrachain_node.h"
 #include "runtime/event.h"
+#include "utils/db_connector.h"
 #include "utils/exc_utils.h"
 
 namespace ExtraChain::Core {
@@ -67,6 +68,13 @@ private:
 
     const std::string folder_path_      = fmt::format("{}/", ChainConst::ACTORS_FOLDER);
     const int16_t     SECTION_NAME_SIZE = 2;
+
+    // Each account was a file of 200 bytes: 41 thousand of them took 175 MB of the disk, and to write them held
+    // the first balance of a new Windows client for 80 seconds
+    mutable DbConnector database_ { folder_path_ + "actors" };
+    // Files of an earlier version that are not in the database yet
+    std::atomic_bool files_left_ = false;
+    std::atomic_bool stopped_    = false;
 
     std::uint64_t records_ = 0;
     std::mutex    network_id_mutex_;
@@ -118,24 +126,18 @@ public:
     ~ActorIndex() = default;
 
 private:
-    /**
-     * @brief build_file_path
-     * @param id
-     * @return
-     */
-    std::filesystem::path build_file_path(const ActorId &id) const;
-    std::string build_actor_path(const ActorId &id) const;
-
-    /**
-     * @brief add
-     * @param ActorId id actorId for add
-     * @param data
-     * @return
-     */
-    std::expected<void, ActorSaveError> add(const ActorId &id, std::string_view data, bool synced = true);
+    struct Stored {
+        bool        indexed = false;
+        std::string data;
+    };
+    Stored                find(const ActorId &id) const;
+    std::filesystem::path file_path(const ActorId &id) const;
+    // Writes the row of an account unless a readable one is here
+    std::expected<void, ActorSaveError> store(const Actor<KeyPublic> &actor);
     void                                send_get_actor_message(const ActorId &actorId);
-    bool                                save_actor_index(const Actor<KeyPublic> &actor);
     std::expected<void, ActorSaveError> write_actor(const Actor<KeyPublic> &actor);
+    // Takes one folder of files into the database. False when none is left
+    bool move_folder();
 
 public:
     ActorId network_id();
@@ -166,6 +168,9 @@ public:
 
     std::size_t records() const;
     std::string folder_path() const;
+    // Moves the files of an earlier version into the database, folder by folder in the background
+    void        move_files();
+    void        stop();
     void        set_network_id(const ActorId &value);
 
     /**

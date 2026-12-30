@@ -34,17 +34,25 @@ ActorId ActorIndex::network_id() {
 
 ActorIndex::ActorIndex(ExtraChain::Core::ExtraChainNode *node)
     : node(node) {
-    DbConnector db(folder_path_ + "actors");
-    bool        isDbOpen   = db.open();
-    bool        isDbCreate = db.create_table(Config::DataStorage::actorsTableCreate);
+    bool isDbOpen   = database_.open();
+    bool isDbCreate = database_.create_table(Config::DataStorage::actorsTableCreate);
+    if (isDbCreate && !database_.column_type(Config::DataStorage::actorsTable, "data").has_value()) {
+        isDbCreate = database_.query("ALTER TABLE Actors ADD COLUMN data TEXT");
+    }
 
     if (!isDbOpen || !isDbCreate) {
         eFatal("db for actors (open: {}, create: {})", isDbOpen, isDbCreate);
     }
+    // An account that a power loss takes is asked for again
+    static_cast<void>(database_.select("PRAGMA journal_mode=WAL"));
+    static_cast<void>(database_.query("PRAGMA synchronous=NORMAL"));
 
-    records_ = db.count("Actors");
-    eLog("[ActorIndex] Count: {}", records_);
-    db.close();
+    records_ = database_.count("Actors");
+    std::error_code error;
+    for (const auto &entry : std::filesystem::directory_iterator(folder_path_, error)) {
+        files_left_ = files_left_ || entry.is_directory(error);
+    }
+    eLog("[ActorIndex] Count: {}{}", records_, files_left_ ? ", files of an earlier version are here" : "");
 
     if (const auto unseen = FileIo::read_all(unseen_own_actors_path()); unseen.has_value()) {
         unseen_own_actors_ =
@@ -164,7 +172,7 @@ namespace {
     constexpr std::size_t ActorSendQueueLimit = 32;
     constexpr std::size_t ActorBatchSize      = 100;
     constexpr auto        ActorSendDeadline   = std::chrono::minutes(10);
-    // More than a peer sends in one answer: each actor costs a synced file on the strand of the network
+    // More than a peer sends in one answer
     constexpr std::size_t MaximumActorAnswer = 2 * ActorBatchSize;
     // One list a peer at a time: each holds a copy of all ids while the peer's queue is full
     constexpr std::size_t MaximumActorTransfers = 16;
@@ -487,17 +495,9 @@ std::string ActorIndex::folder_path() const {
     return folder_path_;
 }
 
-std::filesystem::path ActorIndex::build_file_path(const ActorId &id) const {
-    const auto &actor_id = id.to_string();
-    const auto folder = std::filesystem::path(folder_path_) / actor_id.substr(actor_id.size() - SECTION_NAME_SIZE);
-    std::error_code error;
-    std::filesystem::create_directories(folder, error);
-    return folder / actor_id;
-}
-
-std::string ActorIndex::build_actor_path(const ActorId &id) const {
-    const std::string &idStd = id.to_string();
-    return folder_path_ + idStd.substr(idStd.length() - SECTION_NAME_SIZE) + '/' + idStd;
+std::filesystem::path ActorIndex::file_path(const ActorId &id) const {
+    const auto name = id.to_string();
+    return std::filesystem::path(folder_path_) / name.substr(name.size() - SECTION_NAME_SIZE) / name;
 }
 
 void ActorIndex::set_network_id(const ActorId &value) {
@@ -517,20 +517,37 @@ std::size_t ActorIndex::records() const {
     return records_;
 }
 
-std::expected<void, ActorSaveError> ActorIndex::add(const ActorId &id, std::string_view data, bool synced) {
-    const auto      path = build_file_path(id);
-    std::error_code error;
-    if (std::filesystem::exists(path, error)
-        && !Actor<KeyPublic>::fromJson(FileIo::read_all(path).value_or(std::string {})).empty()) {
-        // eLog("[ActorIndex] Can't save file {}: already exist", path);
+ActorIndex::Stored ActorIndex::find(const ActorId &id) const {
+    auto rows =
+        database_.select("SELECT id, data FROM Actors WHERE id = ?", "Actors", { { "id", id.to_string() } });
+    if (rows.empty()) {
+        return {};
+    }
+    return { true, std::move(rows.front()["data"]) };
+}
+
+std::expected<void, ActorSaveError> ActorIndex::store(const Actor<KeyPublic> &actor) {
+    const auto readable = [](const std::string &data) {
+        return !data.empty() && !Actor<KeyPublic>::fromJson(data).empty();
+    };
+    const auto stored = find(actor.id());
+    if (stored.indexed && readable(stored.data)) {
         return std::unexpected(ActorSaveError::AlreadyExists);
     }
-
-    if (!(synced ? FileIo::write_atomic(path, data) : FileIo::write_unsynced(path, data)).has_value()) {
-        eLog("[ActorIndex] Can't save file {}: not opened", path);
+    // A record that could not be read is written again over its row
+    const bool known = files_left_ && readable(FileIo::read_all(file_path(actor.id())).value_or(std::string {}));
+    if (!database_.replace(Config::DataStorage::actorsTable,
+                           { { "id", actor.id().to_string() },
+                             { "type", std::to_string(int(actor.type())) },
+                             { "data", actor.toJson() } })) {
+        eCritical("[ActorIndex] Can't save actor {}", actor.id());
         return std::unexpected(ActorSaveError::NotOpened);
     }
-    return {};
+    if (!stored.indexed) {
+        ++records_;
+    }
+    return known ? std::expected<void, ActorSaveError>(std::unexpected(ActorSaveError::AlreadyExists))
+                 : std::expected<void, ActorSaveError>();
 }
 
 void ActorIndex::send_get_actor_message(const ActorId &actorId) {
@@ -545,7 +562,90 @@ void ActorIndex::send_get_actor_message(const ActorId &actorId) {
 }
 
 std::string ActorIndex::read_by_id(const ActorId &id) const {
-    return FileIo::read_all(build_actor_path(id)).value_or(std::string {});
+    auto data = find(id).data;
+    if (!data.empty() || !files_left_) {
+        return data;
+    }
+    auto text = FileIo::read_all(file_path(id));
+    // Without a file here the move can have taken it a moment ago
+    return text.has_value() ? std::string(text.value()) : find(id).data;
+}
+
+void ActorIndex::stop() {
+    stopped_ = true;
+}
+
+void ActorIndex::move_files() {
+    if (!files_left_ || stopped_) {
+        return;
+    }
+    // A folder at a time: a phone has one thread for all the work with files
+    node->post_storage([this] {
+        if (!stopped_ && move_folder()) {
+            move_files();
+        }
+    });
+}
+
+bool ActorIndex::move_folder() {
+    std::error_code       error;
+    std::filesystem::path folder;
+    for (const auto &entry : std::filesystem::directory_iterator(folder_path_, error)) {
+        if (entry.is_directory(error)) {
+            folder = entry.path();
+            break;
+        }
+    }
+    if (folder.empty()) {
+        files_left_ = false;
+        eLog("[ActorIndex] The files of an earlier version are in the database now: {} actors", records_);
+        return false;
+    }
+    std::vector<Actor<KeyPublic>> actors;
+    for (const auto &entry : std::filesystem::directory_iterator(folder, error)) {
+        auto actor = Actor<KeyPublic>::fromJson(FileIo::read_all(entry.path()).value_or(std::string {}));
+        if (actor.has_valid_id()) {
+            actors.push_back(std::move(actor));
+        }
+    }
+    // The files go after this, so the rows have to be on the disk
+    std::lock_guard      lock(sync_mutex_);
+    std::vector<ActorId> added;
+    bool                 written = false;
+    {
+        const auto transaction = database_.transaction_lock();
+        static_cast<void>(database_.query("PRAGMA synchronous=FULL"));
+        static_cast<void>(database_.query("BEGIN TRANSACTION"));
+        const auto before = records_;
+        for (const auto &actor : actors) {
+            const auto indexed = records_;
+            static_cast<void>(store(actor));
+            if (records_ != indexed) {
+                added.push_back(actor.id());
+            }
+        }
+        written = database_.query("COMMIT");
+        if (!written) {
+            static_cast<void>(database_.query("ROLLBACK"));
+            records_ = before;
+        }
+        static_cast<void>(database_.query("PRAGMA synchronous=NORMAL"));
+    }
+    if (!written) {
+        eWarning("[ActorIndex] The files of {} stay where they are: the database does not take them",
+                 folder.filename().string());
+        return false;
+    }
+    if (!added.empty()) {
+        forget_all_ids();
+        std::erase_if(added, [this](const ActorId &id) {
+            return unseen_own_actors_.contains(id);
+        });
+        synch_.apply_received_ids(added);
+    }
+    std::filesystem::remove_all(folder, error);
+    // One that cannot be deleted would come up again and again
+    return !std::filesystem::exists(folder, error);
 }
 
 std::expected<void, ActorSaveError> ActorIndex::store_new_actor(const Actor<KeyPublic> &actor) {
@@ -597,81 +697,47 @@ std::expected<void, ActorSaveError> ActorIndex::save_actor(const Actor<KeyPublic
 }
 
 std::expected<void, ActorSaveError> ActorIndex::write_actor(const Actor<KeyPublic> &actor) {
-    auto result = this->add(actor.id(), actor.toJson());
-
-    if (!result.has_value()) {
-        return std::unexpected(result.error());
+    const auto stored = store(actor);
+    if (!stored.has_value()) {
+        return std::unexpected(stored.error());
     }
-
-    bool res = save_actor_index(actor);
-    if (!res) {
-        return std::unexpected(ActorSaveError::Undefined);
-    }
-
+    forget_all_ids();
     actor_saved_event_.publish(actor.id());
     return {};
 }
 
 std::expected<std::size_t, ActorSaveError> ActorIndex::save_actor_batch(const std::vector<Actor<KeyPublic>> &actors) {
     std::lock_guard lock(sync_mutex_);
-    DbConnector     db(folder_path_ + "actors");
-    if (!db.open()) {
-        return std::unexpected(ActorSaveError::NotOpened);
-    }
-
-    // A file on disk does not mean the actor is indexed: a phone held 41 thousand files and 22 thousand rows, and
-    // skipping known files left its count, and so its first sync, where it was
-    const auto before = records_;
-    db.query("BEGIN TRANSACTION");
+    const auto           before = records_;
     std::vector<ActorId> indexed;
     indexed.reserve(actors.size());
-    for (const auto &actor : actors) {
-        if (!actor.has_valid_id()) {
-            continue;
+    {
+        const auto transaction = database_.transaction_lock();
+        static_cast<void>(database_.query("BEGIN TRANSACTION"));
+        for (const auto &actor : actors) {
+            if (!actor.has_valid_id()) {
+                continue;
+            }
+            const auto written = store(actor);
+            if (written.has_value() || written.error() == ActorSaveError::AlreadyExists) {
+                indexed.push_back(actor.id());
+            }
         }
-        // Two waits for the disk per account made the first sync of 41 thousand take nine minutes, on the thread
-        // of every message. An account that a power loss leaves empty is asked for again
-        const auto written = this->add(actor.id(), actor.toJson(), false);
-        if (!written.has_value() && written.error() != ActorSaveError::AlreadyExists) {
-            continue;
+        if (!database_.query("COMMIT")) {
+            static_cast<void>(database_.query("ROLLBACK"));
+            records_ = before;
+            return std::unexpected(ActorSaveError::NotOpened);
         }
-        db.replace(Config::DataStorage::actorsTable,
-                   { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
-        indexed.push_back(actor.id());
     }
-    db.query("COMMIT");
     forget_all_ids();
 
     synch_.apply_received_ids(indexed);
     see_own_actors(indexed);
-    records_ = static_cast<std::uint64_t>(db.count("Actors"));
     const auto saved = records_ > before ? records_ - before : 0;
     if (saved != 0) {
         first_sync_progress_event_.publish(static_cast<int>(records_), static_cast<int>(synch_count_));
     }
     return saved;
-}
-
-bool ActorIndex::save_actor_index(const Actor<KeyPublic> &actor) {
-    DbConnector db(folder_path_ + "actors");
-    if (!db.open()) {
-        return false;
-    }
-    if (db.select("SELECT id FROM Actors WHERE id = ?", "Actors", { { "id", actor.id().to_string() } }).empty()) {
-        this->records_++;
-    }
-
-    // A record that could not be read is written again over its row
-    bool dbInsert =
-        db.replace(Config::DataStorage::actorsTable,
-                   { { "id", actor.id().to_string() }, { "type", std::to_string(int(actor.type())) } });
-    forget_all_ids();
-    if (!dbInsert) {
-        eCritical("db actor insert error");
-        return false;
-    }
-
-    return true;
 }
 
 void ActorIndex::forget_all_ids() {
@@ -690,12 +756,7 @@ std::shared_ptr<const std::vector<ActorId>> ActorIndex::sorted_actor_ids() {
         return all_ids_;
     }
     auto result = std::make_shared<std::vector<ActorId>>();
-
-    DbConnector db(folder_path_ + "actors");
-    if (!db.open()) {
-        return result;
-    }
-    auto actors = db.select("SELECT id FROM Actors ORDER by id");
+    auto actors = database_.select("SELECT id FROM Actors ORDER by id");
     result->reserve(actors.size());
     for (auto &actor : actors) {
         result->push_back(ActorId(actor["id"]));

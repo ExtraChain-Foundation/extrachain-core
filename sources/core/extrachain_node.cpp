@@ -474,6 +474,9 @@ namespace ExtraChain::Core {
     }
 
     void ExtraChainNode::stop_runtime_tasks() {
+        if (actor_index_) {
+            actor_index_->stop();
+        }
         if (dag_sync_timer_) {
             dag_sync_timer_->cancel();
         }
@@ -1250,6 +1253,8 @@ namespace ExtraChain::Core {
             std::error_code error;
             std::filesystem::remove_all("blocks", error);
         });
+        // Version compatibility: 0.26.0
+        actor_index_->move_files();
     }
 
     bool ExtraChainNode::is_client_application() const {

@@ -136,7 +136,8 @@ CREATE INDEX IF NOT EXISTS contract_catalog_section_idx ON contract_catalog(sect
         static const std::string actorsTableCreate = "CREATE TABLE IF NOT EXISTS " + actorsTable
                                              + " ("
                                                "id   TEXT PRIMARY KEY NOT NULL, "
-                                               "type INT              NOT NULL  "
+                                               "type INT              NOT NULL, "
+                                               "data TEXT "
                                                ");";
 
         static const std::string TX_CACHE_TABLE = "Transactions";
