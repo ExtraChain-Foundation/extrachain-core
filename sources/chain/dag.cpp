@@ -4288,7 +4288,8 @@ void Dag::start_sync() {
 }
 
 void Dag::start_check() {
-    if (waiting_for_start()) {
+    // A long start comes here before the profile is loaded, and nothing can be sent without it
+    if (waiting_for_start() || node->account_controller()->empty()) {
         return;
     }
     if (mode_ == DagMode::Light) {
