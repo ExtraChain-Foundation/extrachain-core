@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <csignal>
@@ -1214,6 +1215,49 @@ int main(int argc, char* argv[]) {
                             static_cast<int>(sent.error()));
             std::fflush(stdout);
         };
+        // EXC_SHADOW_STREAM_PER_S (stand runs): a sender goes on with this many transfers a second to the end of the
+        // run, also after a restart
+        struct Stream {
+            std::atomic_bool running { true };
+            std::thread      thread;
+            ~Stream() {
+                running.store(false);
+                if (thread.joinable())
+                    thread.join();
+            }
+        } stream;
+        const auto stream_rate = parse_wave_option("EXC_SHADOW_STREAM_PER_S", 0);
+        if (!stream_rate.has_value() || stream_rate.value() > 1'000)
+            return 64;
+        if (stream_rate.value() > 0 && intent_count > 0 && !receiver.is_zero()) {
+            stream.thread = std::thread([&, pause = std::chrono::microseconds(1'000'000 / stream_rate.value())] {
+                const auto started  = std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+                auto       next     = std::chrono::steady_clock::now();
+                std::size_t accepted = 0, refused = 0;
+                while (stream.running.load()) {
+                    const auto sent = node->consensus()->submit_local_intent(
+                        TransactionIntentV2 {
+                            .network_id           = node->network_id(),
+                            .sender               = sender.id(),
+                            .receiver             = receiver,
+                            .token                = TokenId::create("468faf2f1be6504a9a26f7f027f7e43380b0d77d").value(),
+                            .amount               = "0.0000001",
+                            .operation            = IntentOperation::Transfer,
+                            .valid_after_height   = 0,
+                            .expires_after_height = MaximumPooledLifetime,
+                        },
+                        "stream-" + started + "-" + std::to_string(accepted + refused),
+                        sender);
+                    sent.has_value() ? ++accepted : ++refused;
+                    if ((accepted + refused) % (stream_rate.value() * 30) == 0) {
+                        std::printf("[node-run] stream accepted=%zu refused=%zu\n", accepted, refused);
+                        std::fflush(stdout);
+                    }
+                    next += pause;
+                    std::this_thread::sleep_until(next);
+                }
+            });
+        }
         while (stop_requested == 0 && std::chrono::steady_clock::now() < run_deadline) {
             ExcoStand::poll(*node, node_index);
             if (mining_test) {
