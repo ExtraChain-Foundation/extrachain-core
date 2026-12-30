@@ -271,7 +271,8 @@ bool SocketService::check_first_message(const HandshakeMessage& handshake) {
     }
 
     if (disconnected_.load(std::memory_order_acquire)) {
-        eWarning("[Socket] First message from {} dropped: the link is already closed", ip_);
+        // A peer that starts dials several links at once and closes the spare ones
+        eInfo("[Socket] First message from {} dropped: the link is already closed", ip_);
         return false;
     }
     if (context_.active_peer_count() >= context_.peer_limit()) {
