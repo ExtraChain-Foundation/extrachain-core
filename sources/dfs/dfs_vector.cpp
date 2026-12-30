@@ -28,6 +28,7 @@
 #include "utils/file_io.h"
 
 #include <charconv>
+#include <mutex>
 #include <set>
 
 namespace {
@@ -933,22 +934,31 @@ std::optional<std::pair<std::string, uint64_t>> DfsVector::data_hash_size() {
         return std::nullopt;
     }
     const auto catalog  = node->dfs()->dirs_manager().get_db_instance();
-    const auto metadata = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(catalog, file_actor_id_, file_id_);
-    if (metadata.has_value() && metadata.value().state != Dfs::FileState::Removed) {
-        bool migrate = !root.value().legacy_hash.empty() && metadata.value().hash == root.value().legacy_hash;
+    const auto old_hash = [&]() -> std::optional<std::string> {
+        const auto row = Dfs::Tables::DirsFile::ActorSpace::get_dir_row(catalog, file_actor_id_, file_id_);
+        if (!row.has_value() || row.value().state == Dfs::FileState::Removed
+            || row.value().hash == root.value().hash) {
+            return std::nullopt;
+        }
+        bool migrate = !root.value().legacy_hash.empty() && row.value().hash == root.value().legacy_hash;
         if (!migrate && root.value().tree.rows == 0) {
             const auto companion = calculate_template_file_hash();
-            migrate              = companion.has_value() && metadata.value().hash == companion.value().first;
+            migrate              = companion.has_value() && row.value().hash == companion.value().first;
         }
-        if (migrate && metadata.value().hash != root.value().hash) {
-            if (!catalog->update(Dfs::Tables::DirsFile::TableNameActorsFiles,
-                                 { { "hash", root.value().hash },
-                                   { "size", std::to_string(root.value().tree.bytes) } },
-                                 { { "owner_id", file_actor_id_.to_string() },
-                                   { "file_id", file_id_ },
-                                   { "hash", metadata.value().hash } })) {
-                return std::nullopt;
-            }
+        return migrate ? std::optional(row.value().hash) : std::nullopt;
+    };
+    if (old_hash().has_value()) {
+        // Threads that compared the same vector at once each replaced the old hash: the later one found no row
+        // with it, passed for a vector that cannot be read, and the node asked for content that it had
+        static std::mutex     replacing;
+        const std::lock_guard lock(replacing);
+        if (const auto hash = old_hash(); hash.has_value()) {
+            // The root is that of the content, whatever became of the row
+            catalog->update(Dfs::Tables::DirsFile::TableNameActorsFiles,
+                            { { "hash", root.value().hash }, { "size", std::to_string(root.value().tree.bytes) } },
+                            { { "owner_id", file_actor_id_.to_string() },
+                              { "file_id", file_id_ },
+                              { "hash", hash.value() } });
         }
     }
     return std::pair { root.value().hash, root.value().tree.bytes };

@@ -1,5 +1,9 @@
+#include <atomic>
+#include <barrier>
 #include <filesystem>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "core/extrachain_node.h"
 #include "dfs/dfs_service.h"
@@ -60,6 +64,27 @@ int main() {
     remove_index();
     TEST_REQUIRE_EQ(vector.data_hash_size().value().first, empty_root);
     TEST_REQUIRE_EQ(catalog_hash(), empty_root);
+    // Threads that compare the vector at once: each of them gets its content hash
+    const auto companion = vector.calculate_template_file_hash().value().first;
+    for (int round = 0; round < 200; ++round) {
+        set_hash(companion);
+        std::barrier             start(4);
+        std::atomic_int          right { 0 };
+        std::vector<std::thread> threads;
+        for (int index = 0; index < 4; ++index) {
+            threads.emplace_back([&] {
+                auto copy = node->dfs()->make_vector(owner.id(), file.value().file_id);
+                start.arrive_and_wait();
+                const auto root = copy.value().second.data_hash_size();
+                right += root.has_value() && root.value().first == empty_root ? 1 : 0;
+            });
+        }
+        for (auto& thread : threads) {
+            thread.join();
+        }
+        TEST_REQUIRE_EQ(right.load(), 4);
+        TEST_REQUIRE_EQ(catalog_hash(), empty_root);
+    }
     TEST_REQUIRE(node->dfs()->add_vector_row(owner.id(),
                                              file.value().file_id,
                                              { { "id", "one" }, { "payload", "first" } }));
