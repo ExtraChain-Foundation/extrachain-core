@@ -2716,7 +2716,9 @@ namespace ExtraChain::Consensus {
         if (!installed.has_value()) {
             return std::unexpected(installed.error());
         }
-        const auto finalized = finalized_intents(proposal, batch.value());
+        AccountBalances touched;
+        const auto      finalized =
+            finalized_intents(proposal, batch.value(), balance_journal_.empty() ? nullptr : &touched);
         if (!finalized.has_value()) {
             return std::unexpected(finalized.error());
         }
@@ -2728,6 +2730,13 @@ namespace ExtraChain::Consensus {
         const auto intents_committed = finalize_intents(finalized.value(), checkpoint);
         if (!intents_committed.has_value()) {
             return std::unexpected(intents_committed.error());
+        }
+        if (!balance_journal_.empty()) {
+            std::vector<ActorId> senders;
+            for (const auto& [envelope, receipt] : finalized.value()) {
+                senders.push_back(envelope.intent.sender);
+            }
+            balance_journal_.touch(checkpoint.height, touched, senders);
         }
         const auto epoch_started = advance_epoch();
         if (!epoch_started.has_value()) {
@@ -5208,7 +5217,9 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<std::vector<std::pair<IntentEnvelope, IntentReceipt>>, ConsensusError> ConsensusService::
-        finalized_intents(const Proposal& proposal, const SectionBatchData& batch) const {
+        finalized_intents(const Proposal&         proposal,
+                          const SectionBatchData& batch,
+                          AccountBalances*        touched) const {
         std::vector<std::pair<IntentEnvelope, IntentReceipt>> result;
         WireFormat::Scope                                     canonical_scope(WireFormat::Mode::Canonical);
         for (const auto& [section, bytes] : batch.sections) {
@@ -5218,6 +5229,9 @@ namespace ExtraChain::Consensus {
             }
             std::uint32_t position = 0;
             for (const auto& transaction : decoded.value().transactions) {
+                if (touched != nullptr) {
+                    node_.dag()->cache().apply_transaction_delta(transaction, *touched);
+                }
                 if (!transaction.consensus_intent().has_value()) {
                     ++position;
                     continue;

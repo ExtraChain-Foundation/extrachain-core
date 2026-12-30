@@ -58,6 +58,24 @@ namespace ExtraChain::Consensus {
         nonces_   = nonces;
     }
 
+    void BalanceJournal::touch(std::uint64_t            height,
+                               const AccountBalances&   changed,
+                               std::span<const ActorId> senders) {
+        if (first_ == 0 || height <= last_) {
+            return;
+        }
+        for (const auto& [key, amount] : changed) {
+            changed_balances_.insert_or_assign(key, height);
+        }
+        for (const auto& sender : senders) {
+            changed_nonces_.insert_or_assign(sender, height);
+        }
+    }
+
+    bool BalanceJournal::empty() const noexcept {
+        return first_ == 0;
+    }
+
     bool BalanceJournal::covers(std::uint64_t height) const noexcept {
         return first_ != 0 && height >= first_;
     }

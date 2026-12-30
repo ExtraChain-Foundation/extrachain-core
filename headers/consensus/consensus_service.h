@@ -399,8 +399,11 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] BigNumberFloat                      pending_transfer_total(const ActorId&   sender,
                                                                                  const ActorId&   token,
                                                                                  std::string_view except_signature) const;
+        // touched takes the balances that the transactions of the batch change
         [[nodiscard]] std::expected<std::vector<std::pair<IntentEnvelope, IntentReceipt>>, ConsensusError>
-        finalized_intents(const Proposal& proposal, const SectionBatchData& batch) const;
+        finalized_intents(const Proposal&         proposal,
+                          const SectionBatchData& batch,
+                          AccountBalances*        touched = nullptr) const;
         [[nodiscard]] std::expected<void, ConsensusError> admit_batch_intents(const Proposal&         proposal,
                                                                               const SectionBatchData& batch);
         // Returns false when no request of the batch is to blame by itself

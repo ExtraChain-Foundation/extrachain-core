@@ -3,7 +3,9 @@
 #include "utils/exc_utils.h"
 #include "utils/serialization.h"
 
+#include <array>
 #include <chrono>
+#include <map>
 #include <random>
 
 using namespace ExtraChain::Consensus;
@@ -151,6 +153,36 @@ int main() {
     }
     TEST_REQUIRE(journal.changes_after(Last).first.empty() && journal.changes_after(Last + 5).first.empty());
     std::printf("at most %zu bytes of changes for 39 heights\n", largest);
+    // A payment came and went back between two looks of a node. A client that took its balances in the middle kept
+    // the amount of the middle, and the changes did not give the root (Mi 8 and a server, 30.12)
+    {
+        const auto      payer = random_actor(), payee = random_actor();
+        AccountBalances before { { { payer, coin }, BigNumberFloat(5) }, { { payee, coin }, BigNumberFloat(1) } };
+        AccountBalances middle { { { payer, coin }, BigNumberFloat(4) }, { { payee, coin }, BigNumberFloat(2) } };
+        BalanceJournal  looks;
+        TEST_REQUIRE(looks.empty());
+        looks.touch(9, middle, {});
+        TEST_REQUIRE(looks.empty());
+        looks.advance(10, before, { { payer, 1 } });
+        TEST_REQUIRE(!looks.empty());
+        looks.touch(12, middle, std::array { payer });
+        looks.touch(15, before, std::array { payee });
+        looks.advance(16, before, { { payer, 2 }, { payee, 1 } });
+        for (const auto &[height, held] : std::map<std::uint64_t, std::pair<AccountBalances, AccountNonces>> {
+                 { 10, { before, { { payer, 1 } } } },
+                 { 13, { middle, { { payer, 2 } } } },
+                 { 15, { before, { { payer, 2 }, { payee, 1 } } } } }) {
+            auto merged                 = held;
+            const auto [rows, counters] = looks.changes_after(height);
+            for (const auto &[key, amount] : rows)
+                merged.first.insert_or_assign(key, amount);
+            for (const auto &[account, nonce] : counters)
+                merged.second.insert_or_assign(account, nonce);
+            TEST_REQUIRE(merged.first == before);
+            TEST_REQUIRE(merged.second == (AccountNonces { { payer, 2 }, { payee, 1 } }));
+        }
+        TEST_REQUIRE(looks.changes_after(15).first.empty());
+    }
     // A chain that was put back starts the journal again
     journal.advance(50, balances, nonces);
     TEST_REQUIRE(journal.covers(50) && !journal.covers(49) && journal.changes_after(50).first.empty());
