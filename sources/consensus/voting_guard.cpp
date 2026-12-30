@@ -14,6 +14,7 @@
 #include <sqlite3.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <optional>
@@ -79,8 +80,8 @@ namespace ExtraChain::Consensus {
         bool outside(const fs::path& path, const fs::path& root) {
             for (auto parent = path; !parent.empty();) {
                 std::error_code error;
-                if (parent == root || fs::equivalent(parent, root, error)
-                    || (error && error != std::errc::no_such_file_or_directory)) {
+                if (parent == root || (fs::exists(parent, error) && fs::equivalent(parent, root, error))
+                    || error) {
                     return false;
                 }
                 const auto next = parent.parent_path();
@@ -222,7 +223,8 @@ namespace ExtraChain::Consensus {
 
         bool write_local(TokenPair pair) {
             if (pair.previous == pair.next
-                || !FileIo::write_atomic(local_path, pair.previous + '\n' + pair.next + '\n').has_value()) {
+                || !FileIo::write_private_atomic(local_path, pair.previous + '\n' + pair.next + '\n')
+                        .has_value()) {
                 return false;
             }
             local_id = identify(local_path);

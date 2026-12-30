@@ -2,6 +2,7 @@
 #include "consensus/voting_guard.h"
 #include "consensus_cluster.h"
 #include "test_support.h"
+#include "utils/file_io.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -82,6 +83,41 @@ int main() {
         TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
     });
 
+    tests.run("the guard requires separate storage and stops after a local write failure", [&] {
+        const ConsensusCluster::Directory nodes("guard-path");
+        const ConsensusCluster::Directory guards("guard-path-external");
+        const auto                        node = nodes.file("node") / "consensus";
+        fs::create_directories(node);
+        set_guard_directory(node.parent_path() / "guards");
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+        set_guard_directory(guards.file("guards"));
+        auto guard = VotingGuard::open(node, network.to_string(), validator, start_hash);
+        TEST_REQUIRE(guard && guard->advance());
+        const auto marker = fs::directory_iterator(node)->path();
+        const auto saved  = nodes.file("saved");
+        fs::rename(marker, saved);
+        TEST_REQUIRE(!guard->advance());
+        fs::rename(saved, marker);
+        TEST_REQUIRE(!guard->advance());
+    });
+
+    tests.run("resume an interrupted update once and reject its previous snapshot", [&] {
+        const ConsensusCluster::Directory nodes("guard-interrupted");
+        const ConsensusCluster::Directory guards("guard-interrupted-external");
+        set_guard_directory(guards.file("guards"));
+        const auto node = nodes.file("node");
+        fs::create_directories(node);
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
+        const auto marker = fs::directory_iterator(node)->path();
+        const auto before = FileIo::read_all(marker).value();
+        // Simulate process exit after the local rename and before the SQLite update.
+        const auto pending = before.substr(65) + std::string(64, 'd') + "\n";
+        TEST_REQUIRE(FileIo::write_private_atomic(marker, pending).has_value());
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
+        TEST_REQUIRE(FileIo::write_private_atomic(marker, before).has_value());
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+    });
+
     tests.run("a guard refuses an older copy of the complete node directory", [&] {
         const ConsensusCluster::Directory nodes("voting-guard-rollback");
         const ConsensusCluster::Directory guards("voting-guard-rollback-external");
@@ -138,6 +174,13 @@ int main() {
         TEST_REQUIRE(shadow.has_value() && !shadow.value()->engine().identity().has_value());
         TEST_REQUIRE_EQ(shadow.value()->engine().safety_state().epoch, 1);
         TEST_REQUIRE(!shadow.value()->make_timeout_vote().has_value());
+        const auto proposal = shadow.value()->engine().make_proposal({ }, { });
+        TEST_REQUIRE(!proposal.has_value() && proposal.error() == ConsensusError::NotReady);
+        const auto rejected = shadow.value()->engine().accept_proposal({ });
+        TEST_REQUIRE(!rejected.has_value() && rejected.error() == ConsensusError::NotValidator);
+        shadow.value().reset();
+        auto latest = ShadowConsensus::load(nodes.file("latest"), network);
+        TEST_REQUIRE(latest.has_value() && latest.value()->engine().identity().has_value());
     });
     return tests.result();
 }

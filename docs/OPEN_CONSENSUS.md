@@ -151,3 +151,34 @@ Limits of the first version:
 - The seats use the coins of the state when the request goes into a block. A request that the
   state does not accept is not included.
 - The datasets of the mining state no longer give weight. They still give the mining rewards.
+
+## Restore a validator profile
+
+Keep the voting record on persistent local storage outside the node data directory.
+Core uses `$HOME/.extrachain/voting-guards` on Unix and
+`%LOCALAPPDATA%\.extrachain\voting-guards` on Windows. Set
+`EXTRACHAIN_VOTING_GUARD_DIR` to an absolute path to select another directory.
+Use the same directory and service account on each restart. In a container, mount
+a separate persistent volume. Keep this volume out of node snapshot restores.
+
+Before the first start with this version, stop all other instances for this key.
+Verify that the node has the latest voting history. If neither record exists, Core
+uses the current profile as the initial trusted state. The guard cannot detect a
+rollback that occurred before that point. It also cannot detect a simultaneous
+restore of both stores or prevent use of the key on a separate host with independent
+storage. Retain one signing host per key.
+
+One SQLite database per network and validator holds an exclusive lock and the
+current token. The matching token pair is in the consensus directory. Core writes
+the local pair first. It commits the external update before it releases a signed
+message. A restart can complete an interrupted external update using the previous
+token. The files do not change any network message or consensus rule.
+
+If a record is missing, busy or inconsistent, the node withholds votes, timeout
+votes and proposals. Check the service account, mount, ownership, active process
+and the message `[Shadow] Voting disabled`. Stop the node before restoring a
+consistent, current copy of the complete data directory. Do not mix individual
+safety databases and markers from different backups. Do not remove both records
+to resume voting. A mining replay alone cannot restore the last voting lock.
+If the current signing history is unavailable, keep the validator offline until
+the operator can verify the history or retire the key.
