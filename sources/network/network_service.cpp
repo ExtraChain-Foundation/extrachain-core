@@ -1636,12 +1636,13 @@ void NetworkService::send_message_connections(const std::string &serialized_mess
                 ++entry.second;
             }
         }
+        // A phone that turns its VPN on closes the links in the middle of an exchange: usual, so no warning
         if (report.has_value() && report.value() == 0) {
-            eWarning("[Network] Focused {} reached no connected target", message_type);
+            eInfo("[Network] Focused {} reached no connected target", message_type);
         } else if (report.has_value()) {
-            eWarning("[Network] Focused {} reached no connected target ({} more since the last line)",
-                     message_type,
-                     report.value());
+            eInfo("[Network] Focused {} reached no connected target ({} more since the last line)",
+                  message_type,
+                  report.value());
         }
     }
     if (message_type == MessageType::DagTransaction && sent_to == 0) {
