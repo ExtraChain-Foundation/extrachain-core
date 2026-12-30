@@ -353,7 +353,6 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(persisted.error());
             }
             safety_state_ = std::move(next_state);
-            advance_guard();
             return std::unexpected(ConsensusError::NotSelected);
         }
         TimeoutVote vote {
@@ -498,7 +497,6 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(persisted.error());
             }
             safety_state_ = std::move(next_state);
-            advance_guard();
             proposals_.insert_or_assign(hash_header(proposal.header), proposal);
             remember_certificate(parent);
             return std::unexpected(ConsensusError::NotSelected);
@@ -788,7 +786,6 @@ namespace ExtraChain::Consensus {
             remember_certificate(highest);
         }
         safety_state_ = std::move(next_state);
-        advance_guard();
         return {};
     }
 
@@ -863,7 +860,6 @@ namespace ExtraChain::Consensus {
         remember_certificate(certificate);
         votes_.erase(certificate.header_hash);
         safety_state_ = std::move(state);
-        advance_guard();
         checkpoints_finalized_.fetch_add(finalized.size(), std::memory_order_relaxed);
         return finalized;
     }

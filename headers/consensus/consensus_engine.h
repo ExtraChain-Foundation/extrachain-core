@@ -50,6 +50,9 @@ namespace ExtraChain::Consensus {
         friend class ConsensusStateTestFixture;
         friend class ShadowConsensus;
 
+        // Before each signature that leaves this node, and only there: an older copy of the folder that lacks a
+        // certificate is a node that has not received it yet. Each call waits for the disk several times, and one
+        // per certificate cost a network on slow disks some 4% of its pace
         bool advance_guard();
         void protect_voting(const std::filesystem::path& directory,
                             const std::string&           start_hash,
