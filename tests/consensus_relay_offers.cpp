@@ -110,8 +110,11 @@ int main() {
     for (std::size_t index = 0; index < 4; ++index) {
         participants.push_back(OpenConsensus::random_participant(network.id(), "peer-" + std::to_string(index)));
     }
-    const auto start =
-        OpenConsensus::make_start(network.id(), participants, ActivationSection, std::string(64, 'a'));
+    auto start = OpenConsensus::make_start(network.id(), participants, ActivationSection, std::string(64, 'a'));
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    for (auto& member : start.participants)
+        member.weight *= NativeCoinUnits;
+#endif
     OpenConsensus::install(directory / "consensus", start);
     node->actor_index()->set_network_id(network.id());
     node->activate_consensus();
@@ -131,7 +134,9 @@ int main() {
         service.receive_network_message(type, status, MessagePack::serialize(value), responder, from);
     };
     using Ids       = std::vector<std::string>;
-    const auto view = ValidatorSetView::create(OpenConsensus::make_set(network.id(), 1, participants));
+    const auto sets = start_validator_sets(start);
+    TEST_REQUIRE(sets.has_value());
+    const auto view = ValidatorSetView::create(sets.value().first);
     TEST_REQUIRE(view.has_value());
     const auto envelope_of = [&](MessageType type, std::size_t bytes) {
         const auto envelope = RelayTransport::create(view.value(),
@@ -155,7 +160,9 @@ int main() {
     const auto requests_of = [](const std::shared_ptr<PeerSocket>& peer) {
         Ids ids;
         for (const auto& data : peer->take(MessageType::ConsensusRelayRequest)) {
-            for (const auto& id : MessagePack::deserialize<Ids>(data).value()) {
+            const auto decoded = MessagePack::deserialize<Ids>(data);
+            TEST_REQUIRE(decoded.has_value());
+            for (const auto& id : decoded.value()) {
                 ids.push_back(id);
             }
         }

@@ -1,0 +1,143 @@
+#include "consensus/shadow_consensus.h"
+#include "consensus/voting_guard.h"
+#include "consensus_cluster.h"
+#include "test_support.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include <sodium.h>
+
+using namespace ExtraChain;
+using namespace ExtraChain::Consensus;
+
+namespace {
+    namespace fs = std::filesystem;
+
+    constexpr char GuardDirectoryVariable[] = "EXTRACHAIN_VOTING_GUARD_DIR";
+
+    void set_guard_directory(const fs::path& directory) {
+        fs::create_directories(directory);
+#ifdef _WIN32
+        TEST_REQUIRE(_putenv_s(GuardDirectoryVariable, directory.string().c_str()) == 0);
+#else
+        TEST_REQUIRE(::setenv(GuardDirectoryVariable, directory.c_str(), 1) == 0);
+#endif
+    }
+} // namespace
+
+int main() {
+    if (!pinned_start_hash().empty())
+        return 77;
+    TEST_REQUIRE(sodium_init() >= 0);
+
+    const auto        network = ActorId::create("a123456789abcdef0123456789abcdef01234567").value();
+    const std::string validator(64, 'b');
+    const std::string start_hash(64, 'c');
+
+    TestSupport::Runner tests;
+    tests.run("a guard blocks a duplicate, a different start and re-enrollment of the same identity", [&] {
+        const ConsensusCluster::Directory nodes("voting-guard-enrollment");
+        const ConsensusCluster::Directory guards("voting-guard-enrollment-external");
+        set_guard_directory(guards.file("guards"));
+        const auto node = nodes.file("node");
+        fs::create_directories(node);
+
+        auto guard = VotingGuard::open(node, network.to_string(), validator, start_hash);
+        TEST_REQUIRE(guard);
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+        TEST_REQUIRE(guard->advance());
+        guard.reset();
+
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, std::string(64, 'd')));
+        const auto other_node = nodes.file("other-node");
+        fs::create_directories(other_node);
+        TEST_REQUIRE(!VotingGuard::open(other_node, network.to_string(), validator, start_hash));
+        const auto other_guard =
+            VotingGuard::open(other_node, network.to_string(), std::string(64, 'e'), start_hash);
+        TEST_REQUIRE(other_guard && other_guard->advance());
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
+    });
+
+    tests.run("a guard refuses to replace missing external state", [&] {
+        const ConsensusCluster::Directory nodes("voting-guard-missing");
+        const ConsensusCluster::Directory guards("voting-guard-missing-external");
+        const auto                        external = guards.file("guards");
+        const auto                        node     = nodes.file("node");
+        set_guard_directory(external);
+        fs::create_directories(node);
+
+        auto guard = VotingGuard::open(node, network.to_string(), validator, start_hash);
+        TEST_REQUIRE(guard && guard->advance());
+        guard.reset();
+
+        const auto saved = guards.file("saved");
+        fs::rename(external, saved);
+        fs::create_directories(external);
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+        fs::remove_all(external);
+        fs::rename(saved, external);
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
+    });
+
+    tests.run("a guard refuses an older copy of the complete node directory", [&] {
+        const ConsensusCluster::Directory nodes("voting-guard-rollback");
+        const ConsensusCluster::Directory guards("voting-guard-rollback-external");
+        const auto                        node     = nodes.file("node");
+        const auto                        snapshot = nodes.file("snapshot");
+        set_guard_directory(guards.file("guards"));
+        fs::create_directories(node);
+
+        auto guard = VotingGuard::open(node, network.to_string(), validator, start_hash);
+        TEST_REQUIRE(guard && guard->advance());
+        guard.reset();
+        fs::copy(node, snapshot, fs::copy_options::recursive);
+
+        guard = VotingGuard::open(node, network.to_string(), validator, start_hash);
+        TEST_REQUIRE(guard && guard->advance());
+        guard.reset();
+        fs::rename(node, nodes.file("latest"));
+        fs::rename(snapshot, node);
+
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+    });
+
+    tests.run("a restored validator follows its start as an observer and cannot sign a timeout", [&] {
+        const ConsensusCluster::Directory nodes("voting-guard-shadow");
+        const ConsensusCluster::Directory guards("voting-guard-shadow-external");
+        const auto                        node     = nodes.file("node");
+        const auto                        snapshot = nodes.file("snapshot");
+        set_guard_directory(guards.file("guards"));
+
+        std::vector<OpenConsensus::Participant> participants;
+        for (int i = 0; i < 11; ++i) {
+            const auto label = "voting-guard-" + std::to_string(i);
+            participants.push_back(OpenConsensus::make_participant(network, label, label, NativeCoinUnits));
+        }
+        auto start      = OpenConsensus::make_start(network, participants);
+        start.sortition = { .expected_seats = 7'500, .quorum_seats = 5'049, .proposal_seats = 26 };
+        TEST_REQUIRE(verify_start_document(start));
+        OpenConsensus::install(node, start, &participants.front());
+
+        auto shadow = ShadowConsensus::load(node, network);
+        TEST_REQUIRE(shadow.has_value() && shadow.value()->engine().identity().has_value());
+        shadow.value().reset();
+        fs::copy(node, snapshot, fs::copy_options::recursive);
+
+        shadow = ShadowConsensus::load(node, network);
+        TEST_REQUIRE(shadow.has_value() && shadow.value()->engine().identity().has_value());
+        const auto vote = shadow.value()->make_timeout_vote();
+        TEST_REQUIRE(vote.has_value() && vote.value().has_value());
+        shadow.value().reset();
+        fs::rename(node, nodes.file("latest"));
+        fs::rename(snapshot, node);
+
+        shadow = ShadowConsensus::load(node, network);
+        TEST_REQUIRE(shadow.has_value() && !shadow.value()->engine().identity().has_value());
+        TEST_REQUIRE_EQ(shadow.value()->engine().safety_state().epoch, 1);
+        TEST_REQUIRE(!shadow.value()->make_timeout_vote().has_value());
+    });
+    return tests.result();
+}

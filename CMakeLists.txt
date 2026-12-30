@@ -176,6 +176,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/relay_transport.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/relay_fetches.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_engine.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_guard.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_protocol.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/batch_body.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/intent_store.h
@@ -279,6 +280,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/relay_transport.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/relay_fetches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_engine.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/voting_guard.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_protocol.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/storage_proof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/storage_index.cpp

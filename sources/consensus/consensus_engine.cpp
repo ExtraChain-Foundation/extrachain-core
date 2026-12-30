@@ -18,6 +18,8 @@
 #include <fmt/format.h>
 
 #include "consensus/voting_rules.h"
+#include "consensus/voting_guard.h"
+#include "utils/exc_logs.h"
 #include "utils/exc_utils.h"
 #include "utils/exc_utils_base64.h"
 
@@ -70,6 +72,40 @@ namespace ExtraChain::Consensus {
         , store_(std::move(store))
         , proposal_validator_(std::move(proposal_validator))
         , epoch_bootstrap_(std::move(epoch_bootstrap)) {
+    }
+
+    void ConsensusEngine::protect_voting(const std::filesystem::path& directory,
+                                         const std::string&           start_hash,
+                                         const ConsensusEngine*       previous) {
+        if (previous != nullptr) {
+            guard_ = previous->guard_;
+            guard_failed_.store(previous->guard_failed_.load());
+        }
+        if (!identity_.has_value())
+            return;
+        if (!guard_ && !guard_failed_.load()) {
+            guard_ = VotingGuard::open(directory,
+                                       validators_.document().network_id.to_string(),
+                                       identity_.value().validator_id,
+                                       start_hash);
+        }
+        if (!guard_ || guard_failed_.load()) {
+            guard_failed_.store(true);
+            identity_.reset();
+            eWarning(
+                "[Shadow] Voting disabled: the external voting record is unavailable or does not match this "
+                "profile");
+        }
+    }
+
+    bool ConsensusEngine::advance_guard() {
+        if (guard_failed_.load())
+            return false;
+        if (!guard_ || guard_->advance())
+            return true;
+        guard_failed_.store(true);
+        eWarning("[Shadow] Voting disabled: failed to persist the external voting record");
+        return false;
     }
 
     std::expected<void, ConsensusError> ConsensusEngine::initialize() {
@@ -171,7 +207,7 @@ namespace ExtraChain::Consensus {
                                                                            StateCommitmentV2    state,
                                                                            bool                 ends_epoch) {
         std::lock_guard lock(mutex_);
-        if (!initialized_ || !identity_.has_value() || !safety_state_.highest_certificate.has_value()) {
+        if (!initialized_ || !identity().has_value() || !safety_state_.highest_certificate.has_value()) {
             return std::unexpected(ConsensusError::NotReady);
         }
         const auto& parent = safety_state_.highest_certificate.value();
@@ -276,6 +312,8 @@ namespace ExtraChain::Consensus {
             .proposer_id         = identity_.value().validator_id,
             .sortition_proof     = ticket.value().proof,
         };
+        if (!advance_guard())
+            return std::unexpected(ConsensusError::StorageFailure);
         const auto signature = sign_payload(identity_.value().key, proposal_signing_payload(proposal));
         if (!signature.has_value()) {
             return std::unexpected(signature.error());
@@ -292,7 +330,7 @@ namespace ExtraChain::Consensus {
 
     std::expected<TimeoutVote, ConsensusError> ConsensusEngine::make_timeout_vote() {
         std::lock_guard lock(mutex_);
-        if (!initialized_ || !identity_.has_value() || !safety_state_.highest_certificate.has_value()) {
+        if (!initialized_ || !identity().has_value() || !safety_state_.highest_certificate.has_value()) {
             return std::unexpected(ConsensusError::NotReady);
         }
         // A vote after the timeout could lock a certificate that this timeout does not show. The next
@@ -311,6 +349,7 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(persisted.error());
             }
             safety_state_ = std::move(next_state);
+            advance_guard();
             return std::unexpected(ConsensusError::NotSelected);
         }
         TimeoutVote vote {
@@ -333,6 +372,8 @@ namespace ExtraChain::Consensus {
             return std::unexpected(persisted.error());
         }
         safety_state_ = std::move(next_state);
+        if (!advance_guard())
+            return std::unexpected(ConsensusError::StorageFailure);
         timeout_votes_created_.fetch_add(1, std::memory_order_relaxed);
         return vote;
     }
@@ -370,7 +411,7 @@ namespace ExtraChain::Consensus {
 
     std::expected<Vote, ConsensusError> ConsensusEngine::accept_proposal(const Proposal& proposal) {
         std::unique_lock lock(mutex_);
-        if (!initialized_ || !identity_.has_value()) {
+        if (!initialized_ || !identity().has_value()) {
             return std::unexpected(ConsensusError::NotValidator);
         }
         // Live validation uses the current ledger. Finalized history belongs to
@@ -396,7 +437,7 @@ namespace ExtraChain::Consensus {
             if (proposal.header.height <= safety_state_.finalized_height) {
                 return std::unexpected(ConsensusError::Replay);
             }
-            if (!initialized_ || !identity_.has_value() || !verify_known_proposal(proposal)) {
+            if (!initialized_ || !identity().has_value() || !verify_known_proposal(proposal)) {
                 return std::unexpected(ConsensusError::NotValidator);
             }
             if ((proposal.parent_certificate.phase != Phase::Genesis
@@ -408,6 +449,8 @@ namespace ExtraChain::Consensus {
         // This vote is already on disk. The leader may have lost it.
         if (safety_state_.last_voted_view == proposal.header.view
             && safety_state_.last_voted_hash == hash_header(proposal.header)) {
+            if (!advance_guard())
+                return std::unexpected(ConsensusError::StorageFailure);
             return sign_vote(proposal);
         }
         if (!safe_to_vote(proposal)) {
@@ -451,6 +494,7 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(persisted.error());
             }
             safety_state_ = std::move(next_state);
+            advance_guard();
             proposals_.insert_or_assign(hash_header(proposal.header), proposal);
             remember_certificate(parent);
             return std::unexpected(ConsensusError::NotSelected);
@@ -473,6 +517,8 @@ namespace ExtraChain::Consensus {
             return std::unexpected(persisted.error());
         }
         safety_state_ = std::move(next_state);
+        if (!advance_guard())
+            return std::unexpected(ConsensusError::StorageFailure);
         proposals_.insert_or_assign(vote.header_hash, proposal);
         remember_certificate(parent);
         votes_created_.fetch_add(1, std::memory_order_relaxed);
@@ -738,6 +784,7 @@ namespace ExtraChain::Consensus {
             remember_certificate(highest);
         }
         safety_state_ = std::move(next_state);
+        advance_guard();
         return {};
     }
 
@@ -812,6 +859,7 @@ namespace ExtraChain::Consensus {
         remember_certificate(certificate);
         votes_.erase(certificate.header_hash);
         safety_state_ = std::move(state);
+        advance_guard();
         checkpoints_finalized_.fetch_add(finalized.size(), std::memory_order_relaxed);
         return finalized;
     }
@@ -970,7 +1018,8 @@ namespace ExtraChain::Consensus {
     }
 
     const std::optional<ValidatorIdentity>& ConsensusEngine::identity() const noexcept {
-        return identity_;
+        static const std::optional<ValidatorIdentity> observer;
+        return guard_failed_.load() ? observer : identity_;
     }
 
     const std::optional<EpochBootstrapV1>& ConsensusEngine::epoch_bootstrap() const noexcept {
@@ -1000,7 +1049,7 @@ namespace ExtraChain::Consensus {
 
     bool ConsensusEngine::has_proposal_seat() const {
         std::lock_guard lock(mutex_);
-        return identity_.has_value() && draw(safety_state_.current_view, Sortition::Step::Proposal).has_value();
+        return identity().has_value() && draw(safety_state_.current_view, Sortition::Step::Proposal).has_value();
     }
 
     std::string ConsensusEngine::proposal_rank(const Proposal& proposal) const {

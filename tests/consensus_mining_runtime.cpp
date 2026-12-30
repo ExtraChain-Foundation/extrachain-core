@@ -476,7 +476,11 @@ int main() {
     // The first block covers sections 1 to 20 after the root of the section before them. One-millisecond
     // epochs over block times equal to the height keep this chain's schedule in sections: epoch 2 starts at
     // height 3.
-    auto start          = OpenConsensus::make_start(network.id(), participants, 20, std::string(64, 'a'));
+    auto start = OpenConsensus::make_start(network.id(), participants, 20, std::string(64, 'a'));
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    for (auto& member : start.participants)
+        member.weight *= NativeCoinUnits;
+#endif
     start.mining_policy = MiningEmissionPolicy { 2, { { 1, 10 } }, 1, 1 };
     OpenConsensus::install("consensus", start);
     const auto sets            = start_validator_sets(start).value();
@@ -916,9 +920,16 @@ int main() {
                 const auto incompatible = MessagePack::serialize(decoded.get());
                 TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state-v2.msgpack", incompatible).has_value());
                 ConsensusStateTestFixture::forget(service);
-                const auto rejected = ConsensusStateTestFixture::persist(service, proof, batches.at(height - 2));
-                TEST_REQUIRE(!rejected.has_value() && rejected.error() == ConsensusError::StorageFailure);
+                const auto restored = ConsensusStateTestFixture::persist(service, proof, batches.at(height - 2));
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+                TEST_REQUIRE(restored.has_value());
+                TEST_REQUIRE_EQ(ConsensusStateTestFixture::finalized_root(service),
+                                proof.finalized_proposal.state.mining_state_root);
+                TEST_REQUIRE_EQ(FileIo::read_all("consensus/mining-state-v2.msgpack.stale").value(), incompatible);
+#else
+                TEST_REQUIRE(!restored.has_value() && restored.error() == ConsensusError::StorageFailure);
                 TEST_REQUIRE_EQ(FileIo::read_all("consensus/mining-state-v2.msgpack").value(), incompatible);
+#endif
                 TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state-v2.msgpack", saved).has_value());
             }
             // Restore the snapshot before the applied marker advances: interrupted commit is idempotent.
@@ -968,7 +979,15 @@ int main() {
     const auto saved = FileIo::read_all("consensus/mining-state-v2.msgpack").value();
     TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state-v2.msgpack", "corrupt").has_value());
     ConsensusStateTestFixture::forget(service);
-    TEST_REQUIRE(!ConsensusStateTestFixture::parent(service, parent).has_value());
+    const auto restored = ConsensusStateTestFixture::parent(service, parent);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+    TEST_REQUIRE(restored.has_value());
+    TEST_REQUIRE_EQ(mining_state_root(restored.value()), mining_state_root(before));
+    TEST_REQUIRE_EQ(FileIo::read_all("consensus/mining-state-v2.msgpack.stale").value(), std::string("corrupt"));
+#else
+    TEST_REQUIRE(!restored.has_value() && restored.error() == ConsensusError::StorageFailure);
+    TEST_REQUIRE_EQ(FileIo::read_all("consensus/mining-state-v2.msgpack").value(), std::string("corrupt"));
+#endif
     {
         // A whole snapshot this node holds no finality for is rebuilt from the history, as a missing one is
         auto       decoded = msgpack::unpack(saved.data(), saved.size());
@@ -981,7 +1000,7 @@ int main() {
         ConsensusStateTestFixture::forget(service);
         TEST_REQUIRE_EQ(mining_state_root(ConsensusStateTestFixture::parent(service, parent).value()),
                         mining_state_root(before));
-        TEST_REQUIRE(std::filesystem::exists("consensus/mining-state-v2.msgpack.stale"));
+        TEST_REQUIRE_EQ(FileIo::read_all("consensus/mining-state-v2.msgpack.stale").value(), foreign);
     }
     TEST_REQUIRE(FileIo::write_atomic("consensus/mining-state-v2.msgpack", saved).has_value());
     TEST_REQUIRE_EQ(mining_state_root(ConsensusStateTestFixture::parent(service, parent).value()),

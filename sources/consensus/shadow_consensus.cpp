@@ -621,6 +621,7 @@ namespace ExtraChain::Consensus {
                                                             epoch_safety_path(directory, current.validators.epoch)),
                                                         proposal_validator,
                                                         current.bootstrap);
+        engine->protect_voting(directory, start_hash);
         const auto initialized = engine->initialize();
         if (!initialized.has_value()) {
             return std::unexpected(initialized.error());
@@ -899,6 +900,7 @@ namespace ExtraChain::Consensus {
             std::make_unique<SafetyStore>(epoch_safety_path(directory_, current.next_validators.epoch)),
             proposal_validator_,
             bootstrap.value());
+        next_engine->protect_voting(directory_, hash_start_document(start_), engine_.get());
         const auto initialized = next_engine->initialize();
         if (!initialized.has_value()) {
             return std::unexpected(initialized.error());
@@ -914,6 +916,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(written.error());
         }
         mark_checked(directory_, *epochs_);
+        next_engine->advance_guard();
         engine_ = std::move(next_engine);
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
         // The new one was derived above

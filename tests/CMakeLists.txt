@@ -385,6 +385,7 @@ set(EXTRACHAIN_HEADER_CHECKS
     contracts/contract_manager.h
     contracts/wasm_runtime.h
     consensus/consensus_engine.h
+    consensus/voting_guard.h
     consensus/relay_transport.h
     consensus/relay_fetches.h
     consensus/consensus_protocol.h
@@ -664,6 +665,9 @@ if(EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION)
     add_core_test_executable(extrachain-experimental-start experimental_start.cpp)
     add_test(NAME experimental-start COMMAND extrachain-experimental-start "${EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT}")
     set_tests_properties(experimental-start PROPERTIES SKIP_RETURN_CODE 77)
+    add_core_test_executable(extrachain-voting-guard voting_guard.cpp)
+    add_test(NAME voting-guard COMMAND extrachain-voting-guard)
+    set_tests_properties(voting-guard PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     add_core_test_executable(extrachain-safe-epoch-rotation safe_epoch_rotation.cpp)
     add_test(NAME safe-epoch-rotation COMMAND extrachain-safe-epoch-rotation)
 endif()

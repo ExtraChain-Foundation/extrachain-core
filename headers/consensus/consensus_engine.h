@@ -26,6 +26,8 @@
 
 namespace ExtraChain::Consensus {
 
+    class VotingGuard;
+
     struct ValidatorIdentity {
         std::string  validator_id;
         KeyPrivate   key;
@@ -46,6 +48,15 @@ namespace ExtraChain::Consensus {
 
     class EXTRACHAIN_EXPORT ConsensusEngine {
         friend class ConsensusStateTestFixture;
+        friend class ShadowConsensus;
+
+        bool advance_guard();
+        void protect_voting(const std::filesystem::path& directory,
+                            const std::string&           start_hash,
+                            const ConsensusEngine*       previous = nullptr);
+
+        std::shared_ptr<VotingGuard> guard_;
+        std::atomic<bool>            guard_failed_ { false };
 
     public:
         using ProposalValidator = std::function<std::expected<void, ConsensusError>(const Proposal&)>;
