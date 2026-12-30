@@ -16,6 +16,7 @@
 #include <charconv>
 #include <iterator>
 #include <ranges>
+#include <thread>
 
 #include "chain/actor_index.h"
 #include "chain/dag.h"
@@ -530,8 +531,34 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
+    void ConsensusService::leave() {
+        constexpr auto Limit = std::chrono::seconds(4);
+        constexpr auto Pause = std::chrono::milliseconds(20);
+        // The certificate of the view is on its way out
+        constexpr auto Flush = std::chrono::milliseconds(150);
+        const auto     open  = [this] {
+            std::lock_guard lock(mutex_);
+            leaving_ = true;
+            return consensus_ && voting_enabled_ && latest_proposal_.has_value()
+                   && latest_proposal_.value().header.view == consensus_->engine().safety_state().current_view
+                   && node_.network()->active_connections_count() > 0;
+        };
+        if (!open()) {
+            return;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        while (open() && std::chrono::steady_clock::now() - started < Limit) {
+            std::this_thread::sleep_for(Pause);
+        }
+        std::this_thread::sleep_for(Flush);
+        eInfo("[Shadow] Waited {} ms for the view of the own proposal to end",
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                  .count());
+    }
+
     void ConsensusService::deactivate() {
         std::lock_guard lock(mutex_);
+        leaving_ = false;
         waiting_for_start_.store(!pinned_start_hash().empty());
         start_request_peer_.clear();
         start_request_id_.clear();
@@ -3418,7 +3445,8 @@ namespace ExtraChain::Consensus {
         }
         if (requires_intent_v2()) {
             const auto& safety = consensus_->engine().safety_state();
-            if (!consensus_->engine().has_proposal_seat() || safety.last_voted_view >= safety.current_view) {
+            if (leaving_ || !consensus_->engine().has_proposal_seat()
+                || safety.last_voted_view >= safety.current_view) {
                 return;
             }
             if (pending_checkpoints_.contains(target)) {

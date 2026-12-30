@@ -510,6 +510,9 @@ namespace ExtraChain::Core {
         if (core_released_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
+        if (consensus_service_) {
+            consensus_service_->leave();
+        }
         node_enabled.store(false, std::memory_order_release);
         core_connections_.clear();
         dag_sync_timer_.reset();
