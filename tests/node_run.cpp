@@ -487,6 +487,9 @@ int main(int argc, char* argv[]) {
             if (peer != node_index && adjacent(peer))
                 ++required_peers;
         }
+        // A restart goes on with the peers that are there: one stopped node ended every later restart of a run
+        if (resumed)
+            required_peers = (required_peers * 2 + 2) / 3;
         const auto request_peers = [&] {
             // Peers can still be in reconnect backoff after a long restart.
             const auto limit = resumed ? node_count : node_index;
@@ -506,7 +509,8 @@ int main(int argc, char* argv[]) {
         while (stop_requested == 0 && std::chrono::steady_clock::now() < connect_deadline && stable_samples < 3) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             ++connect_attempt;
-            if (node->network()->active_connections_count() == static_cast<int>(required_peers)) {
+            const auto active = node->network()->active_connections_count();
+            if (resumed ? active >= static_cast<int>(required_peers) : active == static_cast<int>(required_peers)) {
                 ++stable_samples;
             } else {
                 stable_samples = 0;
