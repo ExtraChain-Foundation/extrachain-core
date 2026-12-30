@@ -13,6 +13,8 @@
 # usage: shadow_soak.sh [seed] [base-port]
 # env:   EXC_SHADOW_SENDERS      how many nodes submit intents      (default 4)
 #        EXC_SHADOW_PER_SENDER   intents per submitting node        (default 32)
+#        EXC_SHADOW_STREAM_PER_S each submitting node goes on with this many transfers a second to the end of
+#                                the run (default 0)
 #        EXC_SHADOW_RUN_SECONDS  per-node run window                (default 240)
 #        EXC_SHADOW_DEADLINE_S   harness deadline for the committee (default 300)
 #        EXC_SHADOW_HOLD_S       keep a passed committee alive this long (default 0)
