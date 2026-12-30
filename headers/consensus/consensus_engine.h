@@ -150,6 +150,7 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] std::expected<Vote, ConsensusError> sign_vote(const Proposal& proposal) const;
         [[nodiscard]] std::optional<SortitionTicket> draw(std::uint64_t view, Sortition::Step step) const;
         std::expected<void, ConsensusError> stage_batch_unlocked(SectionBatchData batch, bool persist);
+        std::expected<void, ConsensusError> persist_staged_batch(const Proposal& proposal);
         std::expected<std::vector<FinalizedCheckpoint>, ConsensusError> commit_certificate(
             const QuorumCertificate&   certificate,
             const Proposal&            proposal,

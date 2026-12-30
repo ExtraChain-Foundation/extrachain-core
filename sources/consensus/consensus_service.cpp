@@ -1457,12 +1457,12 @@ namespace ExtraChain::Consensus {
             remember_rejected_batch(batch.header_hash, finalized);
             return;
         }
-        const bool already_certified =
-            consensus_->engine().certified(batch.header_hash)
-            || proposal->second.header.height <= consensus_->engine().safety_state().finalized_height;
-        const auto  staged            = voting_enabled_ && !already_certified
-                                            ? consensus_->engine().stage_batch_for_vote(batch)
-                                            : consensus_->engine().stage_batch(batch);
+        auto&      engine            = consensus_->engine();
+        const bool already_certified = engine.certified(batch.header_hash)
+                                       || proposal->second.header.height <= engine.safety_state().finalized_height;
+        const bool keep_for_repair   = !voting_enabled_ && engine.identity().has_value();
+        const auto staged =
+            already_certified || keep_for_repair ? engine.stage_batch(batch) : engine.stage_batch_for_vote(batch);
         if (!staged.has_value()) {
             eWarning("[Shadow] Batch {} could not be staged", batch.header_hash);
             return;
@@ -4988,10 +4988,11 @@ namespace ExtraChain::Consensus {
         if (!consensus_->engine().proposal_for(local.value().header_hash).has_value()) {
             return {};
         }
-        if (voting_enabled_) {
-            return consensus_->engine().stage_batch_for_vote(std::move(local.value()));
+        auto& engine = consensus_->engine();
+        if (voting_enabled_ || (!engine.identity().has_value() && !engine.certified(local.value().header_hash))) {
+            return engine.stage_batch_for_vote(std::move(local.value()));
         }
-        return consensus_->engine().stage_batch(std::move(local.value()));
+        return engine.stage_batch(std::move(local.value()));
     }
 
     std::expected<std::vector<Transaction>, ConsensusError> ConsensusService::unapplied_ancestor_transactions(

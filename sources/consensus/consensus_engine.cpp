@@ -771,6 +771,12 @@ namespace ExtraChain::Consensus {
         }
         auto next_state = safety_state_;
         if (block != proposals_.end()) {
+            if (!identity().has_value()) {
+                const auto stored = persist_staged_batch(block->second);
+                if (!stored.has_value()) {
+                    return stored;
+                }
+            }
             adopt_certificate(next_state, highest, block->second);
         }
         next_state.current_view = std::max(next_state.current_view, certificate.view + 1);
@@ -822,31 +828,43 @@ namespace ExtraChain::Consensus {
                                        .deferred  = finalization.value().deferred };
     }
 
+    std::expected<void, ConsensusError> ConsensusEngine::persist_staged_batch(const Proposal& proposal) {
+        const auto header_hash = hash_header(proposal.header);
+        const auto batch       = batches_.find(header_hash);
+        if (batch == batches_.end()) {
+            return {};
+        }
+        const auto on_disk = store_->has_batch(header_hash);
+        if (!on_disk.has_value()) {
+            return std::unexpected(on_disk.error());
+        }
+        if (on_disk.value()) {
+            return {};
+        }
+        return store_->persist_proposal_batch(proposal, batch->second);
+    }
+
     std::expected<std::vector<FinalizedCheckpoint>, ConsensusError> ConsensusEngine::commit_certificate(
         const QuorumCertificate&   certificate,
         const Proposal&            proposal,
         SafetyState                state,
         std::vector<FinalityProof> proofs) {
+        // An observer can restart between certification and finalization. Keep the payload of its certified tip.
+        if (!identity().has_value()) {
+            const auto stored = persist_staged_batch(proposal);
+            if (!stored.has_value()) {
+                return std::unexpected(stored.error());
+            }
+        }
         std::vector<FinalizedCheckpoint> finalized;
         for (const auto& proof : proofs) {
             finalized.push_back(checkpoint_for(proof));
             // A batch staged without a vote of this node is only in memory. One certificate can finalize many
             // heights, and prune_memory then drops the lower batches before the node applies them: the node
             // stopped for good, because a final height cannot be staged again.
-            const auto header_hash = hash_header(proof.finalized_proposal.header);
-            const auto batch       = batches_.find(header_hash);
-            if (batch == batches_.end()) {
-                continue;
-            }
-            const auto on_disk = store_->has_batch(header_hash);
-            if (!on_disk.has_value()) {
-                return std::unexpected(on_disk.error());
-            }
-            if (!on_disk.value()) {
-                const auto persisted = store_->persist_proposal_batch(proof.finalized_proposal, batch->second);
-                if (!persisted.has_value()) {
-                    return std::unexpected(persisted.error());
-                }
+            const auto stored = persist_staged_batch(proof.finalized_proposal);
+            if (!stored.has_value()) {
+                return std::unexpected(stored.error());
             }
         }
         if (!finalized.empty()) {

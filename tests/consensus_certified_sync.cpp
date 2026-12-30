@@ -49,6 +49,10 @@ namespace ExtraChain::Consensus {
             service.pending_proposals_.insert_or_assign(batch.header_hash, proposal);
             service.accept_batch_data(batch, "peer");
         }
+        static bool certify(ConsensusService& service, const QuorumCertificate& certificate) {
+            std::lock_guard lock(service.mutex_);
+            return service.apply_certificate(certificate);
+        }
         static bool deferred(ConsensusService& service, const std::string& header_hash) {
             std::lock_guard lock(service.mutex_);
             return service.deferred_batches_.contains(header_hash);
@@ -450,14 +454,44 @@ int main() {
         TEST_REQUIRE(hash_certificate(proofs.value()[0].decision_certificate)
                      == hash_certificate(proofs.value()[1].decision_certificate));
 
-        TEST_REQUIRE(ShadowConsensus::write_start_document(directory / "behind", committee.start()).has_value());
-        auto shadow = ShadowConsensus::load(directory / "behind", committee.document().network_id);
+        const auto observer_path = directory / "behind";
+        const auto network       = committee.document().network_id;
+        TEST_REQUIRE(ShadowConsensus::write_start_document(observer_path, committee.start()).has_value());
+        {
+            auto observing = ShadowConsensus::load(observer_path, network);
+            TEST_REQUIRE(observing.has_value());
+            auto& engine = observing.value()->engine();
+            TEST_REQUIRE(!engine.identity().has_value());
+            const auto& first = proofs.value()[0].finalized_proposal;
+            TEST_REQUIRE(engine.observe_proposal(first).has_value());
+            ConsensusService observer(*node, observer_path);
+            ConsensusStateTestFixture::attach(observer, std::move(observing.value()));
+            ConsensusStateTestFixture::candidate(observer, first, batches[0]);
+            TEST_REQUIRE(engine.has_batch(batches[0].header_hash));
+            SafetyStore on_disk(observer_path / "safety-epoch-1.sqlite");
+            TEST_REQUIRE(on_disk.open_past().has_value());
+            TEST_REQUIRE(!on_disk.has_batch(batches[0].header_hash).value());
+
+            const auto& certificate = proofs.value()[0].descendants.front().parent_certificate;
+            TEST_REQUIRE_EQ(certificate.header_hash, batches[0].header_hash);
+            TEST_REQUIRE(ConsensusStateTestFixture::certify(observer, certificate));
+            TEST_REQUIRE_EQ(engine.safety_state().finalized_height, std::uint64_t(0));
+            TEST_REQUIRE(on_disk.has_batch(batches[0].header_hash).value());
+            observer.deactivate();
+        }
+
+        auto shadow = ShadowConsensus::load(observer_path, network);
         TEST_REQUIRE(shadow.has_value());
         auto& behind = shadow.value()->engine();
+        TEST_REQUIRE_EQ(behind.safety_state().finalized_height, std::uint64_t(0));
+        TEST_REQUIRE_EQ(behind.safety_state().highest_certificate.value().header_hash, batches[0].header_hash);
+        const auto certified_batch = behind.batch_for(batches[0].header_hash);
+        TEST_REQUIRE(certified_batch.has_value());
+        TEST_REQUIRE_EQ(certified_batch.value().sections, batches[0].sections);
         store_block(behind, proofs.value()[1].finalized_proposal, batches[1]);
         const auto held = validators.front()->proposal_for(batches[4].header_hash).value();
         TEST_REQUIRE(behind.observe_certified_proposal(held).has_value());
-        ConsensusService service(*node, directory / "behind");
+        ConsensusService service(*node, observer_path);
         ConsensusStateTestFixture::attach(service, std::move(shadow.value()));
         ConsensusStateTestFixture::keep(service, held, batches[4]);
         ShadowSyncResponse response { .network_id = committee.document().network_id,
@@ -489,6 +523,15 @@ int main() {
         ConsensusStateTestFixture::receive(service, at_top);
         TEST_REQUIRE(ConsensusStateTestFixture::sync_peer(service) == "peer");
         service.deactivate();
+
+        auto caught_up = ShadowConsensus::load(observer_path, network);
+        TEST_REQUIRE(caught_up.has_value());
+        TEST_REQUIRE_EQ(caught_up.value()->engine().safety_state().finalized_height, std::uint64_t(4));
+        for (std::size_t index = 0; index < 4; ++index) {
+            const auto recovered = caught_up.value()->engine().batch_for(batches[index].header_hash);
+            TEST_REQUIRE(recovered.has_value());
+            TEST_REQUIRE_EQ(recovered.value().sections, batches[index].sections);
+        }
 
         // A node whose own proposal lost a height finalized the winner without its batch. Its sync answer stopped
         // before that height, and the phone that asked waited a minute: the DAG and the signed proposal serve it
