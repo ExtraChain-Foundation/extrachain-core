@@ -1990,24 +1990,23 @@ namespace ExtraChain::Consensus {
             return;
         }
         // The first epoch comes from the start document, which the client has already.
-        const auto             starts = consensus_->epoch_starts();
+        auto starts =
+            consensus_->epoch_starts_after(request.after_epoch, request.maximum_entries + std::size_t { 2 });
+        std::erase_if(starts, [](const EpochStartV1& start) {
+            return !start.previous_end.has_value();
+        });
+        const bool more = starts.size() > request.maximum_entries;
+        if (more) {
+            starts.erase(starts.begin() + request.maximum_entries, starts.end());
+        }
         BootstrapHistoryPageV1 page {
             .network_id          = request.network_id,
             .start_document_hash = request.start_document_hash,
             .after_epoch         = request.after_epoch,
         };
-        const auto begin = std::ranges::find_if(starts, [&](const EpochStartV1& start) {
-            return start.previous_end.has_value() && start.validators.epoch > request.after_epoch;
-        });
-        for (auto iterator = begin; iterator != starts.end() && page.entries.size() < request.maximum_entries;
-             ++iterator) {
-            page.entries.push_back(*iterator);
-        }
-        if (begin != starts.end()) {
-            const auto remaining = static_cast<std::size_t>(std::distance(begin, starts.end()));
-            if (remaining > page.entries.size() && !page.entries.empty()) {
-                page.next_after_epoch = page.entries.back().validators.epoch;
-            }
+        page.entries = std::move(starts);
+        if (more) {
+            page.next_after_epoch = page.entries.back().validators.epoch;
         }
 
         const auto  finalized_height = consensus_->engine().safety_state().finalized_height;

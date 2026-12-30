@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "consensus/consensus_engine.h"
+#include "consensus/epoch_history.h"
 
 namespace ExtraChain::Consensus {
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
@@ -120,7 +121,12 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] const std::optional<MiningEmissionPolicy>& mining_policy() const noexcept;
         // The participants of the next epoch.
         [[nodiscard]] const ValidatorSet&                        next_validators() const noexcept;
+        // All of them, read from the disk; empty when that fails
         [[nodiscard]] std::vector<EpochStartV1>                  epoch_starts() const;
+        // Of the epochs after this one, not more than `maximum`
+        [[nodiscard]] std::vector<EpochStartV1> epoch_starts_after(std::uint64_t epoch, std::size_t maximum) const;
+        [[nodiscard]] std::size_t               epoch_count() const noexcept;
+        [[nodiscard]] std::shared_ptr<const EpochHistory> epochs() const noexcept;
         // The last epoch that has started at this section, or zero before activation.
         [[nodiscard]] std::uint64_t epoch_at_section(std::uint64_t section) const noexcept;
         // The keys of this node, also while no epoch has it as a participant.
@@ -133,7 +139,7 @@ namespace ExtraChain::Consensus {
         ShadowConsensus(std::filesystem::path              directory,
                         StartDocumentV1                    start,
                         std::unique_ptr<ConsensusEngine>   engine,
-                        std::vector<EpochStartV1>          epoch_history,
+                        std::shared_ptr<EpochHistory>      epochs,
                         std::optional<IdentityDocument>    identity,
                         ConsensusEngine::ProposalValidator proposal_validator);
         [[nodiscard]] bool peer_matches_validator(std::string_view validator_id,
@@ -143,8 +149,7 @@ namespace ExtraChain::Consensus {
         StartDocumentV1                    start_;
         ShadowConfiguration                configuration_;
         std::unique_ptr<ConsensusEngine>   engine_;
-        // One entry for each epoch from the first one; the last entry is the current epoch.
-        std::vector<EpochStartV1>          epoch_history_;
+        std::shared_ptr<EpochHistory>      epochs_;
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
         bool rotations_derived_ = false;
 #endif

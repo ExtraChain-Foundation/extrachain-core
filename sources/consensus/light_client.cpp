@@ -68,27 +68,35 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<LightClientVerifier, ConsensusError> LightClientVerifier::from_checked_history(
-        StartDocumentV1                  start,
-        const std::vector<EpochStartV1>& history) {
-        auto verifier = bootstrap(std::move(start));
+        StartDocumentV1                     start,
+        std::shared_ptr<const EpochHistory> epochs) {
+        const auto& current  = epochs->current();
+        auto        verifier = create(current.validators, current.bootstrap);
         if (!verifier.has_value()) {
             return std::unexpected(verifier.error());
         }
-        const auto followed = verifier.value().follow_checked_history(history);
-        if (!followed.has_value()) {
-            return std::unexpected(followed.error());
+        auto& value = verifier.value();
+        if (current.previous_end.has_value()) {
+            const auto& last           = current.previous_end.value().finalized_proposal.header;
+            value.trusted_height_      = last.height;
+            value.trusted_header_hash_ = hash_header(last);
         }
+        value.history_ = LightHistory::Recent;
+        value.start_   = std::move(start);
+        value.epochs_  = std::move(epochs);
         return verifier;
     }
 
-    std::expected<void, ConsensusError> LightClientVerifier::follow_checked_history(
-        const std::vector<EpochStartV1>& history) {
+    std::expected<void, ConsensusError> LightClientVerifier::follow_checked_history() {
+        if (epochs_ == nullptr) {
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        }
+        const auto entries = epochs_->after(active_.document().epoch, epochs_->size());
+        if (!entries.has_value()) {
+            return std::unexpected(entries.error());
+        }
         auto candidate = *this;
-        // The first epoch comes from the start document itself
-        for (const auto& entry : history) {
-            if (!entry.previous_end.has_value() || entry.validators.epoch <= candidate.active_.document().epoch) {
-                continue;
-            }
+        for (const auto& entry : entries.value()) {
             const auto started = candidate.start_epoch(entry, true);
             if (!started.has_value()) {
                 return std::unexpected(started.error());
@@ -279,7 +287,7 @@ namespace ExtraChain::Consensus {
                                                 HistoricalValidators { active_,
                                                                        active_bootstrap_,
                                                                        last.header.height });
-        if (history_ == LightHistory::Recent && historical_validators_.size() > LightKeptEpochs)
+        while (history_ == LightHistory::Recent && historical_validators_.size() > LightKeptEpochs)
             historical_validators_.erase(historical_validators_.begin());
         active_.forget_seats();
         active_              = set.value();
@@ -293,6 +301,10 @@ namespace ExtraChain::Consensus {
 
     const ValidatorSetView& LightClientVerifier::active_validators() const noexcept {
         return active_;
+    }
+
+    std::size_t LightClientVerifier::kept_epochs() const noexcept {
+        return historical_validators_.size();
     }
 
     std::size_t LightClientVerifier::remembered_seats(std::uint64_t ended_epoch) const {
@@ -379,26 +391,49 @@ namespace ExtraChain::Consensus {
         return freshness_;
     }
 
-    const ValidatorSetView* LightClientVerifier::validators_for(std::uint64_t epoch,
-                                                                std::uint64_t height) const noexcept {
+    const LightClientVerifier::HistoricalValidators* LightClientVerifier::ended_epoch(std::uint64_t epoch) const {
+        const auto kept = historical_validators_.find(epoch);
+        if (kept != historical_validators_.end())
+            return &kept->second;
+        if (epochs_ == nullptr || epoch == 0 || epoch >= active_.document().epoch)
+            return nullptr;
+        // The start of the next epoch has the last block of this one
+        const auto starts = epochs_->after(epoch - 1, 2);
+        if (!starts.has_value() || starts.value().size() != 2 || starts.value()[0].validators.epoch != epoch
+            || !starts.value()[1].previous_end.has_value())
+            return nullptr;
+        auto view = ValidatorSetView::create(starts.value()[0].validators);
+        if (!view.has_value())
+            return nullptr;
+        // A replay walks from the first epoch up: the lowest one is the one it left
+        if (historical_validators_.size() >= 2 * LightKeptEpochs)
+            historical_validators_.erase(historical_validators_.begin());
+        const auto& last = starts.value()[1].previous_end.value().finalized_proposal.header;
+        return &historical_validators_
+                    .insert_or_assign(epoch,
+                                      HistoricalValidators { std::move(view.value()),
+                                                             starts.value()[0].bootstrap,
+                                                             last.height })
+                    .first->second;
+    }
+
+    const ValidatorSetView* LightClientVerifier::validators_for(std::uint64_t epoch, std::uint64_t height) const {
         if (epoch == active_.document().epoch
             && (!active_bootstrap_.has_value() || height >= active_bootstrap_.value().activation_height)) {
             return &active_;
         }
-        const auto historical = historical_validators_.find(epoch);
-        if (historical != historical_validators_.end() && height <= historical->second.finalized_height
-            && (!historical->second.bootstrap.has_value()
-                || height >= historical->second.bootstrap.value().activation_height))
-            return &historical->second.validators;
+        const auto* ended = ended_epoch(epoch);
+        if (ended != nullptr && height <= ended->finalized_height
+            && (!ended->bootstrap.has_value() || height >= ended->bootstrap.value().activation_height))
+            return &ended->validators;
         return nullptr;
     }
 
-    const EpochBootstrapV1* LightClientVerifier::bootstrap_for(std::uint64_t epoch) const noexcept {
-        const auto historical = historical_validators_.find(epoch);
-        if (historical != historical_validators_.end() && historical->second.bootstrap.has_value())
-            return &historical->second.bootstrap.value();
-        return active_bootstrap_.has_value() && active_.document().epoch == epoch ? &active_bootstrap_.value()
-                                                                                  : nullptr;
+    const EpochBootstrapV1* LightClientVerifier::bootstrap_for(std::uint64_t epoch) const {
+        if (epoch == active_.document().epoch)
+            return active_bootstrap_.has_value() ? &active_bootstrap_.value() : nullptr;
+        const auto* ended = ended_epoch(epoch);
+        return ended != nullptr && ended->bootstrap.has_value() ? &ended->bootstrap.value() : nullptr;
     }
 
 } // namespace ExtraChain::Consensus

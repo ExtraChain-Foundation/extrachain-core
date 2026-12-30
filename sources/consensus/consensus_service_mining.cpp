@@ -50,17 +50,12 @@ namespace ExtraChain::Consensus {
             && mining_verifier_.value().active_validators().hash() == validators.hash())
             return &mining_verifier_.value();
         // A new epoch adds only its own start: the whole history again held the lock of a node 1.6 s at epoch 38
-        if (mining_verifier_.has_value()) {
-            auto extended = mining_verifier_.value();
-            if (extended.follow_checked_history(source->epoch_starts()).has_value()
-                && extended.active_validators().hash() == validators.hash()) {
-                mining_verifier_ = std::move(extended);
-                return &mining_verifier_.value();
-            }
-        }
+        if (mining_verifier_.has_value() && mining_verifier_.value().follow_checked_history().has_value()
+            && mining_verifier_.value().active_validators().hash() == validators.hash())
+            return &mining_verifier_.value();
         // The history of the loaded consensus is checked: built again from the start document, the proof of each
         // epoch end took a phone 4.8 s at epoch 97 on top of the same check in the load
-        auto verifier = LightClientVerifier::from_checked_history(source->start(), source->epoch_starts());
+        auto verifier = LightClientVerifier::from_checked_history(source->start(), source->epochs());
         if (!verifier.has_value())
             return std::unexpected(verifier.error());
         if (verifier.value().active_validators().hash() != validators.hash())
@@ -314,8 +309,14 @@ namespace ExtraChain::Consensus {
         // enough only after this node derived them all. Without it a start took a minute for each hour of the
         // chain
         const bool  exists             = consensus_->rotations_derived() && std::filesystem::exists(path, error);
-        const auto  starts             = consensus_->epoch_starts();
         std::size_t verified_rotations = 0;
+        // The start of the epoch that the replay is in, and the next one
+        std::vector<EpochStartV1> starts;
+        const auto                load_starts = [&](std::uint64_t epoch) {
+            if (epoch != 0 && (starts.empty() || starts.front().validators.epoch != epoch))
+                starts = consensus_->epoch_starts_after(epoch - 1, 2);
+            return epoch != 0 && !starts.empty() && starts.front().validators.epoch == epoch;
+        };
 #else
         const bool      exists = std::filesystem::exists(path, error);
 #endif
@@ -407,10 +408,9 @@ namespace ExtraChain::Consensus {
                     return std::unexpected(ConsensusError::DataUnavailable);
                 const StakeReleaseCommittees* committees = nullptr;
 #ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
-                const auto epoch = proposal.header.epoch;
-                if (epoch == 0 || epoch > starts.size())
+                if (!load_starts(proposal.header.epoch))
                     return std::unexpected(ConsensusError::InvalidEpoch);
-                const auto&                  epoch_start = starts[epoch - 1];
+                const auto&                  epoch_start = starts.front();
                 const StakeReleaseCommittees historical { epoch_start.validators, epoch_start.next_validators };
                 committees = &historical;
 #endif
@@ -432,17 +432,26 @@ namespace ExtraChain::Consensus {
             if (proposal.state.mining_state_root != mining_state_root(snapshot.state))
                 return std::unexpected(ConsensusError::InvalidRoot);
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-            const auto epoch = proposal.header.epoch;
-            if (epoch != 0 && epoch < starts.size() && proposal.header.height == proposal.header.last_height) {
-                const auto& previous = starts[epoch - 1];
-                const auto& transition = starts[epoch];
-                const auto rotation = derive_safe_epoch_rotation(
-                    consensus_->start(), previous.validators, previous.next_validators, proposal, snapshot.state);
-                if (!rotation.has_value() || !transition.previous_end.has_value()
-                    || hash_header(transition.previous_end.value().finalized_proposal.header) != hash_header(proposal.header)
-                    || hash_validator_set(rotation.value().validators) != hash_validator_set(transition.next_validators))
-                    return std::unexpected(ConsensusError::InvalidValidatorSet);
-                ++verified_rotations;
+            if (proposal.header.height == proposal.header.last_height) {
+                if (!load_starts(proposal.header.epoch))
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+                // The last epoch has no next one yet
+                if (starts.size() == 2) {
+                    const auto& previous   = starts.front();
+                    const auto& transition = starts.back();
+                    const auto  rotation   = derive_safe_epoch_rotation(consensus_->start(),
+                                                                     previous.validators,
+                                                                     previous.next_validators,
+                                                                     proposal,
+                                                                     snapshot.state);
+                    if (!rotation.has_value() || !transition.previous_end.has_value()
+                        || hash_header(transition.previous_end.value().finalized_proposal.header)
+                               != hash_header(proposal.header)
+                        || hash_validator_set(rotation.value().validators)
+                               != hash_validator_set(transition.next_validators))
+                        return std::unexpected(ConsensusError::InvalidValidatorSet);
+                    ++verified_rotations;
+                }
             }
 #endif
             snapshot.header_hash = hash_header(proposal.header);
@@ -455,7 +464,7 @@ namespace ExtraChain::Consensus {
             }
         }
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-        if (!from_snapshot && verified_rotations + 1 != starts.size())
+        if (!from_snapshot && verified_rotations + 1 != consensus_->epoch_count())
             return std::unexpected(ConsensusError::InvalidEpoch);
 #endif
         if (!snapshot.header_hash.empty()) {

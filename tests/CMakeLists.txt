@@ -393,6 +393,7 @@ set(EXTRACHAIN_HEADER_CHECKS
     consensus/consensus_types.h
     consensus/peer_authenticator.h
     consensus/safety_store.h
+    consensus/epoch_history.h
     consensus/shadow_consensus.h
     consensus/validator_set.h
     consensus/voting_evidence.h
@@ -614,6 +615,9 @@ set_tests_properties(uint128 PROPERTIES TIMEOUT 30)
 add_core_test_executable(extrachain-network-redial network_redial.cpp)
 add_test(NAME network-redial COMMAND extrachain-network-redial)
 set_tests_properties(network-redial PROPERTIES TIMEOUT 60)
+add_core_test_executable(extrachain-epoch-history epoch_history.cpp)
+add_test(NAME epoch-history COMMAND extrachain-epoch-history)
+set_tests_properties(epoch-history PROPERTIES TIMEOUT 60)
 add_core_test_executable(extrachain-relay-fetches relay_fetches.cpp)
 add_test(NAME relay-fetches COMMAND extrachain-relay-fetches)
 set_tests_properties(relay-fetches PROPERTIES TIMEOUT 60)

@@ -1268,7 +1268,16 @@ int main() {
                                      .previous_end    = second_end };
     check("light client starts the third epoch", light_client.value().start_epoch(third_start).has_value());
     // A replay of the history checks the proofs of the ended epochs in order
-    const auto replay        = LightClientVerifier::from_checked_history(start, { second_start, third_start });
+    const auto start_sets = start_validator_sets(start).value();
+    const auto epochs =
+        std::make_shared<EpochHistory>(root / "epoch-history.msgpack",
+                                       EpochStartV1 { .validators      = start_sets.first,
+                                                      .next_validators = start_sets.second,
+                                                      .bootstrap =
+                                                          make_start_bootstrap(start, start_sets.first) });
+    check("a node keeps its epochs on the disk",
+          epochs->append(second_start).has_value() && epochs->append(third_start).has_value());
+    const auto replay        = LightClientVerifier::from_checked_history(start, epochs);
     const auto second_proofs = next_engines.front()->finality_proofs_after(9, 1);
     check("a replay keeps the seats of one ended epoch only",
           replay.has_value() && old_proofs.has_value() && second_proofs.has_value()

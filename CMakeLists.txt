@@ -185,6 +185,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/consensus_types.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/peer_authenticator.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/safety_store.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/epoch_history.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/shadow_consensus.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/validator_set.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_evidence.h
@@ -301,6 +302,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_types.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/peer_authenticator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/safety_store.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/epoch_history.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/shadow_consensus.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/validator_set.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/voting_evidence.cpp

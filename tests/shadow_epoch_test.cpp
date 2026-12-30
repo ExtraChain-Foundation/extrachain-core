@@ -382,12 +382,17 @@ int main() {
                   && light.value().active_validators().hash() == shadow.value()->engine().validators().hash());
 
         // A node builds its mining verifier from the history its consensus checked, without the proofs again
-        const auto from_checked = LightClientVerifier::from_checked_history(start, starts);
+        const auto from_checked = LightClientVerifier::from_checked_history(start, shadow.value()->epochs());
         check("the verifier of the checked history is the verifier of the whole check",
               from_checked.has_value()
                   && from_checked.value().active_validators().hash() == light.value().active_validators().hash()
                   && from_checked.value().trusted_height() == light.value().trusted_height()
-                  && from_checked.value().verify_finality_proof(starts[1].previous_end.value()));
+                  && std::ranges::all_of(starts, [&](const EpochStartV1& entry) {
+                         return !entry.previous_end.has_value()
+                                || from_checked.value().verify_finality_proof(entry.previous_end.value());
+                     }));
+        check("it keeps a few ended epochs in memory and the others on the disk",
+              starts.size() > 2 && from_checked.value().kept_epochs() <= 2 * LightKeptEpochs);
 
         // Each start checked the proof of every epoch end again: the history this node checked is marked, and one
         // changed after the mark is checked in full

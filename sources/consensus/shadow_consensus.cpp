@@ -72,14 +72,8 @@ namespace ExtraChain::Consensus {
 
         // The mark follows the file: a stop between them leaves a mark of the old history, and the next start
         // checks the whole new one
-        std::expected<void, ConsensusError> write_history(const std::filesystem::path&     directory,
-                                                          const std::vector<EpochStartV1>& history) {
-            const auto bytes = MessagePack::serialize(history);
-            if (!FileIo::write_atomic(directory / EpochHistoryFile, bytes).has_value()) {
-                return std::unexpected(ConsensusError::StorageFailure);
-            }
-            static_cast<void>(FileIo::write_atomic(directory / CheckedHistoryFile, Utils::calculate_hash(bytes)));
-            return {};
+        void mark_checked(const std::filesystem::path& directory, const EpochHistory& history) {
+            static_cast<void>(FileIo::write_atomic(directory / CheckedHistoryFile, history.hash()));
         }
 
         std::filesystem::path epoch_safety_path(const std::filesystem::path& directory, std::uint64_t epoch) {
@@ -175,10 +169,10 @@ namespace ExtraChain::Consensus {
                                                  const std::string&           start_hash) {
             if (!std::filesystem::exists(directory / EpochHistoryFile))
                 return std::nullopt;
-            const auto history = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
-            const auto sets    = start_validator_sets(start);
-            if (history.has_value() && !history.value().empty() && sets.has_value()
-                && hash_validator_set(history.value().front().validators) == hash_validator_set(sets.value().first))
+            const auto first = EpochHistory::first_of(directory / EpochHistoryFile);
+            const auto sets  = start_validator_sets(start);
+            if (first.has_value() && sets.has_value()
+                && hash_validator_set(first.value().validators) == hash_validator_set(sets.value().first))
                 return start_hash;
             return std::string("unknown");
         }
@@ -353,42 +347,48 @@ namespace ExtraChain::Consensus {
 
         // Each entry continues the previous one: the final last block of the previous epoch names the
         // participants of this one, and its proof holds under the previous participants.
-        std::expected<void, ConsensusError> verify_history(const StartDocumentV1&           start,
-                                                           const std::vector<EpochStartV1>& history) {
-            if (history.empty() || !matches_initial_epoch(start, history.front()))
-                return std::unexpected(ConsensusError::InvalidEpoch);
-            const auto start_hash = hash_start_document(start);
-            for (std::size_t index = 1; index < history.size(); ++index) {
-                const auto& previous = history[index - 1];
-                const auto& entry    = history[index];
-                const auto  view     = ValidatorSetView::create(previous.validators);
+        std::expected<void, ConsensusError> verify_epoch_start(const StartDocumentV1& start,
+                                                               const std::string&     start_hash,
+                                                               const EpochStartV1&    previous,
+                                                               const EpochStartV1&    entry) {
+            const auto view = ValidatorSetView::create(previous.validators);
 #ifdef EXTRACHAIN_EXPERIMENTAL_RESERVE_ROTATION
-                if (!valid_reserve_committee_size(entry.next_validators, start.stake))
-                    return std::unexpected(ConsensusError::InvalidEpoch);
+            if (!valid_reserve_committee_size(entry.next_validators, start.stake))
+                return std::unexpected(ConsensusError::InvalidEpoch);
 #endif
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
-                if (!ValidatorSetView::create(entry.validators).has_value()
-                    || !ValidatorSetView::create(entry.next_validators).has_value())
-                    return std::unexpected(ConsensusError::InvalidEpoch);
+            if (!ValidatorSetView::create(entry.validators).has_value()
+                || !ValidatorSetView::create(entry.next_validators).has_value())
+                return std::unexpected(ConsensusError::InvalidEpoch);
 #endif
-                if (!view.has_value() || !entry.previous_end.has_value()
-                    || hash_validator_set(entry.validators) != hash_validator_set(previous.next_validators)
-                    || !same_parameters(entry.next_validators, start)
-                    || entry.next_validators.epoch != entry.validators.epoch + 1
-                    || entry.next_validators.seed
-                           != next_seed(start_hash,
-                                        entry.validators,
-                                        entry.previous_end.value().finalized_proposal)
-                    || !verify_finality_proof(entry.previous_end.value(), view.value(), &previous.bootstrap)) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
-                const auto bootstrap = make_epoch_bootstrap(entry.previous_end.value(), entry.validators);
-                if (!bootstrap.has_value()
-                    || hash_epoch_bootstrap(bootstrap.value()) != hash_epoch_bootstrap(entry.bootstrap)) {
-                    return std::unexpected(ConsensusError::InvalidEpoch);
-                }
+            if (!view.has_value() || !entry.previous_end.has_value()
+                || hash_validator_set(entry.validators) != hash_validator_set(previous.next_validators)
+                || !same_parameters(entry.next_validators, start)
+                || entry.next_validators.epoch != entry.validators.epoch + 1
+                || entry.next_validators.seed
+                       != next_seed(start_hash, entry.validators, entry.previous_end.value().finalized_proposal)
+                || !verify_finality_proof(entry.previous_end.value(), view.value(), &previous.bootstrap)) {
+                return std::unexpected(ConsensusError::InvalidEpoch);
+            }
+            const auto bootstrap = make_epoch_bootstrap(entry.previous_end.value(), entry.validators);
+            if (!bootstrap.has_value()
+                || hash_epoch_bootstrap(bootstrap.value()) != hash_epoch_bootstrap(entry.bootstrap)) {
+                return std::unexpected(ConsensusError::InvalidEpoch);
             }
             return {};
+        }
+
+        std::expected<void, ConsensusError> verify_history(const StartDocumentV1& start,
+                                                           const EpochHistory&    history) {
+            const auto start_hash = hash_start_document(start);
+            return history.visit([&](const EpochStartV1* previous,
+                                     const EpochStartV1& entry) -> std::expected<void, ConsensusError> {
+                if (previous != nullptr)
+                    return verify_epoch_start(start, start_hash, *previous, entry);
+                if (!matches_initial_epoch(start, entry))
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+                return {};
+            });
         }
 
         ShadowConfiguration configuration_of(const StartDocumentV1& start) {
@@ -460,14 +460,14 @@ namespace ExtraChain::Consensus {
     ShadowConsensus::ShadowConsensus(std::filesystem::path              directory,
                                      StartDocumentV1                    start,
                                      std::unique_ptr<ConsensusEngine>   engine,
-                                     std::vector<EpochStartV1>          epoch_history,
+                                     std::shared_ptr<EpochHistory>      epochs,
                                      std::optional<IdentityDocument>    identity,
                                      ConsensusEngine::ProposalValidator proposal_validator)
         : directory_(std::move(directory))
         , start_(std::move(start))
         , configuration_(configuration_of(start_))
         , engine_(std::move(engine))
-        , epoch_history_(std::move(epoch_history))
+        , epochs_(std::move(epochs))
         , identity_(std::move(identity))
         , proposal_validator_(std::move(proposal_validator)) {
     }
@@ -501,8 +501,8 @@ namespace ExtraChain::Consensus {
             return std::unexpected(marker.error());
         std::error_code error;
         if (std::filesystem::exists(directory / EpochHistoryFile, error)) {
-            const auto history = read_document<std::vector<EpochStartV1>>(directory / EpochHistoryFile);
-            if (!history.has_value() || history->empty() || !matches_initial_epoch(*start, history->front()))
+            const auto first = EpochHistory::first_of(directory / EpochHistoryFile);
+            if (!first.has_value() || !matches_initial_epoch(*start, first.value()))
                 return std::unexpected(ConsensusError::InvalidEpoch);
         }
         if (error)
@@ -567,50 +567,49 @@ namespace ExtraChain::Consensus {
             if (!set_aside_old_chain(directory, start.value(), known, start_hash))
                 return std::unexpected(ConsensusError::StorageFailure);
         }
-        std::vector<EpochStartV1> history;
-        std::optional<std::string> history_hash;
-        bool                       checked = false;
-        if (std::filesystem::exists(directory / EpochHistoryFile)) {
-            const auto bytes = FileIo::read_all(directory / EpochHistoryFile);
-            if (!bytes.has_value()) {
-                return std::unexpected(ConsensusError::InvalidEpoch);
-            }
-            auto loaded = MessagePack::deserialize<std::vector<EpochStartV1>>(bytes.value());
+        std::shared_ptr<EpochHistory> history;
+        const auto                    history_path = directory / EpochHistoryFile;
+        const bool                    installed    = std::filesystem::exists(history_path);
+        if (installed) {
+            auto loaded = EpochHistory::load(history_path);
             if (!loaded.has_value()) {
                 return std::unexpected(ConsensusError::InvalidEpoch);
             }
-            history      = std::move(loaded.value());
-            history_hash = Utils::calculate_hash(bytes.value());
-            const auto mark = FileIo::read_all(directory / CheckedHistoryFile);
-            checked         = mark.has_value() && mark.value() == history_hash.value();
-            if (pinned && checked && (history.empty() || !matches_initial_epoch(start.value(), history.front())))
-                return std::unexpected(ConsensusError::InvalidEpoch);
+            history = std::make_shared<EpochHistory>(std::move(loaded.value()));
         } else {
             const auto sets = start_validator_sets(start.value());
             if (!sets.has_value()) {
                 return std::unexpected(sets.error());
             }
-            history.push_back(EpochStartV1 {
-                .validators      = sets.value().first,
-                .next_validators = sets.value().second,
-                .bootstrap       = make_start_bootstrap(start.value(), sets.value().first),
-            });
+            history = std::make_shared<EpochHistory>(history_path,
+                                                     EpochStartV1 {
+                                                         .validators      = sets.value().first,
+                                                         .next_validators = sets.value().second,
+                                                         .bootstrap       = make_start_bootstrap(start.value(),
+                                                                                           sets.value().first),
+                                                     });
         }
+        const auto mark    = FileIo::read_all(directory / CheckedHistoryFile);
+        const bool checked = installed && mark.has_value() && mark.value() == history->hash();
         if (!checked) {
-            const auto verified = verify_history(start.value(), history);
+            const auto verified = verify_history(start.value(), *history);
             if (!verified.has_value()) {
                 return std::unexpected(verified.error());
             }
-            if (history_hash.has_value()) {
-                static_cast<void>(FileIo::write_atomic(directory / CheckedHistoryFile, history_hash.value()));
+            if (installed) {
+                mark_checked(directory, *history);
             }
+        } else if (pinned) {
+            const auto first = EpochHistory::first_of(history_path);
+            if (!first.has_value() || !matches_initial_epoch(start.value(), first.value()))
+                return std::unexpected(ConsensusError::InvalidEpoch);
         }
 
         auto identity = read_identity(directory);
         if (!identity.has_value()) {
             return std::unexpected(identity.error());
         }
-        const auto& current    = history.back();
+        const auto& current    = history->current();
         auto        validators = ValidatorSetView::create(current.validators);
         if (!validators.has_value()) {
             return std::unexpected(validators.error());
@@ -632,13 +631,13 @@ namespace ExtraChain::Consensus {
         // The sets of the first epoch come from the start document
         const auto derived_mark = FileIo::read_all(directory / DerivedRotationsFile);
         const bool derived =
-            history.size() == 1
-            || (history_hash.has_value() && derived_mark.has_value()
+            history->size() == 1
+            || (installed && derived_mark.has_value()
                 && (identity.value().has_value()
                         ? verify_payload(Utils::to_base64(identity.value().value().key.public_key()),
-                                         std::string(DerivedRotationsDomain) + history_hash.value(),
+                                         std::string(DerivedRotationsDomain) + history->hash(),
                                          derived_mark.value())
-                        : derived_mark.value() == history_hash.value()));
+                        : derived_mark.value() == history->hash()));
 #endif
         auto shadow = std::unique_ptr<ShadowConsensus>(new ShadowConsensus(directory,
                                                                            std::move(start.value()),
@@ -660,7 +659,7 @@ namespace ExtraChain::Consensus {
     // Without the file the next start replays the whole chain and derives them again
     void ShadowConsensus::mark_rotations_derived() {
         rotations_derived_ = true;
-        auto mark          = Utils::calculate_hash(MessagePack::serialize(epoch_history_));
+        auto mark          = epochs_->hash();
         if (identity_.has_value()) {
             const auto signature = sign_payload(identity_.value().key, std::string(DerivedRotationsDomain) + mark);
             if (!signature.has_value())
@@ -866,7 +865,7 @@ namespace ExtraChain::Consensus {
             return false;
         }
 
-        const auto& current = epoch_history_.back();
+        const auto& current = epochs_->current();
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
         if (stake_state == nullptr || stake_state->section != last.header.dag_section
             || mining_state_root(*stake_state) != last.state.mining_state_root)
@@ -905,19 +904,17 @@ namespace ExtraChain::Consensus {
             return std::unexpected(initialized.error());
         }
 
-        auto history = epoch_history_;
-        history.push_back(EpochStartV1 {
+        const auto written = epochs_->append(EpochStartV1 {
             .validators      = current.next_validators,
             .next_validators = std::move(after_next),
             .bootstrap       = bootstrap.value(),
             .previous_end    = end,
         });
-        const auto written = write_history(directory_, history);
         if (!written.has_value()) {
             return std::unexpected(written.error());
         }
-        engine_        = std::move(next_engine);
-        epoch_history_ = std::move(history);
+        mark_checked(directory_, *epochs_);
+        engine_ = std::move(next_engine);
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
         // The new one was derived above
         if (rotations_derived_)
@@ -931,7 +928,7 @@ namespace ExtraChain::Consensus {
         return std::nullopt;
 #else
         const auto& state = engine_->safety_state();
-        if (state.finalized_height == 0 || epoch_history_.size() < 2) {
+        if (state.finalized_height == 0 || epochs_->size() < 2) {
             return std::nullopt;
         }
         const auto proofs = engine_->finality_proofs_after(state.finalized_height - 1, 1);
@@ -939,8 +936,9 @@ namespace ExtraChain::Consensus {
             return std::nullopt;
         }
         const auto& last = proofs.value().front().finalized_proposal;
-        if (last.header.epoch != engine_->validators().document().epoch || last.state.next_validator_set_hash.empty()
-            || last.state.next_validator_set_hash == hash_validator_set(epoch_history_.back().next_validators)) {
+        if (last.header.epoch != engine_->validators().document().epoch
+            || last.state.next_validator_set_hash.empty()
+            || last.state.next_validator_set_hash == hash_validator_set(epochs_->current().next_validators)) {
             return std::nullopt;
         }
         return last.state.next_validator_set_hash;
@@ -957,7 +955,7 @@ namespace ExtraChain::Consensus {
         if (!named.has_value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
-        const auto& current = epoch_history_.back();
+        const auto& current = epochs_->current();
         if (start.protocol_version != ProtocolVersion || !start.previous_end.has_value()
             || !current.previous_end.has_value() || start.validators.epoch != current.validators.epoch
             || hash_validator_set(start.validators) != hash_validator_set(current.validators)
@@ -967,17 +965,21 @@ namespace ExtraChain::Consensus {
             || hash_validator_set(start.next_validators) != named.value()) {
             return std::unexpected(ConsensusError::InvalidEpoch);
         }
-        auto history   = epoch_history_;
-        history.back() = start;
-        const auto verified = verify_history(start_, history);
+        // The starts before it hold already
+        const auto before = epochs_->after(current.validators.epoch - 2, 1);
+        if (!before.has_value() || before.value().size() != 1) {
+            return std::unexpected(before.has_value() ? ConsensusError::InvalidEpoch : before.error());
+        }
+        const auto verified =
+            verify_epoch_start(start_, hash_start_document(start_), before.value().front(), start);
         if (!verified.has_value()) {
             return std::unexpected(verified.error());
         }
-        const auto written = write_history(directory_, history);
+        const auto written = epochs_->replace_current(start);
         if (!written.has_value()) {
             return std::unexpected(written.error());
         }
-        epoch_history_ = std::move(history);
+        mark_checked(directory_, *epochs_);
         return {};
 #endif
     }
@@ -1003,23 +1005,27 @@ namespace ExtraChain::Consensus {
     }
 
     const ValidatorSet& ShadowConsensus::next_validators() const noexcept {
-        return epoch_history_.back().next_validators;
+        return epochs_->current().next_validators;
     }
 
     std::uint64_t ShadowConsensus::epoch_at_section(std::uint64_t section) const noexcept {
-        // Epoch starts are appended in finalized order. Keep the lookup inside the
-        // owner so replay never copies proofs or retains a reference across rotation.
-        const auto next = std::upper_bound(epoch_history_.begin(),
-                                           epoch_history_.end(),
-                                           section,
-                                           [](std::uint64_t target, const EpochStartV1& start) {
-                                               return target < start.bootstrap.first_dag_section;
-                                           });
-        return next == epoch_history_.begin() ? 0 : std::prev(next)->validators.epoch;
+        return epochs_->epoch_at_section(section);
     }
 
     std::vector<EpochStartV1> ShadowConsensus::epoch_starts() const {
-        return epoch_history_;
+        return epoch_starts_after(0, epochs_->size());
+    }
+
+    std::vector<EpochStartV1> ShadowConsensus::epoch_starts_after(std::uint64_t epoch, std::size_t maximum) const {
+        return epochs_->after(epoch, maximum).value_or(std::vector<EpochStartV1> {});
+    }
+
+    std::size_t ShadowConsensus::epoch_count() const noexcept {
+        return epochs_->size();
+    }
+
+    std::shared_ptr<const EpochHistory> ShadowConsensus::epochs() const noexcept {
+        return epochs_;
     }
 
     bool ShadowConsensus::peer_matches_validator(std::string_view validator_id,

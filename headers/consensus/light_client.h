@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "consensus/epoch_history.h"
 #include "consensus/validator_set.h"
 
 namespace ExtraChain::Consensus {
@@ -43,7 +44,7 @@ namespace ExtraChain::Consensus {
     enum class LightHistory : std::uint8_t {
         // A phone: the active epoch and LightKeptEpochs earlier epochs.
         Recent,
-        // A node that replays the mining state from the start: all epochs.
+        // All epochs stay in memory
         All
     };
 
@@ -91,13 +92,14 @@ namespace ExtraChain::Consensus {
         // A phone client from its saved state, with LightHistory::Recent.
         static std::expected<LightClientVerifier, ConsensusError> restore(LightClientStateV2 state);
         static std::expected<LightClientVerifier, ConsensusError> load(const std::filesystem::path& path);
-        // A node from the epoch history that its ShadowConsensus checked: the proofs of the epoch ends are not
-        // checked a second time
+        // A node that replays the mining state from the start, from the epoch history that its ShadowConsensus
+        // checked: the proofs of the epoch ends are not checked a second time. Memory has the last epochs; an
+        // earlier one comes from the disk for the proofs that need it
         static std::expected<LightClientVerifier, ConsensusError> from_checked_history(
-            StartDocumentV1                  start,
-            const std::vector<EpochStartV1>& history);
-        // The epochs of such a history after the active one
-        std::expected<void, ConsensusError> follow_checked_history(const std::vector<EpochStartV1>& history);
+            StartDocumentV1                     start,
+            std::shared_ptr<const EpochHistory> epochs);
+        // The epochs of its history after the active one
+        std::expected<void, ConsensusError> follow_checked_history();
 
         [[nodiscard]] bool                  verify_finality_proof(const FinalityProof& proof) const;
         std::expected<void, ConsensusError> advance(const FinalityProof& proof);
@@ -107,6 +109,8 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] const ValidatorSetView& active_validators() const noexcept;
         // How many checked seats of an ended epoch are kept
         [[nodiscard]] std::size_t             remembered_seats(std::uint64_t ended_epoch) const;
+        // How many ended epochs are in memory
+        [[nodiscard]] std::size_t             kept_epochs() const noexcept;
         [[nodiscard]] LightClientStateV2      snapshot() const;
         std::expected<void, ConsensusError>   save(const std::filesystem::path& path) const;
         [[nodiscard]] std::uint64_t           trusted_height() const noexcept;
@@ -118,9 +122,9 @@ namespace ExtraChain::Consensus {
     private:
         explicit LightClientVerifier(ValidatorSetView trusted_set, std::optional<EpochBootstrapV1> bootstrap);
         std::expected<void, ConsensusError> start_epoch(const EpochStartV1& start, bool end_checked);
-        [[nodiscard]] const ValidatorSetView* validators_for(std::uint64_t epoch,
-                                                             std::uint64_t height) const noexcept;
-        [[nodiscard]] const EpochBootstrapV1* bootstrap_for(std::uint64_t epoch) const noexcept;
+        // Both hold until another ended epoch is asked for
+        [[nodiscard]] const ValidatorSetView* validators_for(std::uint64_t epoch, std::uint64_t height) const;
+        [[nodiscard]] const EpochBootstrapV1* bootstrap_for(std::uint64_t epoch) const;
         // A proof that this client checked with the same participants is not checked again: a balance snapshot
         // and its receipts often carry one proof, and advance follows the check of the snapshot.
         [[nodiscard]] bool checked_finality(const FinalityProof&    proof,
@@ -132,8 +136,12 @@ namespace ExtraChain::Consensus {
             std::optional<EpochBootstrapV1> bootstrap;
             std::uint64_t                   finalized_height;
         };
-        std::map<std::uint64_t, HistoricalValidators> historical_validators_;
-        LightHistory                                  history_ = LightHistory::All;
+        [[nodiscard]] const HistoricalValidators* ended_epoch(std::uint64_t epoch) const;
+
+        // With epochs_ also those that came from the disk for a proof
+        mutable std::map<std::uint64_t, HistoricalValidators> historical_validators_;
+        LightHistory                                          history_ = LightHistory::All;
+        std::shared_ptr<const EpochHistory>                   epochs_;
 
         struct ProofCache;
         std::shared_ptr<ProofCache> proof_cache_;
