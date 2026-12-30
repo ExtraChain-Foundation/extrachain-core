@@ -345,6 +345,19 @@ cleanup() {
 trap cleanup EXIT
 
 log()  { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+finality_age_s() {
+    local last="$1" now today yesterday at
+    [[ "$last" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || return 1
+    # Sample the clock after reading this node's log and anchor both dates to that sample.
+    read -r now today < <(date '+%s %F') || return 1
+    at="$(date -d "$today $last" +%s 2>/dev/null)" || return 1
+    if [ "$at" -gt "$now" ]; then
+        yesterday="$(date -d "$today 12:00:00 yesterday" +%F)" || return 1
+        at="$(date -d "$yesterday $last" +%s 2>/dev/null)" || return 1
+    fi
+    printf '%s\n' "$((now - at))"
+}
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
     summary >&2
@@ -757,17 +770,15 @@ if [ "$verdict" = "pass" ] && [ "${EXC_SHADOW_HOLD_S:-0}" -gt 0 ]; then
     # The transfers can all be final before a stop: an idle network still makes heights for the StakeActive
     # requests, and a stand once passed with no height in the last two hours of its hold
     if [ "$MAX_FINALITY_GAP_S" -gt 0 ]; then
-        now=$(date +%s)
         for index in $(seq 0 $((NODE_COUNT - 1))); do
             is_dead "$index" && continue
             last="$(grep -a '\[Shadow\] Finalized height' "$WORK/node-$index.log" 2>/dev/null | tail -1 \
                 | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-8)"
-            at=0
-            [[ "$last" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] && at=$(date -d "$last" +%s)
-            # The node logs only the time of day
-            [ "$at" -le "$now" ] || at=$((at - 86400))
-            if [ $((now - at)) -gt "$MAX_FINALITY_GAP_S" ]; then
-                log "node $index: the last finality is ${last:-missing}, $((now - at))s before the end of the hold"
+            if ! age="$(finality_age_s "$last")"; then
+                log "node $index: finality timestamp is ${last:-missing}"
+                verdict="finality-gap"
+            elif [ "$age" -gt "$MAX_FINALITY_GAP_S" ]; then
+                log "node $index: the last finality is $last, ${age}s before the end of the hold"
                 verdict="finality-gap"
             fi
         done
