@@ -1,8 +1,10 @@
+import base64
 from contextlib import closing, redirect_stdout
 import io
 import json
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
 import unittest
@@ -167,6 +169,25 @@ class ShutdownCheckpointTest(unittest.TestCase):
         with closing(sqlite3.connect(Path(self.homes[-1][1]) / 'dag/hot/HotSections.db')) as database, database:
             database.execute('UPDATE sections SET payload = ? WHERE section = 190',
                              (zstd.compress(b'{"transactions": []}'),))
+        self.assertEqual(self.verify(), 0)
+
+    def test_compact_hot_sections_restore_exact_metadata(self):
+        from shadow_verify import HOT_COMPACT_MAGIC, decode_hot_payload, zstd
+        if zstd is None:
+            self.skipTest('compression.zstd needs Python 3.14')
+        proof = bytes(range(256)) * 4
+        encoded = base64.urlsafe_b64encode(proof).rstrip(b'=')
+        first = b'{"transactions": [{"type": 15, "meta": "'
+        last = b'"}]}'
+        original = first + encoded + last
+        parts = struct.pack('<IIII', len(original), 1, len(first), len(proof)) + first + proof + last
+        stored = HOT_COMPACT_MAGIC + zstd.compress(parts)
+        self.assertEqual(decode_hot_payload(stored), original)
+        with self.assertRaises(ValueError):
+            decode_hot_payload(HOT_COMPACT_MAGIC + zstd.compress(parts[:-1]))
+        for _, home in self.homes:
+            with closing(sqlite3.connect(Path(home) / 'dag/hot/HotSections.db')) as database, database:
+                database.execute('UPDATE sections SET payload = ? WHERE section = 190', (stored,))
         self.assertEqual(self.verify(), 0)
 
     def test_stopped_batch_must_not_change(self):

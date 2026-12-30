@@ -100,7 +100,7 @@ int main(int argc, char* argv[]) {
             return fail("the node ran another start document");
         }
         if (carried.previous_final_header_hash != final_state.value().previous_final_header_hash
-            || carried.state != final_state.value().state) {
+            || carried.state != final_state.value().state || carried.nonces != final_state.value().nonces) {
             return fail("the final state of the node is another one: compare the last final heights");
         }
         print_start(start.value());

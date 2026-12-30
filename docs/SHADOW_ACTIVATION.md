@@ -168,7 +168,12 @@ operators start a new chain of the same network from the last final state:
 
 1. Stop each participant normally. At the stop, the node writes `consensus/final-state.msgpack`: the
    hash of its start document, the hash of the last final block, and the stake and mining state of
-   that block.
+   that block, plus the committed account nonces at the same applied header.
+   Before a continuation, restart stopped copies with the exporting build on the old
+   start in isolation. Let each one reconcile and stop it cleanly. Check that the
+   exported header still agrees with the intended final block. A legacy three-field
+   export has no account nonces. The bundle tool refuses it if the local intent
+   store has any. Keep the old start, final state and intent store together for rollback.
 2. Compare the files of the participants. Use the file with the highest final height; all participants
    that have this height have the same file.
 3. On one node with a full DAG, make the continuation document:
@@ -181,6 +186,10 @@ operators start a new chain of the same network from the last final state:
    Give the actor IDs of the participants that are online. Each must have an active stake in the final
    state; its weight is its stake. The document keeps the rules of the old document, starts at the next
    section boundary of the DAG, has a new seed, and carries the final state.
+   A nonempty account nonce map adds a fourth field to the continuation and changes
+   the start hash. Coordinate the new version on every verifier. The start decoder
+   currently limits each container to 4,096 entries. If there are more senders,
+   stop the transition. Never truncate the map.
    Give the system accounts of the nodes (field `actor` of `--participant`).
 4. Each operator checks the document with the final state of its own node:
    `extrachain-shadowctl verify-continuation <new start.msgpack> consensus/final-state.msgpack`.
@@ -194,6 +203,10 @@ operators start a new chain of the same network from the last final state:
    nodes. A node that finds another start document in its `consensus/` folder moves the files of the old
    chain into `set-aside-start-<old hash>-<time>`. It keeps `identity.msgpack`, because the stake
    records name its keys.
+
+The new intent store starts at the carried account nonces. Historical receipts
+and per-height nonce proofs belong to the previous chain and stay in its archive.
+Check the complete account nonce map again after activation and restart.
 
 The new chain keeps all stakes, also the deposits of accounts that are not participants. The
 participants of the document are active from its start time; the other stakes keep their last activity

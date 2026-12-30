@@ -10,6 +10,9 @@ what we deliberately postponed.
 
 ### Two-stage validator exit rollout before mainnet
 
+Track the remaining [two-fault release checks](TWO_FAULT_RELEASE.md), including
+the stopped-data audit after the complete four-loss run and ownership evidence.
+
 The experimental two-fault profile now defers release until both committees exclude
 the account and the evidence period has elapsed. Test the transition on stopped
 network copies, including existing exits and penalties, and test mixed-version

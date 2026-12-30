@@ -20,8 +20,6 @@
 
 #include "consensus/consensus_types.h"
 
-class DbConnector;
-
 namespace ExtraChain::Consensus {
 
     class EXTRACHAIN_EXPORT SafetyStore {
@@ -86,9 +84,11 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] static std::string    timeout_vote_key(const TimeoutVote& vote);
         std::expected<void, ConsensusError> persist_state_unlocked(const SafetyState& state);
 
-        std::filesystem::path        database_path_;
-        std::unique_ptr<DbConnector> database_;
-        std::mutex                   mutex_;
+        class Connection;
+
+        std::filesystem::path       database_path_;
+        std::unique_ptr<Connection> database_;
+        std::mutex                  mutex_;
     };
 
 } // namespace ExtraChain::Consensus

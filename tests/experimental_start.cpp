@@ -101,6 +101,11 @@ int main(int argc, char** argv) {
         TEST_REQUIRE(FileIo::write_atomic(directory / FinalStateFile, MessagePack::serialize(stale)).has_value());
         TEST_REQUIRE(!load().has_value());
         TEST_REQUIRE(FileIo::read_all(marker).value() == hash_start_document(start));
+        stale = final_state;
+        stale.nonces.emplace(actors.front(), 3);
+        TEST_REQUIRE(FileIo::write_atomic(directory / FinalStateFile, MessagePack::serialize(stale)).has_value());
+        TEST_REQUIRE(!load().has_value());
+        TEST_REQUIRE(FileIo::read_all(marker).value() == hash_start_document(start));
         TEST_REQUIRE(
             FileIo::write_atomic(directory / FinalStateFile, MessagePack::serialize(final_state)).has_value());
         TEST_REQUIRE(load().has_value());

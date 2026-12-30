@@ -23,6 +23,7 @@
     "libsodium",
     "magic-enum",
     "msgpack",
+    "simdutf",
     "sqlite3",
     "zlib",
     "zstd"

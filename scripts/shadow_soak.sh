@@ -345,6 +345,19 @@ cleanup() {
 trap cleanup EXIT
 
 log()  { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
+
+finality_age_s() {
+    local last="$1" now today yesterday at
+    [[ "$last" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || return 1
+    # Sample the clock after reading this node's log and anchor both dates to that sample.
+    read -r now today < <(date '+%s %F') || return 1
+    at="$(date -d "$today $last" +%s 2>/dev/null)" || return 1
+    if [ "$at" -gt "$now" ]; then
+        yesterday="$(date -d "$today 12:00:00 yesterday" +%F)" || return 1
+        at="$(date -d "$yesterday $last" +%s 2>/dev/null)" || return 1
+    fi
+    printf '%s\n' "$((now - at))"
+}
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
     summary >&2
@@ -538,12 +551,15 @@ if [ "${EXC_SHADOW_EXTERNAL_CONTROL:-0}" = "1" ]; then
     done
 fi
 touch "$BARRIER/go"
-committee_started=$(( $(date +%s) ))
+# Use the same elapsed clock as shadow_endurance.py even if the guest wall clock steps.
+monotonic_seconds() { python3 -S -c 'import time; print(int(time.monotonic()))'; }
+
+committee_started=$(monotonic_seconds)
 log "committee started, deadline ${DEADLINE_S}s"
 
 # Watch instead of blocking on wait(): the interesting outcomes (all intents
 # finalized / InvalidRoot / voting stalled) are all visible while the nodes run.
-deadline=$(( $(date +%s) + DEADLINE_S ))
+deadline=$(( committee_started + DEADLINE_S ))
 verdict=""
 while :; do
     done_nodes=0
@@ -559,14 +575,14 @@ while :; do
         controller_done=0
     fi
     if [ "$done_nodes" -eq "$SENDERS" ] && [ "$controller_done" -eq 1 ] \
-       && [ "$(( $(date +%s) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
+       && [ "$(( $(monotonic_seconds) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
         verdict="pass"
         break
     fi
     # Chaos kills: a run passes on the survivors when every sender that has not
     # finalized is dead and no more than ALLOWED_DEAD of them died.
     if [ "$ALLOWED_DEAD" -gt 0 ] && [ "$controller_done" -eq 1 ] \
-       && [ "$(( $(date +%s) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
+       && [ "$(( $(monotonic_seconds) - committee_started ))" -ge "${EXC_SHADOW_MIN_RUNTIME_S:-0}" ]; then
         dead_senders=0; unfinished_alive=0
         for index in $(seq 0 $((SENDERS - 1))); do
             grep -q "finalized intents=$PER_SENDER" "$WORK/node-$index.log" 2>/dev/null && continue
@@ -592,7 +608,7 @@ while :; do
     alive=0
     for index in $(seq 0 $((NODE_COUNT - 1))); do kill -0 "$(node_pid "$index")" 2>/dev/null && alive=$((alive + 1)); done
     if [ "$alive" -eq 0 ]; then verdict="exited"; break; fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then verdict="deadline"; break; fi
+    if [ "$(monotonic_seconds)" -ge "$deadline" ]; then verdict="deadline"; break; fi
     sleep 5
 done
 
@@ -614,7 +630,7 @@ fi
 # Publication and cross-writes must finish before the recovery audit starts.
 if { [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; } \
    && { [ "$VECTOR_ROWS" -gt 0 ] || [ "$DFS_BYTES" -gt 0 ] || [ "$HISTORY_ROWS" -gt 0 ]; }; then
-    load_deadline=$(( $(date +%s) + ${EXC_SHADOW_LOAD_SECONDS:-300} ))
+    load_deadline=$(( $(monotonic_seconds) + ${EXC_SHADOW_LOAD_SECONDS:-300} ))
     [ "$load_deadline" -le "$deadline" ] || load_deadline="$deadline"
     while :; do
         loaded=1
@@ -631,7 +647,7 @@ if { [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; } \
             log "all surviving nodes finished load; checking replication"
             break
         fi
-        if [ "$(date +%s)" -ge "$load_deadline" ]; then
+        if [ "$(monotonic_seconds)" -ge "$load_deadline" ]; then
             verdict="load-incomplete"
             break
         fi
@@ -644,7 +660,7 @@ fi
 # until all nodes retain the agreed checkpoint. Without a recorded checkpoint,
 # require equal current finalized counts before the stopped-data audits.
 if [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; then
-    convergence_deadline=$(( $(date +%s) + RECOVERY_SECONDS ))
+    convergence_deadline=$(( $(monotonic_seconds) + RECOVERY_SECONDS ))
     if [ "${EXC_SHADOW_EXTERNAL_CONTROL:-0}" = "1" ]; then
         # Fault recovery uses the remaining portion of its total 300-second budget.
         convergence_deadline="$deadline"
@@ -684,7 +700,7 @@ if [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; then
                     --nodes "$NODE_COUNT" --expected "$TOTAL_INTENTS" > "$WORK/live-receipts.json" 2>&1 && break
             fi
         fi
-        if [ "$(date +%s)" -ge "$convergence_deadline" ]; then
+        if [ "$(monotonic_seconds)" -ge "$convergence_deadline" ]; then
             # Name the thing that is actually still missing at the deadline.
             verdict="convergence"
             [ "$converged" -eq 1 ] && verdict="dfs-incomplete"
@@ -754,17 +770,15 @@ if [ "$verdict" = "pass" ] && [ "${EXC_SHADOW_HOLD_S:-0}" -gt 0 ]; then
     # The transfers can all be final before a stop: an idle network still makes heights for the StakeActive
     # requests, and a stand once passed with no height in the last two hours of its hold
     if [ "$MAX_FINALITY_GAP_S" -gt 0 ]; then
-        now=$(date +%s)
         for index in $(seq 0 $((NODE_COUNT - 1))); do
             is_dead "$index" && continue
             last="$(grep -a '\[Shadow\] Finalized height' "$WORK/node-$index.log" 2>/dev/null | tail -1 \
                 | sed -E 's/\x1b\[[0-9;]*m//g' | cut -c1-8)"
-            at=0
-            [[ "$last" =~ ^[0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] && at=$(date -d "$last" +%s)
-            # The node logs only the time of day
-            [ "$at" -le "$now" ] || at=$((at - 86400))
-            if [ $((now - at)) -gt "$MAX_FINALITY_GAP_S" ]; then
-                log "node $index: the last finality is ${last:-missing}, $((now - at))s before the end of the hold"
+            if ! age="$(finality_age_s "$last")"; then
+                log "node $index: finality timestamp is ${last:-missing}"
+                verdict="finality-gap"
+            elif [ "$age" -gt "$MAX_FINALITY_GAP_S" ]; then
+                log "node $index: the last finality is $last, ${age}s before the end of the hold"
                 verdict="finality-gap"
             fi
         done

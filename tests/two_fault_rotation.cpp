@@ -371,7 +371,8 @@ namespace {
         auto resume = [&] {
             const ContinuationV1 final_state { .previous_start_document_hash = hash_start_document(previous),
                                                .previous_final_header_hash   = std::string(64, 'f'),
-                                               .state                        = MessagePack::serialize(state) };
+                                               .state                        = MessagePack::serialize(state),
+                                               .nonces                       = { { actors.front(), 17 } } };
             return make_continuation_start(previous,
                                            final_state,
                                            actors,
@@ -386,6 +387,14 @@ namespace {
         TEST_REQUIRE_EQ(next->activation_height, 1ULL);
         TEST_REQUIRE_EQ(next->participants.size(), members.size());
         TEST_REQUIRE(next->continuation->state == MessagePack::serialize(state));
+        const auto bytes = MessagePack::serialize(next.value());
+        auto decoded = MessagePack::deserialize<StartDocumentV1>(bytes).value();
+        TEST_REQUIRE_EQ(decoded.continuation.value().nonces.at(actors.front()), 17ULL);
+        TEST_REQUIRE_EQ(hash_start_document(decoded), hash_start_document(next.value()));
+        decoded.continuation.value().nonces.at(actors.front()) = 18;
+        TEST_REQUIRE(hash_start_document(decoded) != hash_start_document(next.value()));
+        decoded.continuation.value().nonces.at(actors.front()) = 0;
+        TEST_REQUIRE(!verify_start_document(decoded));
         TEST_REQUIRE_EQ(start_mining_state(next.value()).value().stakes.size(), members.size());
         auto& stake        = state.stakes.at(actors.back().to_string());
         stake.release_time = 1;
@@ -607,6 +616,28 @@ namespace {
             return !selected_ids.contains(id);
         });
         TEST_REQUIRE(reserve != all.end());
+
+        const auto saved = state;
+        const auto& departing = selected.validators.front();
+        const IntentEnvelope request { TransactionIntentV2 { .network_id = network,
+                                                             .sender     = departing.actor_id,
+                                                             .receiver   = network,
+                                                             .amount     = "0",
+                                                             .operation  = IntentOperation::StakeExit },
+                                       "" };
+        TEST_REQUIRE(apply_stake_request(state, request, boot_time).has_value());
+        const auto next_time = boot_time + (InactiveEpochs + 1) * EpochMs;
+        mark_active(state, next_time, selected_ids);
+        const auto waiting = derive(second, selected, next_time);
+        TEST_REQUIRE_EQ(identities(waiting), selected_ids);
+        const StakeReleaseCommittees scheduled { selected, waiting };
+        TEST_REQUIRE(release_stakes(state, next_time, &scheduled).empty());
+        TEST_REQUIRE_EQ(state.stakes.at(departing.actor_id.to_string()).release_time, 0ULL);
+        mark_active(state, next_time, all);
+        auto expected = all;
+        expected.erase(departing.validator_id);
+        TEST_REQUIRE_EQ(identities(derive(selected, waiting, next_time)), expected);
+        state = saved;
 
         const auto lost      = *selected_ids.begin();
         auto       remaining = all;

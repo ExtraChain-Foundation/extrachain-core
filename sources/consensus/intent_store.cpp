@@ -450,6 +450,31 @@ namespace ExtraChain::Consensus {
         return dropped;
     }
 
+    std::expected<void, ConsensusError> IntentStore::initialize_continuation_nonces(
+        const std::map<ActorId, std::uint64_t>& nonces) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open())
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        if (!database_->query("BEGIN IMMEDIATE TRANSACTION"))
+            return std::unexpected(ConsensusError::StorageFailure);
+        const auto rollback = [&] {
+            database_->query("ROLLBACK");
+            return std::unexpected(ConsensusError::StorageFailure);
+        };
+        for (const auto& [sender, nonce] : nonces) {
+            if (sender.is_zero() || nonce == 0 || nonce > std::numeric_limits<std::int64_t>::max()
+                || !database_->query("INSERT INTO consensus_intent_nonces(sender, nonce) "
+                                     "SELECT :sender, :nonce WHERE NOT EXISTS "
+                                     "(SELECT 1 FROM consensus_applied_checkpoint)",
+                                     "consensus_intent_nonces",
+                                     { { "sender", sender.to_string() }, { "nonce", std::to_string(nonce) } }))
+                return rollback();
+        }
+        if (!database_->query("COMMIT"))
+            return rollback();
+        return {};
+    }
+
     std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> IntentStore::load_committed_nonces() {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open()) {

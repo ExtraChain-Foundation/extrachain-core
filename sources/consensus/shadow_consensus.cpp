@@ -206,7 +206,7 @@ namespace ExtraChain::Consensus {
                    && (!stored.has_value() || stored.value() == carried.previous_start_document_hash)
                    && local->previous_start_document_hash == carried.previous_start_document_hash
                    && local->previous_final_header_hash == carried.previous_final_header_hash
-                   && local->state == carried.state;
+                   && local.value().state == carried.state && local.value().nonces == carried.nonces;
         }
 #endif
 
