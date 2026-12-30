@@ -320,6 +320,8 @@ BUNDLE="$BUILD_DIR/extrachain-shadow-bundle"
 DAG_AUDIT="$BUILD_DIR/extrachain-dag-audit"
 SHADOW_VERIFY="$SCRIPT_DIR/shadow_verify.py"
 BARRIER="$WORK/barrier"
+# The nodes of a stand keep their voting records with the stand, not in the home folder
+export EXTRACHAIN_VOTING_GUARD_DIR="${EXTRACHAIN_VOTING_GUARD_DIR:-$WORK/voting-guards}"
 PIDS=()
 
 cleanup() {

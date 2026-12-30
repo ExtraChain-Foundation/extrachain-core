@@ -2,6 +2,7 @@
 #include "consensus/mining_state.h"
 #include "consensus_cluster.h"
 #include "network/wire_format.h"
+#include "utils/file_io.h"
 #include "utils/serialization.h"
 
 #include <algorithm>
@@ -387,6 +388,61 @@ namespace {
         TEST_REQUIRE_EQ(next->activation_height, 1ULL);
         TEST_REQUIRE_EQ(next->participants.size(), members.size());
         TEST_REQUIRE(next->continuation->state == MessagePack::serialize(state));
+        {
+            // A validator votes on in the new chain: its voting record stayed when the old files were set aside
+            // Keys of its own: the records of the other members belong to the folders of the other tests
+            std::vector<Participant> voters;
+            std::vector<ActorId>     online;
+            for (std::size_t index = 0; index < members.size(); ++index) {
+                const auto label = "goes-on-" + std::to_string(index);
+                voters.push_back(make_participant(network, label, label, NativeCoinUnits));
+                online.push_back(voters.back().record.actor_id);
+            }
+            const auto                        stopped = make_network(network, voters);
+            const ConsensusCluster::Directory nodes("continuation-voter");
+            const std::filesystem::path       folder = nodes.file("consensus");
+            const ContinuationV1              final_state {
+                             .previous_start_document_hash = hash_start_document(stopped),
+                             .previous_final_header_hash   = std::string(64, 'f'),
+                             .state  = MessagePack::serialize(start_mining_state(stopped).value()),
+                             .nonces = {},
+            };
+            const auto resumed = make_continuation_start(stopped,
+                                                         final_state,
+                                                         online,
+                                                         stopped.activation_dag_section + ShadowSectionInterval,
+                                                         std::string(64, 'b'),
+                                                         10'000,
+                                                         std::string(64, 'a'));
+            TEST_REQUIRE(resumed.has_value());
+            // One of the twelve waits in each committee
+            const auto votes = [](const StartDocumentV1& start, const Participant& member) {
+                const auto sets = start_validator_sets(start);
+                return sets.has_value()
+                       && std::ranges::any_of(sets.value().first.validators, [&](const auto& record) {
+                              return record.validator_id == member.validator_id();
+                          });
+            };
+            const auto voter = std::ranges::find_if(voters, [&](const auto& member) {
+                return votes(stopped, member) && votes(resumed.value(), member);
+            });
+            TEST_REQUIRE(voter != voters.end());
+            OpenConsensus::install(folder, stopped, &*voter);
+            {
+                const auto old_chain = ShadowConsensus::load(folder, network);
+                TEST_REQUIRE(old_chain.has_value());
+                TEST_REQUIRE(old_chain.value()->engine().identity().has_value());
+            }
+            TEST_REQUIRE(
+                FileIo::write_atomic(folder / FinalStateFile, MessagePack::serialize(final_state)).has_value());
+            TEST_REQUIRE(ShadowConsensus::write_start_document(folder, resumed.value()).has_value());
+            for (int start = 0; start < 2; ++start) {
+                const auto new_chain = ShadowConsensus::load(folder, network);
+                TEST_REQUIRE(new_chain.has_value());
+                TEST_REQUIRE(new_chain.value()->engine().identity().has_value());
+            }
+            TEST_REQUIRE(!std::filesystem::exists(folder / FinalStateFile));
+        }
         const auto bytes = MessagePack::serialize(next.value());
         auto decoded = MessagePack::deserialize<StartDocumentV1>(bytes).value();
         TEST_REQUIRE_EQ(decoded.continuation.value().nonces.at(actors.front()), 17ULL);

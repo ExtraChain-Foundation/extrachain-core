@@ -4,9 +4,11 @@
 #include "test_support.h"
 #include "utils/file_io.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sodium.h>
@@ -116,6 +118,75 @@ int main() {
         TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
         TEST_REQUIRE(FileIo::write_private_atomic(marker, before).has_value());
         TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+    });
+
+    tests.run("the record goes on in a continuation of its start, and only for the latest folder", [&] {
+        const ConsensusCluster::Directory nodes("guard-continuation");
+        const ConsensusCluster::Directory guards("guard-continuation-external");
+        set_guard_directory(guards.file("guards"));
+        const auto node = nodes.file("node");
+        fs::create_directories(node);
+        const std::string next_start(64, 'd');
+        const std::string last_start(64, 'e');
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
+        const auto marker = fs::directory_iterator(node)->path();
+        TEST_REQUIRE(VotingGuard::is_local_record(marker.filename().string()));
+        TEST_REQUIRE(!VotingGuard::is_local_record("safety-epoch-1.sqlite"));
+        const auto older = FileIo::read_all(marker).value();
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash)->advance());
+        const auto latest = FileIo::read_all(marker).value();
+
+        // Neither a start that continues another one nor an older folder takes the record
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, next_start, last_start));
+        TEST_REQUIRE(FileIo::write_private_atomic(marker, older).has_value());
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, next_start, start_hash));
+        TEST_REQUIRE(FileIo::write_private_atomic(marker, latest).has_value());
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, next_start, start_hash)->advance());
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, next_start, start_hash)->advance());
+        // The old chain is over for this validator
+        TEST_REQUIRE(!VotingGuard::open(node, network.to_string(), validator, start_hash));
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, last_start, next_start));
+    });
+
+    tests.run("a first start that stopped before its commit starts over", [&] {
+        const ConsensusCluster::Directory nodes("guard-first");
+        const ConsensusCluster::Directory guards("guard-first-external");
+        set_guard_directory(guards.file("guards"));
+        const auto node = nodes.file("node");
+        fs::create_directories(node);
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash));
+        const auto marker   = fs::directory_iterator(node)->path();
+        const auto external = fs::directory_iterator(guards.file("guards"))->path();
+        // The local part is on the disk, the database has nothing yet
+        fs::remove_all(guards.file("guards"));
+        fs::create_directories(guards.file("guards"));
+        TEST_REQUIRE(FileIo::write_atomic(external, "").has_value());
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash)->advance());
+        // Nothing but the empty database
+        fs::remove_all(guards.file("guards"));
+        fs::create_directories(guards.file("guards"));
+        TEST_REQUIRE(FileIo::write_atomic(external, "").has_value());
+        fs::remove(marker);
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash)->advance());
+        TEST_REQUIRE(VotingGuard::open(node, network.to_string(), validator, start_hash)->advance());
+    });
+
+    tests.run("a restart waits for the process that still holds the record", [&] {
+        const ConsensusCluster::Directory nodes("guard-restart");
+        const ConsensusCluster::Directory guards("guard-restart-external");
+        set_guard_directory(guards.file("guards"));
+        const auto node = nodes.file("node");
+        fs::create_directories(node);
+        auto leaving = VotingGuard::open(node, network.to_string(), validator, start_hash);
+        TEST_REQUIRE(leaving);
+        std::thread exit([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            leaving.reset();
+        });
+        const auto  next =
+            VotingGuard::open(node, network.to_string(), validator, start_hash, {}, std::chrono::seconds(20));
+        exit.join();
+        TEST_REQUIRE(next && next->advance());
     });
 
     tests.run("a guard refuses an older copy of the complete node directory", [&] {

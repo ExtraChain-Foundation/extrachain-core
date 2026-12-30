@@ -9,19 +9,27 @@
 
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "extrachain_global.h"
 
 namespace ExtraChain::Consensus {
     class EXTRACHAIN_EXPORT VotingGuard {
     public:
+        // previous_start: the start that this one continues, empty without one. wait: for a process that still
+        // holds the record
         static std::shared_ptr<VotingGuard> open(const std::filesystem::path& directory,
                                                  const std::string&           network,
                                                  const std::string&           validator,
-                                                 const std::string&           start_hash);
+                                                 const std::string&           start_hash,
+                                                 const std::string&           previous_start = {},
+                                                 std::chrono::milliseconds    wait           = {});
+        // The part of the record that stays in the consensus folder when the files of an old chain leave it
+        static bool is_local_record(std::string_view file_name);
         ~VotingGuard();
 
         VotingGuard(const VotingGuard&)            = delete;

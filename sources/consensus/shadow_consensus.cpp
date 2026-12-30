@@ -23,6 +23,7 @@
     #include "consensus/stake_state.h"
 #endif
 #include "consensus/safety_store.h"
+#include "consensus/voting_guard.h"
 #include "consensus/voting_rules.h"
 #include "utils/exc_logs.h"
 #include "utils/exc_utils_base64.h"
@@ -210,6 +211,11 @@ namespace ExtraChain::Consensus {
         }
 #endif
 
+        std::string previous_start_hash(const StartDocumentV1& start) {
+            return start.continuation.has_value() ? start.continuation.value().previous_start_document_hash
+                                                  : std::string();
+        }
+
         // A new start document of the same network (a continuation after a stop) starts a new chain: the
         // files of the old chain have the same names, and the start stops on them. They go into a folder
         // beside them; the keys of the participant stay, because its stake record names them. A folder
@@ -239,7 +245,9 @@ namespace ExtraChain::Consensus {
                 }
                 for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
                     const auto name = entry.path().filename().string();
-                    if (!entry.is_regular_file(error) || name == IdentityFile || name == StartDocumentFile)
+                    // The validator votes on in the new chain, and its record says that this folder is the latest
+                    if (!entry.is_regular_file(error) || name == IdentityFile || name == StartDocumentFile
+                        || VotingGuard::is_local_record(name))
                         continue;
                     std::filesystem::rename(entry.path(), aside / entry.path().filename(), error);
                     if (error) {
@@ -621,7 +629,7 @@ namespace ExtraChain::Consensus {
                                                             epoch_safety_path(directory, current.validators.epoch)),
                                                         proposal_validator,
                                                         current.bootstrap);
-        engine->protect_voting(directory, start_hash);
+        engine->protect_voting(directory, start_hash, previous_start_hash(start.value()));
         const auto initialized = engine->initialize();
         if (!initialized.has_value()) {
             return std::unexpected(initialized.error());
@@ -900,7 +908,10 @@ namespace ExtraChain::Consensus {
             std::make_unique<SafetyStore>(epoch_safety_path(directory_, current.next_validators.epoch)),
             proposal_validator_,
             bootstrap.value());
-        next_engine->protect_voting(directory_, hash_start_document(start_), engine_.get());
+        next_engine->protect_voting(directory_,
+                                    hash_start_document(start_),
+                                    previous_start_hash(start_),
+                                    engine_.get());
         const auto initialized = next_engine->initialize();
         if (!initialized.has_value()) {
             return std::unexpected(initialized.error());

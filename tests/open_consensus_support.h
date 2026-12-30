@@ -12,6 +12,7 @@
 #include "consensus/validator_set.h"
 #include "consensus/vrf.h"
 #include "utils/exc_utils.h"
+#include "voting_guard_folder.h"
 
 // Participants and start documents for tests and stands. Every participant has a seat in every step:
 // the expected seats are the total weight, so each unit of weight is drawn, and a test knows the

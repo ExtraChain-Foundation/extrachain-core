@@ -104,8 +104,10 @@ int main() {
         result ? ++passed : ++failed;
     };
 
-    const auto root =
+    const auto directory =
         std::filesystem::temp_directory_path() / ("extrachain-shadow-epoch-" + Utils::generate_random_hex(8));
+    // The folder of a node is around it, and the voting record of a validator has to be outside of that one
+    const auto root = directory / "consensus";
     std::filesystem::create_directories(root);
     try {
         Actor<KeyPrivate> network;
@@ -528,7 +530,7 @@ int main() {
     }
 
     std::error_code ignored;
-    std::filesystem::remove_all(root, ignored);
+    std::filesystem::remove_all(directory, ignored);
     std::printf("SHADOW EPOCH: %d pass, %d fail\n", passed, failed);
     return failed == 0 ? 0 : 1;
 }

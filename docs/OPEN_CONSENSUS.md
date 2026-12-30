@@ -174,9 +174,16 @@ the local pair first. It commits the external update before it releases a signed
 message. A restart can complete an interrupted external update using the previous
 token. The files do not change any network message or consensus rule.
 
+A restart waits up to 10 seconds for the process that it replaces. A continuation of
+the start document takes the record over, because the local part stays in the consensus
+directory when the files of the old chain leave it. A new start without a continuation
+does not. To move a node to another machine, stop it and move both the data directory
+and its record.
+
 If a record is missing, busy or inconsistent, the node withholds votes, timeout
-votes and proposals. Check the service account, mount, ownership, active process
-and the message `[Shadow] Voting disabled`. Stop the node before restoring a
+votes and proposals. The line `[Shadow] The voting record does not let this node vote`
+in the log gives the reason. Check the service account, mount, ownership and active
+process. Stop the node before restoring a
 consistent, current copy of the complete data directory. Do not mix individual
 safety databases and markers from different backups. Do not remove both records
 to resume voting. A mining replay alone cannot restore the last voting lock.

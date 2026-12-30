@@ -25,6 +25,8 @@
 
 namespace ExtraChain::Consensus {
     namespace {
+        // A node that restarts can meet the process that it replaces, on its way out
+        constexpr auto VotingRecordWait = std::chrono::seconds(10);
 
         std::string vote_slot(const Vote& vote) {
             return fmt::format("{}:{}", vote.view, vote.validator_id);
@@ -76,6 +78,7 @@ namespace ExtraChain::Consensus {
 
     void ConsensusEngine::protect_voting(const std::filesystem::path& directory,
                                          const std::string&           start_hash,
+                                         const std::string&           previous_start,
                                          const ConsensusEngine*       previous) {
         if (previous != nullptr) {
             guard_ = previous->guard_;
@@ -87,14 +90,15 @@ namespace ExtraChain::Consensus {
             guard_ = VotingGuard::open(directory,
                                        validators_.document().network_id.to_string(),
                                        identity_.value().validator_id,
-                                       start_hash);
+                                       start_hash,
+                                       previous_start,
+                                       previous == nullptr ? std::chrono::milliseconds(VotingRecordWait)
+                                                           : std::chrono::milliseconds(0));
         }
         if (!guard_ || guard_failed_.load()) {
             guard_failed_.store(true);
             identity_.reset();
-            eWarning(
-                "[Shadow] Voting disabled: the external voting record is unavailable or does not match this "
-                "profile");
+            eWarning("[Shadow] Voting disabled: this node follows the network and signs nothing");
         }
     }
 

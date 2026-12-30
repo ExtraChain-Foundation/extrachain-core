@@ -53,6 +53,7 @@ namespace ExtraChain::Consensus {
         bool advance_guard();
         void protect_voting(const std::filesystem::path& directory,
                             const std::string&           start_hash,
+                            const std::string&           previous_start,
                             const ConsensusEngine*       previous = nullptr);
 
         std::shared_ptr<VotingGuard> guard_;
