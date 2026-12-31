@@ -595,6 +595,10 @@ namespace ExtraChain::Consensus {
         return std::filesystem::exists(directory / EpochHistoryFile, error) || error;
     }
 
+    std::filesystem::path ShadowConsensus::history_path(const std::filesystem::path& directory) {
+        return directory / EpochHistoryFile;
+    }
+
     bool ShadowConsensus::follows_live(const std::filesystem::path& directory) {
         const auto mark = read_state_start(directory);
         return !mark.has_value() || mark.value().live;

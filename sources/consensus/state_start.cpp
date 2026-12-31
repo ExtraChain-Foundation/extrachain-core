@@ -304,8 +304,19 @@ namespace ExtraChain::Consensus {
         if (state_start_over_ || consensus_ || node_.dag()->mode() != DagMode::Full)
             return false;
         std::error_code error;
-        const bool      unfinished = std::filesystem::exists(unfinished_state_path(), error);
         const bool      known      = ShadowConsensus::has_history(directory_);
+        auto            unfinished = std::filesystem::exists(unfinished_state_path(), error);
+        // It stopped after the last file and before the marker went: the epoch of the history begins after the
+        // state
+        if (unfinished && known) {
+            const auto own  = EpochHistory::load(ShadowConsensus::history_path(directory_));
+            const auto base = node_.dag()->base();
+            if (own.has_value() && base != nullptr
+                && own.value().current().bootstrap.first_dag_section == base->section + 1) {
+                std::filesystem::remove(unfinished_state_path(), error);
+                unfinished = false;
+            }
+        }
         // A node with a history goes on block by block, unless a peer proved how far the network is
         if (!unfinished
             && (known ? !far_ahead_
@@ -335,7 +346,7 @@ namespace ExtraChain::Consensus {
             .began_ms = Utils::current_date_ms() + 2 * MaximumBlockClockDriftMs,
             .began    = std::chrono::steady_clock::now(),
         });
-        if (known) {
+        if (known && !unfinished) {
             state_start_.value().own_epoch = state_start_.value().history.current().validators.epoch;
             eInfo("[Shadow] This node was away since epoch {}: it goes on from the signed state of the network",
                   state_start_.value().own_epoch);
@@ -499,8 +510,21 @@ namespace ExtraChain::Consensus {
     void ConsensusService::ask_for_state() {
         auto&      start = state_start_.value();
         const auto now   = std::chrono::steady_clock::now();
+        if (now < start.not_before) {
+            schedule_state_turn(start.not_before - now);
+            return;
+        }
         if (start.peer.empty()) {
             auto peers = node_.network()->active_full_peers_with_capability(BASE_STATE_CAPABILITY);
+            if (peers.empty()) {
+                schedule_state_turn(AnswerTime);
+                // Without a connection nothing is lost by waiting. A network of older nodes has no states
+                if (node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY).empty())
+                    start.began = now;
+                else if (now - start.began > PatienceOfKnownNode)
+                    leave_state_start("No peer here keeps states");
+                return;
+            }
             std::erase_if(peers, [&](const auto& peer) {
                 return peer == node_.node_identifier() || start.refused.contains(peer)
                        || start.banned.contains(peer);
@@ -609,8 +633,7 @@ namespace ExtraChain::Consensus {
                 start.confirmed.clear();
             }
             if (longer && page.next_after_epoch.has_value()) {
-                if (!state_peer_keeps_pace(bytes))
-                    start.last_from.clear();
+                static_cast<void>(state_peer_keeps_pace(bytes));
             } else {
                 start.confirmed.insert(std::exchange(start.peer, {}));
                 if (start.confirmed.size() >= 2)

@@ -106,6 +106,7 @@ namespace ExtraChain::Consensus {
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
         [[nodiscard]] static bool          has_history(const std::filesystem::path& directory);
+        [[nodiscard]] static std::filesystem::path history_path(const std::filesystem::path& directory);
         // After a start from a signed state the node does not know what it signed before: it votes only in epochs that
         // begin while it follows the live network
         [[nodiscard]] static bool follows_live(const std::filesystem::path& directory);

@@ -1901,7 +1901,14 @@ namespace ExtraChain::Consensus {
 
         const auto initial_height  = consensus_->engine().safety_state().finalized_height;
         auto       expected_height = initial_height + 1;
-        full_sync_page_            = response.proofs.size() == MaximumShadowSyncProofs;
+        // Only while the page is applied: the blocks that come after it one by one are live
+        struct FullPage {
+            bool& flag;
+            ~FullPage() {
+                flag = false;
+            }
+        } const full_page { full_sync_page_ };
+        full_sync_page_ = response.proofs.size() == MaximumShadowSyncProofs;
         // Applying a page took about a second and the next request waited for it; ask now instead.
         const auto pipelined =
             peer_identifier == last_sync_peer_ ? pipelined_sync_height(response, initial_height) : std::nullopt;
