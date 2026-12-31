@@ -54,8 +54,9 @@ A new node:
 | Silence | Five seconds, then the next peer |
 | A second vote by a participant that lost its folder | It votes only in epochs that begin after its state start. A voting record outside of the folder still keeps it silent, as before |
 
-Tested on the stand with eight lying nodes of nine for each of the first seven kinds: every new node reached the right
-state. `tests/base_state_test.cpp` and `tests/shadow_epoch_test.cpp` keep the rest.
+On the stand eight nodes of nine lied, one kind after another: a changed balance, chosen participants, junk, a history
+without its end, an endless state, silence. Every new node reached the right state. `tests/base_state_test.cpp` and
+`tests/shadow_epoch_test.cpp` hold these and the other kinds.
 
 ## What it trusts
 
