@@ -300,6 +300,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/balance_journal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/balance_snapshot.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/base_state.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/thin_history.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/state_start.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/consensus_service.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sources/consensus/light_state.cpp
