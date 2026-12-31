@@ -71,6 +71,73 @@ namespace ExtraChain::Consensus {
 using namespace ConsensusCluster;
 
 namespace {
+    struct SyncCommittee {
+        StartDocumentV1                         start_document;
+        std::vector<OpenConsensus::Participant> members;
+        ValidatorSetView                        validators;
+        EpochBootstrapV1                        bootstrap;
+
+        const StartDocumentV1& start() const {
+            return start_document;
+        }
+        const ValidatorSet& document() const {
+            return validators.document();
+        }
+        const ValidatorSetView& view() const {
+            return validators;
+        }
+        std::size_t size() const {
+            return members.size();
+        }
+        std::size_t leader(std::uint64_t view_number) const {
+            return OpenConsensus::leader(validators, members, view_number);
+        }
+        std::unique_ptr<ConsensusEngine> engine(std::size_t index, const std::filesystem::path& database) const {
+            auto engine = std::make_unique<ConsensusEngine>(validators,
+                                                            members.at(index).identity(),
+                                                            std::make_unique<SafetyStore>(database),
+                                                            ConsensusEngine::ProposalValidator { },
+                                                            bootstrap);
+            TEST_REQUIRE(engine->initialize().has_value());
+            return engine;
+        }
+    };
+
+    SyncCommittee sync_committee(std::string boundary, std::uint64_t epoch_duration = 1ULL << 50) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        constexpr auto Participants = 7;
+        constexpr auto Sortition =
+            SortitionParameters { .expected_seats = 7'500, .quorum_seats = 5'049, .proposal_seats = 26 };
+#else
+        constexpr auto Participants = 4;
+        const auto     Sortition    = OpenConsensus::full_seats(Participants);
+#endif
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        constexpr auto StakeUnits = NativeCoinUnits;
+#else
+        constexpr std::uint64_t StakeUnits = 1;
+#endif
+        const MasterSeed  master { };
+        Actor<KeyPrivate> network;
+        network.generate_from_seed(master, "1-0-network", ActorType::Service);
+        std::vector<OpenConsensus::Participant> members;
+        for (auto index = 0; index < Participants; ++index) {
+            const auto name = std::to_string(index);
+            members.push_back(
+                OpenConsensus::make_participant(network.id(), "1-0-" + name, "node-" + name, StakeUnits));
+        }
+        auto start = OpenConsensus::make_start(network.id(), members, ShadowSectionInterval, std::move(boundary));
+        start.sortition                 = Sortition;
+        start.stake.minimum_stake_units = StakeUnits;
+        start.stake.epoch_duration_ms   = epoch_duration;
+        const auto sets                 = start_validator_sets(start);
+        TEST_REQUIRE(sets.has_value());
+        const auto bootstrap  = make_start_bootstrap(start, sets.value().first);
+        auto       validators = ValidatorSetView::create(sets.value().first);
+        TEST_REQUIRE(validators.has_value());
+        return { std::move(start), std::move(members), std::move(validators.value()), bootstrap };
+    }
+
     class SyncSocket final : public SocketService {
     public:
         SyncSocket(PeerContext& context, const std::string& identifier)
@@ -112,10 +179,8 @@ namespace {
     };
 
     void check_epoch_sync(ExtraChain::Core::ExtraChainNode& node, const std::filesystem::path& directory) {
-        Committee committee(std::vector<std::uint64_t>(4, 1));
-        committee.set_epoch_duration(1);
         auto& dag = *node.dag();
-        committee.set_boundary_root(dag.read_control(SectionId(0)).value().control);
+        const auto committee = sync_committee(dag.read_control(SectionId(0)).value().control, 1);
         const auto start = committee.start();
         const auto path  = directory / "epoch-sync";
         TEST_REQUIRE(ShadowConsensus::write_start_document(path, start).has_value());
@@ -196,7 +261,7 @@ namespace {
                                             .proofs     = proofs.value(),
                                             .batches    = { closing_batch } };
         auto                     source    = std::make_shared<SyncSocket>(*node.network(), "peer");
-        const auto               validator = committee.view().find(committee.id(0))->node_identifier;
+        const auto               validator = committee.members.front().record.node_identifier;
         auto                     other     = std::make_shared<SyncSocket>(*node.network(), validator);
         {
             auto connections = *node.network()->connections();
@@ -279,8 +344,7 @@ int main() {
     const auto boundary = node->dag()->read_control(SectionId(0));
     TEST_REQUIRE(boundary.has_value());
     {
-        Committee committee(std::vector<std::uint64_t>(4, 1));
-        committee.set_boundary_root(boundary.value().control);
+        const auto      committee = sync_committee(boundary.value().control);
         const auto      load = [&](const std::string& name) {
             TEST_REQUIRE(ShadowConsensus::write_start_document(directory / name, committee.start()).has_value());
             auto shadow = ShadowConsensus::load(directory / name, committee.document().network_id);
@@ -374,8 +438,7 @@ int main() {
         // After a gap in the views, one certificate makes several blocks final. A node can already have
         // the batch of one of them, so this block is final before its own proof in the reply. The node
         // must skip this proof and use the later ones. It stopped here, and it lost the rest.
-        Committee committee(std::vector<std::uint64_t>(4, 1));
-        committee.set_boundary_root(boundary.value().control);
+        const auto                                    committee = sync_committee(boundary.value().control);
         Directory                                     stores("final-sync");
         OpenConsensus::MiningTrack                    mining(committee.start());
         std::vector<std::unique_ptr<ConsensusEngine>> validators;
