@@ -378,7 +378,10 @@ namespace ExtraChain::Consensus {
                 fetch.refused.clear();
                 return;
             }
-            fetch.peer = peers[std::hash<std::string> {}(fetch.hash + std::to_string(fetch.epoch)) % peers.size()];
+            // Each new node asks others in another order: all of them asked the same peer for the same epoch
+            fetch.peer     = peers[std::hash<std::string> {}(node_.node_identifier() + std::to_string(fetch.epoch)
+                                                         + std::to_string(fetch.refused.size()))
+                               % peers.size()];
             fetch.download = {};
         }
         fetch.asked = std::chrono::steady_clock::now();
