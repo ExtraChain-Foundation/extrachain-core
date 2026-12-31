@@ -482,6 +482,7 @@ namespace ExtraChain::Consensus {
         node_.post_storage([this] {
             index_base_states();
         });
+        read_history_from_records();
         connections_.emplace_back(node_.network()->socket_activated_event().subscribe(
             [this](const std::string&, const std::string& identifier) {
                 peer_connected(identifier);
@@ -638,6 +639,8 @@ namespace ExtraChain::Consensus {
         relay_fetch_task_.reset();
         relay_fetches_.clear();
         stop_thin_fetch();
+        if (node_.dag() != nullptr)
+            node_.dag()->set_history_reader({});
         if (state_start_task_) {
             state_start_task_->cancel();
         }

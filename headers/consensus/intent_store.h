@@ -77,6 +77,9 @@ namespace ExtraChain::Consensus {
             const std::vector<std::pair<IntentEnvelope, IntentReceipt>>& finalized,
             std::optional<AppliedCheckpoint>                             checkpoint = std::nullopt,
             bool                                                         synced     = true);
+        // Removes some answers of requests that were final before this height and says how many: zero when none is left.
+        // A network of 12 participants adds 6 GB of them a year
+        std::expected<std::uint64_t, ConsensusError>                forget_receipts_before(std::uint64_t height);
         std::expected<std::optional<IntentReceipt>, ConsensusError> receipt(std::string_view intent_hash);
         // The request that took over from this one in the end, or the request itself
         std::expected<std::string, ConsensusError> resolve(std::string_view intent_hash);

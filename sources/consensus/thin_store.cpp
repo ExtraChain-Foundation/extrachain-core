@@ -517,8 +517,12 @@ namespace ExtraChain::Consensus {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fetch.began)
                 .count());
         fetch.timer->cancel();
-        thin_complete_ = true;
+        thin_complete_   = true;
+        const auto until = fetch.until;
+        const bool taken = fetch.taken != 0;
         thin_fetch_.reset();
+        if (taken)
+            index_thin_records(1, until);
     }
 
     void ConsensusService::stop_thin_fetch() {
@@ -526,6 +530,65 @@ namespace ExtraChain::Consensus {
         if (thin_fetch_)
             thin_fetch_->timer->cancel();
         thin_fetch_.reset();
+    }
+
+    std::shared_ptr<const ConsensusService::ThinSections> ConsensusService::thin_sections(std::uint64_t epoch) {
+        constexpr std::size_t KeptInMemory = 8;
+        std::lock_guard       lock(thin_sections_mutex_);
+        if (const auto known = thin_sections_.find(epoch); known != thin_sections_.end())
+            return known->second;
+        const auto file   = FileIo::read_all(thin_folder() / thin_record_name(epoch));
+        const auto plain  = file.has_value() ? Compression::decompress(file.value())
+                                             : std::unexpected(Compression::Error::InvalidInput);
+        const auto record = plain.has_value() ? decode_thin_epoch(plain.value())
+                                              : std::unexpected(ConsensusError::DataUnavailable);
+        if (!record.has_value())
+            return nullptr;
+        auto sections   = std::make_shared<ThinSections>();
+        sections->first = record.value().first_section;
+        sections->last  = record.value().last_section;
+        for (const auto& transaction : record.value().transactions)
+            sections->transactions[transaction.section()].insert(transaction);
+        if (thin_sections_.size() >= KeptInMemory)
+            thin_sections_.erase(thin_sections_.begin());
+        thin_sections_.emplace(epoch, sections);
+        return sections;
+    }
+
+    // The history that users see comes from the records once the blocks are gone
+    void ConsensusService::read_history_from_records() {
+        node_.dag()->set_history_reader([this](const SectionId& section) -> std::optional<std::set<Transaction>> {
+            std::shared_ptr<const EpochHistory> epochs;
+            {
+                std::lock_guard lock(mutex_);
+                if (!consensus_)
+                    return std::nullopt;
+                epochs = consensus_->epochs();
+            }
+            const auto number   = static_cast<std::uint64_t>(section.to_int().value_or(0));
+            const auto sections = thin_sections(epochs->epoch_at_section(number));
+            if (sections == nullptr || number < sections->first || number > sections->last)
+                return std::nullopt;
+            const auto found = sections->transactions.find(section);
+            return found == sections->transactions.end() ? std::set<Transaction> {} : found->second;
+        });
+    }
+
+    // On the storage worker. The rows of the storage proofs go from the index of operations, the transfers stay
+    void ConsensusService::index_thin_records(std::uint64_t first, std::uint64_t until) {
+        auto* index = node_.dag()->chain_index();
+        if (index == nullptr)
+            return;
+        for (auto epoch = first; epoch < until; ++epoch) {
+            const auto sections = thin_sections(epoch);
+            if (sections == nullptr)
+                continue;
+            std::vector<Section> kept;
+            for (const auto& [id, transactions] : sections->transactions)
+                kept.push_back(Section { .id = id, .transactions = transactions, .control = std::nullopt });
+            if (!index->keep_only(SectionId(sections->first), SectionId(sections->last), kept))
+                eWarning("[Shadow] The operations of epoch {} could not be indexed", epoch);
+        }
     }
 
     void ConsensusService::serve_history_file(const BaseStateRequest& request, BaseStateChunk& answer) {

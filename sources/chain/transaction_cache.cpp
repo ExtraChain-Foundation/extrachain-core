@@ -174,19 +174,19 @@ std::vector<TransactionInfo> TransactionCache::resolve(const std::vector<ChainIn
     std::set<std::string>        selected_hashes;
     // Rows of one page often sit in one section, and a section of thousands of balances takes a millisecond to
     // read: each section of the page is read once
-    std::map<SectionId, std::optional<Section>> sections;
+    std::map<SectionId, std::optional<std::set<Transaction>>> sections;
     for (const auto &entry : entries) {
         auto read = sections.find(entry.section_id);
         if (read == sections.end()) {
-            read = sections.emplace(entry.section_id, node->dag()->read_section(entry.section_id)).first;
+            read = sections.emplace(entry.section_id, node->dag()->history_transactions(entry.section_id)).first;
         }
-        const auto &section = read->second;
-        if (!section.has_value()) {
+        const auto &stored = read->second;
+        if (!stored.has_value()) {
             continue;
         }
 
         // The cheap comparisons first: such a section is walked for every row of the page
-        auto matching = std::ranges::find_if(section.value().transactions, [&](const Transaction &transaction) {
+        auto matching = std::ranges::find_if(stored.value(), [&](const Transaction &transaction) {
             return transaction.timestamp() == entry.timestamp
                    && static_cast<int>(transaction.type()) == entry.type
                    && transaction.sender().to_string() == entry.sender
@@ -195,7 +195,7 @@ std::vector<TransactionInfo> TransactionCache::resolve(const std::vector<ChainIn
                    && transaction.amount().to_string() == entry.amount
                    && !selected_hashes.contains(transaction.hash());
         });
-        if (matching == section.value().transactions.end()) {
+        if (matching == stored.value().end()) {
             continue;
         }
 

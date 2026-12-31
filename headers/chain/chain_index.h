@@ -161,6 +161,9 @@ public:
     // Drop all rows. Used by wipe flows.
     void clear();
 
+    // The rows of these sections become those of the given ones: the blocks went, and only a part of them stays
+    bool keep_only(const SectionId &first, const SectionId &last, const std::vector<Section> &kept);
+
     // Commit a partial live-write batch. Used at a clean node stop.
     void flush();
 

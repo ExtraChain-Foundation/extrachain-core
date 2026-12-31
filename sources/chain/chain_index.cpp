@@ -1257,6 +1257,24 @@ void ChainIndex::index_sealed(const Dag &dag, std::stop_token stop) {
     }
 }
 
+bool ChainIndex::keep_only(const SectionId &first, const SectionId &last, const std::vector<Section> &kept) {
+    if (!impl_->db)
+        return false;
+    std::lock_guard<std::mutex> lock(impl_->write_mutex);
+    if (!impl_->flush_write_batch() || !impl_->begin_write_batch())
+        return false;
+    const auto range = fmt::format("section BETWEEN {} AND {}", first.to_string(), last.to_string());
+    bool       done  = impl_->exec(("DELETE FROM tx_index WHERE " + range).c_str())
+                && impl_->exec(("DELETE FROM contract_tx_index WHERE " + range).c_str());
+    for (const auto &section : kept)
+        done = done && impl_->replace_section(section);
+    if (!done) {
+        impl_->rollback_write_batch();
+        return false;
+    }
+    return impl_->flush_write_batch();
+}
+
 void ChainIndex::clear() {
     if (!impl_->db)
         return;

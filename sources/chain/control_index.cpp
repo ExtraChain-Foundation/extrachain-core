@@ -365,6 +365,15 @@ void ControlIndex::clear() {
     impl_->exec("DELETE FROM control_meta WHERE key='sealed_through';DELETE FROM control_index");
 }
 
+void ControlIndex::clear_before(const SectionId &section_id) {
+    if (!impl_->db)
+        return;
+    std::lock_guard lock(impl_->mutex);
+    const auto      statement = "DELETE FROM control_index WHERE section < " + section_id.to_string();
+    if (sqlite3_exec(impl_->db, statement.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK)
+        eWarning("[ControlIndex] old rows could not be removed: {}", sqlite3_errmsg(impl_->db));
+}
+
 void ControlIndex::clear_from(const SectionId &section_id) {
     if (section_id <= SectionId(0)) {
         clear();

@@ -614,6 +614,17 @@ namespace ExtraChain::Consensus {
         std::expected<void, ConsensusError> follow_thin_file(const std::string& bytes);
         void                                finish_thin_fetch();
         void                                stop_thin_fetch();
+        // The requests of an old epoch by section, for the history that users see
+        struct ThinSections {
+            std::uint64_t                              first = 0;
+            std::uint64_t                              last  = 0;
+            std::map<SectionId, std::set<Transaction>> transactions;
+        };
+        std::mutex                                                   thin_sections_mutex_;
+        std::map<std::uint64_t, std::shared_ptr<const ThinSections>> thin_sections_;
+        std::shared_ptr<const ThinSections>                          thin_sections(std::uint64_t epoch);
+        void                                                         read_history_from_records();
+        void index_thin_records(std::uint64_t first, std::uint64_t until);
         // All records before the blocks of this node are here
         bool thin_complete_ = false;
         void                                refuse_thin_peer(std::string_view reason, bool lied);

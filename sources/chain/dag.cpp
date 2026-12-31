@@ -1504,6 +1504,29 @@ void Dag::request_contract_section(const SectionId &section_id) {
     schedule_section_repair(section_id);
 }
 
+void Dag::set_history_reader(HistoryReader reader) {
+    std::lock_guard lock(history_reader_mutex_);
+    history_reader_ = std::move(reader);
+}
+
+std::optional<std::set<Transaction>> Dag::history_transactions(const SectionId &section_id) const {
+    if (auto section = read_section(section_id); section.has_value()) {
+        return std::move(section.value().transactions);
+    }
+    HistoryReader reader;
+    {
+        std::lock_guard lock(history_reader_mutex_);
+        reader = history_reader_;
+    }
+    return reader && section_id < history_floor() ? reader(section_id) : std::nullopt;
+}
+
+void Dag::forget_controls_before(const SectionId &section_id) {
+    if (control_index_) {
+        control_index_->clear_before(section_id);
+    }
+}
+
 std::optional<Section> Dag::read_section(const SectionId &section_id) const {
     try {
         std::shared_lock lock(section_mutex_);

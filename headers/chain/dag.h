@@ -653,6 +653,13 @@ public:
      * @return std::optional<Section> The section if found, or nullopt
      */
     std::optional<Section> read_section(const SectionId &section_id) const;
+    // The transactions of a section, for the history that users see. Of a section whose block is gone, those that its
+    // thinned record keeps
+    using HistoryReader = std::function<std::optional<std::set<Transaction>>(const SectionId &)>;
+    void                                 set_history_reader(HistoryReader reader);
+    std::optional<std::set<Transaction>> history_transactions(const SectionId &section_id) const;
+    // The rows of the controls of sections that are gone
+    void forget_controls_before(const SectionId &section_id);
     // Read at most one frame of history; preserve hot, legacy, then pack precedence.
     std::map<SectionId, Section> read_section_batch(const SectionId &from, const SectionId &to) const;
     // Mutable copies. One at or below last_packed_section() can be newer than the sealed copy.
@@ -985,6 +992,8 @@ private:
     std::string                                  search_control_message_id_;
     // Every request of the last search: all peers answer each of them, and the first answer is enough
     std::set<std::string>                        search_control_requests_;
+    mutable std::mutex                           history_reader_mutex_;
+    HistoryReader                                history_reader_;
     SectionId                                    historical_control_cursor_    = SectionId(-1);
     SectionId                                    latest_audited_control_       = SectionId(-1);
     SectionId                                    pending_audit_next_cursor_    = SectionId(-1);

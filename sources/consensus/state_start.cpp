@@ -207,6 +207,8 @@ namespace ExtraChain::Consensus {
         const auto control = node_.dag()->read_control(SectionId(section));
         if (!control.has_value())
             return;
+        const auto before  = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, node_.dag()->history_floor().to_int().value_or(0)));
         const auto dropped = node_.dag()->drop_history_before(
             { .section = section, .control = control.value().control, .accounts = state.value().accounts });
         if (!dropped.has_value()) {
@@ -226,6 +228,28 @@ namespace ExtraChain::Consensus {
                 archives += std::filesystem::remove(entry.path(), removal) ? 1 : 0;
             }
         }
+        // What the indexes hold of the blocks that went
+        std::uint64_t height = 0;
+        std::uint64_t first  = 1;
+        {
+            std::lock_guard lock(mutex_);
+            if (consensus_) {
+                first             = std::max<std::uint64_t>(1, consensus_->epochs()->epoch_at_section(before + 1));
+                const auto starts = consensus_->epoch_starts_after(epoch - 1, 1);
+                height            = starts.empty() ? 0 : starts.front().bootstrap.activation_height;
+            }
+        }
+        index_thin_records(first, epoch);
+        node_.dag()->forget_controls_before(SectionId(section));
+        std::uint64_t receipts = 0;
+        for (bool more = height != 0; more;) {
+            // A block does not wait for all of them
+            std::lock_guard lock(mutex_);
+            const auto      gone = intent_store_ ? intent_store_->forget_receipts_before(height).value_or(0) : 0;
+            receipts += gone;
+            more = gone != 0;
+        }
+        eLog("[Shadow] {} answers of old requests are gone", receipts);
         eInfo("[Shadow] The chain here begins with epoch {} now: {} packs and {} files of older epochs are gone",
               epoch,
               dropped.value(),

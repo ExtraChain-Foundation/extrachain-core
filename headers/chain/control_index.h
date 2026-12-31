@@ -92,6 +92,8 @@ public:
 
     // Rows below the first changed section stay: the next rebuild writes only the rows from it
     void clear_from(const SectionId &section_id);
+    // The sections before this one are not here any more
+    void clear_before(const SectionId &section_id);
 
     std::uint64_t row_count() const;
     std::uint64_t row_count_at_or_below(const SectionId &section_id) const;

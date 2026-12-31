@@ -736,6 +736,28 @@ namespace ExtraChain::Consensus {
         return {};
     }
 
+    std::expected<std::uint64_t, ConsensusError> IntentStore::forget_receipts_before(std::uint64_t height) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open())
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        // A row is written again when its request becomes final, so the order of the rows is that of the heights
+        const auto rows = database_->select(
+            "SELECT rowid AS place, payload FROM consensus_intent_receipts ORDER BY rowid LIMIT 1000");
+        std::string   last;
+        std::uint64_t gone = 0;
+        for (const auto& row : rows) {
+            const auto receipt = decode<IntentReceipt>(row.at("payload"));
+            if (!receipt.has_value() || receipt.value().consensus_height >= height
+                || receipt.value().consensus_height == 0)
+                break;
+            last = row.at("place");
+            ++gone;
+        }
+        if (!last.empty() && !database_->query("DELETE FROM consensus_intent_receipts WHERE rowid <= " + last))
+            return std::unexpected(ConsensusError::StorageFailure);
+        return gone;
+    }
+
     std::expected<std::optional<IntentReceipt>, ConsensusError> IntentStore::receipt(
         std::string_view intent_hash) {
         std::lock_guard lock(mutex_);
