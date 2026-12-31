@@ -38,6 +38,16 @@
 
 namespace ExtraChain::Consensus {
     namespace {
+        // The manifest of a block that is not checked yet can name any size
+        std::uint64_t real_bytes(const SectionBatchData& batch) {
+            std::uint64_t bytes = 0;
+            for (const auto& [_, section] : batch.sections)
+                bytes += section.size();
+            for (const auto& hash : batch.manifest.transaction_hashes)
+                bytes += hash.size();
+            return bytes;
+        }
+
         // Finalized batches kept whole in the safety store below the applied checkpoint. Older
         // ones keep only their manifest and are rebuilt from the DAG on request; keeping every
         // batch whole duplicated the chain there (5 GB per node per hour with mining proofs).
@@ -4084,9 +4094,9 @@ namespace ExtraChain::Consensus {
             return pending == pending_proposals_.end() || pending->second.header.height <= finalized;
         });
         const auto held_bytes = [&] {
-            std::uint64_t bytes = batch.manifest.payload_bytes;
+            std::uint64_t bytes = real_bytes(batch);
             for (const auto& [_, held] : deferred_batches_)
-                bytes += held.batch.manifest.payload_bytes;
+                bytes += real_bytes(held.batch);
             return bytes;
         };
         while (!deferred_batches_.empty()
@@ -4113,17 +4123,28 @@ namespace ExtraChain::Consensus {
     }
 
     void ConsensusService::keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier) {
-        constexpr std::size_t MaximumOrphanBatches = 8;
-        const auto            now                  = std::chrono::steady_clock::now();
+        // A view brings a block of each validator. With room for eight a restarted node dropped the oldest ones,
+        // which it needed first, and asked for them again 2.5 s later
+        constexpr std::size_t   MaximumOrphanBatches = 48;
+        constexpr std::uint64_t MaximumOrphanBytes   = 32ULL * 1024 * 1024;
+        const auto              now                  = std::chrono::steady_clock::now();
         std::erase_if(orphan_batches_, [&](const auto& entry) {
-            return !pending_proposals_.contains(entry.first)
+            return entry.first == batch.header_hash || !pending_proposals_.contains(entry.first)
                    || now - entry.second.received > std::chrono::minutes(5);
         });
-        if (orphan_batches_.size() >= MaximumOrphanBatches && !orphan_batches_.contains(batch.header_hash)) {
-            const auto oldest = std::ranges::min_element(orphan_batches_, {}, [](const auto& entry) {
-                return entry.second.received;
+        const auto held_bytes = [&] {
+            std::uint64_t bytes = real_bytes(batch);
+            for (const auto& [_, held] : orphan_batches_)
+                bytes += real_bytes(held.batch);
+            return bytes;
+        };
+        while (!orphan_batches_.empty()
+               && (orphan_batches_.size() >= MaximumOrphanBatches || held_bytes() > MaximumOrphanBytes)) {
+            // The chain goes on through the certified ones, so they stay the longest
+            const auto worst = std::ranges::min_element(orphan_batches_, {}, [&](const auto& entry) {
+                return std::pair { consensus_->engine().certified(entry.first), entry.second.received };
             });
-            orphan_batches_.erase(oldest);
+            orphan_batches_.erase(worst);
         }
         orphan_batches_.insert_or_assign(batch.header_hash,
                                          OrphanBatch { .batch    = batch,
