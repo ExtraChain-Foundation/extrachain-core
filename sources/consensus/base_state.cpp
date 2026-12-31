@@ -55,6 +55,9 @@ namespace ExtraChain::Consensus {
             if (transaction.type() != TransactionType::Genesis || transaction.section() != SectionId(0)
                 || transaction.sender() != network || transaction.receiver() != network
                 || transaction.amount() != 0
+                // The old hash joins the time and the note without a mark between them: a digit could move over
+                || transaction.timestamp() < 1'000'000'000'000 || transaction.timestamp() >= 10'000'000'000'000
+                || !transaction.prev_hashs().empty() || transaction.consensus_intent().has_value()
                 || (transaction.hash() != transaction.calculate_hash()
                     && transaction.hash() != transaction.calculate_hash_hex()))
                 return std::nullopt;

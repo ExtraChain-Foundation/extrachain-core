@@ -33,13 +33,22 @@
 // more.
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::string_view StatePrefix      = "base-state-";
-        constexpr std::string_view StateSuffix      = ".msgpack";
-        constexpr std::uint64_t    KeptStates       = 3;
-        constexpr auto             AnswerTime       = std::chrono::seconds(5);
-        constexpr auto             PatienceForState = std::chrono::minutes(10);
+        constexpr std::string_view StatePrefix = "base-state-";
+        constexpr std::string_view StateSuffix = ".msgpack";
+        constexpr std::uint64_t    KeptStates  = 3;
+        constexpr auto             AnswerTime  = std::chrono::seconds(8);
+        // 256 KB in this time is 4 MB a second
+        constexpr auto PauseBetweenParts = std::chrono::milliseconds(60);
+        constexpr auto PauseAfterFailure = std::chrono::minutes(1);
+        constexpr auto LookAgainAfter    = std::chrono::hours(1);
+        // A known node has another way to go on, block by block
+        constexpr auto PatienceOfNewNode   = std::chrono::minutes(10);
+        constexpr auto PatienceOfKnownNode = std::chrono::minutes(2);
+        // 32 KB a second: a page of epochs or a part of the state fits into the time for an answer
+        constexpr std::uint64_t SlowestPeerBytes = 32 * 1024;
+        constexpr std::uint16_t EpochsPerPage    = 16;
         // Fewer epochs are here faster block by block
-        constexpr std::uint64_t EpochsWorthReplay  = 6;
+        constexpr std::uint16_t EpochsWorthReplay  = 6;
         constexpr unsigned      MaximumSilentTurns = 2;
 
         std::optional<std::uint64_t> number_of(const char* text) {
@@ -60,7 +69,8 @@ namespace ExtraChain::Consensus {
 
         std::optional<std::uint64_t> kept_epochs() {
             static const auto kept = number_of(std::getenv("EXC_KEEP_EPOCHS"));
-            return kept.has_value() ? std::optional(std::max(kept.value(), EpochsWorthReplay + 1)) : std::nullopt;
+            return kept.has_value() ? std::optional(std::max<std::uint64_t>(kept.value(), EpochsWorthReplay + 1))
+                                    : std::nullopt;
         }
 
         std::filesystem::path state_path(const std::filesystem::path& directory, std::uint64_t epoch) {
@@ -241,7 +251,7 @@ namespace ExtraChain::Consensus {
                                                       std::string_view        peer_identifier) {
         {
             std::lock_guard lock(mutex_);
-            if (!may_ask(peer_identifier, 1) || !consensus_ || request.protocol_version != ProtocolVersion
+            if (!may_ask(peer_identifier, 4) || !consensus_ || request.protocol_version != ProtocolVersion
                 || request.network_id != consensus_->start().network_id
                 || request.start_document_hash != hash_start_document(consensus_->start()))
                 return;
@@ -279,6 +289,12 @@ namespace ExtraChain::Consensus {
                                 MessageStatus::Response);
     }
 
+    // Written before the first file of the state and removed after the last one. A node that stopped in between
+    // has parts of two chains, and nothing but another state start puts them right
+    std::filesystem::path ConsensusService::unfinished_state_path() const {
+        return directory_ / "state-start.pending";
+    }
+
     bool ConsensusService::state_start_running() {
         if (!state_start_enabled())
             return false;
@@ -287,16 +303,14 @@ namespace ExtraChain::Consensus {
             return true;
         if (state_start_over_ || consensus_ || node_.dag()->mode() != DagMode::Full)
             return false;
-        const auto now   = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                        std::chrono::system_clock::now().time_since_epoch())
-                                                        .count());
-        const bool known = ShadowConsensus::has_history(directory_);
-        // A node that was away for long takes the state as well: it replayed 70 hours of the network in an hour
-        if (known ? ShadowConsensus::epochs_behind(directory_, now) < EpochsWorthReplay
-                  : !node_.dag()->base().has_value() && node_.dag()->current_section() > SectionId(0)) {
-            state_start_over_ = known;
+        std::error_code error;
+        const bool      unfinished = std::filesystem::exists(unfinished_state_path(), error);
+        const bool      known      = ShadowConsensus::has_history(directory_);
+        // A node with a history goes on block by block, unless a peer proved how far the network is
+        if (!unfinished
+            && (known ? !far_ahead_
+                      : node_.dag()->base() == nullptr && node_.dag()->current_section() > SectionId(0)))
             return false;
-        }
         auto network = node_.network_id();
         if (network.is_zero()) {
             const auto installed = ShadowConsensus::installed_network(directory_);
@@ -307,9 +321,9 @@ namespace ExtraChain::Consensus {
         auto document = ShadowConsensus::start_document(directory_, network);
         if (!document.has_value())
             return false;
-        auto history = ShadowConsensus::stage_history(directory_, document.value());
+        auto history = StagedHistory::begin(directory_, document.value());
         if (!history.has_value()) {
-            state_start_over_ = true;
+            state_start_over_ = !unfinished;
             return false;
         }
         auto hash = hash_start_document(document.value());
@@ -318,7 +332,7 @@ namespace ExtraChain::Consensus {
             .hash     = std::move(hash),
             .history  = std::move(history.value()),
             // Block times may run ahead of this clock by the allowed drift
-            .began_ms = now + 2 * MaximumBlockClockDriftMs,
+            .began_ms = Utils::current_date_ms() + 2 * MaximumBlockClockDriftMs,
             .began    = std::chrono::steady_clock::now(),
         });
         if (known) {
@@ -331,8 +345,32 @@ namespace ExtraChain::Consensus {
         return true;
     }
 
-    // A computer that slept for a week wakes up with its consensus running. By the clock alone a network that
-    // stands still looks the same, so the node asks a peer for the epochs after its own first
+    // The node takes the blocks as before. It must not stay between the two ways: without its consensus it would
+    // take sections from any peer
+    void ConsensusService::leave_state_start(std::string_view reason) {
+        std::error_code error;
+        if (std::filesystem::exists(unfinished_state_path(), error)) {
+            auto& start = state_start_.value();
+            eWarning("[Shadow] {}, but this node has parts of a state already: it asks again", reason);
+            start.began = std::chrono::steady_clock::now();
+            start.banned.clear();
+            start.wrong_states.clear();
+            return;
+        }
+        eInfo("[Shadow] {}: this node takes the blocks", reason);
+        state_start_.reset();
+        state_start_over_ = true;
+        far_ahead_        = false;
+        far_look_         = std::chrono::steady_clock::now() + LookAgainAfter;
+        boost::asio::post(node_.serial_executor(), [this] {
+            node_.activate_consensus();
+            node_.dag()->start_check();
+        });
+    }
+
+    // A node that was away for long, also a computer that slept with its consensus running: it replayed 70 hours
+    // of the network in an hour. By the clock alone a network that stands still looks the same, so a peer has to
+    // show the epochs first, and until then nothing changes here
     void ConsensusService::look_far_ahead() {
         const auto now = std::chrono::steady_clock::now();
         if (!state_start_enabled() || !consensus_ || node_.dag()->mode() != DagMode::Full
@@ -356,7 +394,7 @@ namespace ExtraChain::Consensus {
                 .network_id          = consensus_->start().network_id,
                 .start_document_hash = hash_start_document(consensus_->start()),
                 .after_epoch         = current.validators.epoch,
-                .maximum_entries     = static_cast<std::uint16_t>(MaximumBootstrapEntries),
+                .maximum_entries     = EpochsWorthReplay,
             },
             MessageType::ConsensusBootstrapRequest,
             far_look_peer_,
@@ -369,17 +407,21 @@ namespace ExtraChain::Consensus {
             return;
         far_look_peer_.clear();
         if (page.after_epoch != consensus_->epochs()->current().validators.epoch
-            || page.entries.size() < EpochsWorthReplay || page.entries.size() > MaximumBootstrapEntries)
+            || page.entries.size() != EpochsWorthReplay)
             return;
-        auto history = ShadowConsensus::stage_history(directory_, consensus_->start());
-        if (!history.has_value()
-            || !ShadowConsensus::extend_history(consensus_->start(), history.value(), page.entries).has_value())
+        auto history = StagedHistory::begin(directory_, consensus_->start());
+        if (!history.has_value() || !history.value().take(consensus_->start(), page.entries).has_value())
             return;
-        eInfo("[Shadow] The network is {} epochs ahead of this node: it starts again from the signed state",
-              page.entries.size());
+        eInfo(
+            "[Shadow] The network is {} epochs ahead of this node or more: it starts again from the signed state",
+            page.entries.size());
         boost::asio::post(node_.serial_executor(), [this] {
             deactivate();
-            state_start_over_ = false;
+            {
+                std::lock_guard again(mutex_);
+                state_start_over_ = false;
+                far_ahead_        = true;
+            }
             node_.activate_consensus();
         });
     }
@@ -390,14 +432,30 @@ namespace ExtraChain::Consensus {
             return;
         auto&      start = state_start_.value();
         const auto now   = std::chrono::steady_clock::now();
-        if (!start.peer.empty()) {
-            if (now - start.asked < AnswerTime)
+        if (now < start.not_before) {
+            schedule_state_turn(start.not_before - now);
+            return;
+        }
+        if (!start.peer.empty() && start.waiting) {
+            if (const auto left = AnswerTime - (now - start.asked);
+                left > std::chrono::steady_clock::duration::zero()) {
+                schedule_state_turn(left);
                 return;
-            // Its limit of requests can drop one in the middle of a large state
+            }
+            // The limit of requests of an honest peer can drop one in the middle of a large state
             if (start.download.next_offset() == 0 || ++start.silent > MaximumSilentTurns)
                 refuse_state_peer("no answer");
         }
         ask_for_state();
+    }
+
+    void ConsensusService::schedule_state_turn(std::chrono::steady_clock::duration delay) {
+        if (!state_start_task_)
+            state_start_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
+                drive_state_start();
+            });
+        state_start_task_->schedule_after(std::chrono::duration_cast<std::chrono::milliseconds>(delay)
+                                          + std::chrono::milliseconds(1));
     }
 
     void ConsensusService::refuse_state_peer(std::string_view reason) {
@@ -405,6 +463,7 @@ namespace ExtraChain::Consensus {
         eWarning("[Shadow] The state start leaves peer {}: {}", start.peer.substr(0, 8), reason);
         start.refused.insert(std::exchange(start.peer, {}));
         start.silent   = 0;
+        start.waiting  = false;
         start.download = {};
     }
 
@@ -414,14 +473,32 @@ namespace ExtraChain::Consensus {
         refuse_state_peer(reason);
     }
 
+    // The end of the history is open again: the network went on, or the peers that knew no later epoch hid it
+    void ConsensusService::reopen_state_history() {
+        auto& start        = state_start_.value();
+        start.history_done = false;
+        start.download     = {};
+        start.confirmed.clear();
+    }
+
+    // False: this peer sends so little at a time that a hundred like it would hold the node for days
+    bool ConsensusService::state_peer_keeps_pace(std::size_t bytes) {
+        auto&      start   = state_start_.value();
+        const auto elapsed = std::chrono::steady_clock::now() - start.peer_since;
+        start.peer_bytes += bytes;
+        if (elapsed < 2 * AnswerTime
+            || start.peer_bytes
+                       / static_cast<std::uint64_t>(
+                           std::chrono::duration_cast<std::chrono::seconds>(elapsed).count())
+                   >= SlowestPeerBytes)
+            return true;
+        refuse_state_peer("it is too slow");
+        return false;
+    }
+
     void ConsensusService::ask_for_state() {
-        // A silent peer costs this time and not the turn of the watchdog
-        if (!state_start_task_)
-            state_start_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
-                drive_state_start();
-            });
-        state_start_task_->schedule_after(AnswerTime + std::chrono::milliseconds(50));
-        auto& start = state_start_.value();
+        auto&      start = state_start_.value();
+        const auto now   = std::chrono::steady_clock::now();
         if (start.peer.empty()) {
             auto peers = node_.network()->active_full_peers_with_capability(BASE_STATE_CAPABILITY);
             std::erase_if(peers, [&](const auto& peer) {
@@ -441,34 +518,37 @@ namespace ExtraChain::Consensus {
             const auto fresh = std::ranges::find_if(peers, [&](const auto& peer) {
                 return !start.confirmed.contains(peer);
             });
-            if (!start.history_done && !start.confirmed.empty() && fresh == peers.end())
+            if (!start.history_done && !start.confirmed.empty() && !peers.empty() && fresh == peers.end())
                 start.history_done = true;
             if (peers.empty()) {
-                if (start.refused.empty() && start.banned.empty())
-                    return;
-                start.refused.clear();
+                schedule_state_turn(AnswerTime);
                 // Lies come fast: counted in rounds, seven liars around a new node used up its patience in a
                 // second
-                if (std::chrono::steady_clock::now() - start.began > PatienceForState) {
-                    eWarning("[Shadow] No peer gives a state that holds: this node takes the whole chain");
-                    state_start_.reset();
-                    state_start_over_ = true;
+                if (now - start.began > (start.own_epoch != 0 ? PatienceOfKnownNode : PatienceOfNewNode)) {
+                    leave_state_start("No peer gives a state that holds");
+                    return;
                 }
+                start.refused.clear();
+                reopen_state_history();
                 return;
             }
-            start.peer = !start.history_done && fresh != peers.end() ? *fresh : peers.front();
+            start.peer       = !start.history_done && fresh != peers.end() ? *fresh : peers.front();
+            start.peer_since = now;
+            start.peer_bytes = 0;
         }
-        start.asked = std::chrono::steady_clock::now();
+        start.asked   = now;
+        start.waiting = true;
+        schedule_state_turn(AnswerTime);
         if (!start.history_done) {
             eLog("[Shadow] State start: peer {} is asked for the epochs after {}",
                  start.peer.substr(0, 8),
-                 start.history.current().validators.epoch);
+                 start.history.ask_after());
             send_to_peer(
                 ShadowBootstrapRequest {
                     .network_id          = start.document.network_id,
                     .start_document_hash = start.hash,
-                    .after_epoch         = start.history.current().validators.epoch,
-                    .maximum_entries     = static_cast<std::uint16_t>(MaximumBootstrapEntries),
+                    .after_epoch         = start.history.ask_after(),
+                    .maximum_entries     = EpochsPerPage,
                 },
                 MessageType::ConsensusBootstrapRequest,
                 start.peer,
@@ -479,6 +559,7 @@ namespace ExtraChain::Consensus {
         // refused because the account came later than its answer
         if (!node_.actor_index()->read_actor(start.document.network_id, ActorGetType::Request).has_value()) {
             start.peer.clear();
+            start.waiting = false;
             return;
         }
         eLog("[Shadow] State start: peer {} is asked for the state before epoch {} from byte {}",
@@ -498,105 +579,137 @@ namespace ExtraChain::Consensus {
     }
 
     void ConsensusService::accept_state_history(const BootstrapHistoryPageV1& page,
-                                                std::string_view              peer_identifier) {
+                                                std::string_view              peer_identifier,
+                                                std::size_t                   bytes) {
         std::lock_guard lock(mutex_);
-        if (!state_start_.has_value() || state_start_.value().history_done
+        if (!state_start_.has_value() || state_start_.value().history_done || !state_start_.value().waiting
             || state_start_.value().peer != peer_identifier)
             return;
         auto& start = state_start_.value();
+        // The late answer to an earlier question
+        if (page.after_epoch != start.history.ask_after())
+            return;
+        start.waiting = false;
         if (page.network_id != start.document.network_id || page.start_document_hash != start.hash
-            || page.after_epoch != start.history.current().validators.epoch
-            || page.entries.size() > MaximumBootstrapEntries) {
-            refuse_state_peer("a page of another history");
-        } else if (!page.entries.empty()
-                   && !ShadowConsensus::extend_history(start.document, start.history, page.entries).has_value()) {
+            || page.entries.size() > EpochsPerPage) {
+            ban_state_peer("a page of another history");
+        } else if (const auto step = start.history.take(start.document, page.entries); !step.has_value()) {
+            // The page begins with the last start that is proven here, so what it contradicts is itself
             ban_state_peer("a start of an epoch that the epoch before it does not prove");
-        } else if (!page.next_after_epoch.has_value() || page.entries.empty()) {
-            if (!page.entries.empty())
+        } else {
+            const bool longer =
+                step.value() == StagedHistory::Step::Extended || step.value() == StagedHistory::Step::Replaced;
+            if (step.value() == StagedHistory::Step::Replaced && !start.last_from.empty()) {
+                eWarning("[Shadow] Peer {} sent a last start that a later one proves false",
+                         start.last_from.substr(0, 8));
+                start.banned.insert(start.last_from);
+            }
+            if (longer) {
                 start.last_from = start.peer;
-            start.confirmed.insert(std::exchange(start.peer, {}));
-            if (start.confirmed.size() >= 2)
-                start.history_done = true;
+                start.confirmed.clear();
+            }
+            if (longer && page.next_after_epoch.has_value()) {
+                if (!state_peer_keeps_pace(bytes))
+                    start.last_from.clear();
+            } else {
+                start.confirmed.insert(std::exchange(start.peer, {}));
+                if (start.confirmed.size() >= 2)
+                    start.history_done = true;
+            }
         }
         if (start.history_done
             && (start.history.size() < 2
                 || (start.own_epoch != 0
                     && start.history.current().validators.epoch < start.own_epoch + EpochsWorthReplay))) {
-            eInfo("[Shadow] The network is in epoch {}: this node takes its blocks",
-                  start.history.current().validators.epoch);
-            state_start_.reset();
-            state_start_over_ = true;
-            return;
+            leave_state_start(fmt::format("The network is in epoch {}", start.history.current().validators.epoch));
+            if (!state_start_.has_value())
+                return;
         }
         ask_for_state();
     }
 
     void ConsensusService::receive_base_state_chunk(BaseStateChunk chunk, std::string_view peer_identifier) {
         std::lock_guard lock(mutex_);
-        if (!state_start_.has_value() || !state_start_.value().history_done
+        if (!state_start_.has_value() || !state_start_.value().history_done || !state_start_.value().waiting
             || state_start_.value().peer != peer_identifier)
             return;
         auto& start = state_start_.value();
+        // The late answer to a part that was asked for twice, or to an earlier question
+        if (chunk.epoch != start.history.current().validators.epoch
+            || chunk.offset != start.download.next_offset())
+            return;
+        start.waiting = false;
         if (chunk.protocol_version != ProtocolVersion || chunk.network_id != start.document.network_id
-            || chunk.start_document_hash != start.hash
-            || chunk.epoch != start.history.current().validators.epoch) {
-            refuse_state_peer("a part of another state");
+            || chunk.start_document_hash != start.hash) {
+            ban_state_peer("a part of another state");
         } else if (chunk.size == 0) {
-            // The next epoch may have begun since its answer about the history
             refuse_state_peer("it does not have the state");
         } else if (start.wrong_states.contains(chunk.hash)) {
             // A hundred identities with one false state cost one download
             ban_state_peer("a state that another peer sent already, and it did not hold");
-        } else if (chunk.offset != start.download.next_offset()) {
-            // The late answer to a part that was asked for twice
-            return;
         } else if (!start.download.add(chunk)) {
-            refuse_state_peer("a part that does not continue the state");
-        } else if (start.silent = 0; start.download.complete()) {
-            const auto bytes = start.download.take();
-            if (!bytes.has_value()) {
-                // The hash may be the one of the right state: it says nothing of the other peers that name it
-                ban_state_peer("bytes that do not have the hash it named");
-                ask_for_state();
+            ban_state_peer("a part that does not continue the state");
+        } else if (start.silent = 0; !start.download.complete()) {
+            // A state of a million accounts is a hundred parts: they come at the pace a participant can serve
+            if (state_peer_keeps_pace(chunk.bytes.size())) {
+                schedule_state_turn(
+                    std::max(std::chrono::steady_clock::duration::zero(),
+                             PauseBetweenParts - (std::chrono::steady_clock::now() - start.asked)));
                 return;
             }
-            const auto state  = decode_base_state(bytes.value());
-            const auto starts = start.history.after(start.history.current().validators.epoch - 2, 1);
-            if (!starts.has_value() || starts.value().empty())
-                return;
-            auto checked = state.has_value() ? verify_base_state(state.value(),
-                                                                 start.document,
-                                                                 starts.value().front(),
-                                                                 start.history.current(),
-                                                                 genesis_check())
-                                             : std::unexpected(state.error());
-            if (checked.has_value()) {
-                // After a failure the next turn of the watchdog asks again: the account of the network may still
-                // come
-                static_cast<void>(install_base_state(checked.value()));
-                return;
-            } else if (checked.error() == ConsensusError::InvalidValidatorSet) {
-                // The state is right and the last start of the history is not: its sender chose the next
-                // participants
-                eWarning("[Shadow] Peer {} sent a start of epoch {} with participants that the stakes do not give",
-                         start.last_from.substr(0, 8),
-                         start.history.current().validators.epoch);
-                auto history = ShadowConsensus::stage_history(directory_, start.document);
-                if (!history.has_value())
-                    return;
-                start.history = std::move(history.value());
-                start.banned.insert(std::exchange(start.last_from, {}));
-                start.confirmed.clear();
-                start.history_done = false;
-                start.download     = {};
-                start.peer.clear();
-            } else {
-                start.wrong_states.insert(chunk.hash);
-                ban_state_peer(fmt::format("a state that its signed roots do not confirm (error {})",
-                                           std::to_underlying(checked.error())));
-            }
+        } else if (check_downloaded_state(chunk.hash)) {
+            return;
         }
         ask_for_state();
+    }
+
+    // True: the state is in, or it waits for this node
+    bool ConsensusService::check_downloaded_state(const std::string& hash) {
+        auto&      start = state_start_.value();
+        const auto bytes = start.download.take();
+        if (!bytes.has_value()) {
+            // The hash may be the one of the right state: it says nothing of the other peers that name it
+            ban_state_peer("bytes that do not have the hash it named");
+            return false;
+        }
+        const auto state   = decode_base_state(bytes.value());
+        const auto checked = state.has_value() ? verify_base_state(state.value(),
+                                                                   start.document,
+                                                                   start.history.before().value(),
+                                                                   start.history.current(),
+                                                                   genesis_check())
+                                               : std::unexpected(state.error());
+        if (checked.has_value()) {
+            if (!install_base_state(checked.value())) {
+                // A full disk, for example: the epoch may be another one after the pause
+                start.peer.clear();
+                start.not_before = std::chrono::steady_clock::now() + PauseAfterFailure;
+                reopen_state_history();
+                schedule_state_turn(PauseAfterFailure);
+            }
+            return true;
+        }
+        if (checked.error() != ConsensusError::InvalidValidatorSet) {
+            start.wrong_states.insert(hash);
+            ban_state_peer(fmt::format("a state that its signed roots do not confirm (error {})",
+                                       std::to_underlying(checked.error())));
+            return false;
+        }
+        // The state is right and the last start of the history is not: its sender chose the next participants
+        eWarning("[Shadow] Peer {} sent a start of epoch {} with participants that the stakes do not give",
+                 start.last_from.substr(0, 8),
+                 start.history.current().validators.epoch);
+        if (!start.last_from.empty())
+            start.banned.insert(std::exchange(start.last_from, {}));
+        start.peer.clear();
+        auto history = StagedHistory::begin(directory_, start.document);
+        if (!history.has_value()) {
+            start.not_before = std::chrono::steady_clock::now() + PauseAfterFailure;
+        } else {
+            start.history = std::move(history.value());
+        }
+        reopen_state_history();
+        return false;
     }
 
     bool ConsensusService::install_base_state(const CheckedBaseState& state) {
@@ -604,12 +717,12 @@ namespace ExtraChain::Consensus {
         const auto& header = state.end.finalized_proposal.header;
         const auto  failed = [&](std::string_view reason) {
             eWarning("[Shadow] The state at height {} is not in yet: {}", header.height, reason);
-            start.peer.clear();
-            start.download = {};
             return false;
         };
         if (node_.network_id().is_zero())
             node_.actor_index()->set_network_id(start.document.network_id);
+        if (!FileIo::write_atomic(unfinished_state_path(), std::to_string(header.height)).has_value())
+            return failed("the disk takes nothing");
         const auto adopted = node_.dag()->adopt_base_state(state);
         if (!adopted.has_value())
             return failed(adopted.error());
@@ -624,8 +737,10 @@ namespace ExtraChain::Consensus {
                         .has_value())
                 return failed("the nonces could not be stored");
         }
-        if (!ShadowConsensus::adopt_history(directory_, start.began_ms).has_value())
+        if (!start.history.adopt(start.began_ms).has_value())
             return failed("the epochs could not be stored");
+        std::error_code error;
+        std::filesystem::remove(unfinished_state_path(), error);
         eInfo("[Shadow] The state at height {} (section {}, epoch {}) is in after {} ms: {} accounts",
               header.height,
               header.dag_section,
@@ -635,6 +750,7 @@ namespace ExtraChain::Consensus {
               state.balances.size());
         state_start_.reset();
         state_start_over_ = true;
+        far_ahead_        = false;
         boost::asio::post(node_.serial_executor(), [this] {
             node_.activate_consensus();
             node_.dag()->start_check();

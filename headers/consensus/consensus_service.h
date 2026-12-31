@@ -520,7 +520,7 @@ namespace ExtraChain::Consensus {
         struct StateStart {
             StartDocumentV1                       document;
             std::string                           hash;
-            EpochHistory                          history;
+            StagedHistory                          history;
             std::uint64_t                         began_ms = 0;
             // The last epoch of a node that was away, zero for a new one
             std::uint64_t                         own_epoch = 0;
@@ -530,6 +530,13 @@ namespace ExtraChain::Consensus {
             // The one that was asked last, empty when no answer is due
             std::string                           peer {};
             std::chrono::steady_clock::time_point asked {};
+            // No answer is due between two parts of a state
+            bool                                  waiting = false;
+            // When this peer got its turn, and what it sent since
+            std::chrono::steady_clock::time_point peer_since {};
+            std::uint64_t                         peer_bytes = 0;
+            // After a failure of this computer
+            std::chrono::steady_clock::time_point not_before {};
             // Peers that knew no later epoch, and peers that did not answer or had nothing
             std::set<std::string> confirmed {};
             std::set<std::string> refused {};
@@ -563,6 +570,17 @@ namespace ExtraChain::Consensus {
         std::chrono::steady_clock::time_point far_look_ {};
         std::string                           far_look_peer_;
         void                                  look_far_ahead();
+        // A peer proved that the network is many epochs ahead
+        bool                                far_ahead_ = false;
+        [[nodiscard]] std::filesystem::path unfinished_state_path() const;
+        void                                leave_state_start(std::string_view reason);
+        void                                schedule_state_turn(std::chrono::steady_clock::duration delay);
+        void                                reopen_state_history();
+        [[nodiscard]] bool                  state_peer_keeps_pace(std::size_t bytes);
+        [[nodiscard]] bool                  check_downloaded_state(const std::string& hash);
+        // After a state start: whether the node followed the live network already
+        bool                                state_start_live_ = true;
+        bool                                full_sync_page_   = false;
         void accept_far_look(const BootstrapHistoryPageV1& page, std::string_view peer_identifier);
         void                      store_base_state(EndedState& ended);
         [[nodiscard]] GenesisCheck genesis_check() const;
@@ -571,7 +589,9 @@ namespace ExtraChain::Consensus {
         void                       refuse_state_peer(std::string_view reason);
         // For the rest of this state start: its answer was false, not late
         void ban_state_peer(std::string_view reason);
-        void accept_state_history(const BootstrapHistoryPageV1& page, std::string_view peer_identifier);
+        void accept_state_history(const BootstrapHistoryPageV1& page,
+                                  std::string_view              peer_identifier,
+                                  std::size_t                   bytes);
         [[nodiscard]] bool install_base_state(const CheckedBaseState& state);
         // By the header of a certified block. Its root is already checked.
         mutable std::map<std::string, SharedMiningState> staged_mining_;

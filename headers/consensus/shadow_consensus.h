@@ -53,6 +53,49 @@ namespace ExtraChain::Consensus {
         std::string_view bytes,
         const ActorId&   network_id);
 
+    // The starts of all epochs that a node takes from peers it does not trust, each one proven by the one before it.
+    // They wait in a file beside the consensus files until the state is in.
+    class EXTRACHAIN_EXPORT StagedHistory {
+    public:
+        enum class Step : std::uint8_t {
+            Nothing,
+            // The same last start as here, and no later one
+            Same,
+            // Another version of the last start. Only a later start or the state can tell which one is true
+            Disputed,
+            Extended,
+            // A later start proves that the last one here was false
+            Replaced
+        };
+
+        // From the epochs this node checked itself, or from the start document
+        static std::expected<StagedHistory, ConsensusError> begin(const std::filesystem::path& directory,
+                                                                  const StartDocumentV1&       start);
+        [[nodiscard]] const EpochStartV1&                current() const noexcept;
+        // Nothing while there is only the first epoch
+        [[nodiscard]] const std::optional<EpochStartV1>& before() const noexcept;
+        [[nodiscard]] std::size_t                        size() const noexcept;
+        // Nobody proves the participants of the next epoch in the last start, so a page brings that start once more
+        [[nodiscard]] std::uint64_t                      ask_after() const noexcept;
+        // An error: the page contradicts itself or what is proven here
+        std::expected<Step, ConsensusError>              take(const StartDocumentV1&    start,
+                                                              std::vector<EpochStartV1> entries);
+        // From here on ShadowConsensus::load() goes on with the last start
+        std::expected<void, ConsensusError>              adopt(std::uint64_t began_ms);
+
+    private:
+        StagedHistory() = default;
+        std::expected<void, ConsensusError> write(const std::vector<EpochStartV1>& entries, bool replace_current);
+
+        std::filesystem::path       directory_;
+        std::optional<EpochStartV1> before_;
+        EpochStartV1                current_;
+        std::size_t                 count_ = 0;
+        // Where the last start begins in the file, and where the file ends
+        std::uint64_t               last_offset_ = 0;
+        std::uint64_t               end_         = 0;
+    };
+
     class EXTRACHAIN_EXPORT ShadowConsensus {
     public:
         // The start document of the network, from Core or the profile's start.msgpack.
@@ -62,22 +105,11 @@ namespace ExtraChain::Consensus {
             const std::filesystem::path&       directory,
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
-        // A node that starts from a signed state follows the starts of the epochs only, each one checked against
-        // the one before it from the start document on. They wait beside the consensus files until the state is
-        // in.
-        static std::expected<EpochHistory, ConsensusError> stage_history(const std::filesystem::path& directory,
-                                                                         const StartDocumentV1&       start);
-        static std::expected<void, ConsensusError>         extend_history(const StartDocumentV1&    start,
-                                                                          EpochHistory&             history,
-                                                                          std::vector<EpochStartV1> entries);
-        // From here on load() goes on with the last staged epoch. `began_ms` is the time when the state start
-        // began: what this participant signed before it is not known here, so it votes only in the epochs that
-        // begin later
-        static std::expected<void, ConsensusError> adopt_history(const std::filesystem::path& directory,
-                                                                 std::uint64_t                began_ms);
         [[nodiscard]] static bool          has_history(const std::filesystem::path& directory);
-        // How many epochs the network may have finished since the last one here, by this clock
-        [[nodiscard]] static std::uint64_t epochs_behind(const std::filesystem::path& directory, std::uint64_t now_ms);
+        // After a start from a signed state the node does not know what it signed before: it votes only in epochs that
+        // begin while it follows the live network
+        [[nodiscard]] static bool follows_live(const std::filesystem::path& directory);
+        static void               mark_live(const std::filesystem::path& directory);
         // A pinned start whose network and commitment match any existing profile state.
         static std::expected<StartDocumentV1, ConsensusError> pinned_profile_start(
             const std::filesystem::path& directory, const ActorId& network_id);

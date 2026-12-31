@@ -54,6 +54,8 @@ public:
     bool erase_range(const SectionId &from, const SectionId &to);
     bool erase_from(const SectionId &from);
     bool clear();
+    // What was committed so far survives a power loss after this
+    bool make_durable();
 
 private:
     struct Impl;

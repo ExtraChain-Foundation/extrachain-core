@@ -533,11 +533,15 @@ int main() {
             const auto recorded = shadow.value()->epoch_starts();
             const auto entries  = std::vector<EpochStartV1>(recorded.begin() + 1, recorded.end());
             const auto lost     = directory / "lost" / "consensus";
+            using Step          = StagedHistory::Step;
             OpenConsensus::install(lost, start, &participants[1]);
             const auto takes = [&](const std::vector<EpochStartV1>& sent) {
-                auto history = ShadowConsensus::stage_history(lost, start);
-                return history.has_value()
-                       && ShadowConsensus::extend_history(start, history.value(), sent).has_value();
+                auto history = StagedHistory::begin(lost, start);
+                return history.has_value() && history.value().take(start, sent).has_value();
+            };
+            const auto part = [&](std::size_t from, std::size_t to) {
+                return std::vector<EpochStartV1>(entries.begin() + static_cast<std::ptrdiff_t>(from),
+                                                 entries.begin() + static_cast<std::ptrdiff_t>(to));
             };
             check("a new node follows the starts of the epochs", entries.size() > 5 && takes(entries));
             auto changed = entries;
@@ -546,35 +550,68 @@ int main() {
             changed = entries;
             std::swap(changed[2], changed[3]);
             check("it refuses epochs in another order", !takes(changed));
-            check("it refuses a history that begins later",
-                  !takes(std::vector<EpochStartV1>(entries.begin() + 1, entries.end())));
+            check("it refuses a history that begins later", !takes(part(1, entries.size())));
             changed = entries;
             changed[4].next_validators.validators.front().weight += 1;
             check("it refuses participants that the next epoch does not have", !takes(changed));
-            changed                                                                     = entries;
+            changed = entries;
             changed[4].previous_end.value().finalized_proposal.state.account_state_root = "another";
             check("it refuses an end of an epoch with another state", !takes(changed));
             changed = entries;
             changed[4].previous_end.value().decision_certificate.signatures.pop_back();
             check("it refuses an end of an epoch with a signature less", !takes(changed));
 
-            check("the staged epochs are no history yet", takes(entries) && !ShadowConsensus::has_history(lost));
-            const auto began = entries.back().bootstrap.start_time_ms;
-            const auto epoch = entries.back().validators.epoch;
-            const auto votes = [&](std::uint64_t began_ms) {
-                std::filesystem::remove(lost / "epoch-history.msgpack");
-                std::filesystem::remove(lost / ("safety-epoch-" + std::to_string(epoch) + ".sqlite"));
-                if (!takes(entries) || !ShadowConsensus::adopt_history(lost, began_ms).has_value())
-                    throw std::runtime_error("the epochs were not taken");
+            // Nobody signed the next participants in the last start of a page. The peer that made them up came first,
+            // and every honest one after it seemed to lie
+            {
+                auto history = StagedHistory::begin(lost, start).value();
+                auto false_page = part(0, 4);
+                false_page.back().next_validators.validators.front().weight += 1;
+                check("a page with a false last start looks like any other",
+                      history.take(start, false_page) == Step::Extended);
+                check("the next page begins with the last start once more",
+                      history.ask_after() + 1 == false_page.back().validators.epoch);
+                check("another version of the last start alone proves nothing",
+                      history.take(start, part(3, 4)) == Step::Disputed
+                          && history.take(start, { false_page.back() }) == Step::Same
+                          && history.take(start, {}) == Step::Nothing);
+                check("a later start proves the last one false",
+                      history.take(start, part(3, entries.size())) == Step::Replaced
+                          && history.size() == recorded.size()
+                          && hash_validator_set(history.current().next_validators)
+                                 == hash_validator_set(entries.back().next_validators));
+                check("pages in turn give the same epochs", [&] {
+                    auto paged = StagedHistory::begin(lost, start).value();
+                    for (std::size_t from = 0; from < entries.size(); from += 2)
+                        if (paged.take(start, part(from == 0 ? 0 : from - 1, std::min(from + 2, entries.size())))
+                            != Step::Extended)
+                            return false;
+                    return paged.adopt(1).has_value();
+                }());
+                std::ifstream     file(lost / "epoch-history.msgpack", std::ios::binary);
+                const std::string bytes { std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>() };
+                check("the file is the one of a node that saw all epochs", bytes == MessagePack::serialize(recorded));
+            }
+            check("a history is taken once", [&] {
+                auto again = StagedHistory::begin(lost, start);
+                return again.has_value() && again.value().size() == recorded.size()
+                       && !again.value().adopt(1).has_value();
+            }());
+
+            // The clock of the computer says 1970, and the epoch began long after that: still no vote in it
+            const auto silent = [&] {
                 const auto loaded = ShadowConsensus::load(lost, network.id());
-                if (!loaded.has_value() || loaded.value()->engine().validators().document().epoch != epoch
-                    || !loaded.value()->identity().has_value())
+                if (!loaded.has_value() || !loaded.value()->identity().has_value()
+                    || loaded.value()->engine().validators().document().epoch != entries.back().validators.epoch)
                     throw std::runtime_error("the node does not go on from the epochs it took");
-                return loaded.value()->engine().identity().has_value();
+                return !loaded.value()->engine().identity().has_value();
             };
-            check("a participant does not vote in the epoch it came back in", !votes(began + 1) && !votes(began));
-            check("it votes in an epoch that began after that", votes(began - 1));
-            check("a history is taken once", !ShadowConsensus::adopt_history(lost, began).has_value());
+            check("a participant does not vote in the epoch it came back in", silent());
+            check("it knows that it did not follow the live network yet", !ShadowConsensus::follows_live(lost));
+            ShadowConsensus::mark_live(lost);
+            check("it stays silent in that epoch also when it is live again",
+                  ShadowConsensus::follows_live(lost) && silent());
+            check("a node without a state start needs no mark", ShadowConsensus::follows_live(root));
         }
     } catch (const std::exception& exception) {
         std::fprintf(stderr, "FAIL: %s\n", exception.what());

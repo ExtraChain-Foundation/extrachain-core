@@ -634,6 +634,13 @@ bool HotSectionStore::erase_from(const SectionId &from) {
     return false;
 }
 
+bool HotSectionStore::make_durable() {
+    if (!is_open())
+        return false;
+    std::lock_guard lock(impl_->mutex);
+    return sqlite3_wal_checkpoint_v2(impl_->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr) == SQLITE_OK;
+}
+
 bool HotSectionStore::clear() {
     if (!is_open())
         return false;

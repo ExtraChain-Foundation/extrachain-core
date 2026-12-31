@@ -285,6 +285,14 @@ namespace {
         state         = network.state;
         state.genesis = genesis_of(new_account());
         TEST_REQUIRE(!network.holds(state));
+        // The time and the note are joined in the old hash: a digit that moves over keeps the hash and the
+        // signature
+        state.genesis = genesis_of(network.account, [](Transaction& origin) {
+            const auto digits = std::to_string(origin.timestamp());
+            origin.set_timestamp(std::stoull(digits.substr(0, 1)));
+            origin.set_meta(digits.substr(1));
+        });
+        TEST_REQUIRE(!network.holds(state));
         // The right network, but a date of the peer
         state.genesis = genesis_of(network.account, [](Transaction& origin) {
             origin.set_timestamp(1'600'000'000'000);

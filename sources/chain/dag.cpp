@@ -206,12 +206,12 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
         Pack::PackId first_missing = 0;
         if (const auto bytes = FileIo::read_all(ChainConst::DAG_BASE_PATH); bytes.has_value()) {
             if (auto stored = MessagePack::deserialize<Base>(bytes.value()); stored.has_value())
-                base_ = std::move(stored.value());
+                base_ = std::make_shared<const Base>(std::move(stored.value()));
             else
                 eCritical("[Dag] The file with the state where this chain begins cannot be read");
         }
-        if (base_.has_value())
-            first_missing = first_pack_after(base_.value().section);
+        if (base_ != nullptr)
+            first_missing = first_pack_after(base_->section);
         for (const auto pack : packs) {
             if (pack < first_missing)
                 continue;
@@ -916,12 +916,14 @@ SectionId Dag::first_saved_section() {
     return first_saved_section_;
 }
 
-const std::optional<Dag::Base> &Dag::base() const noexcept {
+std::shared_ptr<const Dag::Base> Dag::base() const {
+    std::lock_guard lock(base_mutex_);
     return base_;
 }
 
 SectionId Dag::history_floor() const {
-    return base_.has_value() ? SectionId(base_.value().section) : SectionId(0);
+    const auto begins = base();
+    return begins != nullptr ? SectionId(begins->section) : SectionId(0);
 }
 
 std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consensus::CheckedBaseState &state) {
@@ -947,17 +949,19 @@ std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consens
     if (!accounts.has_value())
         return std::unexpected("the balances have no packed form");
     std::unique_lock<std::recursive_mutex> save_lock(save_mutex_);
-    if (current_section_.load() > last)
-        return std::unexpected("this node has a longer chain already");
     // The marker first: a stop after it leaves a node that knows it has no older sections, and begins again
     Base base { .section = header.dag_section, .control = header.section_root, .accounts = accounts.value() };
     if (!FileIo::write_atomic(ChainConst::DAG_BASE_PATH, MessagePack::serialize(base)).has_value())
         return std::unexpected("the state could not be stored");
-    base_ = std::move(base);
+    {
+        std::lock_guard base_lock(base_mutex_);
+        base_ = std::make_shared<const Base>(std::move(base));
+    }
     {
         std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
         if (!hot_section_store_ || !hot_section_store_->is_open()
-            || !hot_section_store_->commit_batch(sections, std::pair { SectionId(0), last }))
+            || !hot_section_store_->commit_batch(sections, std::pair { SectionId(0), last })
+            || !hot_section_store_->make_durable())
             return std::unexpected("the sections could not be stored");
     }
     first_saved_section_ = SectionId(0);
@@ -983,7 +987,7 @@ std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consens
 
 std::expected<std::size_t, std::string> Dag::drop_history_before(Base base) {
     const SectionId section(base.section);
-    if (base_.has_value() && base_.value().section >= base.section)
+    if (history_floor() >= section)
         return std::size_t { 0 };
     const auto genesis = read_section(SectionId(0));
     const auto control = read_control(section);
@@ -996,13 +1000,17 @@ std::expected<std::size_t, std::string> Dag::drop_history_before(Base base) {
     {
         std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
         if (!hot_section_store_->commit_batch({ { SectionId(0), Json::serialize(genesis.value()) } },
-                                              std::nullopt))
+                                              std::nullopt)
+            || !hot_section_store_->make_durable())
             return std::unexpected("the first section could not be stored");
     }
     if (!FileIo::write_atomic(ChainConst::DAG_BASE_PATH, MessagePack::serialize(base)).has_value())
         return std::unexpected("the state could not be stored");
     std::lock_guard pack_lock(pack_mutex_);
-    base_               = std::move(base);
+    {
+        std::lock_guard base_lock(base_mutex_);
+        base_ = std::make_shared<const Base>(std::move(base));
+    }
     std::size_t dropped = 0;
     for (const auto &span : pack_registry_->spans()) {
         // The next pack begins with a control over the last sections of this one: it is sealed first
@@ -2586,8 +2594,8 @@ std::optional<SectionId> Dag::invalid_control_in_window(const SectionId &from, c
         }
         // The control that the chain here begins with came with the signatures of a block, and the one before it is
         // not here
-        if (base_.has_value() && control_id == history_floor()) {
-            if (stored.value().control.value() != base_.value().control) {
+        if (const auto begins = base(); begins != nullptr && control_id == SectionId(begins->section)) {
+            if (stored.value().control.value() != begins->control) {
                 return control_id;
             }
             continue;
@@ -6060,7 +6068,10 @@ void Dag::clear_dag() {
     current_section_     = SectionId(-1);
     first_saved_section_ = SectionId(-1);
     status_              = DagStatus::Started;
-    base_.reset();
+    {
+        std::lock_guard base_lock(base_mutex_);
+        base_.reset();
+    }
     std::filesystem::remove(ChainConst::DAG_BASE_PATH, error);
 
     cache_.reset_db();
@@ -8199,7 +8210,7 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
             control_search_ended_event_.publish();
             reset_progressive_audit();
             // The control that this chain begins with is signed: a peer with another one is on another chain
-            if (!base_.has_value()) {
+            if (base() == nullptr) {
                 schedule_section_repair(SectionId(0));
             }
         }

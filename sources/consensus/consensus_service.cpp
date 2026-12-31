@@ -468,6 +468,7 @@ namespace ExtraChain::Consensus {
             request_offered_relays();
         });
         start_storage_work();
+        state_start_live_ = ShadowConsensus::follows_live(directory_);
         node_.post_storage([this] {
             index_base_states();
         });
@@ -1010,7 +1011,7 @@ namespace ExtraChain::Consensus {
                         node_.dag()->request_light(responder, true);
                     });
                 }
-                accept_state_history(value.value().page, peer_identifier);
+                accept_state_history(value.value().page, peer_identifier, serialized.size());
                 accept_far_look(value.value().page, peer_identifier);
                 repair_epoch_start(value.value().page);
                 bootstrap_event_.publish(value.value(), peer_identifier);
@@ -1900,6 +1901,7 @@ namespace ExtraChain::Consensus {
 
         const auto initial_height  = consensus_->engine().safety_state().finalized_height;
         auto       expected_height = initial_height + 1;
+        full_sync_page_            = response.proofs.size() == MaximumShadowSyncProofs;
         // Applying a page took about a second and the next request waited for it; ask now instead.
         const auto pipelined =
             peer_identifier == last_sync_peer_ ? pipelined_sync_height(response, initial_height) : std::nullopt;
@@ -2826,6 +2828,15 @@ namespace ExtraChain::Consensus {
               finalized_checkpoint.height,
               finalized_checkpoint.dag_section,
               proposal.header.logical_time);
+        // Full pages of old blocks say that the node is behind, and the time of a block that the clock agrees
+        if (!state_start_live_ && !full_sync_page_) {
+            const auto now  = Utils::current_date_ms();
+            const auto time = proposal.header.logical_time;
+            if ((now > time ? now - time : time - now) < 30'000) {
+                state_start_live_ = true;
+                ShadowConsensus::mark_live(directory_);
+            }
+        }
         tidy_past_epochs();
         return {};
     }

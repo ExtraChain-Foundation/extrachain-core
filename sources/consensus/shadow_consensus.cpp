@@ -11,6 +11,7 @@
 #include "consensus/shadow_consensus.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <iterator>
 #include <fstream>
@@ -71,27 +72,45 @@ namespace ExtraChain::Consensus {
             return {};
         }
 
-        constexpr std::string_view StagedHistoryFile = "state-start-history.msgpack";
+        constexpr std::string_view StagedHistoryFile = "state-start-history.part";
         constexpr std::string_view StateStartFile    = "state-start.time";
+        constexpr std::string_view LiveMark          = " live";
 
-        // The time of the state start of this folder, nothing without one. A file that cannot be read keeps the
-        // participant silent
-        std::optional<std::uint64_t> state_start_ms(const std::filesystem::path& directory) {
+        // The time up to which this participant does not know its votes, and whether the node followed the live network
+        // since. A file that cannot be read keeps the participant silent
+        struct StateStartMark {
+            std::uint64_t time = 0;
+            bool          live = false;
+        };
+
+        std::optional<StateStartMark> read_state_start(const std::filesystem::path& directory) {
             std::error_code error;
             if (!std::filesystem::exists(directory / StateStartFile, error) && !error)
                 return std::nullopt;
             const auto text = FileIo::read_all(directory / StateStartFile);
             if (!text.has_value())
-                return UINT64_MAX;
+                return StateStartMark { UINT64_MAX, false };
+            std::string_view view(text.value());
+            const bool       live = view.ends_with(LiveMark);
+            if (live)
+                view.remove_suffix(LiveMark.size());
             std::uint64_t value  = 0;
-            const auto    parsed = std::from_chars(text->data(), text->data() + text->size(), value);
-            return parsed.ec == std::errc {} && parsed.ptr == text->data() + text->size() ? value : UINT64_MAX;
+            const auto    parsed = std::from_chars(view.data(), view.data() + view.size(), value);
+            if (parsed.ec != std::errc {} || parsed.ptr != view.data() + view.size())
+                return StateStartMark { UINT64_MAX, false };
+            return StateStartMark { value, live };
+        }
+
+        bool write_state_start(const std::filesystem::path& directory, const StateStartMark& mark) {
+            return FileIo::write_atomic(directory / StateStartFile,
+                                        std::to_string(mark.time) + std::string(mark.live ? LiveMark : ""))
+                .has_value();
         }
 
         // What a participant signed before a state start is not known here
         bool may_have_voted(const std::filesystem::path& directory, const EpochBootstrapV1& epoch) {
-            const auto began = state_start_ms(directory);
-            return began.has_value() && epoch.start_time_ms <= began.value();
+            const auto mark = read_state_start(directory);
+            return mark.has_value() && epoch.start_time_ms <= mark.value().time;
         }
 
         // The mark follows the file: a stop between them leaves a mark of the old history, and the next start
@@ -571,95 +590,165 @@ namespace ExtraChain::Consensus {
         return start.value().network_id;
     }
 
-    std::uint64_t ShadowConsensus::epochs_behind(const std::filesystem::path& directory, std::uint64_t now_ms) {
-        const auto history = EpochHistory::load(directory / EpochHistoryFile);
-        if (!history.has_value())
-            return 0;
-        const auto& current  = history.value().current();
-        const auto  duration = current.validators.epoch_duration_ms;
-        const auto  began    = current.bootstrap.start_time_ms;
-        return duration == 0 || now_ms <= began ? 0 : (now_ms - began) / duration;
-    }
-
     bool ShadowConsensus::has_history(const std::filesystem::path& directory) {
         std::error_code error;
         return std::filesystem::exists(directory / EpochHistoryFile, error) || error;
     }
 
-    std::expected<EpochHistory, ConsensusError> ShadowConsensus::stage_history(
-        const std::filesystem::path& directory,
-        const StartDocumentV1&       start) {
-        const auto sets = start_validator_sets(start);
-        if (!sets.has_value())
-            return std::unexpected(sets.error());
+    bool ShadowConsensus::follows_live(const std::filesystem::path& directory) {
+        const auto mark = read_state_start(directory);
+        return !mark.has_value() || mark.value().live;
+    }
+
+    void ShadowConsensus::mark_live(const std::filesystem::path& directory) {
+        if (const auto mark = read_state_start(directory); mark.has_value() && mark.value().time != UINT64_MAX)
+            static_cast<void>(write_state_start(directory, { mark.value().time, true }));
+    }
+
+    std::expected<StagedHistory, ConsensusError> StagedHistory::begin(const std::filesystem::path& directory,
+                                                                      const StartDocumentV1&       start) {
+        StagedHistory   staged;
         std::error_code error;
+        staged.directory_ = directory;
         std::filesystem::create_directories(directory, error);
-        // What an earlier attempt left is asked for again: a page takes less time than the check of the file
+        // What an earlier attempt left is asked for again
         std::filesystem::remove(directory / StagedHistoryFile, error);
         if (error)
             return std::unexpected(ConsensusError::StorageFailure);
         // A node that was away goes on from the epochs it checked itself
-        if (has_history(directory)) {
+        if (ShadowConsensus::has_history(directory)) {
+            const auto own = EpochHistory::load(directory / EpochHistoryFile);
+            if (!own.has_value())
+                return std::unexpected(own.error());
             const auto mark = FileIo::read_all(directory / CheckedHistoryFile);
-            std::filesystem::copy_file(directory / EpochHistoryFile, directory / StagedHistoryFile, error);
-            if (error)
-                return std::unexpected(ConsensusError::StorageFailure);
-            auto       own     = EpochHistory::load(directory / StagedHistoryFile);
-            const bool checked = own.has_value()
-                                 && ((mark.has_value() && mark.value() == own.value().hash())
-                                     || verify_history(start, own.value()).has_value());
-            return checked ? std::move(own) : std::unexpected(ConsensusError::InvalidEpoch);
+            if (!(mark.has_value() && mark.value() == own.value().hash())
+                && !verify_history(start, own.value()).has_value())
+                return std::unexpected(ConsensusError::InvalidEpoch);
+            const auto starts = own.value().after(0, own.value().size());
+            if (!starts.has_value())
+                return std::unexpected(starts.error());
+            const auto written = staged.write(starts.value(), false);
+            return written.has_value() ? std::expected<StagedHistory, ConsensusError>(std::move(staged))
+                                       : std::unexpected(written.error());
         }
-        return EpochHistory(directory / StagedHistoryFile,
-                            EpochStartV1 {
-                                .validators      = sets.value().first,
-                                .next_validators = sets.value().second,
-                                .bootstrap       = make_start_bootstrap(start, sets.value().first),
-                            });
+        const auto sets = start_validator_sets(start);
+        if (!sets.has_value())
+            return std::unexpected(sets.error());
+        const auto written = staged.write({ EpochStartV1 {
+                                              .validators      = sets.value().first,
+                                              .next_validators = sets.value().second,
+                                              .bootstrap       = make_start_bootstrap(start, sets.value().first),
+                                          } },
+                                          false);
+        return written.has_value() ? std::expected<StagedHistory, ConsensusError>(std::move(staged))
+                                   : std::unexpected(written.error());
     }
 
-    std::expected<void, ConsensusError> ShadowConsensus::extend_history(const StartDocumentV1&    start,
-                                                                        EpochHistory&             history,
-                                                                        std::vector<EpochStartV1> entries) {
+    const EpochStartV1& StagedHistory::current() const noexcept {
+        return current_;
+    }
+
+    const std::optional<EpochStartV1>& StagedHistory::before() const noexcept {
+        return before_;
+    }
+
+    std::size_t StagedHistory::size() const noexcept {
+        return count_;
+    }
+
+    std::uint64_t StagedHistory::ask_after() const noexcept {
+        return current_.validators.epoch - (before_.has_value() ? 1 : 0);
+    }
+
+    std::expected<void, ConsensusError> StagedHistory::write(const std::vector<EpochStartV1>& entries,
+                                                             bool                             replace_current) {
+        const auto path = directory_ / StagedHistoryFile;
+        auto       end  = replace_current ? last_offset_ : end_;
+        // Only the new starts are written: a year of the network is 190 MB of them
+        std::error_code error;
+        if (replace_current)
+            std::filesystem::resize_file(path, end, error);
+        std::ofstream file(path, std::ios::binary | std::ios::app);
+        auto          last = last_offset_;
+        for (const auto& entry : entries) {
+            const auto packed = MessagePack::serialize(entry);
+            file.write(packed.data(), static_cast<std::streamsize>(packed.size()));
+            last = end;
+            end += packed.size();
+        }
+        file.close();
+        if (error || !file)
+            return std::unexpected(ConsensusError::StorageFailure);
+        if (entries.size() > 1)
+            before_ = entries[entries.size() - 2];
+        else if (!replace_current && count_ != 0)
+            before_ = current_;
+        current_     = entries.back();
+        count_       = count_ - (replace_current ? 1 : 0) + entries.size();
+        last_offset_ = last;
+        end_         = end;
+        return {};
+    }
+
+    std::expected<StagedHistory::Step, ConsensusError> StagedHistory::take(const StartDocumentV1&    start,
+                                                                           std::vector<EpochStartV1> entries) {
+        if (entries.empty())
+            return Step::Nothing;
+        const bool  overlaps   = before_.has_value()
+                                 && entries.front().validators.epoch == current_.validators.epoch;
         const auto  start_hash = hash_start_document(start);
-        const auto* previous   = &history.current();
+        const auto* previous   = overlaps ? &before_.value() : &current_;
         for (const auto& entry : entries) {
             const auto verified = verify_epoch_start(start, start_hash, *previous, entry);
             if (!verified.has_value())
-                return verified;
+                return std::unexpected(verified.error());
             previous = &entry;
         }
-        return history.append(std::move(entries));
+        const bool same = overlaps
+                          && hash_validator_set(entries.front().next_validators)
+                                 == hash_validator_set(current_.next_validators);
+        if (overlaps && entries.size() == 1)
+            return same ? Step::Same : Step::Disputed;
+        if (same)
+            entries.erase(entries.begin());
+        const auto written = write(entries, overlaps && !same);
+        if (!written.has_value())
+            return std::unexpected(written.error());
+        return overlaps && !same ? Step::Replaced : Step::Extended;
     }
 
-    std::expected<void, ConsensusError> ShadowConsensus::adopt_history(const std::filesystem::path& directory,
-                                                                       std::uint64_t                began_ms) {
-        const auto history = EpochHistory::load(directory / StagedHistoryFile);
-        if (!history.has_value())
-            return std::unexpected(history.error());
-        if (has_history(directory)) {
-            const auto own = EpochHistory::load(directory / EpochHistoryFile);
-            if (!own.has_value() || own.value().current().validators.epoch >= history.value().current().validators.epoch)
+    std::expected<void, ConsensusError> StagedHistory::adopt(std::uint64_t began_ms) {
+        if (ShadowConsensus::has_history(directory_)) {
+            const auto own = EpochHistory::load(directory_ / EpochHistoryFile);
+            if (own.has_value() && own.value().current().validators.epoch >= current_.validators.epoch)
                 return std::unexpected(ConsensusError::InvalidEpoch);
         }
-        const auto identity = read_identity(directory);
+        const auto starts = FileIo::read_all(directory_ / StagedHistoryFile);
+        if (!starts.has_value() || starts.value().size() != end_)
+            return std::unexpected(ConsensusError::StorageFailure);
+        msgpack::sbuffer header;
+        msgpack::packer  packer(header);
+        packer.pack_array(static_cast<std::uint32_t>(count_));
+        const auto bytes    = std::string(header.data(), header.size()) + starts.value();
+        const auto hash     = Utils::calculate_hash(bytes);
+        const auto identity = read_identity(directory_);
         if (!identity.has_value())
             return std::unexpected(identity.error());
-        if (!FileIo::write_atomic(directory / StateStartFile, std::to_string(began_ms)).has_value())
+        // Also silent in the epoch of the state itself: a clock that is behind would let it vote there twice
+        if (!write_state_start(directory_, { std::max(began_ms, current_.bootstrap.start_time_ms), false }))
             return std::unexpected(ConsensusError::StorageFailure);
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
         // Here the node takes the word of the participants that signed the epoch ends for the rotations before the
         // state. From the state on it derives each one
-        const auto mark = derived_mark(identity.value(), history.value().hash());
-        if (!mark.has_value() || !FileIo::write_atomic(directory / DerivedRotationsFile, mark.value()).has_value())
+        const auto mark = derived_mark(identity.value(), hash);
+        if (!mark.has_value() || !FileIo::write_atomic(directory_ / DerivedRotationsFile, mark.value()).has_value())
             return std::unexpected(ConsensusError::StorageFailure);
 #endif
-        mark_checked(directory, history.value());
-        // The last step: a stop before it leaves the folder at its old epoch, and the state start begins again
-        std::error_code error;
-        std::filesystem::rename(directory / StagedHistoryFile, directory / EpochHistoryFile, error);
-        if (error)
+        if (!FileIo::write_atomic(directory_ / CheckedHistoryFile, hash).has_value()
+            || !FileIo::write_atomic(directory_ / EpochHistoryFile, bytes).has_value())
             return std::unexpected(ConsensusError::StorageFailure);
+        std::error_code error;
+        std::filesystem::remove(directory_ / StagedHistoryFile, error);
         return {};
     }
 
@@ -1024,6 +1113,12 @@ namespace ExtraChain::Consensus {
         }
 
         auto participant = epoch_identity(identity_, validators.value());
+        // The clock of this computer may be behind: an epoch that began while the node was still behind the network is
+        // one it may have voted in, whatever the clock says
+        if (const auto mark = read_state_start(directory_);
+            mark.has_value() && !mark.value().live && mark.value().time < bootstrap.value().start_time_ms
+            && !write_state_start(directory_, { bootstrap.value().start_time_ms, false }))
+            return std::unexpected(ConsensusError::StorageFailure);
         if (may_have_voted(directory_, bootstrap.value()))
             participant.reset();
         auto next_engine = std::make_unique<ConsensusEngine>(

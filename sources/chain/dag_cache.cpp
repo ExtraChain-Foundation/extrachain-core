@@ -1332,7 +1332,8 @@ bool DagCache::init_db() {
     // The stored balances can be past an import. The calls after it need its token at once.
     load_token_imports();
 
-    return true;
+    db_initialized_ = restore_base();
+    return db_initialized_;
 }
 
 bool DagCache::reset_db(std::source_location caller) {
@@ -1367,17 +1368,18 @@ bool DagCache::reset_db(std::source_location caller) {
 
 // The sections before the base are not here: without its balances the next pass would sum the rest from zero
 bool DagCache::restore_base() {
-    if (dag == nullptr || !dag->base().has_value() || cached_section_ >= SectionId(dag->base().value().section)) {
+    const auto base = dag != nullptr ? dag->base() : nullptr;
+    if (base == nullptr || cached_section_ >= SectionId(base->section)) {
         return true;
     }
-    const auto accounts = ExtraChain::Consensus::unpack_balances(dag->base().value().accounts,
-                                                                   ExtraChain::Consensus::MaximumBaseStateAccounts);
-    if (!accounts.has_value() || !adopt_base(accounts.value().first, SectionId(dag->base().value().section))) {
+    const auto accounts =
+        ExtraChain::Consensus::unpack_balances(base->accounts, ExtraChain::Consensus::MaximumBaseStateAccounts);
+    if (!accounts.has_value() || !adopt_base(accounts.value().first, SectionId(base->section))) {
         eCritical("[DagCache] The balances at section {}, where this chain begins, cannot be restored",
-                  dag->base().value().section);
+                  base->section);
         return false;
     }
-    eInfo("[DagCache] Balances go on from section {}, where this chain begins", dag->base().value().section);
+    eInfo("[DagCache] Balances go on from section {}, where this chain begins", base->section);
     return true;
 }
 

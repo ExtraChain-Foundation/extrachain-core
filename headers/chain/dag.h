@@ -506,7 +506,7 @@ public:
 
         MSGPACK_DEFINE(section, control, accounts)
     };
-    [[nodiscard]] const std::optional<Base> &base() const noexcept;
+    [[nodiscard]] std::shared_ptr<const Base> base() const;
     // The first section whose control does not need the sections before it: checks of the chain begin here
     [[nodiscard]] SectionId                  history_floor() const;
     // An empty node takes the state of a finished epoch, which the caller has checked against the signed roots.
@@ -963,7 +963,9 @@ private:
     std::chrono::steady_clock::time_point range_written_ {};
 
     SharedSection          current_section_ { SectionId(-1) };        // Current (latest) section ID
-    std::optional<Base>    base_;
+    // Replaced by the storage worker while others read it
+    mutable std::mutex          base_mutex_;
+    std::shared_ptr<const Base> base_;
     SectionId              first_saved_section_ = SectionId(-1);      // First section ID saved in the chain
     std::atomic<DagMode>   mode_                = DagMode::Full;      // Current operation mode
     std::atomic<DagStatus> status_              = DagStatus::Started; // Current operational status
