@@ -27,6 +27,7 @@
 #include "encryption/key_public.h"
 #include "core/extrachain_node.h"
 #include "consensus/consensus_service.h"
+#include "consensus/base_state.h"
 #include "consensus/mining_transaction.h"
 #include "managers/data_mining_manager.h"
 #include "network/network_runtime.h"
@@ -118,6 +119,11 @@ int main(int argc, char *argv[]) {
     if (first < SectionId(0))
         first = SectionId(0);
     std::printf("=== DAG audit: sections [%s..%s] ===\n", first.to_string().c_str(), cur.to_string().c_str());
+    // A chain that begins with a signed state has its first section and the ones after that state
+    const auto      base  = dag->base();
+    const SectionId floor = dag->history_floor();
+    if (base != nullptr)
+        std::printf("the chain begins with the state at section %s\n", floor.to_string().c_str());
 
     long long total_fail = 0;
     using namespace ExtraChain::Consensus;
@@ -128,6 +134,22 @@ int main(int argc, char *argv[]) {
     const bool    mining_required = mining_test_flag != nullptr || node->consensus()->native_mining_enabled();
     std::uint64_t mining_paid = 0, mining_settlements = 0;
     std::set<std::uint64_t> paid_epochs;
+    // What was paid before the chain begins: only the kept state of that very section knows it
+    std::optional<std::uint64_t> paid_before_base;
+    if (base != nullptr) {
+        for (const auto &entry : std::filesystem::directory_iterator("consensus")) {
+            if (!entry.path().filename().string().starts_with("base-state-"))
+                continue;
+            const auto bytes = FileIo::read_all(entry.path());
+            const auto state = bytes.has_value() ? decode_base_state(bytes.value())
+                                                 : std::unexpected(ConsensusError::StorageFailure);
+            if (!state.has_value())
+                continue;
+            const auto minted = MessagePack::deserialize<MiningState>(state.value().mining);
+            if (minted.has_value() && minted.value().section == base->section)
+                paid_before_base = minted.value().minted_units;
+        }
+    }
     if (mining_required && !mining.has_value()) {
         std::printf("mining state unavailable: active=%d enabled=%d error=%d\n",
                     node->consensus()->active(),
@@ -139,6 +161,8 @@ int main(int argc, char *argv[]) {
     // 1. Section continuity + 2. tx integrity ---------------------------------
     long long sec_ok = 0, sec_missing = 0, tx_total = 0, tx_bad_hash = 0, tx_bad_sig = 0, tx_no_actor = 0;
     for (SectionId i = first; i <= cur; i++) {
+        if (i > SectionId(0) && i < floor)
+            i = floor;
         auto section = dag->read_section(i);
         if (!section.has_value()) {
             sec_missing++;
@@ -163,7 +187,8 @@ int main(int argc, char *argv[]) {
                     ++tx_bad_sig;
                     continue;
                 }
-                if (mining.has_value() && i <= SectionId(mining.value().section)) {
+                if (mining.has_value() && i <= SectionId(mining.value().section)
+                    && (base == nullptr || i > floor)) {
                     auto       epoch = record.value().witness.epoch;
                     const auto settled =
                         settle_mining_epoch(epoch, record.value().closure.finalized_proposal.header.dag_section);
@@ -234,8 +259,12 @@ int main(int argc, char *argv[]) {
                     static_cast<unsigned long long>(state.reserved_units),
                     static_cast<unsigned long long>(mining_settlements),
                     mining_state_root(state).c_str());
-        if (mining_paid != state.minted_units || state.minted_units > MaximumMiningEmissionUnits
-            || state.reserved_units > MaximumMiningEmissionUnits || state.minted_units > state.reserved_units
+        if (base != nullptr && !paid_before_base.has_value())
+            std::printf("  [mining] the sum before section %s is not known here\n", floor.to_string().c_str());
+        const bool known = base == nullptr || paid_before_base.has_value();
+        if ((known && mining_paid + paid_before_base.value_or(0) != state.minted_units)
+            || state.minted_units > MaximumMiningEmissionUnits || state.reserved_units > MaximumMiningEmissionUnits
+            || state.minted_units > state.reserved_units
             || (mining_test_flag != nullptr && (mining_paid == 0 || mining_settlements == 0)))
             ++total_fail;
     }
@@ -245,8 +274,17 @@ int main(int argc, char *argv[]) {
     // boundary. start=0 -> interval [0..0]; start=1,21,... -> [start..start+19].
     long long   ctrl_checked = 0, ctrl_mismatch = 0, ctrl_missing = 0, ctrl_missing_reads = 0;
     std::string last_hash;
-    // genesis control at section 0
-    {
+    if (base != nullptr) {
+        last_hash = base->control;
+        ctrl_checked++;
+        const auto stored = dag->read_control(floor);
+        if (!stored.has_value())
+            ctrl_missing++;
+        else if (stored->control != last_hash) {
+            ctrl_mismatch++;
+            std::printf("  [ctrl] mismatch where the chain begins\n");
+        }
+    } else { // genesis control at section 0
         last_hash   = interval_hash(dag, SectionId(0), SectionId(0), ctrl_missing_reads);
         auto stored = dag->read_control(SectionId(0));
         ctrl_checked++;
@@ -258,7 +296,8 @@ int main(int argc, char *argv[]) {
         }
     }
     // chained intervals: start = 1, 21, 41, ... end = start+19 (the %20 boundary)
-    for (SectionId start(1); start + SectionId(CTRL_MOD - 1) <= closed_tip; start += CTRL_MOD) {
+    for (SectionId start = floor + SectionId(1); start + SectionId(CTRL_MOD - 1) <= closed_tip;
+         start += CTRL_MOD) {
         SectionId end = start + SectionId(CTRL_MOD - 1); // a multiple of 20
         auto      ih  = interval_hash(dag, start, end, ctrl_missing_reads);
         last_hash     = Utils::calculate_hash(last_hash + ih);
@@ -282,7 +321,7 @@ int main(int argc, char *argv[]) {
 
     // 4. Control index vs sections -------------------------------------------
     long long ci_checked = 0, ci_mismatch = 0;
-    for (SectionId i(0); i <= closed_tip; i += CTRL_MOD) {
+    for (SectionId i = floor; i <= closed_tip; i += CTRL_MOD) {
         auto                       sec = dag->read_section(i);
         std::optional<std::string> from_sec;
         if (sec.has_value() && sec->control.has_value())
@@ -318,9 +357,18 @@ int main(int argc, char *argv[]) {
         auto [cache_section, cached_balances] = dag->cache().read_cached_balances();
         remove_zero_balances(cached_balances);
 
-        Balances replayed_balances;
+        Balances  replayed_balances;
+        SectionId replay_from(0);
+        if (base != nullptr) {
+            const auto accounts = unpack_balances(base->accounts, MaximumBaseStateAccounts);
+            if (accounts.has_value())
+                replayed_balances = accounts.value().first;
+            else
+                ++total_fail;
+            replay_from = floor + SectionId(1);
+        }
         if (cache_section >= SectionId(0)) {
-            for (SectionId section_id(0); section_id <= cache_section; section_id += SectionId(1)) {
+            for (SectionId section_id = replay_from; section_id <= cache_section; section_id += SectionId(1)) {
                 const auto section = dag->read_section(section_id);
                 if (!section.has_value()) {
                     std::printf("  [balance] cannot read section %s\n", section_id.to_string().c_str());

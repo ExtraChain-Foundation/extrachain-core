@@ -75,6 +75,7 @@ Nine nodes, 20 transfers a second, epochs of two minutes, blocks of seven epochs
 | A node with a short history that lost its balance cache | Votes 14 s after the start |
 | A node frozen for 15 minutes, seven epochs behind | State 23 s after it woke up, votes again |
 | The state of every epoch on all nine nodes | The same bytes |
+| The audit of all nine nodes after three hours: sections, signatures, controls, and the balances and rewards from the kept state to the tip | No failure |
 
 ## What it trusts
 
