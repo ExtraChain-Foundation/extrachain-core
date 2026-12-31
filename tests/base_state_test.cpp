@@ -97,7 +97,15 @@ namespace {
 
         void seal() {
             const auto epoch = before.validators.epoch;
-            batch            = {};
+            const auto time  = 40'000 + epoch * 10'000;
+            // Every participant was active and passed its storage checks: each profile keeps the committee
+            for (auto& [_, entry] : mining.stakes) {
+                entry.active_time   = time;
+                entry.storage_units = 1;
+                for (std::uint64_t round = 0; round <= time / 10'000; ++round)
+                    entry.storage_checks[round] = PackedCheckRound { .checked = 1, .passed = 1 };
+            }
+            batch = {};
             for (auto section = mining.section - 19; section <= mining.section; ++section)
                 batch.sections.emplace_back(section, "section " + std::to_string(section));
             auto& manifest            = batch.manifest;
@@ -126,7 +134,7 @@ namespace {
             last.header.section_root           = last.state.section_root;
             last.header.batch_root             = hash_batch_manifest(manifest);
             last.header.state_commitment       = hash_state_commitment(last.state);
-            last.header.logical_time           = 40'000 + epoch * 10'000;
+            last.header.logical_time           = time;
             batch.header_hash                  = hash_header(last.header);
             start.validators                   = before.next_validators;
             start.previous_end                 = FinalityProof { .finalized_proposal = last };

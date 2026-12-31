@@ -462,7 +462,7 @@ int main(int argc, char* argv[]) {
             }
         }
         if (node->consensus() == nullptr || !node->consensus()->active()
-            || (node_index < committee_size && !node->consensus()->voting() && !from_state)
+            || (node_index < committee_size && !node->consensus()->voting() && !from_state && !resumed)
             || (node_index >= committee_size && node->consensus()->voting())) {
             std::printf("[node-run] Shadow Finality did not activate\n");
             node->cleanUp();
