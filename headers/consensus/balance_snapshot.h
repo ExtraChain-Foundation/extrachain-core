@@ -102,7 +102,8 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT std::optional<std::vector<std::uint8_t>> pack_balances(const AccountBalances& balances,
                                                                              const AccountNonces&   nonces);
     EXTRACHAIN_EXPORT std::optional<std::pair<AccountBalances, AccountNonces>> unpack_balances(
-        std::span<const std::uint8_t> bytes);
+        std::span<const std::uint8_t> bytes,
+        std::size_t                   maximum = MaximumSnapshotBalances);
     EXTRACHAIN_EXPORT std::string encode_light_answer(const BalanceSnapshotV2& snapshot,
                                                       std::uint64_t            base_height = 0);
     // Takes a BalanceSnapshotV2 as well

@@ -10,6 +10,9 @@
 #include "utils/hash.h"
 #include "utils/serialization.h"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <random>
 
@@ -58,7 +61,7 @@ namespace {
         MiningState       mining;
         SectionBatchData  batch;
 
-        EndedEpoch() {
+        explicit EndedEpoch(int accounts = 300) {
             std::vector<OpenConsensus::Participant> participants;
             for (std::size_t index = 0; index < 12; ++index)
                 participants.push_back(
@@ -74,7 +77,7 @@ namespace {
             before.next_validators = sets.value().second;
             mining                 = stakes.value();
             std::mt19937 random(11);
-            for (int index = 0; index < 300; ++index) {
+            for (int index = 0; index < accounts; ++index) {
                 const auto account = random_actor();
                 balances.emplace(std::pair { account, ActorId {} }, BigNumberFloat(1 + random() % 1000));
                 if (index % 7 == 0)
@@ -413,12 +416,51 @@ namespace {
         TEST_REQUIRE(lying.complete());
         TEST_REQUIRE(!lying.take().has_value());
     }
+
+    // EXC_BASE_STATE_ACCOUNTS=100000: how long a state of so many accounts takes
+    void measure(int accounts) {
+        const EndedEpoch network(accounts);
+        const auto       timed = [](const char* name, const auto& work) {
+            const auto began  = std::chrono::steady_clock::now();
+            const auto result = work();
+            std::printf("  %-22s %6lld ms\n",
+                        name,
+                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::steady_clock::now() - began)
+                                                   .count()));
+            return result;
+        };
+        timed("copy of the balances", [&] {
+            return AccountBalances(network.balances).size();
+        });
+        timed("pack", [&] {
+            return pack_balances(network.balances, network.nonces)->size();
+        });
+        timed("root", [&] {
+            return balance_snapshot_root(network.balances, network.nonces);
+        });
+        const auto bytes = timed("encode", [&] {
+            return encode_base_state(network.state);
+        });
+        const auto read  = timed("decode", [&] {
+            return decode_base_state(bytes);
+        });
+        TEST_REQUIRE(read.has_value());
+        TEST_REQUIRE(timed("verify", [&] {
+            return network.holds(read.value());
+        }));
+        std::printf("  %d accounts, %zu KB\n", accounts, bytes.size() / 1024);
+    }
 } // namespace
 
 int main() {
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
-    EndedEpoch        network;
-    const auto        earlier = network;
+    if (const char* accounts = std::getenv("EXC_BASE_STATE_ACCOUNTS"); accounts != nullptr) {
+        measure(std::atoi(accounts));
+        return 0;
+    }
+    EndedEpoch network;
+    const auto earlier = network;
     network.end_next_epoch();
     TEST_REQUIRE(network.holds(network.state));
     refuses_changed_accounts(network);

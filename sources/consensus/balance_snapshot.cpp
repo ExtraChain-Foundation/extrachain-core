@@ -126,8 +126,9 @@ namespace ExtraChain::Consensus {
 
         class PackedReader {
         public:
-            explicit PackedReader(std::span<const std::uint8_t> bytes)
-                : bytes_(bytes) {
+            PackedReader(std::span<const std::uint8_t> bytes, std::size_t maximum)
+                : bytes_(bytes)
+                , maximum_(maximum) {
             }
             std::optional<std::uint64_t> number() {
                 std::uint64_t value = 0;
@@ -145,7 +146,7 @@ namespace ExtraChain::Consensus {
             // How many records of at least `bytes` each follow
             std::optional<std::size_t> count(std::size_t bytes) {
                 const auto value = number();
-                if (!value.has_value() || value.value() > MaximumSnapshotBalances
+                if (!value.has_value() || value.value() > maximum_
                     || value.value() > bytes_.size() / bytes)
                     return std::nullopt;
                 return static_cast<std::size_t>(value.value());
@@ -186,6 +187,7 @@ namespace ExtraChain::Consensus {
 
         private:
             std::span<const std::uint8_t> bytes_;
+            std::size_t                   maximum_;
         };
     } // namespace
 
@@ -251,9 +253,10 @@ namespace ExtraChain::Consensus {
         return head;
     }
 
-    std::optional<std::pair<AccountBalances, AccountNonces>> unpack_balances(std::span<const std::uint8_t> bytes) {
+    std::optional<std::pair<AccountBalances, AccountNonces>> unpack_balances(std::span<const std::uint8_t> bytes,
+                                                                             std::size_t maximum) {
         constexpr std::size_t ActorBytes = std::tuple_size_v<RawActor>;
-        PackedReader          reader(bytes);
+        PackedReader          reader(bytes, maximum);
         const auto            token_count = reader.count(ActorBytes);
         if (!token_count.has_value())
             return std::nullopt;
@@ -270,7 +273,7 @@ namespace ExtraChain::Consensus {
         for (std::size_t index = 0; index < accounts.value().size(); ++index) {
             const auto count = reader.number();
             if (!count.has_value() || count.value() == 0 || count.value() > tokens.value().size()
-                || rows + count.value() > MaximumSnapshotBalances)
+                || rows + count.value() > maximum)
                 return std::nullopt;
             counts.push_back(static_cast<std::size_t>(count.value()));
             rows += counts.back();

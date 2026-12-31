@@ -29,7 +29,7 @@
 #include "utils/db_connector.h"
 #include "utils/hash.h"
 #include "utils/msgpack_limits.h"
-#include "consensus/balance_snapshot.h"
+#include "consensus/base_state.h"
 #include "consensus/mining_transaction.h"
 #include "consensus/stake_state.h"
 
@@ -1370,7 +1370,8 @@ bool DagCache::restore_base() {
     if (dag == nullptr || !dag->base().has_value() || cached_section_ >= SectionId(dag->base().value().section)) {
         return true;
     }
-    const auto accounts = ExtraChain::Consensus::unpack_balances(dag->base().value().accounts);
+    const auto accounts = ExtraChain::Consensus::unpack_balances(dag->base().value().accounts,
+                                                                   ExtraChain::Consensus::MaximumBaseStateAccounts);
     if (!accounts.has_value() || !adopt_base(accounts.value().first, SectionId(dag->base().value().section))) {
         eCritical("[DagCache] The balances at section {}, where this chain begins, cannot be restored",
                   dag->base().value().section);

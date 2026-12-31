@@ -114,7 +114,7 @@ namespace ExtraChain::Consensus {
             || last.state.token_registry_root != empty_state_root("tokens"))
             return std::unexpected(ConsensusError::NotReady);
 
-        const auto accounts = unpack_balances(state.accounts);
+        const auto accounts = unpack_balances(state.accounts, MaximumBaseStateAccounts);
         if (!accounts.has_value())
             return std::unexpected(ConsensusError::InvalidRoot);
         const auto& [balances, nonces] = accounts.value();
