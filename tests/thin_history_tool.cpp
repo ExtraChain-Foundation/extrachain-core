@@ -23,6 +23,7 @@
 #include "consensus/base_state.h"
 #include "consensus/epoch_history.h"
 #include "consensus/light_client.h"
+#include "consensus/proof_history.h"
 #include "consensus/safety_store.h"
 #include "consensus/state_checkpoint.h"
 #include "consensus/thin_history.h"
@@ -363,6 +364,11 @@ namespace {
                         account.to_string().c_str(),
                         static_cast<unsigned long long>(count),
                         static_cast<unsigned long long>(state.periods));
+        const auto& last_header = starts->of(last_epoch + 1).previous_end.value().finalized_proposal.header;
+        std::printf("checkpoint start_document_hash=%s epoch=%llu finalized_header_hash=%s\n",
+                    start_hash.c_str(),
+                    static_cast<unsigned long long>(last_epoch),
+                    hash_header(last_header).c_str());
         return 0;
     }
 
@@ -890,6 +896,62 @@ int main(int argc, char* argv[]) {
 #ifndef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
         // The epochs come from a network of the two-fault profile: another build derives other participants
         return 77;
+#endif
+#ifdef EXTRACHAIN_EXPERIMENTAL_PROOF_ROOT
+        constexpr std::uint64_t FixtureEpochs = 10;
+        constexpr std::uint64_t FirstSigned   = EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH;
+        if constexpr (FirstSigned <= FixtureEpochs) {
+            const fs::path folder(argv[2]);
+            const auto     document =
+                MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(folder / "start.msgpack").value_or(""));
+            const auto starts = read_starts(folder / "epoch-history.msgpack");
+            const auto origin = FileIo::read_all(folder / ThinFolderName / ThinOriginName);
+            if (!document.has_value() || !starts.has_value() || !origin.has_value()
+                || starts.value().all.size() < FirstSigned + 1 + ThinChoiceDelay)
+                return fail("the legacy test fixture is incomplete");
+
+            const auto before =
+                unpack_balances(std::vector<std::uint8_t>(origin.value().begin(), origin.value().end()),
+                                MaximumBaseStateAccounts);
+            auto verifier = LightClientVerifier::bootstrap(document.value());
+            if (!before.has_value() || !verifier.has_value())
+                return fail("the legacy test fixture has an invalid origin");
+            for (std::uint64_t epoch = 2; epoch <= FirstSigned + 1 + ThinChoiceDelay; ++epoch)
+                if (!verifier.value().start_epoch(starts.value().of(epoch)).has_value())
+                    return fail("the epoch signatures of the legacy test fixture do not hold");
+
+            ThinState state { .section  = starts.value().of(1).bootstrap.first_dag_section - 1,
+                              .balances = before.value().first,
+                              .nonces   = before.value().second };
+            for (std::uint64_t epoch = 1; epoch <= FirstSigned; ++epoch) {
+                const auto file = FileIo::read_all(folder / ThinFolderName / thin_record_name(epoch));
+                if (!file.has_value())
+                    return fail("a record of the legacy test fixture cannot be read");
+                const auto plain  = Compression::decompress(file.value());
+                const auto record = plain.has_value() ? decode_thin_epoch(plain.value())
+                                                      : std::unexpected(ConsensusError::InvalidProof);
+                const auto around = starts.value().around(epoch);
+                if (!record.has_value() || !around.has_value())
+                    return fail("a record of the legacy test fixture cannot be read");
+                const auto followed =
+                    follow_thin_epoch(state, record.value(), document.value(), around.value(), verifier.value());
+                if (epoch < FirstSigned) {
+                    if (!followed.has_value())
+                        return fail("the legacy test fixture was refused before proof root activation");
+                    continue;
+                }
+                const auto& last = around.value().next.previous_end.value().finalized_proposal;
+                if (last.state.proof_history.samples != 0 || !valid_proof_history(last.state.proof_history)
+                    || configured_proof_samples(epoch) == 0 || followed.has_value()
+                    || followed.error() != ConsensusError::InvalidProof)
+                    return fail("the legacy test fixture did not return InvalidProof at proof root activation");
+                std::printf(
+                    "PASS: legacy fixture refused at epoch %llu because the signed storage proof root is "
+                    "missing\n",
+                    static_cast<unsigned long long>(epoch));
+            }
+            return 0;
+        }
 #endif
         return check(argv[2]) != 0 ? 1 : attack(argv[2]);
     }

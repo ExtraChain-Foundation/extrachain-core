@@ -32,6 +32,20 @@ checks, and the epochs after the checkpoint still depend on their committees.
 The `extrachain-thin-history check` command applies the same checkpoint when
 it reads an archive. It verifies the epoch that selects each sample before it
 checks that record. It requires a contiguous record sequence starting at
-epoch 1 and prints the final section and number of checked epochs. Compare
-them with the expected end when you verify an archive that claims a particular
-coverage.
+epoch 1 and prints the final section and number of checked epochs. The final
+`checkpoint` line applies to the last epoch whose thinned record the check
+accepted. A later signed transition can select a sample without extending
+that checked range.
+
+To compare archives, choose the same completed epoch in each independently
+verified history. If the thinned records end at different epochs, use
+`extrachain-thin-history cut <consensus folder> <new folder> <epoch>` to copy
+each history through the selected epoch into a separate directory. Run
+`extrachain-thin-history check` on each resulting directory. Verify the expected
+final section and compare all three checkpoint values.
+
+| CLI field | Release build value |
+| --- | --- |
+| `start_document_hash` | `EXTRACHAIN_STATE_CHECKPOINT_START_HASH` |
+| `epoch` | `EXTRACHAIN_STATE_CHECKPOINT_EPOCH` |
+| `finalized_header_hash` | `EXTRACHAIN_STATE_CHECKPOINT_HEADER_HASH` |
