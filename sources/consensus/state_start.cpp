@@ -88,79 +88,88 @@ namespace ExtraChain::Consensus {
     }
 
     void ConsensusService::keep_base_state() {
-        WireFormat::Scope canonical(WireFormat::Mode::Canonical);
         if (!consensus_ || node_.dag()->mode() != DagMode::Full || !finalized_mining_.has_value())
             return;
-        const auto  began = std::chrono::steady_clock::now();
         const auto& start = consensus_->epochs()->current();
         if (!start.previous_end.has_value())
             return;
         const auto starts = consensus_->epoch_starts_after(start.validators.epoch - 2, 1);
-        if (starts.empty())
+        const auto header = hash_header(start.previous_end.value().finalized_proposal.header);
+        if (starts.empty() || finalized_mining_.value().header_hash != header)
             return;
-        const auto& last   = start.previous_end.value().finalized_proposal;
-        const auto  header = hash_header(last.header);
-        if (finalized_mining_.value().header_hash != header)
-            return;
-        auto batch   = node_.dag()->build_shadow_batch(SectionId(last.batch.first_section),
+        // Only the copies are made here, under the lock that the next block waits for. To pack and check the state
+        // of many accounts takes longer than a block
+        const auto& last = start.previous_end.value().finalized_proposal;
+        auto        work = std::make_shared<EndedState>(EndedState {
+                   .document = consensus_->start(),
+                   .before   = starts.front(),
+                   .start    = start,
+                   .balances = node_.dag()->calculate_every_balance(SectionId(last.header.dag_section)),
+                   .nonces   = committed_nonces_,
+                   .mining   = finalized_mining_.value().state,
+        });
+        node_.post_storage([this, work] {
+            store_base_state(*work);
+        });
+    }
+
+    void ConsensusService::store_base_state(EndedState& ended) {
+        WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+        const auto        began = std::chrono::steady_clock::now();
+        const auto        epoch = ended.start.validators.epoch;
+        const auto&       last  = ended.start.previous_end.value().finalized_proposal;
+        const auto        zero  = [](const auto& row) {
+            return row.second == 0;
+        };
+        std::erase_if(ended.balances, zero);
+        std::erase_if(ended.nonces, zero);
+        auto accounts = pack_balances(ended.balances, ended.nonces);
+        auto batch    = node_.dag()->build_shadow_batch(SectionId(last.batch.first_section),
                                                      SectionId(last.batch.last_section),
-                                                     header,
+                                                     hash_header(last.header),
                                                      last.batch.parent_time);
-        auto genesis = node_.dag()->read_section(SectionId(0));
-        if (genesis.has_value())
-            genesis.value().control.reset();
-        auto balances = node_.dag()->calculate_every_balance(SectionId(last.header.dag_section));
-        auto nonces   = committed_nonces_;
-        std::erase_if(balances, [](const auto& row) {
-            return row.second == 0;
-        });
-        std::erase_if(nonces, [](const auto& row) {
-            return row.second == 0;
-        });
-        auto accounts = pack_balances(balances, nonces);
+        auto genesis  = node_.dag()->read_section(SectionId(0));
         if (!batch.has_value() || !genesis.has_value() || !accounts.has_value()) {
-            eWarning("[Shadow] The state of epoch {} cannot be kept: a part of it is not here",
-                     start.validators.epoch);
+            eWarning("[Shadow] The state before epoch {} cannot be kept: a part of it is not here", epoch);
             return;
         }
+        genesis.value().control.reset();
         const BaseStateV1 state {
-            .network_id          = consensus_->start().network_id,
-            .start_document_hash = hash_start_document(consensus_->start()),
-            .epoch               = start.validators.epoch,
+            .network_id          = ended.document.network_id,
+            .start_document_hash = hash_start_document(ended.document),
+            .epoch               = epoch,
             .accounts            = std::move(accounts.value()),
-            .mining              = MessagePack::serialize(finalized_mining_.value().state),
+            .mining              = MessagePack::serialize(ended.mining),
             .genesis             = Json::serialize(genesis.value()),
             .last_batch          = std::move(batch.value()),
         };
         // What a new node would refuse is not worth keeping, and the reason belongs in this log
-        const auto checked = verify_base_state(state, consensus_->start(), starts.front(), start, genesis_check());
+        const auto checked = verify_base_state(state, ended.document, ended.before, ended.start, genesis_check());
         if (!checked.has_value()) {
             if (checked.error() != ConsensusError::NotReady)
-                eWarning("[Shadow] The state of epoch {} does not match its signed roots (error {})",
-                         start.validators.epoch,
+                eWarning("[Shadow] The state before epoch {} does not match its signed roots (error {})",
+                         epoch,
                          std::to_underlying(checked.error()));
             return;
         }
-        auto bytes = std::make_shared<const std::string>(encode_base_state(state));
-        eInfo("[Shadow] The state before epoch {} is kept: {} KB, {} accounts, built in {} ms",
-              state.epoch,
-              bytes->size() / 1024,
+        const auto bytes = encode_base_state(state);
+        if (!FileIo::write_atomic(state_path(directory_, epoch), bytes).has_value()) {
+            eWarning("[Shadow] The state before epoch {} could not be stored", epoch);
+            return;
+        }
+        eInfo("[Shadow] The state before epoch {} is kept: {} KB, {} accounts, {} ms",
+              epoch,
+              bytes.size() / 1024,
               checked.value().balances.size(),
               std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began)
                   .count());
-        const auto kept = std::max(KeptStates, kept_epochs().value_or(0) + 1);
-        node_.post_storage([this, bytes, directory = directory_, epoch = state.epoch, kept] {
-            if (!FileIo::write_atomic(state_path(directory, epoch), *bytes).has_value()) {
-                eWarning("[Shadow] The state of epoch {} could not be stored", epoch);
-                return;
-            }
-            auto            states = stored_states(directory);
-            std::error_code error;
-            for (auto oldest = states.begin(); states.size() > kept; oldest = states.erase(oldest))
-                std::filesystem::remove(oldest->second, error);
-            if (kept_epochs().has_value() && epoch > kept_epochs().value())
-                drop_old_history(epoch - kept_epochs().value());
-        });
+        auto            states = stored_states(directory_);
+        std::error_code error;
+        for (auto oldest = states.begin(); states.size() > std::max(KeptStates, kept_epochs().value_or(0) + 1);
+             oldest      = states.erase(oldest))
+            std::filesystem::remove(oldest->second, error);
+        if (kept_epochs().has_value() && epoch > kept_epochs().value())
+            drop_old_history(epoch - kept_epochs().value());
     }
 
     // On the storage worker. The node goes on from the state before this epoch, and the blocks before it go

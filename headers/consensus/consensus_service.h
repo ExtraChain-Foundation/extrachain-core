@@ -542,7 +542,17 @@ namespace ExtraChain::Consensus {
         std::string                served_state_;
         std::string                served_state_hash_;
         std::uint64_t              served_state_epoch_ = 0;
+        // What the state after the last block of an epoch is made of
+        struct EndedState {
+            StartDocumentV1 document;
+            EpochStartV1    before;
+            EpochStartV1    start;
+            AccountBalances balances;
+            AccountNonces   nonces;
+            MiningState     mining;
+        };
         void                       keep_base_state();
+        void                      store_base_state(EndedState& ended);
         [[nodiscard]] GenesisCheck genesis_check() const;
         void                       drop_old_history(std::uint64_t epoch);
         void                       ask_for_state();
