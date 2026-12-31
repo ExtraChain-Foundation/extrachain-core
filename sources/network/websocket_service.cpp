@@ -615,8 +615,7 @@ void WebSocketService::finish_close() {
     }
     if (active_operations_.load(std::memory_order_acquire) == 0) {
         websocket_.reset();
-        transport_closed_.store(true, std::memory_order_release);
-        close_condition_.notify_all();
+        mark_closed();
     }
 }
 
@@ -628,7 +627,16 @@ void WebSocketService::operation_finished() {
     // All composed Beast operations have returned. The stream must be
     // destroyed while its io_context is still alive.
     websocket_.reset();
-    transport_closed_.store(true, std::memory_order_release);
+    mark_closed();
+}
+
+void WebSocketService::mark_closed() {
+    // Without the lock the signal could pass between the check and the wait of wait_closed: a stop then waited its
+    // whole two seconds for a connection that was closed already
+    {
+        std::scoped_lock lock(close_mutex_);
+        transport_closed_.store(true, std::memory_order_release);
+    }
     close_condition_.notify_all();
 }
 

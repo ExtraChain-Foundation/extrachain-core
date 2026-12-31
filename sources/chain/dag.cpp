@@ -7522,7 +7522,12 @@ void Dag::repair_control_chain() {
         control_index_ready_.store(true);
     }
     for (const auto &[first, last] : gaps) {
-        eWarning("[Dag] Repair control chain from section {} to {}", first, last);
+        // A new node has the first section only, and that one comes without its control
+        if (last == SectionId(0)) {
+            eLog("[Dag] The first section gets its control");
+        } else {
+            eWarning("[Dag] Repair control chain from section {} to {}", first, last);
+        }
         for (std::optional<SectionId> next = first; next.has_value();) {
             next = rebuild_controls(next.value(), last, true);
         }
@@ -8010,6 +8015,7 @@ void Dag::request_control_section(const SectionId &from_top, const Responder &re
     DagControlRangeRequest req { .from = lo, .to = hi };
     auto                   responder_new = responder.with_new_message_id();
     search_control_message_id_           = responder_new.message_id();
+    search_control_requests_             = { search_control_message_id_ };
     node->network()->send_message(req,
                                   MessageType::DagControlRangeRequest,
                                   responder.empty() ? SendMode::Neighbours : SendMode::Focused,
@@ -8081,7 +8087,9 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
     const bool correlated = search_control_ && !search_control_message_id_.empty()
                             && responder.message_id() == search_control_message_id_;
     if (!correlated) {
-        eWarning("[Dag] Ignore uncorrelated control response {}", responder.message_id());
+        if (!search_control_requests_.contains(responder.message_id())) {
+            eWarning("[Dag] Ignore uncorrelated control response {}", responder.message_id());
+        }
         return;
     }
 
@@ -8197,6 +8205,7 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
             control_progress_event_.publish(next_lo);
             auto responder_new         = responder.with_new_message_id();
             search_control_message_id_ = responder_new.message_id();
+            search_control_requests_.insert(search_control_message_id_);
             search_control_started_ms_ = Utils::current_date_ms();
             node->network()->send_message(req,
                                           MessageType::DagControlRangeRequest,

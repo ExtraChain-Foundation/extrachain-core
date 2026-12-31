@@ -30,6 +30,10 @@ namespace ExtraChain::Consensus {
             std::string               challenger_node_identifier,
             std::string               target_node_identifier,
             std::chrono::milliseconds lifetime = std::chrono::seconds(15));
+        // False for a node that only follows the network
+        [[nodiscard]] bool signs() const {
+            return identity_.has_value();
+        }
         std::expected<AuthenticationResponse, ConsensusError> answer_challenge(
             const AuthenticationChallenge& challenge,
             std::string_view               local_node_identifier) const;

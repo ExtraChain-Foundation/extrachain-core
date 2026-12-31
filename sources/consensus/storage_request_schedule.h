@@ -45,7 +45,9 @@ namespace ExtraChain::Consensus {
             last_attempt_ = now;
             const auto retry = !result.has_value()
                                && (catching_up || result.error() == ConsensusError::NotReady
-                                   || result.error() == ConsensusError::DataUnavailable);
+                                   || result.error() == ConsensusError::DataUnavailable
+                                   // The own transfers fill the part of this account in the pool
+                                   || result.error() == ConsensusError::PoolFull);
             if (!retry)
                 retry_delay_ = std::chrono::seconds::zero();
             else if (!deferred() || was_catching_up_ != catching_up)

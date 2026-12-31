@@ -916,7 +916,7 @@ void NetworkService::prepare_shutdown() {
     for (const auto &connection : copied) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             close_deadline - std::chrono::steady_clock::now());
-        if (remaining <= std::chrono::milliseconds::zero() || !connection->wait_closed(remaining)) {
+        if (!connection->wait_closed(std::max(remaining, std::chrono::milliseconds::zero()))) {
             eWarning("[NetworkService] Timed out while closing {}", connection->ip());
         }
     }

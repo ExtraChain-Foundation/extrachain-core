@@ -7,8 +7,11 @@
 #include "utils/exc_utils.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <atomic>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -204,6 +207,67 @@ namespace {
         TEST_REQUIRE(status == std::future_status::ready);
         checked_future.get();
         TEST_REQUIRE_EQ(pending, std::int64_t(0));
+    }
+
+    asio::awaitable<void> connect_once(NetworkRuntime&                                          runtime,
+                                       std::uint16_t                                            port,
+                                       Context&                                                 context,
+                                       std::shared_ptr<std::promise<WebSocketService::Service>> promise) {
+        auto result  = co_await WebSocketService::connect(runtime, "127.0.0.1", port, context);
+        auto service = result.has_value() ? result.value() : nullptr;
+        promise->set_value(service);
+        if (service != nullptr)
+            co_await service->run(false);
+    }
+
+    // The signal of a closed connection could pass between the check and the wait: the wait then took its whole
+    // time
+    void check_close_signal() {
+        Context        alice, bob;
+        NetworkRuntime runtime({ .io_threads = 2, .storage_threads = 1, .compute_threads = 1 });
+        std::mutex     mutex;
+        std::vector<WebSocketService::Service> accepted;
+        auto listen = runtime.listen({ .bind_address = "127.0.0.1", .port = 0 }, [&](auto socket) {
+            auto service = WebSocketService::from_accepted(runtime, std::move(socket), alice);
+            {
+                std::scoped_lock lock(mutex);
+                accepted.push_back(service);
+            }
+            runtime.spawn(service->run(true));
+        });
+        TEST_REQUIRE(listen.has_value());
+        std::vector<std::chrono::nanoseconds> took;
+        std::chrono::nanoseconds              usual {};
+        for (int round = 0; round < 8000; ++round) {
+            auto promise = std::make_shared<std::promise<WebSocketService::Service>>();
+            auto future  = promise->get_future();
+            runtime.spawn(connect_once(runtime, listen.value(), bob, promise));
+            TEST_REQUIRE(future.wait_for(5s) == std::future_status::ready);
+            const auto connected = future.get();
+            TEST_REQUIRE(connected != nullptr);
+            connected->close_connection();
+            const auto begun = std::chrono::steady_clock::now();
+            // The first ones show when a connection is usually closed; the other waits begin about that moment
+            if (round < 201) {
+                while (!connected->wait_closed(0ms))
+                    ;
+                took.push_back(std::chrono::steady_clock::now() - begun);
+                std::ranges::nth_element(took, took.begin() + static_cast<std::ptrdiff_t>(took.size() / 2));
+                usual = took[took.size() / 2];
+                continue;
+            }
+            const auto wait_from = usual + std::chrono::nanoseconds(round % 400 * 50 - 10000);
+            while (std::chrono::steady_clock::now() - begun < wait_from) {
+            }
+            TEST_REQUIRE(connected->wait_closed(4s));
+            TEST_REQUIRE(std::chrono::steady_clock::now() - begun < 3s);
+        }
+        {
+            std::scoped_lock lock(mutex);
+            for (const auto& service : accepted)
+                service->close_connection();
+        }
+        runtime.stop();
     }
 
     void check_read_backpressure(bool stop_while_waiting) {
@@ -495,6 +559,9 @@ int main() {
     });
     runner.run("close cancels a reader waiting for capacity", [] {
         check_read_backpressure(true);
+    });
+    runner.run("a wait for the end of a connection does not miss its signal", [] {
+        check_close_signal();
     });
     runner.run("read buffer returns a large message's memory", [] {
         check_read_buffer_release();
