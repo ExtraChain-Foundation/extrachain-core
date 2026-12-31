@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 
@@ -585,6 +586,165 @@ namespace {
         std::printf("%s: %d of %zu lies taken\n", taken == 0 ? "PASS" : "FAIL", taken, lies.size() + 2);
         return taken == 0 ? 0 : 1;
     }
+
+    // What a node knows, read from its folder: the operations of each section, from the block or from the record
+    struct Known {
+        std::map<std::uint64_t, std::set<std::string>> operations;
+        std::uint64_t                                  first_block = 0, tip = 0, blocks = 0, records = 0;
+        std::set<std::string>                          indexed;
+        std::map<std::string, std::string>             balances;
+        std::string                                    error;
+    };
+
+    std::string whole(const Transaction& transaction) {
+        return Json::serialize(transaction);
+    }
+
+    void read_table(const fs::path&                           file,
+                    const std::string&                        query,
+                    const std::function<void(sqlite3_stmt*)>& row) {
+        sqlite3* db = nullptr;
+        sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+        sqlite3_stmt* statement = nullptr;
+        if (sqlite3_prepare_v2(db, query.c_str(), -1, &statement, nullptr) != SQLITE_OK)
+            std::printf("  %s: %s\n", file.filename().string().c_str(), sqlite3_errmsg(db));
+        while (statement != nullptr && sqlite3_step(statement) == SQLITE_ROW)
+            row(statement);
+        sqlite3_finalize(statement);
+        sqlite3_close(db);
+    }
+
+    Known read_node(const fs::path& home) {
+        Known      known;
+        const auto starts = read_starts(home / "consensus" / "epoch-history.msgpack");
+        if (!starts.has_value()) {
+            known.error = "no epoch history";
+            return known;
+        }
+        const auto     first = starts->of(1).bootstrap.first_dag_section;
+        Pack::Registry packs(home / "dag" / "packs");
+        packs.rescan();
+        const HotSectionStore hot(home / "dag" / "hot" / "HotSections.db");
+        const auto            hot_range  = hot.bounds();
+        const auto            pack_range = packs.coverage();
+        known.tip                        = static_cast<std::uint64_t>(
+            (hot_range.has_value() ? hot_range->second : pack_range->last).to_int().value_or(0));
+        // Blocks first: where a section has one, the record is not asked
+        for (auto number = known.tip; number >= first; --number) {
+            const SectionId id(std::to_string(number));
+            auto            bytes = packs.read_section(id);
+            if (!bytes.has_value())
+                bytes = hot.get(id);
+            if (!bytes.has_value())
+                break;
+            const auto section = Json::deserialize<Section>(bytes.value());
+            if (!section.has_value()) {
+                known.error = "section " + std::to_string(number) + " cannot be read";
+                return known;
+            }
+            known.first_block = number;
+            ++known.blocks;
+            for (const auto& transaction : section.value().transactions)
+                if (!only_summed(transaction))
+                    known.operations[number].insert(whole(transaction));
+        }
+        for (std::uint64_t epoch = 1;
+             epoch < starts->all.size() && starts->of(epoch).bootstrap.first_dag_section < known.first_block;
+             ++epoch) {
+            const auto file   = FileIo::read_all(home / "consensus" / ThinFolderName / thin_record_name(epoch));
+            const auto record = file.has_value()
+                                    ? decode_thin_epoch(Compression::decompress(file.value()).value_or(""))
+                                    : std::unexpected(ConsensusError::DataUnavailable);
+            if (!record.has_value()) {
+                known.error = "epoch " + std::to_string(epoch) + " has neither blocks nor a record";
+                return known;
+            }
+            ++known.records;
+            for (const auto& transaction : record.value().transactions) {
+                const auto number = static_cast<std::uint64_t>(transaction.section().to_int().value_or(0));
+                if (number < known.first_block)
+                    known.operations[number].insert(whole(transaction));
+            }
+        }
+        const auto text = [](sqlite3_stmt* statement, int column) {
+            const auto* bytes = reinterpret_cast<const char*>(sqlite3_column_text(statement, column));
+            return std::string(bytes != nullptr ? bytes : "");
+        };
+        read_table(home / "dag" / "cache" / "ChainIndex.db",
+                   "SELECT t.section, hex(s.actor), hex(r.actor), t.type, t.timestamp, t.amount FROM tx_index t "
+                   "JOIN actors s ON "
+                   "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type = 1 AND t.section >= "
+                       + std::to_string(first),
+                   [&](sqlite3_stmt* statement) {
+                       std::string row;
+                       for (int column = 0; column < 6; ++column)
+                           row += text(statement, column) + ' ';
+                       known.indexed.insert(row);
+                   });
+        return known;
+    }
+
+    // The same questions to a node with all blocks and to one with records: every operation, every indexed
+    // transfer
+    int compare(const fs::path& full_home, const fs::path& thin_home) {
+        const auto full = read_node(full_home);
+        const auto thin = read_node(thin_home);
+        for (const auto& [name, node] : { std::pair { "full", &full }, { "thin", &thin } }) {
+            if (!node->error.empty())
+                return fail(std::string(name) + ": " + node->error);
+            std::size_t operations = 0;
+            for (const auto& [_, all] : node->operations)
+                operations += all.size();
+            std::printf(
+                "%s: %llu blocks from section %llu to %llu, %llu records, %zu operations, %zu indexed transfers\n",
+                name,
+                static_cast<unsigned long long>(node->blocks),
+                static_cast<unsigned long long>(node->first_block),
+                static_cast<unsigned long long>(node->tip),
+                static_cast<unsigned long long>(node->records),
+                operations,
+                node->indexed.size());
+        }
+        const auto  tip       = std::min(full.tip, thin.tip);
+        std::size_t different = 0, same = 0;
+        const auto  of = [&](const Known& node, std::uint64_t number) {
+            const auto found = node.operations.find(number);
+            return found == node.operations.end() ? std::set<std::string> {} : found->second;
+        };
+        std::set<std::uint64_t> numbers;
+        for (const auto* node : { &full, &thin })
+            for (const auto& [number, _] : node->operations)
+                if (number <= tip)
+                    numbers.insert(number);
+        for (const auto number : numbers) {
+            const auto left = of(full, number), right = of(thin, number);
+            if (left == right)
+                same += left.size();
+            else if (++different <= 3)
+                std::printf("section %llu differs: %zu and %zu operations\n",
+                            static_cast<unsigned long long>(number),
+                            left.size(),
+                            right.size());
+        }
+        std::size_t rows_lost = 0, rows_new = 0;
+        const auto  row_section = [](const std::string& row) {
+            return std::stoull(row.substr(0, row.find(' ')));
+        };
+        for (const auto& row : full.indexed)
+            rows_lost += row_section(row) <= tip && !thin.indexed.contains(row) ? 1 : 0;
+        for (const auto& row : thin.indexed)
+            rows_new += row_section(row) <= tip && !full.indexed.contains(row) ? 1 : 0;
+        const bool equal =
+            different == 0 && rows_lost == 0 && rows_new == 0 && full.records == 0 && thin.records != 0;
+        std::printf(
+            "%s: %zu operations are the same, %zu sections differ; indexed transfers: %zu lost, %zu too many\n",
+            equal ? "PASS" : "FAIL",
+            same,
+            different,
+            rows_lost,
+            rows_new);
+        return equal ? 0 : 1;
+    }
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -596,9 +756,13 @@ int main(int argc, char* argv[]) {
         return make(argv[2], argv[3], argv[4]);
     if (mode == "check" && argc == 3)
         return check(argv[2]);
+    if (mode == "compare" && argc == 4)
+        return compare(argv[2], argv[3]);
     if (mode == "attack" && argc == 3)
         return attack(argv[2]);
-    std::printf("usage: %s make <public-data> <start document> <folder> | check <folder> | attack <folder>\n",
-                argv[0]);
+    std::printf(
+        "usage: %s make <public-data> <start document> <folder> | check <folder> | attack <folder> | compare "
+        "<public-data with all blocks> <public-data with records>\n",
+        argv[0]);
     return 64;
 }
