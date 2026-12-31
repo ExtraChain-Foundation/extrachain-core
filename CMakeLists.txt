@@ -189,6 +189,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/safety_store.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/epoch_history.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/shadow_consensus.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/state_checkpoint.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/validator_set.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_evidence.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/consensus/voting_rules.h
@@ -344,6 +345,21 @@ else()
 endif()
 add_library(extrachain-runtime ALIAS extrachain-core)
 
+set(EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION "0" CACHE STRING
+    "First block end section that commits rules signals to the mining root")
+if(NOT EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION MATCHES "^(0|[1-9][0-9]*)$")
+  message(FATAL_ERROR "EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION must be a nonnegative decimal integer")
+endif()
+string(LENGTH "${EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION}" rules_signals_section_length)
+if(rules_signals_section_length GREATER 19 OR
+   (rules_signals_section_length EQUAL 19 AND
+    EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION STRGREATER "9223372036854775807"))
+  message(FATAL_ERROR "EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION is outside the DAG section range")
+endif()
+target_compile_definitions(
+  extrachain-core PRIVATE
+  EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION=${EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION}ULL)
+
 option(EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION "Require a safe weighted committee on fresh test networks" OFF)
 if(EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION)
   target_compile_definitions(extrachain-core PUBLIC EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION)
@@ -381,6 +397,22 @@ if(EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
     message(FATAL_ERROR "Two-fault rotation is incompatible with preapproved and flexible quorums")
   endif()
   target_compile_definitions(extrachain-core PUBLIC EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION)
+endif()
+
+option(EXTRACHAIN_EXPERIMENTAL_PROOF_ROOT "Sign the history of accepted storage proofs" OFF)
+set(EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH "1" CACHE STRING "First consensus epoch with signed storage proof history")
+set(EXTRACHAIN_PROOF_SAMPLES "2" CACHE STRING "Storage proof samples per consensus epoch")
+if(EXTRACHAIN_EXPERIMENTAL_PROOF_ROOT)
+  if(NOT EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH MATCHES "^[1-9][0-9]*$" OR EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH GREATER 999999999999999999)
+    message(FATAL_ERROR "EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH must be a positive epoch number")
+  endif()
+  if(NOT EXTRACHAIN_PROOF_SAMPLES MATCHES "^([1-9]|[1-5][0-9]|6[0-4])$")
+    message(FATAL_ERROR "EXTRACHAIN_PROOF_SAMPLES must be between 1 and 64")
+  endif()
+  target_compile_definitions(extrachain-core PUBLIC
+    EXTRACHAIN_EXPERIMENTAL_PROOF_ROOT
+    EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH=${EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH}
+    EXTRACHAIN_PROOF_SAMPLES=${EXTRACHAIN_PROOF_SAMPLES})
 endif()
 
 # A Release build for the test network must not fall back to the production addresses

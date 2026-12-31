@@ -9,11 +9,13 @@
  */
 
 #include "consensus/consensus_protocol.h"
+#include "consensus/proof_history.h"
 #include "consensus/state_root_cache.h"
 
 #include <sodium.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <limits>
 #include <queue>
@@ -654,6 +656,78 @@ namespace ExtraChain::Consensus {
 
     std::string merkle_root(const std::vector<std::string>& values) {
         return calculate_transaction_root(values);
+    }
+
+    std::optional<std::string> storage_proof_leaf(const Transaction& transaction) {
+        if (transaction.type() != TransactionType::StorageProof || !transaction.consensus_intent().has_value())
+            return std::nullopt;
+        return fmt::format("EXC_STORAGE_PROOF_HISTORY_V1:{}:{}", transaction.section().to_string(), transaction.hash());
+    }
+
+    std::uint32_t configured_proof_samples([[maybe_unused]] std::uint64_t consensus_epoch) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_PROOF_ROOT
+        if (consensus_epoch >= EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH)
+            return EXTRACHAIN_PROOF_SAMPLES;
+#endif
+        return 0;
+    }
+
+    namespace {
+        std::string proof_history_root(const ProofHistory& history) {
+            if (history.count == 0)
+                return merkle_root({});
+
+            auto remaining = history.count;
+            auto level     = std::countr_zero(remaining);
+            auto position  = history.peaks.size() - 1;
+            auto root      = history.peaks[position];
+            // Odd nodes duplicate themselves at each level, just as in the transaction tree.
+            while ((remaining &= remaining - 1) != 0) {
+                const auto next_level = std::countr_zero(remaining);
+                while (level < next_level) {
+                    root = merkle_parent(root, root);
+                    ++level;
+                }
+                root  = merkle_parent(history.peaks[--position], root);
+                level = next_level + 1;
+            }
+            return root;
+        }
+    } // namespace
+
+    bool valid_proof_history(const ProofHistory& history) {
+        if (history.samples == 0)
+            return history.count == 0 && history.peaks.empty() && history.root.empty();
+        const auto valid_hash = [](std::string_view hash) {
+            return hash.size() == 64 && std::ranges::all_of(hash, [](char value) {
+                       return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+                   });
+        };
+        return history.samples <= MaximumProofSamples && history.count <= MaximumProofLeaves
+               && history.peaks.size() == static_cast<std::size_t>(std::popcount(history.count))
+               && std::ranges::all_of(history.peaks, valid_hash) && history.root == proof_history_root(history);
+    }
+
+    std::expected<ProofHistory, ConsensusError> extend_proof_history(const ProofHistory&          previous,
+                                                                    std::uint32_t                samples,
+                                                                    std::span<const std::string> leaves) {
+        if (!valid_proof_history(previous) || samples == 0 || samples > MaximumProofSamples
+            || (previous.samples != 0 && previous.samples != samples)
+            || leaves.size() > MaximumProofLeaves - previous.count)
+            return std::unexpected(ConsensusError::InvalidProof);
+        auto next    = previous;
+        next.samples = samples;
+        for (const auto& leaf : leaves) {
+            auto current = merkle_leaf(leaf);
+            for (auto bits = next.count; (bits & 1) != 0; bits >>= 1) {
+                current = merkle_parent(next.peaks.back(), current);
+                next.peaks.pop_back();
+            }
+            next.peaks.push_back(std::move(current));
+            ++next.count;
+        }
+        next.root = proof_history_root(next);
+        return next;
     }
 
     std::expected<MerkleProof, ConsensusError> make_merkle_proof(const std::vector<std::string>& values,

@@ -212,6 +212,8 @@ namespace ExtraChain::Consensus {
         if (!state.has_value())
             return;
         const auto section = state.value().last_batch.manifest.last_section;
+        if (section < rules_signals_commitment_section())
+            return;
         const auto control = node_.dag()->read_control(SectionId(section));
         if (!control.has_value())
             return;
@@ -655,7 +657,8 @@ namespace ExtraChain::Consensus {
             const auto fresh = std::ranges::find_if(peers, [&](const auto& peer) {
                 return !start.confirmed.contains(peer);
             });
-            if (!start.history_done && !start.confirmed.empty() && !peers.empty() && fresh == peers.end())
+            if (!start.history_done && start.history.has_checkpoint() && !start.confirmed.empty()
+                && !peers.empty() && fresh == peers.end())
                 start.history_done = true;
             if (peers.empty()) {
                 schedule_state_turn(AnswerTime);
@@ -670,6 +673,12 @@ namespace ExtraChain::Consensus {
                 return;
             }
             if (start.history_done) {
+                const auto& end = start.history.current().previous_end;
+                if (end.has_value()
+                    && end.value().finalized_proposal.header.dag_section < rules_signals_commitment_section()) {
+                    leave_state_start("The signed mining state does not commit the rules signals yet");
+                    return;
+                }
                 const auto chosen = choose_offer(peers);
                 if (!chosen.has_value())
                     return;
@@ -733,7 +742,9 @@ namespace ExtraChain::Consensus {
             ban_state_peer("a page of another history");
         } else if (const auto step = start.history.take(start.document, page.entries); !step.has_value()) {
             // The page begins with the last start that is proven here, so what it contradicts is itself
-            ban_state_peer("a start of an epoch that the epoch before it does not prove");
+            ban_state_peer(step.error() == ConsensusError::InvalidRoot
+                               ? "an epoch end that differs from the release checkpoint"
+                               : "a start of an epoch that the epoch before it does not prove");
         } else {
             const bool longer =
                 step.value() == StagedHistory::Step::Extended || step.value() == StagedHistory::Step::Replaced;
@@ -748,6 +759,8 @@ namespace ExtraChain::Consensus {
             }
             if (longer && page.next_after_epoch.has_value()) {
                 static_cast<void>(state_peer_keeps_pace(bytes));
+            } else if (!start.history.has_checkpoint()) {
+                refuse_state_peer("its history does not reach the release checkpoint");
             } else {
                 start.confirmed.insert(std::exchange(start.peer, {}));
                 if (start.confirmed.size() >= 2)
@@ -883,6 +896,10 @@ namespace ExtraChain::Consensus {
             eWarning("[Shadow] The state at height {} is not in yet: {}", header.height, reason);
             return false;
         };
+        if (!start.history.has_checkpoint())
+            return failed("the epoch history does not reach the release checkpoint");
+        if (header.dag_section < rules_signals_commitment_section())
+            return failed("the mining root does not commit the rules signals");
         if (node_.network_id().is_zero())
             node_.actor_index()->set_network_id(start.document.network_id);
         if (!FileIo::write_atomic(unfinished_state_path(), std::to_string(header.height)).has_value())

@@ -112,5 +112,6 @@ namespace ExtraChain::Consensus {
         const std::optional<MiningEmissionPolicy>& policy,
         const MiningFinalityReader&                read_finality,
         const LightClientVerifier&                 verifier);
+    std::uint64_t                                rules_signals_commitment_section() noexcept;
     std::string                                  mining_state_root(const MiningState& state);
 } // namespace ExtraChain::Consensus

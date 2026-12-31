@@ -13,8 +13,9 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <iterator>
 #include <fstream>
+#include <iterator>
+#include <limits>
 
 #include <fmt/format.h>
 
@@ -24,6 +25,7 @@
     #include "consensus/stake_state.h"
 #endif
 #include "consensus/safety_store.h"
+#include "consensus/state_checkpoint.h"
 #include "consensus/voting_guard.h"
 #include "consensus/voting_rules.h"
 #include "utils/exc_logs.h"
@@ -489,6 +491,32 @@ namespace ExtraChain::Consensus {
         return Builtin::start_document_hash;
     }
 
+    std::optional<StateStartCheckpoint> pinned_state_checkpoint() {
+        if (Builtin::state_checkpoint_epoch == 0)
+            return std::nullopt;
+        return StateStartCheckpoint {
+            .start_document_hash   = Builtin::state_checkpoint_start_hash,
+            .epoch                 = Builtin::state_checkpoint_epoch,
+            .finalized_header_hash = Builtin::state_checkpoint_header_hash,
+        };
+    }
+
+    std::expected<void, ConsensusError> verify_state_checkpoint(const StateStartCheckpoint& checkpoint,
+                                                                std::string_view            start_hash,
+                                                                const EpochStartV1&         next) {
+        if (start_hash != checkpoint.start_document_hash)
+            return std::unexpected(ConsensusError::InvalidNetwork);
+        if (checkpoint.epoch == 0 || checkpoint.epoch == std::numeric_limits<std::uint64_t>::max()
+            || next.validators.epoch != checkpoint.epoch + 1 || !next.previous_end.has_value())
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        const auto& header = next.previous_end.value().finalized_proposal.header;
+        if (header.epoch != checkpoint.epoch || header.last_height != header.height)
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        if (hash_header(header) != checkpoint.finalized_header_hash)
+            return std::unexpected(ConsensusError::InvalidRoot);
+        return {};
+    }
+
     std::expected<StartDocumentV1, ConsensusError> verify_pinned_start(std::string_view bytes,
                                                                        const ActorId&   network_id) {
         if (pinned_start_hash().empty())
@@ -611,6 +639,9 @@ namespace ExtraChain::Consensus {
 
     std::expected<StagedHistory, ConsensusError> StagedHistory::begin(const std::filesystem::path& directory,
                                                                       const StartDocumentV1&       start) {
+        const auto pin = pinned_state_checkpoint();
+        if (pin.has_value() && hash_start_document(start) != pin.value().start_document_hash)
+            return std::unexpected(ConsensusError::InvalidNetwork);
         StagedHistory   staged;
         std::error_code error;
         staged.directory_ = directory;
@@ -631,6 +662,17 @@ namespace ExtraChain::Consensus {
             const auto starts = own.value().after(0, own.value().size());
             if (!starts.has_value())
                 return std::unexpected(starts.error());
+            if (pin.has_value() && own.value().current().validators.epoch > pin.value().epoch) {
+                const auto checkpoint = std::ranges::find_if(starts.value(), [&](const auto& entry) {
+                    return entry.validators.epoch == pin.value().epoch + 1;
+                });
+                if (checkpoint == starts.value().end())
+                    return std::unexpected(ConsensusError::InvalidEpoch);
+                const auto checked = verify_state_checkpoint(pin.value(), hash_start_document(start), *checkpoint);
+                if (!checked.has_value())
+                    return std::unexpected(checked.error());
+                staged.checkpoint_verified_ = true;
+            }
             const auto written = staged.write(starts.value(), false);
             return written.has_value() ? std::expected<StagedHistory, ConsensusError>(std::move(staged))
                                        : std::unexpected(written.error());
@@ -658,6 +700,10 @@ namespace ExtraChain::Consensus {
 
     std::size_t StagedHistory::size() const noexcept {
         return count_;
+    }
+
+    bool StagedHistory::has_checkpoint() const noexcept {
+        return !pinned_state_checkpoint().has_value() || checkpoint_verified_;
     }
 
     std::uint64_t StagedHistory::ask_after() const noexcept {
@@ -701,11 +747,19 @@ namespace ExtraChain::Consensus {
         const bool  overlaps   = before_.has_value()
                                  && entries.front().validators.epoch == current_.validators.epoch;
         const auto  start_hash = hash_start_document(start);
-        const auto* previous   = overlaps ? &before_.value() : &current_;
+        const auto* previous            = overlaps ? &before_.value() : &current_;
+        const auto  pin                 = pinned_state_checkpoint();
+        auto        checkpoint_verified = checkpoint_verified_;
         for (const auto& entry : entries) {
             const auto verified = verify_epoch_start(start, start_hash, *previous, entry);
             if (!verified.has_value())
                 return std::unexpected(verified.error());
+            if (pin.has_value() && entry.validators.epoch == pin.value().epoch + 1) {
+                const auto checked = verify_state_checkpoint(pin.value(), start_hash, entry);
+                if (!checked.has_value())
+                    return std::unexpected(checked.error());
+                checkpoint_verified = true;
+            }
             previous = &entry;
         }
         const bool same = overlaps
@@ -718,10 +772,13 @@ namespace ExtraChain::Consensus {
         const auto written = write(entries, overlaps && !same);
         if (!written.has_value())
             return std::unexpected(written.error());
+        checkpoint_verified_ = checkpoint_verified;
         return overlaps && !same ? Step::Replaced : Step::Extended;
     }
 
     std::expected<void, ConsensusError> StagedHistory::adopt(std::uint64_t began_ms) {
+        if (!has_checkpoint())
+            return std::unexpected(ConsensusError::InvalidEpoch);
         if (ShadowConsensus::has_history(directory_)) {
             const auto own = EpochHistory::load(directory_ / EpochHistoryFile);
             if (own.has_value() && own.value().current().validators.epoch >= current_.validators.epoch)

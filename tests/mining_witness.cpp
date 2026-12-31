@@ -49,6 +49,30 @@ int main() {
     }
     TEST_REQUIRE(!make_mining_epoch_witness(state, 2).has_value());
 
+    auto       transition = state;
+    const auto activation = rules_signals_commitment_section();
+    if (activation != 0) {
+        transition.section = activation - ShadowSectionInterval;
+        const auto legacy_root = mining_state_root(transition);
+        TEST_REQUIRE(!legacy_root.empty());
+        transition.rules_signals.emplace(provider.to_string(), 2);
+        TEST_REQUIRE_EQ(mining_state_root(transition), legacy_root);
+        const auto old_witness = make_mining_epoch_witness(transition, 0).value();
+        TEST_REQUIRE(verify_mining_epoch_witness(old_witness, legacy_root));
+    }
+    transition.section = activation;
+    transition.rules_signals.clear();
+    const auto no_signals_root = mining_state_root(transition);
+    transition.rules_signals.emplace(provider.to_string(), 2);
+    const auto committed_root = mining_state_root(transition);
+    TEST_REQUIRE(!committed_root.empty());
+    TEST_REQUIRE(committed_root != no_signals_root);
+    const auto activation_witness = make_mining_epoch_witness(transition, 0).value();
+    TEST_REQUIRE(verify_mining_epoch_witness(activation_witness, committed_root));
+    const auto transition_snapshot = MessagePack::deserialize<MiningState>(MessagePack::serialize(transition));
+    TEST_REQUIRE(transition_snapshot.has_value());
+    TEST_REQUIRE_EQ(mining_state_root(transition_snapshot.value()), committed_root);
+
     std::vector<MiningRegistration> registrations;
     auto                            maximum = create_mining_state(network, 0).value();
     for (std::size_t index = 0; index < MaximumMiningRegistrations; ++index) {

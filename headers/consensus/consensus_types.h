@@ -325,6 +325,17 @@ namespace ExtraChain::Consensus {
                        last_height)
     };
 
+    struct ProofHistory {
+        std::uint64_t            count   = 0;
+        std::uint32_t            samples = 0;
+        std::vector<std::string> peaks;
+        std::string              root;
+
+        bool operator==(const ProofHistory&) const = default;
+
+        MSGPACK_DEFINE(count, samples, peaks, root)
+    };
+
     struct StateCommitmentV2 {
         std::uint16_t protocol_version = ProtocolVersion;
         ActorId       network_id;
@@ -340,18 +351,39 @@ namespace ExtraChain::Consensus {
         // The participants of the next epoch. The stake state at the end of the previous epoch fixed them.
         std::string next_validator_set_hash;
 
-        MSGPACK_DEFINE(protocol_version,
-                       network_id,
-                       epoch,
-                       height,
-                       previous_state_commitment,
-                       section_root,
-                       account_state_root,
-                       contract_state_root,
-                       token_registry_root,
-                       mining_state_root,
-                       validator_set_hash,
-                       next_validator_set_hash)
+        ProofHistory proof_history;
+
+    private:
+        template <typename Self, typename... Extra>
+        static auto fields(Self& state, Extra&... extra) {
+            return msgpack::type::make_define_array(state.protocol_version,
+                                                    state.network_id,
+                                                    state.epoch,
+                                                    state.height,
+                                                    state.previous_state_commitment,
+                                                    state.section_root,
+                                                    state.account_state_root,
+                                                    state.contract_state_root,
+                                                    state.token_registry_root,
+                                                    state.mining_state_root,
+                                                    state.validator_set_hash,
+                                                    state.next_validator_set_hash,
+                                                    extra...);
+        }
+
+    public:
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (proof_history.samples != 0)
+                fields(*this, proof_history).msgpack_pack(packer);
+            else
+                fields(*this).msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            proof_history = {};
+            fields(*this, proof_history).msgpack_unpack(object);
+        }
     };
 
     struct QuorumCertificate {

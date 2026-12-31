@@ -75,6 +75,7 @@ namespace ExtraChain::Consensus {
         // Nothing while there is only the first epoch
         [[nodiscard]] const std::optional<EpochStartV1>& before() const noexcept;
         [[nodiscard]] std::size_t                        size() const noexcept;
+        [[nodiscard]] bool                               has_checkpoint() const noexcept;
         // Nobody proves the participants of the next epoch in the last start, so a page brings that start once more
         [[nodiscard]] std::uint64_t                      ask_after() const noexcept;
         // An error: the page contradicts itself or what is proven here
@@ -91,6 +92,7 @@ namespace ExtraChain::Consensus {
         std::optional<EpochStartV1> before_;
         EpochStartV1                current_;
         std::size_t                 count_ = 0;
+        bool                        checkpoint_verified_ = false;
         // Where the last start begins in the file, and where the file ends
         std::uint64_t               last_offset_ = 0;
         std::uint64_t               end_         = 0;

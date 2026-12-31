@@ -4,7 +4,10 @@
 
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::size_t MaximumStakeEntries = 1'000'000;
+        constexpr std::size_t   MaximumStakeEntries           = 1'000'000;
+        constexpr std::uint64_t RulesSignalsCommitmentSection = EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION;
+        static_assert(RulesSignalsCommitmentSection % ShadowSectionInterval == 0,
+                      "EXTRACHAIN_RULES_SIGNALS_COMMITMENT_SECTION must be a block end section");
 
         std::string epoch_key(std::uint64_t epoch) {
             return "epoch:" + fmt::format("{:016x}", epoch);
@@ -60,14 +63,14 @@ namespace ExtraChain::Consensus {
                     return std::unexpected(ConsensusError::InvalidIntent);
                 entries.emplace("stake:" + actor, MessagePack::serialize(entry));
             }
-            // Without an entry of its own a signal could differ between two nodes with the same root. An empty map
-            // adds nothing, so the root of a network where nobody signals stays as it was
-            if (state.rules_signals.size() > MaximumStakeEntries)
-                return std::unexpected(ConsensusError::InvalidIntent);
-            for (const auto& [actor, version] : state.rules_signals) {
-                if (actor.size() != ActorId::SIZE)
+            if (state.section >= RulesSignalsCommitmentSection) {
+                if (state.rules_signals.size() > MaximumStakeEntries)
                     return std::unexpected(ConsensusError::InvalidIntent);
-                entries.emplace("rules:" + actor, MessagePack::serialize(version));
+                for (const auto& [actor, version] : state.rules_signals) {
+                    if (actor.size() != ActorId::SIZE)
+                        return std::unexpected(ConsensusError::InvalidIntent);
+                    entries.emplace("rules:" + actor, MessagePack::serialize(version));
+                }
             }
             std::size_t providers = 0;
             for (const auto& [identity, dataset] : state.registrations) {
@@ -256,6 +259,10 @@ namespace ExtraChain::Consensus {
         next.section = section;
         state        = std::move(next);
         return payouts;
+    }
+
+    std::uint64_t rules_signals_commitment_section() noexcept {
+        return RulesSignalsCommitmentSection;
     }
 
     std::string mining_state_root(const MiningState& state) {

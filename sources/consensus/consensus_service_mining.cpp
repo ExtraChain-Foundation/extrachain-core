@@ -348,7 +348,10 @@ namespace ExtraChain::Consensus {
             if (!decoded.has_value() || MessagePack::serialize(decoded.value()) != bytes)
                 return std::unexpected(ConsensusError::StorageFailure);
             const auto& loaded = decoded.value();
-            const auto  root   = mining_state_root(loaded.state);
+            // The older root cannot authenticate the signals carried across the activation section.
+            if (loaded.state.section < rules_signals_commitment_section())
+                return std::unexpected(ConsensusError::InvalidProof);
+            const auto root = mining_state_root(loaded.state);
             if (loaded.state.network != network || loaded.state.section < boundary || root.empty()
                 || loaded.state.emission_policy_hash != mining_policy_hash(consensus_->mining_policy()))
                 return std::unexpected(ConsensusError::InvalidRoot);
@@ -667,6 +670,8 @@ namespace ExtraChain::Consensus {
         // Behind the network the payouts come many a second, and each file waited for the disk: a tenth of a catch-up
         const bool due = node_.dag()->mode() != DagMode::Full
                          || proposal.header.height % MiningSnapshotHeights == 0
+                         || (finalized_mining_.value().state.section < rules_signals_commitment_section()
+                             && snapshot.state.section >= rules_signals_commitment_section())
                          || (snapshot.state.minted_units != finalized_mining_.value().state.minted_units
                              && !catching_up());
         if (due) {

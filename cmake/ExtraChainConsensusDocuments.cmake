@@ -4,6 +4,13 @@ set(EXTRACHAIN_START_DOCUMENT_HASH "" CACHE STRING
 # Builds without a pin can carry the start documents as byte arrays.
 set(EXTRACHAIN_EXPERIMENTAL_START_DOCUMENT "" CACHE FILEPATH
     "Optional start.msgpack for a SAFE_ROTATION test network")
+set(EXTRACHAIN_STATE_CHECKPOINT_START_HASH "" CACHE STRING
+    "Optional start document hash for state start")
+set(EXTRACHAIN_STATE_CHECKPOINT_EPOCH "" CACHE STRING
+    "Optional finalized epoch for state start")
+set(EXTRACHAIN_STATE_CHECKPOINT_HEADER_HASH "" CACHE STRING
+    "Optional hash of that epoch's last finalized header")
+
 function(extrachain_generate_start_documents output_root documents_root)
   set(pin "${EXTRACHAIN_START_DOCUMENT_HASH}")
   if(NOT pin STREQUAL "")
@@ -27,7 +34,33 @@ function(extrachain_generate_start_documents output_root documents_root)
       message(FATAL_ERROR "The experimental start document is empty")
     endif()
   endif()
-  set(content "#pragma once\n#include <array>\n#include <string_view>\nnamespace ExtraChain::Consensus::Builtin {\n")
+  set(checkpoint_start "${EXTRACHAIN_STATE_CHECKPOINT_START_HASH}")
+  set(checkpoint_epoch "${EXTRACHAIN_STATE_CHECKPOINT_EPOCH}")
+  set(checkpoint_header "${EXTRACHAIN_STATE_CHECKPOINT_HEADER_HASH}")
+  if(checkpoint_start STREQUAL "" AND checkpoint_epoch STREQUAL "" AND checkpoint_header STREQUAL "")
+    set(checkpoint_epoch 0)
+  else()
+    foreach(part IN ITEMS start header)
+      set(hash "${checkpoint_${part}}")
+      string(LENGTH "${hash}" hash_length)
+      if(NOT hash_length EQUAL 64 OR NOT hash MATCHES "^[0-9a-f]+$")
+        message(FATAL_ERROR "The state checkpoint requires both hashes in lowercase hexadecimal (64 characters)")
+      endif()
+    endforeach()
+    string(LENGTH "${checkpoint_epoch}" epoch_length)
+    if(NOT checkpoint_epoch MATCHES "^[1-9][0-9]*$"
+       OR epoch_length GREATER 20
+       OR (epoch_length EQUAL 20 AND checkpoint_epoch STRGREATER "18446744073709551614"))
+      message(FATAL_ERROR "The state checkpoint requires a positive epoch below UINT64_MAX")
+    endif()
+    if(NOT pin STREQUAL "" AND NOT pin STREQUAL checkpoint_start)
+      message(FATAL_ERROR "The state checkpoint start hash must match EXTRACHAIN_START_DOCUMENT_HASH")
+    endif()
+  endif()
+  set(content "#pragma once\n#include <array>\n#include <cstdint>\n#include <string_view>\nnamespace ExtraChain::Consensus::Builtin {\n")
+  string(APPEND content "inline constexpr std::string_view state_checkpoint_start_hash = \"${checkpoint_start}\";\n")
+  string(APPEND content "inline constexpr std::uint64_t state_checkpoint_epoch = ${checkpoint_epoch}ULL;\n")
+  string(APPEND content "inline constexpr std::string_view state_checkpoint_header_hash = \"${checkpoint_header}\";\n")
   string(APPEND content "inline constexpr std::string_view start_document_hash = \"${pin}\";\n")
   foreach(network IN ITEMS test-network main-network experimental)
     if(NOT pin STREQUAL "")
