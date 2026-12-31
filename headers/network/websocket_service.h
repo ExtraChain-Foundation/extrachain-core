@@ -104,6 +104,7 @@ private:
     void report_error(Network::SocketServiceError code, std::string detail = {});
     void finish_close();
     void operation_finished();
+    void mark_closed();
 
     boost::asio::strand<boost::asio::any_io_executor> strand_;
     ExtraChain::Core::NetworkRuntime&                 runtime_;
