@@ -510,6 +510,8 @@ namespace ExtraChain::Consensus {
         // Past epoch files, once an epoch: an app keeps the last two, a full node compacts the older ones
         void                                  tidy_past_epochs();
         std::uint64_t                         tidied_epoch_ = 0;
+        // The files of the epochs before this one were compacted since the start of the node
+        std::uint64_t                         tidied_before_ = 0;
         std::chrono::steady_clock::time_point next_tidy_ {};
         std::shared_ptr<std::atomic<bool>>    tidy_running_ = std::make_shared<std::atomic<bool>>(false);
 
