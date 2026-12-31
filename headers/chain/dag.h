@@ -942,6 +942,7 @@ private:
     mutable std::recursive_mutex save_mutex_;    // Protects section read-modify-write cycles.
     mutable std::mutex           range_mutex_;   //
     std::optional<SectionRange>  persisted_range_;
+    std::chrono::steady_clock::time_point range_written_ {};
 
     SharedSection          current_section_ { SectionId(-1) };        // Current (latest) section ID
     SectionId              first_saved_section_ = SectionId(-1);      // First section ID saved in the chain

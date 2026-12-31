@@ -63,7 +63,6 @@ static constexpr std::uint64_t PACK_SYNC_MAX_ID =
 // The hot section database and pack registry recover exact bounds after a
 // crash. The range file is a compact startup hint, so do not replace it for
 // every accepted section.
-static constexpr long long RANGE_PERSIST_INTERVAL = 256;
 // Finality usually follows the highest certificate by a few heights, and forks need some more. A
 // removed state is built again from its ancestors.
 static constexpr std::size_t CONTRACT_OVERLAYS_LIMIT = 8;
@@ -4158,20 +4157,12 @@ void Dag::update_range(bool allow_lower_first) {
 
             const auto existing_last   = SectionId::create(persisted_range_->last);
             const auto first_unchanged = existing_first.has_value() && existing_first.value() == new_first;
-            // The write is throttled on `last` so a growing chain does not rewrite the
-            // file every section. `last_cached` lives in the same file though, and it
-            // must never be held back: the balance cache on disk would then be valid
-            // for a section the range file does not name, and a restart would either
-            // recompute from scratch or, worse, reuse those balances under the wrong
-            // section. That is how two nodes with identical data end up with different
-            // balances for the same actor.
-            const bool cached_unchanged = persisted_range_->last_cached == cache_.section().to_string();
-            if (!force && first_unchanged && cached_unchanged && existing_last.has_value()
-                && new_last >= existing_last.value()) {
-                const auto distance = (new_last - existing_last.value()).to_int();
-                if (distance.has_value() && *distance < RANGE_PERSIST_INTERVAL) {
-                    return;
-                }
+            // The section store knows its range and the balance cache its section, and a start repairs this file from
+            // them. Written with each height it waited for the disk twice, a tenth of the time of a catch-up
+            constexpr auto RangePause = std::chrono::seconds(5);
+            if (!force && first_unchanged && existing_last.has_value() && new_last >= existing_last.value()
+                && std::chrono::steady_clock::now() - range_written_ < RangePause) {
+                return;
             }
         }
 
@@ -4189,6 +4180,7 @@ void Dag::update_range(bool allow_lower_first) {
             return;
         }
         persisted_range_ = std::move(next);
+        range_written_   = std::chrono::steady_clock::now();
     } catch (const std::system_error &e) {
         // eCritical("[Dag] Caught system_error in update range: {}", e.what());
         return;
