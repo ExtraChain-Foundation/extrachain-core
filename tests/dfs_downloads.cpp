@@ -31,12 +31,12 @@ public:
         return std::nullopt;
     }
 
-    static void cool_down(LoadManager& manager, const Dfs::FileLink& link) {
+    static void cool_down(LoadManager& manager, const Dfs::FileLink& link, std::chrono::seconds wait = 1h) {
         for (auto* pool : { &manager.m_active_downloads_priority, &manager.m_active_downloads }) {
             auto       locked = **pool;
             const auto item   = locked->find(link);
             if (item != locked->end()) {
-                item->second.cooldown_until = std::chrono::system_clock::now() + 1h;
+                item->second.cooldown_until = std::chrono::system_clock::now() + wait;
             }
         }
     }
@@ -433,7 +433,11 @@ namespace {
         auto&      manager = stand.node->dfs()->download_manager();
         const auto vector  = stand.row('2', "rows", Dfs::FileType::Vector);
         stand.load(vector);
-        TEST_REQUIRE(LoadManagerTestAccess::vectors_hold_files(manager));
+        // The manager may have asked in vain already and put the vector off by itself
+        TEST_REQUIRE(within(10s, [&] {
+            LoadManagerTestAccess::cool_down(manager, { stand.owner.id(), vector.file_id }, 0s);
+            return LoadManagerTestAccess::vectors_hold_files(manager);
+        }));
         LoadManagerTestAccess::cool_down(manager, { stand.owner.id(), vector.file_id });
         TEST_REQUIRE(!LoadManagerTestAccess::vectors_hold_files(manager));
     }

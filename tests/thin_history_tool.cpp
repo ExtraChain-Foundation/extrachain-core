@@ -431,7 +431,7 @@ namespace {
             return record.transactions.size() > 3;
         });
         const auto sampled  = with([](const auto& record) {
-            return record.samples.size() == ThinSamples && record.proven.size() > 3;
+            return record.samples.size() >= ThinSamples && record.proven.size() > 3;
         });
         const auto paused   = with([](const auto& record) {
             return !record.pauses.empty();
@@ -448,10 +448,15 @@ namespace {
         if (busy == records.size() || sampled == records.size()
             || transfer(records[busy]) == records[busy].transactions.size())
             return fail("the records have no transfer or no sample to try");
-        const auto sums = [](ThinEpochV1& record, auto change) {
+        // A negative sum has no form at all, so a lie that needs one cannot be written
+        bool       writable = true;
+        const auto sums     = [&writable](ThinEpochV1& record, auto change) {
             auto parts = unpack_balances(record.sums, MaximumBaseStateAccounts).value();
             change(parts.first, parts.second);
-            record.sums = pack_balances(parts.first, parts.second).value();
+            const auto packed = pack_balances(parts.first, parts.second);
+            writable          = packed.has_value();
+            if (writable)
+                record.sums = packed.value();
         };
         // A clever liar leaves no key of an account that signs nothing any more
         const auto only_needed = [](ThinEpochV1& record) {
@@ -664,13 +669,18 @@ namespace {
               } },
             { "another network",
               [&](Records& chain) {
-                  chain[5].network_id = chain[busy].transactions[transfer(chain[busy])].sender();
+                  chain[5].network_id = ActorId {};
               } },
         };
         int taken = 0;
         for (const auto& [name, change] : lies) {
             auto chain = records;
+            writable   = true;
             change(chain);
+            if (!writable) {
+                std::printf("%-45s cannot be written\n", name.c_str());
+                continue;
+            }
             const auto [epoch, error] = walk(chain, origin);
             std::printf("%-45s %s\n",
                         name.c_str(),
