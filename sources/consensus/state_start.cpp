@@ -60,7 +60,7 @@ namespace ExtraChain::Consensus {
 
         std::optional<std::uint64_t> kept_epochs() {
             static const auto kept = number_of(std::getenv("EXC_KEEP_EPOCHS"));
-            return kept.has_value() ? std::optional(std::max<std::uint64_t>(kept.value(), 2)) : std::nullopt;
+            return kept.has_value() ? std::optional(std::max(kept.value(), EpochsWorthReplay + 1)) : std::nullopt;
         }
 
         std::filesystem::path state_path(const std::filesystem::path& directory, std::uint64_t epoch) {
@@ -329,6 +329,59 @@ namespace ExtraChain::Consensus {
             eInfo("[Shadow] This node begins with the signed state of the network, without the blocks before it");
         }
         return true;
+    }
+
+    // A computer that slept for a week wakes up with its consensus running. By the clock alone a network that
+    // stands still looks the same, so the node asks a peer for the epochs after its own first
+    void ConsensusService::look_far_ahead() {
+        const auto now = std::chrono::steady_clock::now();
+        if (!state_start_enabled() || !consensus_ || node_.dag()->mode() != DagMode::Full
+            || now - far_look_ < std::chrono::minutes(1))
+            return;
+        const auto& current  = consensus_->epochs()->current();
+        const auto  duration = current.validators.epoch_duration_ms;
+        const auto  time     = Utils::current_date_ms();
+        if (duration == 0 || time <= current.bootstrap.start_time_ms
+            || (time - current.bootstrap.start_time_ms) / duration < EpochsWorthReplay)
+            return;
+        auto peers = node_.network()->active_full_peers_with_capability(BASE_STATE_CAPABILITY);
+        std::erase(peers, node_.node_identifier());
+        if (peers.empty())
+            return;
+        std::ranges::shuffle(peers, std::random_device {});
+        far_look_      = now;
+        far_look_peer_ = peers.front();
+        send_to_peer(
+            ShadowBootstrapRequest {
+                .network_id          = consensus_->start().network_id,
+                .start_document_hash = hash_start_document(consensus_->start()),
+                .after_epoch         = current.validators.epoch,
+                .maximum_entries     = static_cast<std::uint16_t>(MaximumBootstrapEntries),
+            },
+            MessageType::ConsensusBootstrapRequest,
+            far_look_peer_,
+            MessageStatus::Request);
+    }
+
+    void ConsensusService::accept_far_look(const BootstrapHistoryPageV1& page, std::string_view peer_identifier) {
+        std::lock_guard lock(mutex_);
+        if (!consensus_ || state_start_.has_value() || far_look_peer_.empty() || far_look_peer_ != peer_identifier)
+            return;
+        far_look_peer_.clear();
+        if (page.after_epoch != consensus_->epochs()->current().validators.epoch
+            || page.entries.size() < EpochsWorthReplay || page.entries.size() > MaximumBootstrapEntries)
+            return;
+        auto history = ShadowConsensus::stage_history(directory_, consensus_->start());
+        if (!history.has_value()
+            || !ShadowConsensus::extend_history(consensus_->start(), history.value(), page.entries).has_value())
+            return;
+        eInfo("[Shadow] The network is {} epochs ahead of this node: it starts again from the signed state",
+              page.entries.size());
+        boost::asio::post(node_.serial_executor(), [this] {
+            deactivate();
+            state_start_over_ = false;
+            node_.activate_consensus();
+        });
     }
 
     void ConsensusService::drive_state_start() {

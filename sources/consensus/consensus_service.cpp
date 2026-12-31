@@ -1011,6 +1011,7 @@ namespace ExtraChain::Consensus {
                     });
                 }
                 accept_state_history(value.value().page, peer_identifier);
+                accept_far_look(value.value().page, peer_identifier);
                 repair_epoch_start(value.value().page);
                 bootstrap_event_.publish(value.value(), peer_identifier);
             }
@@ -2880,6 +2881,7 @@ namespace ExtraChain::Consensus {
             stalled_sync_since_  = now;
             stalled_sync_retries_ = 0;
         }
+        look_far_ahead();
         constexpr std::array RetryDelays {
             std::chrono::seconds(8),
             std::chrono::seconds(8),

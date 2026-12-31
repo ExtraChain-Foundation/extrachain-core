@@ -561,6 +561,10 @@ namespace ExtraChain::Consensus {
             MiningState     mining;
         };
         void                       keep_base_state();
+        std::chrono::steady_clock::time_point far_look_ {};
+        std::string                           far_look_peer_;
+        void                                  look_far_ahead();
+        void accept_far_look(const BootstrapHistoryPageV1& page, std::string_view peer_identifier);
         void                      store_base_state(EndedState& ended);
         [[nodiscard]] GenesisCheck genesis_check() const;
         void                       drop_old_history(std::uint64_t epoch);
