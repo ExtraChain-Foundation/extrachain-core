@@ -440,6 +440,18 @@ int main(int argc, char* argv[]) {
         std::printf("[node-run] local node identifier=%s network=%s\n",
                     node->node_identifier().c_str(),
                     node->network_id().to_string().c_str());
+        // A participant without its chain takes the signed state from its peers: the consensus follows the network
+        const bool from_state = node->consensus() != nullptr && node->consensus()->state_start_running();
+        for (std::size_t waited = 0; from_state && stop_requested == 0 && !node->consensus()->active() && waited < 120;
+             ++waited) {
+            for (std::size_t peer = 0; peer < node_count && waited % 10 == 0; ++peer)
+                if (peer != node_index)
+                    node->network()->request_endpoint("127.0.0." + std::to_string(peer + 1),
+                                                      static_cast<std::uint16_t>(first_port + peer),
+                                                      false,
+                                                      true);
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
         if (node->consensus() != nullptr && !node->consensus()->active()) {
             const auto activated = node->consensus()->activate(node->network_id());
             if (!activated.has_value()) {
@@ -450,7 +462,7 @@ int main(int argc, char* argv[]) {
             }
         }
         if (node->consensus() == nullptr || !node->consensus()->active()
-            || (node_index < committee_size && !node->consensus()->voting())
+            || (node_index < committee_size && !node->consensus()->voting() && !from_state)
             || (node_index >= committee_size && node->consensus()->voting())) {
             std::printf("[node-run] Shadow Finality did not activate\n");
             node->cleanUp();
