@@ -1005,8 +1005,9 @@ std::expected<std::size_t, std::string> Dag::drop_history_before(Base base) {
     base_               = std::move(base);
     std::size_t dropped = 0;
     for (const auto &span : pack_registry_->spans()) {
-        // The pack with the base stays whole: the next block continues its sections
-        if (span.last < section && pack_registry_->remove(span.id))
+        // The next pack begins with a control over the last sections of this one: it is sealed first
+        if (span.last < section && pack_registry_->find_pack_for_section(span.last + SectionId(1)).has_value()
+            && pack_registry_->remove(span.id))
             ++dropped;
     }
     if (dropped != 0)
