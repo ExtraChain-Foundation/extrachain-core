@@ -79,35 +79,47 @@ Nine nodes, 20 transfers a second, epochs of two minutes, blocks of seven epochs
 
 ## The thinned history
 
-Deleting old blocks alone would leave nobody who can check the network from its start. A node therefore writes a record
-of each old epoch before its blocks go (`consensus/thin/epoch-<N>.thin`, `headers/consensus/thin_history.h`):
+Deleting old blocks alone would leave nobody who can check the network from its start. A full node therefore writes a
+record of each epoch two epochs after its end (`consensus/thin/epoch-<N>.thin`, `headers/consensus/thin_history.h`). With
+`EXC_KEEP_EPOCHS` the blocks go later, and only when the record holds.
 
 | Kept | Why |
 | --- | --- |
-| Each transfer, stake request and registration, whole, with the key of its account | An id is the hash of its key, so every signature can be checked |
+| Each transfer, refused transfer, stake request and registration, whole, with the key of its account | An id is the hash of its key, so every signature can be checked. The wallet shows these operations |
 | The sum of the rewards of each account, and the number of its last request | With them the balances and numbers meet the signed root at the end of the epoch |
-| One mining period of each six epochs, whole: the settlement and the proofs it paid for | They are checked again. A hash of a later block chooses the period, so nobody knows it while the proofs are made |
+| In how many mining periods each account proved its files | A summary of the honesty of a day: one account proved 6295 of 6309 periods |
+| Two storage proofs of each epoch, each of another period, with the settlement that paid for it | They are checked again. A block of the next epoch chooses the period and the account, so nobody knows them while the proofs are made |
+| Two blocks in a row around each pause of the network | A period without a settlement needs a reason. Without the two signed blocks a record could call an unpleasant period missing |
 | The count of what is only summed up, and a hash of its hashes | Two nodes have the same bytes |
 
-Storage proofs, settlements, presence messages, answers of the storage checks and refused mining requests are only in the sums.
-The end of each epoch is in the epoch history already, with the signatures of its participants and the root of all
+Storage proofs, settlements, presence messages, answers of the storage checks and refused mining requests are only in the
+sums. The end of each epoch is in the epoch history already, with the signatures of its participants and the root of all
 balances.
 
 **Checked from the start of the network:** the participants of every epoch, the signature of every request that is kept,
-every balance and request number at the end of every epoch, and that the rewards do not exceed the emission rules.
-**Not checked any more:** that each single old reward was earned; only the whole periods show it.
+every balance and request number at the end of every epoch, that no more was paid than the periods allow, and that every
+period was paid or paused. A few periods, one of a hundred at most, may stay without a reason; their count is shown.
+**Not checked any more:** that each single old reward was earned. With 48 random proofs a day a share of 5 % false ones
+shows with 91 % in one day and with 99 % in two.
 
-54 epochs of the test network take 4.6 MB in place of 3.1 GB, and the check from the start document takes 0.5 s. That is
-about 0.75 GB a year plus the transfers: the whole periods 0.53 GB, the epoch history 0.2 GB.
+53 epochs of the test network take 4.7 MB in place of 3 GB, and the check from the start document takes 1.3 s. That is about
+1 GB a year with the epoch history, plus 0.28 KB for each transfer.
 
-- The record is followed from the signed state before the epoch to the one after it. The blocks go only when it holds.
 - A full node that keeps all blocks makes the records too, so that a new node can ask for them.
 - A new node takes the state first and works. Then it takes the state at the start of the network and the records one by
   one, and goes with them to its own state. A peer that sends a false one is left. A stop goes on where it ended.
+- The history of operations that users see is read from the records once the blocks are gone. A node that does not have
+  all records yet does not answer for the history, and the wallet asks another one.
+- The rows of the index of operations, of the control index and the answers of old requests go with the blocks. They
+  grew by 9 GB a year beside them.
 - An epoch with contracts, tokens or legacy transactions has no record yet and keeps its blocks.
 
-`extrachain-thin-history check <consensus folder>` does this check on any node, `attack <folder>` tries 24 lies against
-its records, and `make <public-data> <start document> <folder>` makes them from a stopped node with all blocks.
+On the stand half of the nodes thinned their history under 20 transfers a second and were killed meanwhile. Against a node
+with all blocks they and a new node had the same 65,345 operations and the same rows of the index, none lost.
+
+`extrachain-thin-history check <consensus folder>` does this check on any node, `attack <folder>` tries 38 lies against
+its records, `compare <public-data> <public-data>` compares a full node with a thinned one, and
+`make <public-data> <start document> <folder>` makes the records of a stopped node with all blocks.
 
 ## What it trusts
 
