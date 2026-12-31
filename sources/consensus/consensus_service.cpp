@@ -1053,6 +1053,10 @@ namespace ExtraChain::Consensus {
                          std::string(peer_identifier),
                          MessageStatus::NoStatus);
         }
+        // The request of the start went before the first connection, and nobody got it: a restarted node waited
+        // 3.6 s more for the blocks it missed
+        if (sync_unsent_)
+            last_sync_request_ = {};
         // Only in case it is behind: an epoch authenticates the validators again, and an active one warned of it
         request_sync_from(peer_identifier, false, std::nullopt, true);
     }
@@ -3943,7 +3947,7 @@ namespace ExtraChain::Consensus {
             sync_unsent_ = true;
             return;
         }
-        sync_unsent_ = false;
+        sync_unsent_ = connected.empty();
     }
 
     bool ConsensusService::catching_up() const {
