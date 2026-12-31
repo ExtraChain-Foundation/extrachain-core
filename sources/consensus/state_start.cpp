@@ -336,7 +336,7 @@ namespace ExtraChain::Consensus {
     void ConsensusService::look_far_ahead() {
         const auto now = std::chrono::steady_clock::now();
         if (!state_start_enabled() || !consensus_ || node_.dag()->mode() != DagMode::Full
-            || now - far_look_ < std::chrono::minutes(1))
+            || now - far_look_ < std::chrono::seconds(20))
             return;
         const auto& current  = consensus_->epochs()->current();
         const auto  duration = current.validators.epoch_duration_ms;
