@@ -40,7 +40,10 @@ namespace ExtraChain::Consensus {
         // 256 KB in this time is 4 MB a second
         constexpr auto PauseBetweenParts = std::chrono::milliseconds(60);
         constexpr auto PauseAfterFailure = std::chrono::minutes(1);
-        constexpr auto LookAgainAfter    = std::chrono::hours(1);
+        constexpr auto OfferTime         = std::chrono::seconds(2);
+        // So many peers name their state at once
+        constexpr std::size_t MaximumOffers  = 8;
+        constexpr auto        LookAgainAfter = std::chrono::hours(1);
         // A known node has another way to go on, block by block
         constexpr auto PatienceOfNewNode   = std::chrono::minutes(10);
         constexpr auto PatienceOfKnownNode = std::chrono::minutes(2);
@@ -490,6 +493,62 @@ namespace ExtraChain::Consensus {
         start.history_done = false;
         start.download     = {};
         start.confirmed.clear();
+        start.offers.clear();
+        start.offer_asked.clear();
+    }
+
+    BaseStateRequest ConsensusService::base_state_request(std::uint64_t offset) const {
+        const auto& start = state_start_.value();
+        return BaseStateRequest {
+            .network_id          = start.document.network_id,
+            .start_document_hash = start.hash,
+            .epoch               = start.history.current().validators.epoch,
+            .offset              = offset,
+        };
+    }
+
+    std::optional<std::string> ConsensusService::choose_offer(const std::vector<std::string>& peers) {
+        auto&      start = state_start_.value();
+        const auto now   = std::chrono::steady_clock::now();
+        const auto best  = [&]() -> std::optional<std::string> {
+            const std::string* smallest = nullptr;
+            for (const auto& peer : peers) {
+                const auto offer = start.offers.find(peer);
+                if (offer != start.offers.end()
+                    && (smallest == nullptr || offer->second.first < start.offers.at(*smallest).first))
+                    smallest = &peer;
+            }
+            return smallest == nullptr ? std::nullopt : std::optional(*smallest);
+        };
+        const bool open = std::ranges::any_of(start.offer_asked, [&](const auto& peer) {
+            return !start.offers.contains(peer) && std::ranges::contains(peers, peer);
+        });
+        if (open && now - start.offers_since < OfferTime) {
+            schedule_state_turn(OfferTime - (now - start.offers_since));
+            return std::nullopt;
+        }
+        if (const auto chosen = best(); chosen.has_value())
+            return chosen;
+        // Those that were asked had nothing or said nothing: the next ones
+        std::size_t asked = 0;
+        for (const auto& peer : peers) {
+            if (start.offer_asked.contains(peer)) {
+                start.refused.insert(peer);
+                continue;
+            }
+            if (asked == MaximumOffers)
+                continue;
+            ++asked;
+            start.offer_asked.insert(peer);
+            send_to_peer(base_state_request(BaseStateOffer),
+                         MessageType::ConsensusBaseStateRequest,
+                         peer,
+                         MessageStatus::Request);
+        }
+        start.offers_since = now;
+        // Without a new one to ask the next turn begins with an open history
+        schedule_state_turn(asked == 0 ? std::chrono::steady_clock::duration::zero() : OfferTime);
+        return std::nullopt;
     }
 
     // False: this peer sends so little at a time that a hundred like it would hold the node for days
@@ -556,7 +615,14 @@ namespace ExtraChain::Consensus {
                 reopen_state_history();
                 return;
             }
-            start.peer       = !start.history_done && fresh != peers.end() ? *fresh : peers.front();
+            if (start.history_done) {
+                const auto chosen = choose_offer(peers);
+                if (!chosen.has_value())
+                    return;
+                start.peer = chosen.value();
+            } else {
+                start.peer = fresh != peers.end() ? *fresh : peers.front();
+            }
             start.peer_since = now;
             start.peer_bytes = 0;
         }
@@ -590,16 +656,10 @@ namespace ExtraChain::Consensus {
              start.peer.substr(0, 8),
              start.history.current().validators.epoch,
              start.download.next_offset());
-        send_to_peer(
-            BaseStateRequest {
-                .network_id          = start.document.network_id,
-                .start_document_hash = start.hash,
-                .epoch               = start.history.current().validators.epoch,
-                .offset              = start.download.next_offset(),
-            },
-            MessageType::ConsensusBaseStateRequest,
-            start.peer,
-            MessageStatus::Request);
+        send_to_peer(base_state_request(start.download.next_offset()),
+                     MessageType::ConsensusBaseStateRequest,
+                     start.peer,
+                     MessageStatus::Request);
     }
 
     void ConsensusService::accept_state_history(const BootstrapHistoryPageV1& page,
@@ -653,8 +713,27 @@ namespace ExtraChain::Consensus {
 
     void ConsensusService::receive_base_state_chunk(BaseStateChunk chunk, std::string_view peer_identifier) {
         std::lock_guard lock(mutex_);
-        if (!state_start_.has_value() || !state_start_.value().history_done || !state_start_.value().waiting
-            || state_start_.value().peer != peer_identifier)
+        if (!state_start_.has_value() || !state_start_.value().history_done)
+            return;
+        if (chunk.offset == BaseStateOffer) {
+            auto&             asking = state_start_.value();
+            const std::string peer(peer_identifier);
+            if (!asking.offer_asked.contains(peer) || asking.offers.contains(peer)
+                || chunk.epoch != asking.history.current().validators.epoch)
+                return;
+            if (chunk.size == 0 || chunk.size > MaximumBaseStateBytes || asking.wrong_states.contains(chunk.hash))
+                asking.refused.insert(peer);
+            else
+                asking.offers.emplace(peer, std::pair { chunk.size, chunk.hash });
+            const bool all = std::ranges::all_of(asking.offer_asked, [&](const auto& name) {
+                return asking.offers.contains(name) || asking.refused.contains(name)
+                       || asking.banned.contains(name);
+            });
+            if (all && asking.peer.empty())
+                ask_for_state();
+            return;
+        }
+        if (!state_start_.value().waiting || state_start_.value().peer != peer_identifier)
             return;
         auto& start = state_start_.value();
         // The late answer to a part that was asked for twice, or to an earlier question
@@ -667,6 +746,10 @@ namespace ExtraChain::Consensus {
             ban_state_peer("a part of another state");
         } else if (chunk.size == 0) {
             refuse_state_peer("it does not have the state");
+        } else if (const auto offer = start.offers.find(start.peer);
+                   offer != start.offers.end()
+                   && (offer->second.first != chunk.size || offer->second.second != chunk.hash)) {
+            ban_state_peer("another state than it named");
         } else if (start.wrong_states.contains(chunk.hash)) {
             // A hundred identities with one false state cost one download
             ban_state_peer("a state that another peer sent already, and it did not hold");

@@ -24,6 +24,8 @@ namespace ExtraChain::Consensus {
 
     inline constexpr std::size_t   MaximumBaseStateBytes = 128 * 1024 * 1024;
     inline constexpr std::uint64_t BaseStateChunkBytes   = 256 * 1024;
+    // A request with this offset asks only for the size and the hash
+    inline constexpr std::uint64_t BaseStateOffer = UINT64_MAX;
     // A full node takes what a phone cannot
     inline constexpr std::size_t MaximumBaseStateAccounts = 4'000'000;
 

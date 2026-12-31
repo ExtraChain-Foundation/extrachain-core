@@ -535,6 +535,11 @@ namespace ExtraChain::Consensus {
             // When this peer got its turn, and what it sent since
             std::chrono::steady_clock::time_point peer_since {};
             std::uint64_t                         peer_bytes = 0;
+            // The size and the hash that peers named, and when they were asked. A false state that is larger than the true
+            // one waits behind it, and a smaller one costs less than the true one
+            std::map<std::string, std::pair<std::uint64_t, std::string>> offers {};
+            std::set<std::string>                                        offer_asked {};
+            std::chrono::steady_clock::time_point                        offers_since {};
             // After a failure of this computer
             std::chrono::steady_clock::time_point not_before {};
             // Peers that knew no later epoch, and peers that did not answer or had nothing
@@ -576,6 +581,9 @@ namespace ExtraChain::Consensus {
         void                                leave_state_start(std::string_view reason);
         void                                schedule_state_turn(std::chrono::steady_clock::duration delay);
         void                                reopen_state_history();
+        // The peer with the smallest offer. Nothing while the answers are on their way
+        [[nodiscard]] std::optional<std::string> choose_offer(const std::vector<std::string>& peers);
+        [[nodiscard]] BaseStateRequest           base_state_request(std::uint64_t offset) const;
         [[nodiscard]] bool                  state_peer_keeps_pace(std::size_t bytes);
         [[nodiscard]] bool                  check_downloaded_state(const std::string& hash);
         // After a state start: whether the node followed the live network already
