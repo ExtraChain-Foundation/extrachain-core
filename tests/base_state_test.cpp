@@ -1,9 +1,10 @@
 #include "chain/dag.h"
 #include "consensus/base_state.h"
-#include "consensus/mining_policy.h"
+#include "consensus/mining_replay.h"
 #include "consensus/stake_state.h"
 #include "consensus/validator_set.h"
 #include "network/wire_format.h"
+#include "open_consensus_support.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
 #include "utils/hash.h"
@@ -44,6 +45,7 @@ namespace {
         return Json::serialize(section);
     }
 
+    // A network at the end of an epoch, with the state and the last block as its participants made them
     struct EndedEpoch {
         Actor<KeyPrivate> account = new_account();
         ActorId           id      = account.id();
@@ -57,7 +59,20 @@ namespace {
         SectionBatchData  batch;
 
         EndedEpoch() {
-            document.network_id = id;
+            std::vector<OpenConsensus::Participant> participants;
+            for (std::size_t index = 0; index < 12; ++index)
+                participants.push_back(
+                    OpenConsensus::random_participant(id, "node-" + std::to_string(index), NativeCoinUnits));
+            document           = OpenConsensus::make_start(id, participants);
+            document.sortition = { .expected_seats = 7'500, .quorum_seats = 5'049, .proposal_seats = 26 };
+            document.stake.minimum_stake_units = NativeCoinUnits;
+            document.stake.epoch_duration_ms   = 10'000;
+            const auto sets                    = start_validator_sets(document);
+            const auto stakes                  = start_mining_state(document);
+            TEST_REQUIRE(sets.has_value() && stakes.has_value());
+            before.validators      = sets.value().first;
+            before.next_validators = sets.value().second;
+            mining                 = stakes.value();
             std::mt19937 random(11);
             for (int index = 0; index < 300; ++index) {
                 const auto account = random_actor();
@@ -65,59 +80,60 @@ namespace {
                 if (index % 7 == 0)
                     nonces.emplace(account, 1 + random() % 50);
             }
-            mining.network              = id;
-            mining.section              = 420;
-            mining.reserved_units       = 90;
-            mining.minted_units         = 60;
-            mining.next_epoch           = 3;
-            mining.emission_policy_hash = mining_policy_hash(document.mining_policy);
-            for (std::uint64_t section = 401; section <= 420; ++section)
-                batch.sections.emplace_back(section, "section " + std::to_string(section));
+            mining.section        = 420;
+            mining.reserved_units = 90;
+            mining.minted_units   = 60;
             seal();
         }
 
-        // The state and the last block as honest participants make them from the parts above
-        void seal(std::uint64_t epoch = 4) {
+        void end_next_epoch() {
+            before = start;
+            mining.section += 420;
+            seal();
+        }
+
+        void seal() {
+            const auto epoch = before.validators.epoch;
+            batch            = {};
+            for (auto section = mining.section - 19; section <= mining.section; ++section)
+                batch.sections.emplace_back(section, "section " + std::to_string(section));
             auto& manifest            = batch.manifest;
             manifest.first_section    = batch.sections.front().first;
             manifest.last_section     = batch.sections.back().first;
             manifest.data_root        = calculate_data_root(batch.sections);
             manifest.transaction_root = calculate_transaction_root(manifest.transaction_hashes);
-            manifest.payload_bytes    = 0;
             for (const auto& [_, bytes] : batch.sections)
                 manifest.payload_bytes += bytes.size();
             Proposal last;
-            last.batch                     = manifest;
-            last.state.network_id          = id;
-            last.state.epoch               = epoch;
-            last.state.height              = 21;
-            last.state.section_root        = std::string(64, 'a');
-            last.state.account_state_root  = balance_snapshot_root(balances, nonces);
-            last.state.contract_state_root = empty_state_root("contracts");
-            last.state.token_registry_root = empty_state_root("tokens");
-            last.state.mining_state_root   = mining_state_root(mining);
-            before.validators = make_validator_set(id, epoch, {}, std::string(64, '1'), document.sortition, 1);
-            start.validators  = make_validator_set(id, epoch + 1, {}, std::string(64, '2'), document.sortition, 1);
-            before.next_validators             = start.validators;
-            last.state.next_validator_set_hash = hash_validator_set(start.validators);
+            last.batch                         = manifest;
+            last.state.network_id              = id;
+            last.state.epoch                   = epoch;
+            last.state.height                  = mining.section / 20;
+            last.state.section_root            = std::string(64, 'a');
+            last.state.account_state_root      = balance_snapshot_root(balances, nonces);
+            last.state.contract_state_root     = empty_state_root("contracts");
+            last.state.token_registry_root     = empty_state_root("tokens");
+            last.state.mining_state_root       = mining_state_root(mining);
+            last.state.next_validator_set_hash = hash_validator_set(before.next_validators);
             last.header.network_id             = id;
             last.header.epoch                  = epoch;
-            last.header.height                 = 21;
-            last.header.last_height            = 21;
+            last.header.height                 = last.state.height;
+            last.header.last_height            = last.state.height;
             last.header.dag_section            = manifest.last_section;
             last.header.section_root           = last.state.section_root;
             last.header.batch_root             = hash_batch_manifest(manifest);
             last.header.state_commitment       = hash_state_commitment(last.state);
-            last.header.logical_time           = 1'800'000'000'000;
+            last.header.logical_time           = 40'000 + epoch * 10'000;
+            batch.header_hash                  = hash_header(last.header);
+            start.validators                   = before.next_validators;
             start.previous_end                 = FinalityProof { .finalized_proposal = last };
             const auto bootstrap = make_epoch_bootstrap(start.previous_end.value(), start.validators);
-            TEST_REQUIRE(bootstrap.has_value());
-            start.bootstrap = bootstrap.value();
             const auto next =
-                derive_next_participants(document, before.validators, start.validators, last, mining);
+                derive_next_participants(document, before.validators, before.next_validators, last, mining);
+            TEST_REQUIRE(bootstrap.has_value());
             TEST_REQUIRE(next.has_value());
+            start.bootstrap       = bootstrap.value();
             start.next_validators = next.value();
-            batch.header_hash     = hash_header(last.header);
             state                 = BaseStateV1 {
                                 .network_id          = id,
                                 .start_document_hash = hash_start_document(document),
@@ -269,10 +285,8 @@ namespace {
     }
 
     // A state that was true once, a state of another network, and a block that no history proved
-    void refuses_another_time(const EndedEpoch& network) {
-        auto old = network;
-        old.balances.begin()->second += BigNumberFloat(1'000'000);
-        old.seal(3);
+    void refuses_another_time(const EndedEpoch& earlier, const EndedEpoch& network) {
+        const auto& old = earlier;
         TEST_REQUIRE(old.holds(old.state));
         TEST_REQUIRE(!network.holds(old.state));
         auto renamed  = old.state;
@@ -403,12 +417,14 @@ namespace {
 
 int main() {
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
-    const EndedEpoch  network;
+    EndedEpoch        network;
+    const auto        earlier = network;
+    network.end_next_epoch();
     TEST_REQUIRE(network.holds(network.state));
     refuses_changed_accounts(network);
     refuses_changed_mining(network);
     refuses_another_block(network);
-    refuses_another_time(network);
+    refuses_another_time(earlier, network);
     bounds_the_bytes(network);
     takes_parts_of_one_state_only();
     return 0;
