@@ -79,8 +79,8 @@ Nine nodes, 20 transfers a second, epochs of two minutes, blocks of seven epochs
 
 ## The thinned history
 
-Deleting old blocks alone would leave nobody who can check the network from its start. A full node therefore writes a
-record of each epoch two epochs after its end (`consensus/thin/epoch-<N>.thin`, `headers/consensus/thin_history.h`). With
+Deleting old blocks alone would leave nobody who can check the network from its start. A node with state start or pruning enabled writes a
+record of each epoch after the following epoch ends (`consensus/thin/epoch-<N>.thin`, `headers/consensus/thin_history.h`). With
 `EXC_KEEP_EPOCHS` the blocks go later, and only when the record holds.
 
 | Kept | Why |
@@ -105,7 +105,7 @@ the validity of every reward or the availability of the unsampled data.
 With the original two samples and no paths, 53 epochs of the test network took 4.7 MB in place of 3 GB, and the check from the start document takes 1.3 s. That is about
 1 GB a year with the epoch history, plus 0.28 KB for each transfer.
 
-- A full node that keeps all blocks makes the records too, so that a new node can ask for them.
+- A full node with only `EXC_STATE_START=1` makes the records and keeps all blocks. A node with both settings unset keeps the blocks and can generate records offline.
 - A new node takes the state first and works. Then it takes the state at the start of the network and the records one by
   one, and goes with them to its own state. A peer that sends a false one is left. A stop goes on where it ended.
 - The history of operations that users see is read from the records once the blocks are gone. A node that does not have
@@ -121,12 +121,17 @@ with all blocks they and a new node had the same 65,345 operations and the same 
 its records, `compare <public-data> <public-data>` compares a full node with a thinned one, and
 `make <public-data> <start document> <folder>` makes the records of a stopped node with all blocks.
 
+Use `extrachain-thin-history check-proof-paths <consensus folder>` to verify the records and
+test that the verifier rejects a missing path and a changed path. The command needs a sampled
+proof with at least one sibling. It changes copies in memory only.
+
 ## What it trusts
 
 A replay from the first block checks that every transfer, reward and rotation followed the rules. The state start checks
 that a quorum of each epoch signed the result. If a quorum of some past epoch worked together, or its keys leaked, it
-could sign a state that the rules do not allow. Running nodes would not follow it, and a new node would. For state start, configure a [release checkpoint](STATE_CHECKPOINT.md) from two independent archives.
-Later epochs still depend on their committees. Leave both environment variables unset on archive nodes.
+could sign a state that the rules do not allow. Running nodes would not follow it, and a new node could accept it.
+For state start, configure a [release checkpoint](STATE_CHECKPOINT.md) from two independent archives.
+Later epochs still depend on their committees. Leave `EXC_STATE_START` and `EXC_KEEP_EPOCHS` unset on independent archive nodes.
 Keep independent archives that can replay the network from the first block. Check an archive before
 enabling pruning on other nodes.
 

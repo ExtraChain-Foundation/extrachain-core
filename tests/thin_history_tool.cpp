@@ -105,7 +105,7 @@ namespace {
         const auto document =
             MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(document_path).value_or(""));
         const auto starts = read_starts(home / "consensus" / "epoch-history.msgpack");
-        if (!document.has_value() || !starts.has_value() || starts->all.size() < 3)
+        if (!document.has_value() || !starts.has_value() || starts->all.size() < 2 + ThinChoiceDelay)
             return fail("the start document or the epoch history cannot be read");
         auto light = LightClientVerifier::bootstrap(document.value());
         if (!light.has_value())
@@ -116,22 +116,35 @@ namespace {
                             + " does not hold: " + std::to_string(std::to_underlying(next.error())));
         std::printf("%zu epoch starts hold from the start document\n", starts->all.size());
 
-        // The oldest kept state gives the way back to the state before the first record
-        std::uint64_t newest = 0;
-        for (const auto& entry : fs::directory_iterator(home / "consensus")) {
-            const auto name = entry.path().filename().string();
-            if (name.starts_with("base-state-"))
-                newest = std::min<std::uint64_t>(newest == 0 ? UINT64_MAX : newest, std::stoull(name.substr(11)));
+        // A state before N can close records through N - 1 once a later epoch selects their samples.
+        const auto start_hash = hash_start_document(document.value());
+        std::optional<std::pair<AccountBalances, AccountNonces>> accounts;
+        std::uint64_t                                            newest = starts->all.size() - ThinChoiceDelay;
+        for (; newest >= 2; --newest) {
+            const auto      path = home / "consensus" / ("base-state-" + std::to_string(newest) + ".msgpack");
+            std::error_code error;
+            if (!fs::is_regular_file(path, error))
+                continue;
+            const auto bytes = FileIo::read_all(path);
+            if (!bytes.has_value())
+                continue;
+            const auto base = decode_base_state(bytes.value());
+            if (!base.has_value() || base.value().protocol_version != ProtocolVersion
+                || base.value().network_id != document.value().network_id
+                || base.value().start_document_hash != start_hash || base.value().epoch != newest)
+                continue;
+            const auto& end     = starts->of(newest).previous_end.value().finalized_proposal;
+            auto        decoded = unpack_balances(base.value().accounts, MaximumBaseStateAccounts);
+            if (!decoded.has_value()
+                || balance_snapshot_root(decoded.value().first, decoded.value().second)
+                       != end.state.account_state_root)
+                continue;
+            accounts = std::move(decoded);
+            break;
         }
-        if (newest < 2 || newest > starts->all.size())
-            return fail("no kept state");
-        const auto base_bytes =
-            FileIo::read_all(home / "consensus" / ("base-state-" + std::to_string(newest) + ".msgpack"));
-        const auto base = decode_base_state(base_bytes.value_or(""));
-        const auto accounts =
-            base.has_value() ? unpack_balances(base.value().accounts, MaximumBaseStateAccounts) : std::nullopt;
         if (!accounts.has_value())
-            return fail("the kept state cannot be read");
+            return fail("no kept state matches a signed epoch end with a later sample choice");
+        std::printf("using the kept state before epoch %llu\n", static_cast<unsigned long long>(newest));
 
         Pack::Registry packs(home / "dag" / "packs");
         packs.rescan();
