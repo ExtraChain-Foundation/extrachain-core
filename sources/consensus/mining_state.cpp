@@ -60,6 +60,15 @@ namespace ExtraChain::Consensus {
                     return std::unexpected(ConsensusError::InvalidIntent);
                 entries.emplace("stake:" + actor, MessagePack::serialize(entry));
             }
+            // Without an entry of its own a signal could differ between two nodes with the same root. An empty map
+            // adds nothing, so the root of a network where nobody signals stays as it was
+            if (state.rules_signals.size() > MaximumStakeEntries)
+                return std::unexpected(ConsensusError::InvalidIntent);
+            for (const auto& [actor, version] : state.rules_signals) {
+                if (actor.size() != ActorId::SIZE)
+                    return std::unexpected(ConsensusError::InvalidIntent);
+                entries.emplace("rules:" + actor, MessagePack::serialize(version));
+            }
             std::size_t providers = 0;
             for (const auto& [identity, dataset] : state.registrations) {
                 if (identity.size() != 64 || dataset.dataset.root.size() != 64
@@ -281,10 +290,10 @@ namespace ExtraChain::Consensus {
     }
 
     bool verify_mining_epoch_witness(const MiningEpochWitness& witness, std::string_view state_root) {
-        // One leaf for the parameters, and one for each stake, dataset and epoch: with the stakes left out, a few
-        // of them beside a full list of datasets stopped every settlement, and the chain with it
+        // One leaf for the parameters, and one for each stake, its signal, dataset and epoch: with the stakes left
+        // out, a few of them beside a full list of datasets stopped every settlement, and the chain with it
         constexpr std::size_t MaximumStateLeaves =
-            1 + MaximumStakeEntries + MaximumMiningDatasets + MaximumMiningEpochs;
+            1 + 2 * MaximumStakeEntries + MaximumMiningDatasets + MaximumMiningEpochs;
         if (!bounded_epoch(witness.epoch) || witness.membership.leaf_count > MaximumStateLeaves)
             return false;
         return verify_merkle_proof(entry_value(epoch_key(witness.epoch.epoch),
