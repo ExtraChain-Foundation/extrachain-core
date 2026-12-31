@@ -96,14 +96,20 @@ Storage proofs, settlements, presence messages, answers of the storage checks an
 sums. The end of each epoch is in the epoch history already, with the signatures of its participants and the root of all
 balances.
 
-**Checked from the start of the network:** the participants of every epoch, the signature of every request that is kept,
-every balance and request number at the end of every epoch, that no more was paid than the periods allow, and that every
-period was paid or paused. A few periods, one of a hundred at most, may stay without a reason; their count is shown.
-**Not checked any more:** that each single old reward was earned. A path proves that a sampled proof was included. It cannot establish
-the validity of every reward or the availability of the unsampled data.
+The verifier checks the committee of each epoch, signatures on the requests kept in full,
+balances and request numbers at each epoch end, and the total reward against the emission limit.
+It counts periods with a settlement and periods covered by signed pauses. For `slots` elapsed
+periods it permits up to `4 + floor(slots / 100)` periods without either explanation. It reports
+selected periods without a proof or a pause separately. Their count must fit within that gap.
+A successful check can therefore have incomplete sample coverage. Review the counts before
+pruning. Keep the archive for a full replay.
 
-With the original two samples and no paths, 53 epochs of the test network took 4.7 MB in place of 3 GB, and the check from the start document takes 1.3 s. That is about
-1 GB a year with the epoch history, plus 0.28 KB for each transfer.
+A path proves that a sampled proof was included. It cannot establish the validity of every reward
+or the availability of the unsampled data.
+
+With the original two samples and no paths, 53 epochs of the test network took 4.7 MB in place
+of 3 GB. The check from the start document took 1.3 s. The previous estimate of 1 GB per year
+plus 0.28 KB per transfer excludes the new paths and signed tree data.
 
 - A full node with only `EXC_STATE_START=1` makes the records and keeps all blocks. A node with both settings unset keeps the blocks and can generate records offline.
 - A new node takes the state first and works. Then it takes the state at the start of the network and the records one by
