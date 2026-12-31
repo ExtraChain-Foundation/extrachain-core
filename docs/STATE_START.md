@@ -9,7 +9,7 @@ few seconds later.
 
 | Variable | Effect |
 | --- | --- |
-| `EXC_STATE_START=1` | An empty full node, and one that is six or more epochs behind, begins with the signed state |
+| `EXC_STATE_START=1` | An empty full node begins with the signed state. So does one that is six or more epochs behind, after a peer has shown it those epochs |
 | `EXC_KEEP_EPOCHS=N` | A full node keeps the blocks of the last N epochs (7 at least) and deletes the older ones |
 
 ## What is needed from the old blocks
@@ -37,8 +37,13 @@ A new node:
 1. takes the start document from the build and the starts of all epochs from a peer. Each start is proven by the
    participants of the epoch before it. A second peer has to know no later epoch;
 2. takes the state of the last epoch from a peer and checks each part (`verify_base_state`);
-3. stores it. The epoch history is the last file: a stop before it begins the state start again;
+3. stores it. A marker is there from the first file to the last: a stop in between begins the state start again;
 4. follows the network with the usual finality proofs.
+
+A node with a chain of its own keeps its consensus running until a peer has proven six later epochs. By the clock alone
+a network that stands still looks the same as a node that was away, and validators that all left their consensus for a
+state would never start such a network again. When no state holds, the node goes on block by block and looks again after
+an hour.
 
 ## Who can lie, and what happens
 
@@ -46,16 +51,18 @@ A new node:
 | --- | --- |
 | Another balance, nonce, stake, reward or last block | Each is under a root in the signed state commitment. The test changes every field and 4000 random places |
 | Zero balances or another spelling of the same state | Refused: one state has one spelling |
-| Other participants of the next epoch | Nobody signed them in the last start, so they are derived from the stakes in the state. The sender of a false start is left for good |
-| Another first section | One transaction with the signature of the network account, and nothing else is taken |
+| Other participants of the next epoch | Nobody signed them in the last start of a page. Each page therefore begins with the last start once more, a later start proves which version is true, and for the very last one they are derived from the stakes in the state. The sender of the false one is left for good |
+| Another first section | One transaction with the signature of the network account, and nothing else is taken. The old hash joins the time and the note, so the time has to have 13 digits |
 | A true but old state | It has to belong to the last epoch of the history, and the history of a second peer has to end there too. A node that gets an old one only has more blocks to fetch |
 | A huge, endless or malformed answer | 128 MB at most, whole parts in order, structure bounds before anything is built |
-| Many identities with false states | Participants of the epoch are asked first, the others in random order; a false state is recognised by its hash the second time |
-| Silence | Five seconds, then the next peer |
-| A second vote by a participant that lost its folder | It votes only in epochs that begin after its state start. A voting record outside of the folder still keeps it silent, as before |
+| Many identities with false states | Participants of the epoch are asked first, the others in random order; a false state is recognised by its hash the second time. A liar that names the hash of the true state spoils only itself |
+| Silence, or a few bytes at a time | Eight seconds for an answer and 32 KB a second at least, then the next peer |
+| A second vote by a participant that lost its folder | It is silent in the epoch of the state and in every epoch that begins before the node follows the live network, whatever its clock says. A voting record outside of the folder still keeps it silent, as before |
 
-On the stand eight nodes of nine lied, one kind after another: a changed balance, chosen participants, junk, a history
-without its end, an endless state, silence. Every new node reached the right state. `tests/base_state_test.cpp` and
+On the stand eight nodes of nine lied, one kind after another: a changed balance, stake state, last block or first
+section, chosen participants, junk, a history without its end, silence. Every new node that found an honest peer reached
+the right state. An endless state that named the hash of the true one made new nodes refuse the honest peer too; this
+and the findings of a review are fixed since, with tests, and the stand has not run with these fixes yet. `tests/base_state_test.cpp` and
 `tests/shadow_epoch_test.cpp` hold these and the other kinds.
 
 ## What it trusts
@@ -66,8 +73,15 @@ could sign a state that the rules do not allow. Running nodes would not follow i
 carry the hash of a recent epoch start to close this: then only epochs after the release rest on signatures alone. This
 is not done yet and is a decision about the rules of the network.
 
+## Before it is switched on
+
+The signals of the rules version are part of the root of the mining state now. No account has sent one, so the root is
+the same as before, but any account with a stake can send one. All participants therefore have to change to a build with
+this root before the first signal, or two versions compute different roots.
+
 ## Limits
 
+- A node that lost only its consensus folder and has the whole chain does not take a state.
 - A state with contracts or tokens is not written: their modules, states and checkpoints would have to come too. Such a
   network has no state start, and a node must not delete its old blocks there.
 - A legacy token of the chain before consensus is not in the state: such a node refuses its import.
