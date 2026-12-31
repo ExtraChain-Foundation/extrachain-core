@@ -2,6 +2,7 @@
 //   extrachain-thin-history make <public-data of a stopped node> <start document> <folder>
 //   extrachain-thin-history check <folder>
 // `check` reads the folder only: the start document, the epoch history, the state at the start and the records.
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -256,6 +257,234 @@ namespace {
             static_cast<unsigned long long>(state.samples));
         return 0;
     }
+
+    // Each lie changes one thing of the true records; a checker that takes one of them proves nothing
+    int attack(const fs::path& folder) {
+        const auto document =
+            MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(folder / "start.msgpack").value_or(""));
+        const auto starts = read_starts(folder / "epoch-history.msgpack");
+        const auto bytes  = FileIo::read_all(folder / StateName).value_or("");
+        const auto before =
+            unpack_balances(std::vector<std::uint8_t>(bytes.begin(), bytes.end()), MaximumBaseStateAccounts);
+        auto                     light = LightClientVerifier::bootstrap(document.value());
+        std::vector<ThinEpochV1> records;
+        for (std::uint64_t epoch = 1; epoch < starts->all.size(); ++epoch) {
+            const auto file = FileIo::read_all(folder / record_name(epoch));
+            if (!file.has_value())
+                break;
+            records.push_back(decode_thin_epoch(Compression::decompress(file.value()).value()).value());
+            if (!light.value().start_epoch(starts->of(epoch + 1)).has_value())
+                return fail("the epoch history does not hold");
+        }
+        const ThinState origin { .section  = starts->of(1).bootstrap.first_dag_section - 1,
+                                 .balances = before.value().first,
+                                 .nonces   = before.value().second };
+        // Where the first lie was found, or zero when all records hold
+        const auto walk = [&](const std::vector<ThinEpochV1>& chain,
+                              const ThinState&                from) -> std::pair<std::uint64_t, int> {
+            auto state = from;
+            for (std::size_t index = 0; index < chain.size(); ++index) {
+                const auto epoch    = index + 1;
+                const auto followed = follow_thin_epoch(state,
+                                                        chain[index],
+                                                        document.value(),
+                                                        starts->of(epoch + 1),
+                                                        starts->sample(document.value(), epoch),
+                                                        light.value());
+                if (!followed.has_value())
+                    return { epoch, std::to_underlying(followed.error()) };
+            }
+            return { 0, 0 };
+        };
+        if (walk(records, origin).first != 0)
+            return fail("the true records do not hold");
+        const auto with = [&](auto test) {
+            return static_cast<std::size_t>(std::ranges::find_if(records, test) - records.begin());
+        };
+        const auto busy     = with([](const auto& record) {
+            return record.transactions.size() > 3;
+        });
+        const auto sampled  = with([](const auto& record) {
+            return record.sample.size() > 3;
+        });
+        const auto transfer = [&](const ThinEpochV1& record) {
+            return static_cast<std::size_t>(std::ranges::find_if(record.transactions,
+                                                                 [](const auto& transaction) {
+                                                                     return transaction.type()
+                                                                                == TransactionType::Regular
+                                                                            && transaction.amount() > 0;
+                                                                 })
+                                            - record.transactions.begin());
+        };
+        if (busy == records.size() || sampled == records.size()
+            || transfer(records[busy]) == records[busy].transactions.size())
+            return fail("the records have no transfer or no whole period to try");
+        const auto sums = [](ThinEpochV1& record, auto change) {
+            auto parts = unpack_balances(record.sums, MaximumBaseStateAccounts).value();
+            change(parts.first, parts.second);
+            record.sums = pack_balances(parts.first, parts.second).value();
+        };
+        using Records = std::vector<ThinEpochV1>;
+        const std::vector<std::pair<std::string, std::function<void(Records&)>>> lies {
+            { "a transfer is left out",
+              [&](Records& chain) {
+                  auto& all = chain[busy].transactions;
+                  all.erase(all.begin() + static_cast<std::ptrdiff_t>(transfer(chain[busy])));
+              } },
+            { "a transfer stands twice",
+              [&](Records& chain) {
+                  auto& all = chain[busy].transactions;
+                  all.insert(all.begin() + static_cast<std::ptrdiff_t>(transfer(chain[busy])),
+                             all[transfer(chain[busy])]);
+              } },
+            { "a transfer goes to another account",
+              [&](Records& chain) {
+                  auto& one = chain[busy].transactions[transfer(chain[busy])];
+                  one.set_receiver(one.sender());
+                  one.update_hash();
+              } },
+            { "a transfer moves more",
+              [&](Records& chain) {
+                  auto& one = chain[busy].transactions[transfer(chain[busy])];
+                  one.set_amount(one.amount() + one.amount());
+                  one.update_hash();
+              } },
+            { "two requests change places",
+              [&](Records& chain) {
+                  auto& all = chain[busy].transactions;
+                  std::swap(all.front(), all.back());
+              } },
+            { "a transfer is hidden in the rewards",
+              [&](Records& chain) {
+                  auto&      record = chain[busy];
+                  const auto one    = record.transactions[transfer(record)];
+                  record.transactions.erase(record.transactions.begin()
+                                            + static_cast<std::ptrdiff_t>(transfer(record)));
+                  sums(record, [&](auto& money, auto&) {
+                      money[{ one.receiver(), ActorId {} }] += one.amount();
+                      money[{ one.sender(), ActorId {} }] -= one.amount();
+                  });
+              } },
+            { "a reward grows",
+              [&](Records& chain) {
+                  sums(chain[2], [](auto& money, auto&) {
+                      money.begin()->second += BigNumberFloat::create("1").value();
+                  });
+              } },
+            { "a reward goes to another account",
+              [&](Records& chain) {
+                  sums(chain[2], [](auto& money, auto&) {
+                      const auto part = money.begin()->second;
+                      money.erase(money.begin());
+                      money.begin()->second += part;
+                  });
+              } },
+            { "a reward in an unknown token",
+              [&](Records& chain) {
+                  sums(chain[2], [](auto& money, auto&) {
+                      money[{ money.begin()->first.first, money.begin()->first.first }] =
+                          BigNumberFloat::create("5").value();
+                  });
+              } },
+            { "a request number is lower",
+              [&](Records& chain) {
+                  sums(chain[2], [](auto&, auto& numbers) {
+                      --numbers.begin()->second;
+                  });
+              } },
+            { "a request number is higher",
+              [&](Records& chain) {
+                  sums(chain[2], [](auto&, auto& numbers) {
+                      ++numbers.begin()->second;
+                  });
+              } },
+            { "an account that did nothing has a number",
+              [&](Records& chain) {
+                  sums(chain[2], [&](auto&, auto& numbers) {
+                      numbers[document.value().network_id] = 7;
+                  });
+              } },
+            { "a key of another account",
+              [&](Records& chain) {
+                  auto& keys = chain[busy].keys;
+                  std::swap(keys.front().second, keys.back().second);
+              } },
+            { "one key too many",
+              [&](Records& chain) {
+                  chain[2].keys = chain[busy].keys;
+              } },
+            { "a key is missing",
+              [&](Records& chain) {
+                  chain[busy].keys.pop_back();
+              } },
+            { "a proof of the whole period is missing",
+              [&](Records& chain) {
+                  chain[sampled].sample.erase(chain[sampled].sample.begin());
+              } },
+            { "a proof of the whole period stands twice",
+              [&](Records& chain) {
+                  chain[sampled].sample.insert(chain[sampled].sample.begin(), chain[sampled].sample.front());
+              } },
+            { "the whole period is another one",
+              [&](Records& chain) {
+                  const auto other = std::ranges::find_if(chain.begin() + static_cast<std::ptrdiff_t>(sampled) + 1,
+                                                          chain.end(),
+                                                          [](const auto& record) {
+                                                              return !record.sample.empty();
+                                                          });
+                  std::swap(chain[sampled].sample, other->sample);
+              } },
+            { "an epoch is missing",
+              [&](Records& chain) {
+                  chain.erase(chain.begin() + 5);
+              } },
+            { "two epochs change places",
+              [&](Records& chain) {
+                  std::swap(chain[5], chain[6]);
+              } },
+            { "an epoch is shorter",
+              [&](Records& chain) {
+                  chain[5].last_section -= 20;
+              } },
+            { "another network",
+              [&](Records& chain) {
+                  chain[5].network_id = chain[busy].transactions[transfer(chain[busy])].sender();
+              } },
+        };
+        int taken = 0;
+        for (const auto& [name, change] : lies) {
+            auto chain = records;
+            change(chain);
+            const auto [epoch, error] = walk(chain, origin);
+            std::printf("%-45s %s\n",
+                        name.c_str(),
+                        epoch == 0 ? "TAKEN"
+                                   : fmt::format("refused at epoch {} (error {})", epoch, error).c_str());
+            taken += epoch == 0 ? 1 : 0;
+        }
+        // An account that sends nothing in the first epoch: the number of any other one is replaced by its
+        // requests
+        const auto first = unpack_balances(records.front().sums, MaximumBaseStateAccounts).value().second;
+        const auto idle  = std::ranges::find_if(origin.balances, [&](const auto& entry) {
+                              return !first.contains(entry.first.first);
+                          })->first.first;
+        // The state at the start is not signed itself: the end of the first epoch proves it
+        for (const bool nonce : { false, true }) {
+            auto state = origin;
+            if (nonce)
+                state.nonces[idle] += 1;
+            else
+                state.balances.begin()->second += BigNumberFloat::create("1").value();
+            const auto [epoch, error] = walk(records, state);
+            std::printf("%-45s %s\n",
+                        nonce ? "another request number at the start" : "another balance at the start",
+                        epoch == 0 ? "TAKEN"
+                                   : fmt::format("refused at epoch {} (error {})", epoch, error).c_str());
+            taken += epoch == 0 ? 1 : 0;
+        }
+        std::printf("%s: %d of %zu lies taken\n", taken == 0 ? "PASS" : "FAIL", taken, lies.size() + 2);
+        return taken == 0 ? 0 : 1;
+    }
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -267,6 +496,9 @@ int main(int argc, char* argv[]) {
         return make(argv[2], argv[3], argv[4]);
     if (mode == "check" && argc == 3)
         return check(argv[2]);
-    std::printf("usage: %s make <public-data> <start document> <folder> | check <folder>\n", argv[0]);
+    if (mode == "attack" && argc == 3)
+        return attack(argv[2]);
+    std::printf("usage: %s make <public-data> <start document> <folder> | check <folder> | attack <folder>\n",
+                argv[0]);
     return 64;
 }
