@@ -246,7 +246,7 @@ namespace {
         const auto      thin       = folder / ThinFolderName;
         std::uint64_t   last_epoch = 0;
         std::error_code error;
-        for (fs::directory_iterator entry(thin, error); !error && entry != fs::directory_iterator { };
+        for (fs::directory_iterator entry(thin, error); !error && entry != fs::directory_iterator {};
              entry.increment(error)) {
             const auto       name   = entry->path().filename().string();
             std::string_view number = name;
@@ -256,7 +256,7 @@ namespace {
             number.remove_suffix(5);
             std::uint64_t epoch  = 0;
             const auto    parsed = std::from_chars(number.data(), number.data() + number.size(), epoch);
-            if (parsed.ec != std::errc { } || parsed.ptr != number.data() + number.size() || epoch == 0
+            if (parsed.ec != std::errc {} || parsed.ptr != number.data() + number.size() || epoch == 0
                 || name != thin_record_name(epoch))
                 return fail("invalid record name " + name);
             last_epoch = std::max(last_epoch, epoch);
@@ -618,6 +618,17 @@ namespace {
             { "the proof of another account",
               [&](Records& chain) {
                   std::swap(chain[sampled].samples.front().proof, chain[sampled].samples.back().proof);
+              } },
+            { "another proof under the hash of the true one",
+              [&](Records& chain) {
+                  // The hash is what the signed tree of the epoch holds: a proof made later must not borrow it
+                  auto& proof = chain[sampled].samples.front().proof;
+                  proof.set_timestamp(proof.timestamp() + 1);
+              } },
+            { "another settlement under the hash of the true one",
+              [&](Records& chain) {
+                  auto& settlement = chain[sampled].samples.front().settlement;
+                  settlement.set_timestamp(settlement.timestamp() + 1);
               } },
             { "a proof with one byte changed",
               [&](Records& chain) {

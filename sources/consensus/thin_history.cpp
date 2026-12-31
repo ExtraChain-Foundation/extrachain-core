@@ -223,8 +223,9 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::InvalidProof);
             const auto& ended    = stored.value().witness.epoch;
             const auto  accounts = proven_in(ended);
+            // The signed tree of the epoch holds the hash: a proof made later could borrow the one of a true proof
             if (accounts.empty() || sample.proof.sender().to_string() != accounts[pick % accounts.size()]
-                || !signed_by_account(sample.proof, keys))
+                || sample.proof.hash() != sample.proof.calculate_hash() || !signed_by_account(sample.proof, keys))
                 return std::unexpected(ConsensusError::InvalidSignature);
             auto again = ended;
             for (auto& [_, dataset] : again.datasets)
