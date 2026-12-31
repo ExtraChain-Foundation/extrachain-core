@@ -1008,6 +1008,8 @@ namespace ExtraChain::Consensus {
                                     MessageType::ConsensusAuthentication,
                                     SendMode::Focused,
                                     MessageStatus::Response);
+        } else if (!authenticator_->signs()) {
+            eLog("[Consensus] A challenge is not answered: this node signs nothing");
         } else if (consensus_ && challenge.epoch != consensus_->engine().validators().document().epoch) {
             // A peer still in another epoch: a phone that caught up after half an hour asked every 5 s for 90 s
             eLog("[Consensus] A challenge of epoch {} is not answered in epoch {}",
@@ -2120,12 +2122,11 @@ namespace ExtraChain::Consensus {
             return;
         }
         // A late copy of a request final or expired here, or one this node cannot check while it catches up: a
-        // phone behind took and sent again requests of the last minutes, and each validator warned of each of them
-        const auto committed = committed_nonces_.find(envelope.intent.sender);
+        // phone behind took and sent again requests of the last minutes, and each validator warned of each of
+        // them. A number too far ahead is the same: a node that just started misses the last blocks
         if (accepted.error() == ConsensusError::DataUnavailable || accepted.error() == ConsensusError::NotReady
             || accepted.error() == ConsensusError::IntentExpired
-            || (accepted.error() == ConsensusError::InvalidNonce && committed != committed_nonces_.end()
-                && envelope.intent.account_nonce <= committed->second)) {
+            || accepted.error() == ConsensusError::InvalidNonce) {
             eLog("[Shadow] Intent {} is not taken here, error {}", hash, std::to_underlying(accepted.error()));
             return;
         }
@@ -3772,9 +3773,14 @@ namespace ExtraChain::Consensus {
         }
         const auto proposal = consensus_->make_checkpoint_proposal(pending_checkpoints_.begin()->second);
         if (!proposal.has_value()) {
-            eWarning("[Shadow] Cannot create proposal for view {}: {}",
-                     view,
-                     std::to_underlying(proposal.error()));
+            // The parent block is still on its way to a node that just started: the next try finds it
+            if (proposal.error() == ConsensusError::DataUnavailable) {
+                eLog("[Shadow] No proposal for view {} yet: the parent block is not here", view);
+            } else {
+                eWarning("[Shadow] Cannot create proposal for view {}: {}",
+                         view,
+                         std::to_underlying(proposal.error()));
+            }
             // InvalidParent means this checkpoint cannot extend our highest
             // certificate at all: a leader that keeps it proposes nothing for the
             // rest of the run while the pacemaker burns views (measured: a whole

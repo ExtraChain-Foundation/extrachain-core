@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <deque>
+#include <set>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
@@ -961,6 +962,8 @@ private:
     bool                                         search_control_              = false;
     std::uint64_t                                search_control_started_ms_   = 0;
     std::string                                  search_control_message_id_;
+    // Every request of the last search: all peers answer each of them, and the first answer is enough
+    std::set<std::string>                        search_control_requests_;
     SectionId                                    historical_control_cursor_    = SectionId(-1);
     SectionId                                    latest_audited_control_       = SectionId(-1);
     SectionId                                    pending_audit_next_cursor_    = SectionId(-1);
