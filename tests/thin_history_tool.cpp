@@ -591,9 +591,10 @@ namespace {
     struct Known {
         std::map<std::uint64_t, std::set<std::string>> operations;
         std::uint64_t                                  first_block = 0, tip = 0, blocks = 0, records = 0;
-        std::set<std::string>                          indexed;
-        std::map<std::string, std::string>             balances;
-        std::string                                    error;
+        // How often each row stands: equal transfers of one block are rows of their own
+        std::map<std::string, std::uint64_t> indexed;
+        std::map<std::string, std::string>   balances;
+        std::string                          error;
     };
 
     std::string whole(const Transaction& transaction) {
@@ -680,7 +681,7 @@ namespace {
                        std::string row;
                        for (int column = 0; column < 6; ++column)
                            row += text(statement, column) + ' ';
-                       known.indexed.insert(row);
+                       ++known.indexed[row];
                    });
         return known;
     }
@@ -731,19 +732,31 @@ namespace {
         const auto  row_section = [](const std::string& row) {
             return std::stoull(row.substr(0, row.find(' ')));
         };
-        for (const auto& row : full.indexed)
-            rows_lost += row_section(row) <= tip && !thin.indexed.contains(row) ? 1 : 0;
-        for (const auto& row : thin.indexed)
-            rows_new += row_section(row) <= tip && !full.indexed.contains(row) ? 1 : 0;
+        std::uint64_t rows_same = 0;
+        for (const auto& [row, count] : full.indexed) {
+            const auto found = thin.indexed.find(row);
+            const auto here  = found == thin.indexed.end() ? 0 : found->second;
+            if (row_section(row) <= tip) {
+                rows_same += std::min(count, here);
+                rows_lost += count > here ? count - here : 0;
+                rows_new += here > count ? here - count : 0;
+            }
+        }
+        for (const auto& [row, count] : thin.indexed)
+            rows_new += row_section(row) <= tip && !full.indexed.contains(row) ? count : 0;
         const bool equal =
             different == 0 && rows_lost == 0 && rows_new == 0 && full.records == 0 && thin.records != 0;
-        std::printf(
-            "%s: %zu operations are the same, %zu sections differ; indexed transfers: %zu lost, %zu too many\n",
-            equal ? "PASS" : "FAIL",
-            same,
-            different,
-            rows_lost,
-            rows_new);
+        std::printf("%s: %s\n",
+                    equal ? "PASS" : "FAIL",
+                    fmt::format("{} operations are the same, {} sections differ; indexed transfers: {} the same, "
+                                "{} lost, "
+                                "{} too many",
+                                same,
+                                different,
+                                rows_same,
+                                rows_lost,
+                                rows_new)
+                        .c_str());
         return equal ? 0 : 1;
     }
 
