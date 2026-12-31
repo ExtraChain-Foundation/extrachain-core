@@ -530,15 +530,13 @@ namespace ExtraChain::Consensus {
             // The one that was asked last, empty when no answer is due
             std::string                           peer {};
             std::chrono::steady_clock::time_point asked {};
-            // Peers that knew no later epoch, and peers whose answer did not hold
+            // Peers that knew no later epoch, and peers that did not answer or had nothing
             std::set<std::string> confirmed {};
             std::set<std::string> refused {};
-            // The peer that sent the last start of an epoch, and the ones whose last start did not hold: they stay
-            // out
+            // The peer that sent the last start of an epoch, and the ones whose answer was false: they stay out
             std::string           last_from {};
             std::set<std::string> banned {};
             std::set<std::string> wrong_states {};
-            unsigned              attempts = 0;
             unsigned              silent = 0;
         };
         std::optional<StateStart>  state_start_;
@@ -571,6 +569,8 @@ namespace ExtraChain::Consensus {
         void                       drop_old_history(std::uint64_t epoch);
         void                       ask_for_state();
         void                       refuse_state_peer(std::string_view reason);
+        // For the rest of this state start: its answer was false, not late
+        void ban_state_peer(std::string_view reason);
         void accept_state_history(const BootstrapHistoryPageV1& page, std::string_view peer_identifier);
         [[nodiscard]] bool install_base_state(const CheckedBaseState& state);
         // By the header of a certified block. Its root is already checked.

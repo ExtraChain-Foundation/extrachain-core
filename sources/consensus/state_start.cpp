@@ -33,11 +33,11 @@
 // more.
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::string_view StatePrefix     = "base-state-";
-        constexpr std::string_view StateSuffix     = ".msgpack";
-        constexpr std::uint64_t    KeptStates      = 3;
-        constexpr auto             AnswerTime      = std::chrono::seconds(5);
-        constexpr unsigned         MaximumAttempts = 5;
+        constexpr std::string_view StatePrefix      = "base-state-";
+        constexpr std::string_view StateSuffix      = ".msgpack";
+        constexpr std::uint64_t    KeptStates       = 3;
+        constexpr auto             AnswerTime       = std::chrono::seconds(5);
+        constexpr auto             PatienceForState = std::chrono::minutes(10);
         // Fewer epochs are here faster block by block
         constexpr std::uint64_t EpochsWorthReplay  = 6;
         constexpr unsigned      MaximumSilentTurns = 2;
@@ -408,6 +408,12 @@ namespace ExtraChain::Consensus {
         start.download = {};
     }
 
+    void ConsensusService::ban_state_peer(std::string_view reason) {
+        auto& start = state_start_.value();
+        start.banned.insert(start.peer);
+        refuse_state_peer(reason);
+    }
+
     void ConsensusService::ask_for_state() {
         // A silent peer costs this time and not the turn of the watchdog
         if (!state_start_task_)
@@ -438,10 +444,12 @@ namespace ExtraChain::Consensus {
             if (!start.history_done && !start.confirmed.empty() && fresh == peers.end())
                 start.history_done = true;
             if (peers.empty()) {
-                if (start.refused.empty())
+                if (start.refused.empty() && start.banned.empty())
                     return;
                 start.refused.clear();
-                if (++start.attempts >= MaximumAttempts) {
+                // Lies come fast: counted in rounds, seven liars around a new node used up its patience in a
+                // second
+                if (std::chrono::steady_clock::now() - start.began > PatienceForState) {
                     eWarning("[Shadow] No peer gives a state that holds: this node takes the whole chain");
                     state_start_.reset();
                     state_start_over_ = true;
@@ -502,7 +510,7 @@ namespace ExtraChain::Consensus {
             refuse_state_peer("a page of another history");
         } else if (!page.entries.empty()
                    && !ShadowConsensus::extend_history(start.document, start.history, page.entries).has_value()) {
-            refuse_state_peer("a start of an epoch that the epoch before it does not prove");
+            ban_state_peer("a start of an epoch that the epoch before it does not prove");
         } else if (!page.next_after_epoch.has_value() || page.entries.empty()) {
             if (!page.entries.empty())
                 start.last_from = start.peer;
@@ -538,13 +546,21 @@ namespace ExtraChain::Consensus {
             refuse_state_peer("it does not have the state");
         } else if (start.wrong_states.contains(chunk.hash)) {
             // A hundred identities with one false state cost one download
-            refuse_state_peer("a state that another peer sent already, and it did not hold");
+            ban_state_peer("a state that another peer sent already, and it did not hold");
+        } else if (chunk.offset != start.download.next_offset()) {
+            // The late answer to a part that was asked for twice
+            return;
         } else if (!start.download.add(chunk)) {
             refuse_state_peer("a part that does not continue the state");
         } else if (start.silent = 0; start.download.complete()) {
-            const auto bytes  = start.download.take();
-            auto       state  = bytes.has_value() ? decode_base_state(bytes.value())
-                                                  : std::unexpected(ConsensusError::InvalidRoot);
+            const auto bytes = start.download.take();
+            if (!bytes.has_value()) {
+                // The hash may be the one of the right state: it says nothing of the other peers that name it
+                ban_state_peer("bytes that do not have the hash it named");
+                ask_for_state();
+                return;
+            }
+            const auto state  = decode_base_state(bytes.value());
             const auto starts = start.history.after(start.history.current().validators.epoch - 2, 1);
             if (!starts.has_value() || starts.value().empty())
                 return;
@@ -576,8 +592,8 @@ namespace ExtraChain::Consensus {
                 start.peer.clear();
             } else {
                 start.wrong_states.insert(chunk.hash);
-                refuse_state_peer(fmt::format("a state that its signed roots do not confirm (error {})",
-                                              std::to_underlying(checked.error())));
+                ban_state_peer(fmt::format("a state that its signed roots do not confirm (error {})",
+                                           std::to_underlying(checked.error())));
             }
         }
         ask_for_state();
