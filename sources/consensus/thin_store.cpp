@@ -269,8 +269,9 @@ namespace ExtraChain::Consensus {
     };
 
     namespace {
-        constexpr auto ThinAnswerTime = std::chrono::seconds(8);
-        constexpr auto ThinRetryAfter = std::chrono::minutes(10);
+        constexpr auto                                ThinAnswerTime = std::chrono::seconds(8);
+        constexpr std::chrono::steady_clock::duration ThinFirstPeers = std::chrono::seconds(10);
+        constexpr std::chrono::steady_clock::duration ThinRetryAfter = std::chrono::minutes(10);
 
         std::optional<EpochStartV1> epoch_start(const EpochHistory& epochs, std::uint64_t epoch) {
             const auto found = epochs.after(epoch - 1, 1);
@@ -297,10 +298,28 @@ namespace ExtraChain::Consensus {
         const auto      floor = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, node_.dag()->history_floor().to_int().value_or(0)));
         std::error_code error;
-        if (thin_fetch_ || thin_complete_ || floor == 0)
+        if (thin_fetch_) {
+            // The peers have one record more now
+            if (thin_fetch_->peer.empty()) {
+                thin_fetch_->refused.clear();
+                ask_thin_file();
+            }
             return;
-        const auto until    = epochs->epoch_at_section(floor + 1);
-        auto       verifier = LightClientVerifier::from_checked_history(document, epochs);
+        }
+        if (thin_complete_ || floor == 0)
+            return;
+        const auto until = epochs->epoch_at_section(floor + 1);
+        // Each file was checked before it was stored
+        bool here = std::filesystem::exists(thin_folder() / ThinOriginName, error);
+        for (std::uint64_t epoch = 1; here && epoch < until; ++epoch)
+            here = std::filesystem::exists(thin_folder() / thin_record_name(epoch), error);
+        if (here) {
+            thin_complete_ = true;
+            return;
+        }
+        // Until then the history of this node has a hole, and it does not answer for the whole of it
+        node_.dag()->set_history_complete(false);
+        auto verifier = LightClientVerifier::from_checked_history(document, epochs);
         if (until < 2 || !verifier.has_value())
             return;
         std::filesystem::create_directories(thin_folder(), error);
@@ -313,11 +332,11 @@ namespace ExtraChain::Consensus {
             std::lock_guard timer_lock(thin_fetch_mutex_);
             if (!thin_fetch_)
                 return;
-            if (!thin_fetch_->peer.empty()
-                && std::chrono::steady_clock::now() - thin_fetch_->asked >= ThinAnswerTime)
-                refuse_thin_peer("no answer", false);
-            else
+            if (thin_fetch_->peer.empty())
                 ask_thin_file();
+            else if (std::chrono::steady_clock::now() - thin_fetch_->asked >= ThinAnswerTime)
+                refuse_thin_peer("no answer", false);
+            // Otherwise the file is here and is checked
         });
         // Files of a fetch that a restart cut short
         auto&      fetch  = *thin_fetch_;
@@ -349,8 +368,10 @@ namespace ExtraChain::Consensus {
                        || fetch.banned.contains(peer);
             });
             if (peers.empty()) {
+                // Nobody is connected yet, or nobody has the file
+                fetch.timer->schedule_after(fetch.refused.empty() && fetch.banned.empty() ? ThinFirstPeers
+                                                                                          : ThinRetryAfter);
                 fetch.refused.clear();
-                fetch.timer->schedule_after(ThinRetryAfter);
                 return;
             }
             fetch.peer = peers[std::hash<std::string> {}(fetch.hash + std::to_string(fetch.epoch)) % peers.size()];
@@ -523,6 +544,7 @@ namespace ExtraChain::Consensus {
         thin_fetch_.reset();
         if (taken)
             index_thin_records(1, until);
+        node_.dag()->set_history_complete(true);
     }
 
     void ConsensusService::stop_thin_fetch() {

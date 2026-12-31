@@ -1521,6 +1521,14 @@ std::optional<std::set<Transaction>> Dag::history_transactions(const SectionId &
     return reader && section_id < history_floor() ? reader(section_id) : std::nullopt;
 }
 
+void Dag::set_history_complete(bool complete) {
+    history_complete_.store(complete, std::memory_order_release);
+}
+
+bool Dag::history_complete() const {
+    return history_complete_.load(std::memory_order_acquire);
+}
+
 void Dag::forget_controls_before(const SectionId &section_id) {
     if (control_index_) {
         control_index_->clear_before(section_id);

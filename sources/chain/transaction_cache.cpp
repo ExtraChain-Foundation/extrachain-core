@@ -440,7 +440,7 @@ TransferFeedPage TransactionCache::transfers_page(const TransferFeedRequest &req
     TransferFeedPage      page { .from = request.from };
     auto                 *dag   = node->dag();
     auto                 *index = dag != nullptr ? dag->chain_index() : nullptr;
-    if (index == nullptr || dag->mode() != DagMode::Full) {
+    if (index == nullptr || dag->mode() != DagMode::Full || !dag->history_complete()) {
         return page;
     }
     {
@@ -499,7 +499,8 @@ void TransactionCache::network_request(const WalletHistoryRequest &request, cons
                                  .after         = request.after };
         auto *dag   = node->dag();
         auto *index = dag != nullptr ? dag->chain_index() : nullptr;
-        if (index != nullptr && dag->mode() == DagMode::Full && index->derived_index_ready()) {
+        if (index != nullptr && dag->mode() == DagMode::Full && index->derived_index_ready()
+            && dag->history_complete()) {
             for (const auto &info : collect(HistoryRequest { request.actor,
                                                              request.token,
                                                              request.reward_hidden,

@@ -481,6 +481,7 @@ namespace ExtraChain::Consensus {
         state_start_live_ = ShadowConsensus::follows_live(directory_);
         node_.post_storage([this] {
             index_base_states();
+            begin_thin_history();
         });
         read_history_from_records();
         connections_.emplace_back(node_.network()->socket_activated_event().subscribe(

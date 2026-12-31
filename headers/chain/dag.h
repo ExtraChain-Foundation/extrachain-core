@@ -658,6 +658,9 @@ public:
     using HistoryReader = std::function<std::optional<std::set<Transaction>>(const SectionId &)>;
     void                                 set_history_reader(HistoryReader reader);
     std::optional<std::set<Transaction>> history_transactions(const SectionId &section_id) const;
+    // False while a node that began with a state lacks the operations before it: it cannot answer for all of them
+    void               set_history_complete(bool complete);
+    [[nodiscard]] bool history_complete() const;
     // The rows of the controls of sections that are gone
     void forget_controls_before(const SectionId &section_id);
     // Read at most one frame of history; preserve hot, legacy, then pack precedence.
@@ -994,6 +997,7 @@ private:
     std::set<std::string>                        search_control_requests_;
     mutable std::mutex                           history_reader_mutex_;
     HistoryReader                                history_reader_;
+    std::atomic_bool                             history_complete_ { true };
     SectionId                                    historical_control_cursor_    = SectionId(-1);
     SectionId                                    latest_audited_control_       = SectionId(-1);
     SectionId                                    pending_audit_next_cursor_    = SectionId(-1);

@@ -20,6 +20,7 @@
 #include "chain/dag.h"
 #include "consensus/base_state.h"
 #include "consensus/consensus_service.h"
+#include "consensus/thin_history.h"
 #include "core/extrachain_node.h"
 #include "network/network_service.h"
 #include "network/wire_format.h"
@@ -189,11 +190,18 @@ namespace ExtraChain::Consensus {
         index_base_states();
         // Every full node makes the records, also one that keeps all blocks: a new node asks for them
         if (state_start_enabled() || kept_epochs().has_value()) {
-            const auto recent = kept_epochs().value_or(EpochsWorthReplay + 1);
-            if (epoch > recent && thin_history_to(epoch - recent) && kept_epochs().has_value())
-                drop_old_history(epoch - recent);
+            // A record is made as soon as a later epoch has chosen its samples, long before the blocks go: a new node
+            // would have neither for the days in between
+            const bool made = epoch <= ThinChoiceDelay + 1 || thin_history_to(epoch - ThinChoiceDelay);
+            if (made && kept_epochs().has_value() && epoch > kept_epochs().value())
+                drop_old_history(epoch - kept_epochs().value());
             fetch_thin_history();
         }
+    }
+
+    void ConsensusService::begin_thin_history() {
+        if (state_start_enabled() || kept_epochs().has_value())
+            fetch_thin_history();
     }
 
     // On the storage worker. The node goes on from the state before this epoch, and the blocks before it go

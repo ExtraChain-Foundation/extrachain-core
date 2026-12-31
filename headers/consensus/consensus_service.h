@@ -608,6 +608,7 @@ namespace ExtraChain::Consensus {
         std::shared_ptr<ThinFetch>          thin_fetch_;
         std::map<std::string, ServedState>  served_records_;
         void                                fetch_thin_history();
+        void                                begin_thin_history();
         void                                ask_thin_file();
         void                                take_thin_file(std::string bytes);
         bool                                take_thin_origin(const std::string& bytes);
