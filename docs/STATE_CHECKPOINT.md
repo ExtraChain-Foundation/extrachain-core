@@ -28,3 +28,10 @@ following epoch and the correct finalized header. Core can continue ordinary
 replay when it cannot take a signed state. The setting is part of the build.
 Updating a checkpoint requires a new release. Recovery keeps the usual proof
 checks, and the epochs after the checkpoint still depend on their committees.
+
+The `extrachain-thin-history check` command applies the same checkpoint when
+it reads an archive. It verifies the epoch that selects each sample before it
+checks that record. It requires a contiguous record sequence starting at
+epoch 1 and prints the final section and number of checked epochs. Compare
+them with the expected end when you verify an archive that claims a particular
+coverage.

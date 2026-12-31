@@ -10,6 +10,8 @@
 
 #include "consensus/voting_rules.h"
 
+#include "consensus/proof_history.h"
+
 #include <algorithm>
 #include <bit>
 #include <limits>
@@ -216,7 +218,8 @@ namespace ExtraChain::Consensus {
             || batch.payload_bytes == 0 || !same_epoch(state, validators) || state.height != header.height
             || state.section_root != header.section_root || state.validator_set_hash != validators.hash()
             || state.account_state_root.empty() || state.contract_state_root.empty()
-            || state.token_registry_root.empty() || header.state_commitment != hash_state_commitment(state)
+            || state.token_registry_root.empty() || !valid_proof_history(state.proof_history)
+            || header.state_commitment != hash_state_commitment(state)
             || ((parent_signatures || parent.phase == Phase::Genesis)
                 && !verify_certificate(parent, validators, bootstrap))) {
             return false;

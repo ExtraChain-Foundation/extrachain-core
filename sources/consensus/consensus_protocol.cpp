@@ -708,6 +708,11 @@ namespace ExtraChain::Consensus {
                && std::ranges::all_of(history.peaks, valid_hash) && history.root == proof_history_root(history);
     }
 
+    bool matches_proof_history_policy(const StateCommitmentV2& state) {
+        return state.proof_history.samples == configured_proof_samples(state.epoch)
+               && valid_proof_history(state.proof_history);
+    }
+
     std::expected<ProofHistory, ConsensusError> extend_proof_history(const ProofHistory&          previous,
                                                                     std::uint32_t                samples,
                                                                     std::span<const std::string> leaves) {

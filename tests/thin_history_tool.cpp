@@ -4,6 +4,7 @@
 // `check` reads the folder only: the start document, the epoch history, the state at the start and the records.
 // The consensus folder of a node that thins its history is such a folder.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -23,6 +24,7 @@
 #include "consensus/epoch_history.h"
 #include "consensus/light_client.h"
 #include "consensus/safety_store.h"
+#include "consensus/state_checkpoint.h"
 #include "consensus/thin_history.h"
 #include "network/wire_format.h"
 #include "utils/compression.h"
@@ -213,7 +215,7 @@ namespace {
         return 0;
     }
 
-    int check(const fs::path& folder) {
+    int check(const fs::path& folder, bool check_proof_paths = false) {
         const auto began = std::chrono::steady_clock::now();
         const auto document =
             MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(folder / "start.msgpack").value_or(""));
@@ -221,38 +223,121 @@ namespace {
         const auto state_bytes = FileIo::read_all(folder / ThinFolderName / ThinOriginName);
         if (!document.has_value() || !starts.has_value() || !state_bytes.has_value())
             return fail("the folder has no start document, epoch history or state");
-        std::printf("start document %s\n", hash_start_document(document.value()).c_str());
+        const auto start_hash = hash_start_document(document.value());
+        std::printf("start document %s\n", start_hash.c_str());
+        const auto pin = pinned_state_checkpoint();
+        if (pin.has_value() && pin.value().start_document_hash != start_hash)
+            return fail("the start document differs from the release checkpoint");
+
+        const auto      thin       = folder / ThinFolderName;
+        std::uint64_t   last_epoch = 0;
+        std::error_code error;
+        for (fs::directory_iterator entry(thin, error); !error && entry != fs::directory_iterator { };
+             entry.increment(error)) {
+            const auto       name   = entry->path().filename().string();
+            std::string_view number = name;
+            if (!number.starts_with("epoch-") || !number.ends_with(".thin"))
+                continue;
+            number.remove_prefix(6);
+            number.remove_suffix(5);
+            std::uint64_t epoch  = 0;
+            const auto    parsed = std::from_chars(number.data(), number.data() + number.size(), epoch);
+            if (parsed.ec != std::errc { } || parsed.ptr != number.data() + number.size() || epoch == 0
+                || name != thin_record_name(epoch))
+                return fail("invalid record name " + name);
+            last_epoch = std::max(last_epoch, epoch);
+        }
+        if (error)
+            return fail("the records directory cannot be read");
+        if (last_epoch == 0)
+            return fail("no epoch records");
+        if (starts->all.size() <= 1 + ThinChoiceDelay || last_epoch > starts->all.size() - 1 - ThinChoiceDelay)
+            return fail("the history does not prove a sample choice for epoch " + std::to_string(last_epoch));
+        auto verify_through = last_epoch + 1 + ThinChoiceDelay;
+        if (pin.has_value()) {
+            if (pin.value().epoch >= starts->all.size())
+                return fail("the history does not reach the release checkpoint");
+            verify_through = std::max(verify_through, pin.value().epoch + 1);
+        }
+
         const auto before =
             unpack_balances(std::vector<std::uint8_t>(state_bytes.value().begin(), state_bytes.value().end()),
                             MaximumBaseStateAccounts);
         auto light = LightClientVerifier::bootstrap(document.value());
         if (!before.has_value() || !light.has_value())
             return fail("the state or the start document does not hold");
-        ThinState     state { .section  = starts->of(1).bootstrap.first_dag_section - 1,
-                              .balances = before.value().first,
-                              .nonces   = before.value().second };
-        std::uint64_t epoch = 1;
-        for (; epoch < starts->all.size(); ++epoch) {
-            const auto& start = starts->of(epoch + 1);
-            const auto  file  = FileIo::read_all(folder / ThinFolderName / thin_record_name(epoch));
+        for (std::uint64_t epoch = 2; epoch <= verify_through; ++epoch) {
+            const auto& start = starts->of(epoch);
+            if (const auto next = light.value().start_epoch(start); !next.has_value())
+                return fail("the start of epoch " + std::to_string(epoch)
+                            + " does not hold: " + std::to_string(std::to_underlying(next.error())));
+            if (pin.has_value() && epoch == pin.value().epoch + 1
+                && !verify_state_checkpoint(pin.value(), start_hash, start).has_value())
+                return fail("the epoch end differs from the release checkpoint");
+        }
+
+        ThinState state { .section  = starts->of(1).bootstrap.first_dag_section - 1,
+                          .balances = before.value().first,
+                          .nonces   = before.value().second };
+        bool      path_checked = false;
+        for (std::uint64_t epoch = 1; epoch <= last_epoch; ++epoch) {
+            const auto file = FileIo::read_all(thin / thin_record_name(epoch));
             if (!file.has_value())
-                break;
+                return fail("the record of epoch " + std::to_string(epoch) + " is missing or unreadable");
             const auto plain  = Compression::decompress(file.value());
             const auto record = plain.has_value() ? decode_thin_epoch(plain.value())
                                                   : std::unexpected(ConsensusError::DataTooLarge);
             if (!record.has_value())
                 return fail("the record of epoch " + std::to_string(epoch) + " cannot be read");
-            if (const auto next = light.value().start_epoch(start); !next.has_value())
-                return fail("the participants of epoch " + std::to_string(epoch) + " did not sign its end");
-            const auto followed = follow_thin_epoch(state,
-                                                    record.value(),
-                                                    document.value(),
-                                                    starts->around(epoch).value(),
-                                                    light.value());
+            const auto around = starts->around(epoch);
+            if (!around.has_value())
+                return fail("the epoch starts for epoch " + std::to_string(epoch) + " are incomplete");
+            const auto& history = around.value().next.previous_end.value().finalized_proposal.state.proof_history;
+            std::optional<ThinState> state_before;
+            std::size_t              sample_index = 0;
+            if (check_proof_paths && !path_checked && history.samples != 0 && !history.root.empty()) {
+                const auto& samples = record.value().samples;
+                const auto  sample  = std::ranges::find_if(samples, [](const auto& entry) {
+                    return entry.membership.has_value() && !entry.membership.value().siblings.empty()
+                           && !entry.membership.value().siblings.front().empty();
+                });
+                if (sample != samples.end()) {
+                    sample_index = static_cast<std::size_t>(sample - samples.begin());
+                    state_before = state;
+                }
+            }
+            const auto followed =
+                follow_thin_epoch(state, record.value(), document.value(), around.value(), light.value());
             if (!followed.has_value())
                 return fail("epoch " + std::to_string(epoch)
                             + " does not hold: " + std::to_string(std::to_underlying(followed.error())));
+            if (!state_before.has_value())
+                continue;
+
+            auto  changed        = record.value();
+            auto& path           = changed.samples[sample_index].membership;
+            auto& sibling        = path.value().siblings.front().front();
+            sibling              = sibling == '0' ? '1' : '0';
+            auto       candidate = state_before.value();
+            const auto wrong_path =
+                follow_thin_epoch(candidate, changed, document.value(), around.value(), light.value());
+            if (wrong_path.has_value() || wrong_path.error() != ConsensusError::InvalidProof)
+                return fail("the changed proof path did not return InvalidProof");
+
+            path.reset();
+            candidate = std::move(state_before.value());
+            const auto missing_path =
+                follow_thin_epoch(candidate, changed, document.value(), around.value(), light.value());
+            if (missing_path.has_value() || missing_path.error() != ConsensusError::InvalidProof)
+                return fail("the missing proof path did not return InvalidProof");
+
+            std::printf(
+                "PASS: epoch %llu checked the signed proof root and refused the changed and missing paths\n",
+                static_cast<unsigned long long>(epoch));
+            path_checked = true;
         }
+        if (check_proof_paths && !path_checked)
+            return fail("no signed proof root with a sample that has a nonempty path");
         const auto took =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
         std::printf(
@@ -260,7 +345,7 @@ namespace {
             fmt::format("{} epochs to section {} in {} ms: {} accounts, {} requests with their signatures, {} "
                         "summed, rewards {}, {} periods paid, {} within pauses; {} proofs checked, {} chosen in a "
                         "pause, {} without a reason",
-                        epoch - 1,
+                        last_epoch,
                         state.section,
                         took.count(),
                         state.balances.size(),
@@ -794,6 +879,8 @@ int main(int argc, char* argv[]) {
         return make(argv[2], argv[3], argv[4]);
     if (mode == "check" && argc == 3)
         return check(argv[2]);
+    if (mode == "check-proof-paths" && argc == 3)
+        return check(argv[2], true);
     if (mode == "compare" && argc == 4)
         return compare(argv[2], argv[3]);
     if (mode == "cut" && argc == 5)
@@ -809,7 +896,8 @@ int main(int argc, char* argv[]) {
     if (mode == "attack" && argc == 3)
         return attack(argv[2]);
     std::printf(
-        "usage: %s make <public-data> <start document> <folder> | check <folder> | attack <folder> | compare "
+        "usage: %s make <public-data> <start document> <folder> | check <folder> | check-proof-paths <folder> "
+        "| attack <folder> | compare "
         "<public-data with all blocks> <public-data with records>\n",
         argv[0]);
     return 64;

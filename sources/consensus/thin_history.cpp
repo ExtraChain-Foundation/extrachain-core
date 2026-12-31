@@ -22,6 +22,7 @@
 #include "consensus/mining_policy.h"
 #include "consensus/mining_request.h"
 #include "consensus/mining_transaction.h"
+#include "consensus/proof_history.h"
 #include "consensus/stake_state.h"
 #include "network/wire_format.h"
 #include "utils/exc_utils.h"
@@ -124,6 +125,82 @@ namespace ExtraChain::Consensus {
                 return nullptr;
             request = std::move(decoded.value());
             return std::get_if<MiningProofSubmission>(&request.value());
+        }
+
+        bool compatible_proof_history(const Proposal& last) {
+            const auto& history = last.state.proof_history;
+            return history.samples == configured_proof_samples(last.header.epoch) && valid_proof_history(history);
+        }
+
+        const Proposal* previous_epoch_end(const ThinEpochStarts& starts, std::uint64_t proof_section) {
+            if (!starts.previous_first_section.has_value() || proof_section < starts.previous_first_section.value()
+                || !starts.own.previous_end.has_value())
+                return nullptr;
+            const auto& last = starts.own.previous_end.value().finalized_proposal;
+            if (proof_section > last.header.dag_section || last.header.epoch != starts.own.validators.epoch - 1
+                || !compatible_proof_history(last))
+                return nullptr;
+            return &last;
+        }
+
+        std::expected<void, ConsensusError> attach_proof_memberships(const std::vector<std::string>& leaves,
+                                                                     const ProofHistory&             history,
+                                                                     const std::vector<ThinSample*>& samples) {
+            if (leaves.size() != history.count)
+                return std::unexpected(ConsensusError::InvalidProof);
+            if (leaves.empty()) {
+                if (!samples.empty() || merkle_root(leaves) != history.root)
+                    return std::unexpected(ConsensusError::InvalidProof);
+                return { };
+            }
+            std::vector<std::uint64_t> targets;
+            for (const auto* sample : samples) {
+                const auto leaf = storage_proof_leaf(sample->proof);
+                if (!leaf.has_value())
+                    return std::unexpected(ConsensusError::InvalidProof);
+                const auto found = std::ranges::find(leaves, leaf.value());
+                if (found == leaves.end())
+                    return std::unexpected(ConsensusError::InvalidProof);
+                targets.push_back(static_cast<std::uint64_t>(found - leaves.begin()));
+            }
+            // The common builder processes up to sixteen paths in one pass.
+            constexpr std::size_t TargetsPerPass = 16;
+            for (std::size_t begin = 0; begin < std::max<std::size_t>(1, targets.size());
+                 begin += TargetsPerPass) {
+                const auto end       = std::min(targets.size(), begin + TargetsPerPass);
+                const auto positions = std::vector<std::uint64_t>(targets.begin() + begin, targets.begin() + end);
+                auto       tree      = build_merkle_tree(
+                    leaves.size(),
+                    [&leaves](std::uint64_t index) {
+                        return leaves[index];
+                    },
+                    positions);
+                if (!tree.has_value() || tree.value().root != history.root)
+                    return std::unexpected(ConsensusError::InvalidProof);
+                for (std::size_t i = 0; i < tree.value().proofs.size(); ++i)
+                    samples[begin + i]->membership = std::move(tree.value().proofs[i]);
+            }
+            return { };
+        }
+
+        bool check_sample_membership(const ThinSample&      sample,
+                                     const ThinEpochStarts& starts,
+                                     const Proposal&        last,
+                                     std::uint64_t          first_section) {
+            if (last.state.proof_history.samples == 0)
+                return !sample.membership.has_value();
+            const auto  section = section_number(sample.proof);
+            const auto* end     = section < first_section ? previous_epoch_end(starts, section) : &last;
+            if (end == nullptr || section > end->header.dag_section)
+                return false;
+            const auto& committed = end->state.proof_history;
+            // A settlement in the first upgraded epoch can pay a proof from the last legacy epoch.
+            if (committed.samples == 0)
+                return !sample.membership.has_value();
+            const auto leaf = storage_proof_leaf(sample.proof);
+            return leaf.has_value() && sample.membership.has_value()
+                   && sample.membership.value().leaf_count == committed.count
+                   && verify_merkle_proof(leaf.value(), sample.membership.value(), committed.root);
         }
 
         // The settlement holds by itself: the participants signed its end. The proof is applied to its period once
@@ -276,9 +353,14 @@ namespace ExtraChain::Consensus {
         if (!own.has_value() || !next.has_value() || !choice.has_value() || !next.value().previous_end.has_value()
             || !choice.value().previous_end.has_value())
             return std::nullopt;
-        return ThinEpochStarts { .own    = std::move(own.value()),
-                                 .next   = std::move(next.value()),
-                                 .choice = std::move(choice.value()) };
+        const auto previous = epoch > 1 ? read(epoch - 1) : std::nullopt;
+        return ThinEpochStarts {
+            .own    = std::move(own.value()),
+            .next   = std::move(next.value()),
+            .choice = std::move(choice.value()),
+            .previous_first_section =
+                previous.has_value() ? std::optional(previous.value().bootstrap.first_dag_section) : std::nullopt,
+        };
     }
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> thin_choice(const StartDocumentV1& document,
@@ -295,11 +377,26 @@ namespace ExtraChain::Consensus {
             return {};
         const auto seed = hash_header(starts.choice.previous_end.value().finalized_proposal.header);
         std::vector<std::pair<std::uint64_t, std::uint64_t>> choice;
-        for (std::uint64_t index = 0; index < ThinSamples; ++index) {
-            const auto hash = Utils::calculate_hash(
-                fmt::format("thin sample {} {} {}", starts.own.validators.epoch, index, seed));
-            choice.emplace_back(first + std::stoull(hash.substr(0, 15), nullptr, 16) % (beyond - Tail - first),
-                                std::stoull(hash.substr(15, 15), nullptr, 16));
+        const auto                                           periods = beyond - Tail - first;
+        const auto samples = starts.next.previous_end.value().finalized_proposal.state.proof_history.samples;
+        if (samples == 0) {
+            for (std::uint64_t index = 0; index < ThinSamples; ++index) {
+                const auto hash = Utils::calculate_hash(
+                    fmt::format("thin sample {} {} {}", starts.own.validators.epoch, index, seed));
+                choice.emplace_back(first + std::stoull(hash.substr(0, 15), nullptr, 16) % periods,
+                                    std::stoull(hash.substr(15, 15), nullptr, 16));
+            }
+        } else {
+            const auto              count = std::min<std::uint64_t>(samples, periods);
+            std::set<std::uint64_t> chosen;
+            for (auto last = periods - count; last < periods; ++last) {
+                const auto hash = Utils::calculate_hash(
+                    fmt::format("thin committed sample {} {} {}", starts.own.validators.epoch, last, seed));
+                const auto drawn  = std::stoull(hash.substr(0, 15), nullptr, 16) % (last + 1);
+                const auto period = chosen.insert(drawn).second ? drawn : last;
+                chosen.insert(period);
+                choice.emplace_back(first + period, std::stoull(hash.substr(15, 15), nullptr, 16));
+            }
         }
         return choice;
     }
@@ -321,6 +418,9 @@ namespace ExtraChain::Consensus {
                                    .last_section        = last.header.dag_section };
         if (record.first_section > record.last_section)
             return std::unexpected(ConsensusError::InvalidHeight);
+        const auto& committed = last.state.proof_history;
+        if (!compatible_proof_history(last))
+            return std::unexpected(ConsensusError::InvalidProof);
         if (last.state.contract_state_root != empty_state_root("contracts")
             || last.state.token_registry_root != empty_state_root("tokens"))
             return std::unexpected(ConsensusError::NotReady);
@@ -331,6 +431,7 @@ namespace ExtraChain::Consensus {
         std::set<ActorId>                    signers;
         std::map<std::uint64_t, Transaction> settlements;
         std::map<ActorId, std::uint64_t>     proven;
+        std::vector<std::string>             proof_leaves;
         const auto                           choice   = thin_choice(document, starts);
         const auto                           remember = [&](const Transaction& transaction) {
             const auto number = request_number(transaction);
@@ -348,6 +449,14 @@ namespace ExtraChain::Consensus {
             for (const auto& transaction : stored.value().transactions) {
                 if (!supported(transaction.type()))
                     return std::unexpected(ConsensusError::NotReady);
+                if (committed.samples != 0) {
+                    auto leaf = storage_proof_leaf(transaction);
+                    if (leaf.has_value()) {
+                        if (proof_leaves.size() >= committed.count)
+                            return std::unexpected(ConsensusError::InvalidProof);
+                        proof_leaves.push_back(std::move(leaf.value()));
+                    }
+                }
                 const auto number = remember(transaction);
                 if (!only_summed(transaction)) {
                     if (!is_system_record(transaction.type()))
@@ -454,6 +563,49 @@ namespace ExtraChain::Consensus {
             record.samples.push_back(
                 ThinSample { .settlement = settlement->second, .proof = std::move(found.value()) });
         }
+        if (committed.samples != 0) {
+            std::vector<ThinSample*> epoch_samples;
+            std::vector<ThinSample*> previous_samples;
+            for (auto& sample : record.samples) {
+                const auto section = section_number(sample.proof);
+                if (section >= record.first_section) {
+                    if (section > record.last_section)
+                        return std::unexpected(ConsensusError::InvalidProof);
+                    epoch_samples.push_back(&sample);
+                } else {
+                    const auto* previous = previous_epoch_end(starts, section);
+                    if (previous == nullptr)
+                        return std::unexpected(ConsensusError::DataUnavailable);
+                    if (previous->state.proof_history.samples != 0)
+                        previous_samples.push_back(&sample);
+                }
+            }
+            const auto own = attach_proof_memberships(proof_leaves, committed, epoch_samples);
+            if (!own.has_value())
+                return std::unexpected(own.error());
+            if (!previous_samples.empty()) {
+                const auto& previous = starts.own.previous_end.value().finalized_proposal;
+                const auto& history  = previous.state.proof_history;
+                proof_leaves.clear();
+                for (auto section = starts.previous_first_section.value(); section <= previous.header.dag_section;
+                     ++section) {
+                    const auto stored = read_section(section);
+                    if (!stored.has_value())
+                        return std::unexpected(ConsensusError::DataUnavailable);
+                    for (const auto& transaction : stored.value().transactions) {
+                        auto leaf = storage_proof_leaf(transaction);
+                        if (!leaf.has_value())
+                            continue;
+                        if (proof_leaves.size() >= history.count)
+                            return std::unexpected(ConsensusError::InvalidProof);
+                        proof_leaves.push_back(std::move(leaf.value()));
+                    }
+                }
+                const auto attached = attach_proof_memberships(proof_leaves, history, previous_samples);
+                if (!attached.has_value())
+                    return std::unexpected(attached.error());
+            }
+        }
         for (const auto& signer : signers) {
             const auto key = read_key(signer);
             if (!key.has_value())
@@ -483,7 +635,8 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::InvalidEpoch);
         const auto& last = start.previous_end.value().finalized_proposal;
         if (last.header.epoch != record.epoch || last.header.height != last.header.last_height
-            || last.header.state_commitment != hash_state_commitment(last.state))
+            || last.header.state_commitment != hash_state_commitment(last.state)
+            || !compatible_proof_history(last))
             return std::unexpected(ConsensusError::InvalidProof);
         if (record.first_section != state.section + 1 || record.last_section != last.header.dag_section
             || record.first_section > record.last_section)
@@ -596,6 +749,8 @@ namespace ExtraChain::Consensus {
                                            std::unexpected(ConsensusError::DataUnavailable))
                                      : decode_mining_settlement_transaction(sample->settlement);
             if (settled.has_value() && settled.value().witness.epoch.epoch == period) {
+                if (!check_sample_membership(*sample, starts, last, record.first_section))
+                    return std::unexpected(ConsensusError::InvalidProof);
                 const auto checked = check_sample(record, *sample, period, pick, keys, verifier);
                 if (!checked.has_value())
                     return checked;

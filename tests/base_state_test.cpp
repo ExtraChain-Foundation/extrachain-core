@@ -1,6 +1,7 @@
 #include "chain/dag.h"
 #include "consensus/base_state.h"
 #include "consensus/mining_replay.h"
+#include "consensus/proof_history.h"
 #include "consensus/stake_state.h"
 #include "consensus/validator_set.h"
 #include "network/wire_format.h"
@@ -95,7 +96,7 @@ namespace {
             seal();
         }
 
-        void seal() {
+        void seal(std::optional<std::uint32_t> samples_override = std::nullopt) {
             const auto epoch = before.validators.epoch;
             const auto time  = 40'000 + epoch * 10'000;
             // Every participant was active and passed its storage checks: each profile keeps the committee
@@ -126,6 +127,8 @@ namespace {
             last.state.token_registry_root     = empty_state_root("tokens");
             last.state.mining_state_root       = mining_state_root(mining);
             last.state.next_validator_set_hash = hash_validator_set(before.next_validators);
+            if (const auto samples = samples_override.value_or(configured_proof_samples(epoch)); samples != 0)
+                last.state.proof_history = extend_proof_history({ }, samples, { }).value();
             last.header.network_id             = id;
             last.header.epoch                  = epoch;
             last.header.height                 = last.state.height;
@@ -491,6 +494,11 @@ int main() {
     const auto earlier = network;
     network.end_next_epoch();
     TEST_REQUIRE(network.holds(network.state));
+    auto other_policy = network;
+    other_policy.seal(configured_proof_samples(network.before.validators.epoch) == 0 ? 2 : 0);
+    const auto rejected_policy = other_policy.verify(other_policy.state, other_policy.start);
+    TEST_REQUIRE(!rejected_policy.has_value());
+    TEST_REQUIRE_EQ(rejected_policy.error(), ConsensusError::InvalidProof);
     refuses_changed_accounts(network);
     refuses_changed_mining(network);
     refuses_another_block(network);

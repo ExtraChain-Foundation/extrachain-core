@@ -20,6 +20,7 @@
 
 #include "chain/actor_index.h"
 #include "chain/dag.h"
+#include "consensus/proof_history.h"
 #include "consensus/voting_rules.h"
 #include "contracts/contract_transaction.h"
 #include "contracts/contract_order.h"
@@ -1847,6 +1848,7 @@ namespace ExtraChain::Consensus {
         differs(mine.mining_state_root != their.mining_state_root, "mining");
         differs(mine.validator_set_hash != their.validator_set_hash, "validators");
         differs(mine.next_validator_set_hash != their.next_validator_set_hash, "next validators");
+        differs(mine.proof_history != their.proof_history, "storage proof history");
         eWarning("[Shadow] The proposal at height {} commits another state here: {}",
                  proposal.header.height,
                  fields.empty() ? "the commitment hash only" : fields);
@@ -4867,6 +4869,8 @@ namespace ExtraChain::Consensus {
             mining_root = mining.value()->root;
         }
 
+        const auto proof_samples = configured_proof_samples(consensus_->engine().validators().document().epoch);
+        std::vector<std::string> proof_leaves;
         auto ancestry = staged_ancestor_transactions(parent, batch.manifest.first_section);
         if (!ancestry.has_value()) {
             return std::unexpected(ancestry.error());
@@ -4881,6 +4885,11 @@ namespace ExtraChain::Consensus {
             }
             auto& decoded_transactions = decoded.value().transactions;
             while (!decoded_transactions.empty()) {
+                if (proof_samples != 0) {
+                    auto leaf = storage_proof_leaf(*decoded_transactions.begin());
+                    if (leaf.has_value())
+                        proof_leaves.push_back(std::move(leaf.value()));
+                }
                 transactions.push_back(
                     std::move(decoded_transactions.extract(decoded_transactions.begin()).value()));
             }
@@ -5037,7 +5046,8 @@ namespace ExtraChain::Consensus {
             }
         }
 
-        std::string previous_state_commitment;
+        std::string  previous_state_commitment;
+        ProofHistory previous_proof_history;
         if (parent.phase == Phase::Genesis) {
             if (consensus_->engine().epoch_bootstrap().has_value()) {
                 previous_state_commitment =
@@ -5049,6 +5059,18 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::InvalidParent);
             }
             previous_state_commitment = parent_proposal.value().header.state_commitment;
+            if (proof_samples != 0) {
+                previous_proof_history = parent_proposal.value().state.proof_history;
+                if (previous_proof_history.samples != proof_samples)
+                    return std::unexpected(ConsensusError::InvalidProof);
+            }
+        }
+        ProofHistory proof_history;
+        if (proof_samples != 0) {
+            auto projected = extend_proof_history(previous_proof_history, proof_samples, proof_leaves);
+            if (!projected.has_value())
+                return std::unexpected(projected.error());
+            proof_history = std::move(projected.value());
         }
 
         return StateCommitmentV2 {
@@ -5064,6 +5086,7 @@ namespace ExtraChain::Consensus {
             .mining_state_root         = std::move(mining_root),
             .validator_set_hash        = consensus_->engine().validators().hash(),
             .next_validator_set_hash   = hash_validator_set(consensus_->next_validators()),
+            .proof_history             = std::move(proof_history),
         };
     }
 

@@ -95,10 +95,15 @@ Logs to monitor:
 
 ## Leave
 
+Keep a separate backup of the account key. If you lose the validator key, use the account
+key to request exit. Without the account key you cannot sign the exit request. Waiting alone
+does not initiate exit.
+
 The application calls `ConsensusService::submit_stake_exit()`. In the console, use `stake exit` or
 `POST /stake/exit`. The stake has no weight in the sets
 that the state computes after the exit. It goes back to the account after the evidence period
-(21 epochs on the test network). In that time evidence of a double vote can still remove a part of
+(21 epochs on the test network). Count this period after the participant leaves both the current
+and next committees. In that time evidence of a double vote can still remove a part of
 it, and the account cannot add to it.
 
 ## The voting record outside of the data folder

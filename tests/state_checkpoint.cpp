@@ -10,6 +10,7 @@ int main() {
     auto& header                           = next.previous_end.emplace().finalized_proposal.header;
     header.epoch                           = 7;
     header.height                          = 90;
+    header.last_height                     = 90;
     const auto                 header_hash = hash_header(header);
     const StateStartCheckpoint pin { .start_document_hash   = "network-start",
                                      .epoch                 = 7,

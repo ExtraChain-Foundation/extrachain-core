@@ -4,6 +4,7 @@
 #include <fstream>
 
 #include "chain/dag.h"
+#include "consensus/proof_history.h"
 #include "consensus/voting_rules.h"
 #include "core/extrachain_node.h"
 #include "utils/file_io.h"
@@ -307,6 +308,7 @@ namespace ExtraChain::Consensus {
         if (!initial.has_value())
             return std::unexpected(initial.error());
         MiningSnapshot  snapshot { { }, initial.value() };
+        ProofHistory    previous_proof_history;
         std::uint64_t   snapshot_height = 0;
         const auto      path            = directory_ / MiningSnapshotFile;
         std::error_code error;
@@ -357,7 +359,8 @@ namespace ExtraChain::Consensus {
                 return std::unexpected(ConsensusError::InvalidRoot);
             const auto proof = mining_finality(loaded.state.section);
             if (!proof.has_value() || loaded.header_hash != hash_header(proof.value().finalized_proposal.header)
-                || proof.value().finalized_proposal.state.mining_state_root != root)
+                || proof.value().finalized_proposal.state.mining_state_root != root
+                || !valid_proof_history(proof.value().finalized_proposal.state.proof_history))
                 return std::unexpected(ConsensusError::InvalidProof);
             const auto height = proof.value().finalized_proposal.header.height;
             const auto applied =
@@ -369,6 +372,7 @@ namespace ExtraChain::Consensus {
             if (applied_checkpoint_.has_value() && height == applied
                 && loaded.header_hash != applied_checkpoint_.value().header_hash)
                 return std::unexpected(ConsensusError::InvalidProof);
+            previous_proof_history = proof.value().finalized_proposal.state.proof_history;
             return std::pair { loaded, height };
         };
         if (exists) {
@@ -407,6 +411,12 @@ namespace ExtraChain::Consensus {
             const auto& proposal = proof.value().finalized_proposal;
             if (proposal.header.height > applied_checkpoint_.value().height)
                 break;
+            const auto& committed_history = proposal.state.proof_history;
+            if (proposal.parent_certificate.phase == Phase::Genesis)
+                previous_proof_history = { };
+            else if (committed_history.samples != previous_proof_history.samples)
+                return std::unexpected(ConsensusError::InvalidProof);
+            std::vector<std::string> proof_leaves;
             if (section != boundary || !snapshot.header_hash.empty()) {
                 const auto batch = node_.dag()->build_shadow_batch(SectionId(proposal.batch.first_section),
                                                                    SectionId(proposal.batch.last_section),
@@ -415,6 +425,16 @@ namespace ExtraChain::Consensus {
                 if (!batch.has_value()
                     || hash_batch_manifest(batch.value().manifest) != proposal.header.batch_root)
                     return std::unexpected(ConsensusError::DataUnavailable);
+                if (committed_history.samples != 0) {
+                    for (const auto& [_, bytes] : batch.value().sections) {
+                        const auto decoded = Json::deserialize<Section>(bytes);
+                        if (!decoded.has_value())
+                            return std::unexpected(ConsensusError::InvalidProof);
+                        for (const auto& transaction : decoded.value().transactions)
+                            if (auto leaf = storage_proof_leaf(transaction); leaf.has_value())
+                                proof_leaves.push_back(std::move(leaf.value()));
+                    }
+                }
                 const StakeReleaseCommittees* committees = nullptr;
 #ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
                 if (!load_starts(proposal.header.epoch))
@@ -438,6 +458,13 @@ namespace ExtraChain::Consensus {
                     return std::unexpected(replayed.error());
                 snapshot.state = std::move(replayed.value());
             }
+            if (committed_history.samples != 0) {
+                const auto rebuilt =
+                    extend_proof_history(previous_proof_history, committed_history.samples, proof_leaves);
+                if (!rebuilt.has_value() || rebuilt.value() != committed_history)
+                    return std::unexpected(ConsensusError::InvalidProof);
+            }
+            previous_proof_history = committed_history;
             if (proposal.state.mining_state_root != mining_state_root(snapshot.state))
                 return std::unexpected(ConsensusError::InvalidRoot);
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION

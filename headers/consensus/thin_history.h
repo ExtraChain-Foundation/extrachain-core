@@ -40,10 +40,29 @@ namespace ExtraChain::Consensus {
     // One proof with the settlement that paid for it: the settlement names the files and the challenge, and its
     // own end is signed. Whose proof of the period stays is chosen too
     struct ThinSample {
-        Transaction settlement;
-        Transaction proof;
+        Transaction                settlement;
+        Transaction                proof;
+        std::optional<MerkleProof> membership;
 
-        MSGPACK_DEFINE(settlement, proof)
+    private:
+        template <typename Self, typename... Extra>
+        static auto fields(Self& self, Extra&... extra) {
+            return msgpack::type::make_define_array(self.settlement, self.proof, extra...);
+        }
+
+    public:
+        template <typename Packer>
+        void msgpack_pack(Packer& packer) const {
+            if (membership.has_value())
+                fields(*this, membership).msgpack_pack(packer);
+            else
+                fields(*this).msgpack_pack(packer);
+        }
+
+        void msgpack_unpack(const msgpack::object& object) {
+            membership.reset();
+            fields(*this, membership).msgpack_unpack(object);
+        }
     };
 
     // Two blocks in a row with whole mining periods between their times: the network stood still, and these
@@ -136,9 +155,10 @@ namespace ExtraChain::Consensus {
     // The epochs around one: its own start, the start of the next one, which names its last block, and the later
     // one that chooses the samples. Nobody knows the choice while the proofs are made
     struct ThinEpochStarts {
-        EpochStartV1 own;
-        EpochStartV1 next;
-        EpochStartV1 choice;
+        EpochStartV1                 own;
+        EpochStartV1                 next;
+        EpochStartV1                 choice;
+        std::optional<std::uint64_t> previous_first_section;
     };
     using ThinStartReader = std::function<std::optional<EpochStartV1>(std::uint64_t)>;
     EXTRACHAIN_EXPORT std::optional<ThinEpochStarts> thin_epoch_starts(const ThinStartReader& read,

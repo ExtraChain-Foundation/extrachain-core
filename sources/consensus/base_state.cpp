@@ -14,6 +14,7 @@
 
 #include "chain/dag.h"
 #include "consensus/mining_policy.h"
+#include "consensus/proof_history.h"
 #include "consensus/stake_state.h"
 #include "network/wire_format.h"
 #include "utils/exc_utils.h"
@@ -107,6 +108,7 @@ namespace ExtraChain::Consensus {
         // The history proved these; a caller that skipped it must not pass here with a block of its own
         if (header.epoch + 1 != state.epoch || header.height != header.last_height
             || header.state_commitment != hash_state_commitment(last.state)
+            || !matches_proof_history_policy(last.state)
             || start.bootstrap.previous_header_hash != hash_header(header)
             || start.bootstrap.previous_finalized_height != header.height
             || start.bootstrap.first_dag_section != header.dag_section + 1

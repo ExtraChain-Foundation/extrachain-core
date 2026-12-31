@@ -13,6 +13,7 @@ namespace ExtraChain::Consensus {
     EXTRACHAIN_EXPORT std::optional<std::string> storage_proof_leaf(const Transaction& transaction);
     EXTRACHAIN_EXPORT std::uint32_t configured_proof_samples(std::uint64_t consensus_epoch);
     EXTRACHAIN_EXPORT bool valid_proof_history(const ProofHistory& history);
+    EXTRACHAIN_EXPORT bool          matches_proof_history_policy(const StateCommitmentV2& state);
     EXTRACHAIN_EXPORT std::expected<ProofHistory, ConsensusError> extend_proof_history(
         const ProofHistory&          previous,
         std::uint32_t                samples,

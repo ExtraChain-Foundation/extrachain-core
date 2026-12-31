@@ -1,7 +1,9 @@
 #include "consensus/consensus_protocol.h"
+#include "consensus/proof_history.h"
 #include "consensus/state_root_cache.h"
 #include "test_support.h"
 #include "utils/exc_utils.h"
+#include "utils/serialization.h"
 
 #include <chrono>
 #include <cstdio>
@@ -81,6 +83,66 @@ namespace {
         TEST_REQUIRE(StateRootCache("tokens").root({ { "a", "1" } }) != cache.root({ { "a", "1" } }));
     }
 
+    void proof_history_matches_the_tree() {
+        const auto empty = extend_proof_history({ }, 2, { });
+        TEST_REQUIRE(empty.has_value());
+        TEST_REQUIRE(valid_proof_history(empty.value()));
+        TEST_REQUIRE_EQ(empty.value().count, 0);
+        TEST_REQUIRE_EQ(empty.value().root, merkle_root({ }));
+
+        auto                     history = empty.value();
+        std::vector<std::string> leaves;
+        for (std::size_t length = 1; length <= 129; ++length) {
+            leaves.push_back("proof-" + std::to_string(length));
+            const auto next = extend_proof_history(history, 2, std::span(leaves).last(1));
+            TEST_REQUIRE(next.has_value());
+            history = next.value();
+            TEST_REQUIRE(valid_proof_history(history));
+            TEST_REQUIRE_EQ(history.count, length);
+            TEST_REQUIRE_EQ(history.root, merkle_root(leaves));
+        }
+        const auto all = extend_proof_history({ }, 2, leaves);
+        TEST_REQUIRE(all.has_value());
+        TEST_REQUIRE_EQ(history, all.value());
+        TEST_REQUIRE(!extend_proof_history(history, 3, { }).has_value());
+        const auto membership = make_merkle_proof(leaves, leaves.size() - 1);
+        TEST_REQUIRE(membership.has_value());
+        TEST_REQUIRE(verify_merkle_proof(leaves.back(), membership.value(), history.root));
+        auto invalid = history;
+        invalid.peaks.pop_back();
+        TEST_REQUIRE(!valid_proof_history(invalid));
+    }
+
+    void state_commitment_encodes_optional_proof_history() {
+        StateCommitmentV2 legacy;
+        legacy.height    = 9;
+        const auto older = std::tuple { legacy.protocol_version,
+                                        legacy.network_id,
+                                        legacy.epoch,
+                                        legacy.height,
+                                        legacy.previous_state_commitment,
+                                        legacy.section_root,
+                                        legacy.account_state_root,
+                                        legacy.contract_state_root,
+                                        legacy.token_registry_root,
+                                        legacy.mining_state_root,
+                                        legacy.validator_set_hash,
+                                        legacy.next_validator_set_hash };
+        const auto bytes = MessagePack::serialize(legacy);
+        TEST_REQUIRE_EQ(bytes, MessagePack::serialize(older));
+        const auto restored = MessagePack::deserialize<StateCommitmentV2>(bytes);
+        TEST_REQUIRE(restored.has_value());
+        TEST_REQUIRE_EQ(restored.value().proof_history, ProofHistory { });
+
+        auto active          = legacy;
+        active.proof_history = extend_proof_history({ }, 2, { }).value();
+        TEST_REQUIRE(hash_state_commitment(legacy) != hash_state_commitment(active));
+        const auto decoded = MessagePack::deserialize<StateCommitmentV2>(MessagePack::serialize(active));
+        TEST_REQUIRE(decoded.has_value());
+        TEST_REQUIRE_EQ(decoded.value().proof_history, active.proof_history);
+        TEST_REQUIRE_EQ(hash_state_commitment(decoded.value()), hash_state_commitment(active));
+    }
+
     void measure() {
         std::mt19937 random(9);
         State        state;
@@ -122,6 +184,8 @@ namespace {
 int main() {
     follows_every_change();
     takes_the_long_way();
+    proof_history_matches_the_tree();
+    state_commitment_encodes_optional_proof_history();
     measure();
     return 0;
 }

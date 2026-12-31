@@ -24,6 +24,7 @@
     #include "consensus/mining_state.h"
     #include "consensus/stake_state.h"
 #endif
+#include "consensus/proof_history.h"
 #include "consensus/safety_store.h"
 #include "consensus/state_checkpoint.h"
 #include "consensus/voting_guard.h"
@@ -662,6 +663,11 @@ namespace ExtraChain::Consensus {
             const auto starts = own.value().after(0, own.value().size());
             if (!starts.has_value())
                 return std::unexpected(starts.error());
+            if (!std::ranges::all_of(starts.value(), [](const auto& entry) {
+                    return !entry.previous_end.has_value()
+                           || matches_proof_history_policy(entry.previous_end.value().finalized_proposal.state);
+                }))
+                return std::unexpected(ConsensusError::InvalidProof);
             if (pin.has_value() && own.value().current().validators.epoch > pin.value().epoch) {
                 const auto checkpoint = std::ranges::find_if(starts.value(), [&](const auto& entry) {
                     return entry.validators.epoch == pin.value().epoch + 1;
@@ -754,6 +760,8 @@ namespace ExtraChain::Consensus {
             const auto verified = verify_epoch_start(start, start_hash, *previous, entry);
             if (!verified.has_value())
                 return std::unexpected(verified.error());
+            if (!matches_proof_history_policy(entry.previous_end.value().finalized_proposal.state))
+                return std::unexpected(ConsensusError::InvalidProof);
             if (pin.has_value() && entry.validators.epoch == pin.value().epoch + 1) {
                 const auto checked = verify_state_checkpoint(pin.value(), start_hash, entry);
                 if (!checked.has_value())

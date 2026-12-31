@@ -88,7 +88,7 @@ record of each epoch two epochs after its end (`consensus/thin/epoch-<N>.thin`, 
 | Each transfer, refused transfer, stake request and registration, whole, with the key of its account | An id is the hash of its key, so every signature can be checked. The wallet shows these operations |
 | The sum of the rewards of each account, and the number of its last request | With them the balances and numbers meet the signed root at the end of the epoch |
 | In how many mining periods each account proved its files | A summary of the honesty of a day: one account proved 6295 of 6309 periods |
-| Two storage proofs of each epoch, each of another period, with the settlement that paid for it | They are checked again. A block of the next epoch chooses the period and the account, so nobody knows them while the proofs are made |
+| Sampled storage proofs with their settlements and, after activation, inclusion paths | They are checked again. A block of the next epoch chooses the period and the account, so nobody knows them while the proofs are made |
 | Two blocks in a row around each pause of the network | A period without a settlement needs a reason. Without the two signed blocks a record could call an unpleasant period missing |
 | The count of what is only summed up, and a hash of its hashes | Two nodes have the same bytes |
 
@@ -99,10 +99,10 @@ balances.
 **Checked from the start of the network:** the participants of every epoch, the signature of every request that is kept,
 every balance and request number at the end of every epoch, that no more was paid than the periods allow, and that every
 period was paid or paused. A few periods, one of a hundred at most, may stay without a reason; their count is shown.
-**Not checked any more:** that each single old reward was earned. With 48 random proofs a day a share of 5 % false ones
-shows with 91 % in one day and with 99 % in two.
+**Not checked any more:** that each single old reward was earned. A path proves that a sampled proof was included. It cannot establish
+the validity of every reward or the availability of the unsampled data.
 
-53 epochs of the test network take 4.7 MB in place of 3 GB, and the check from the start document takes 1.3 s. That is about
+With the original two samples and no paths, 53 epochs of the test network took 4.7 MB in place of 3 GB, and the check from the start document takes 1.3 s. That is about
 1 GB a year with the epoch history, plus 0.28 KB for each transfer.
 
 - A full node that keeps all blocks makes the records too, so that a new node can ask for them.
@@ -125,15 +125,35 @@ its records, `compare <public-data> <public-data>` compares a full node with a t
 
 A replay from the first block checks that every transfer, reward and rotation followed the rules. The state start checks
 that a quorum of each epoch signed the result. If a quorum of some past epoch worked together, or its keys leaked, it
-could sign a state that the rules do not allow. Running nodes would not follow it, and a new node would. A release can
-carry the hash of a recent epoch start to close this: then only epochs after the release rest on signatures alone. This
-is not done yet and is a decision about the rules of the network.
+could sign a state that the rules do not allow. Running nodes would not follow it, and a new node would. For state start, configure a [release checkpoint](STATE_CHECKPOINT.md) from two independent archives.
+Later epochs still depend on their committees. Leave both environment variables unset on archive nodes.
+Keep independent archives that can replay the network from the first block. Check an archive before
+enabling pruning on other nodes.
 
-## Before it is switched on
+## Activate the new commitments
 
-The signals of the rules version are part of the root of the mining state now. No account has sent one, so the root is
-the same as before, but any account with a stake can send one. All participants therefore have to change to a build with
-this root before the first signal, or two versions compute different roots.
+Follow [the signal activation procedure](RULES_SIGNALS.md). The mining root changes when a nonempty
+signal map first enters the commitment. Coordinate the section across the network.
+
+The proof history changes consensus and the signed state format. It is off by default.
+Build all validators and verifying nodes with the same CMake values before the selected epoch.
+
+| Setting | Meaning |
+| --- | --- |
+| `EXTRACHAIN_EXPERIMENTAL_PROOF_ROOT=ON` | Include the proof history in the state commitment |
+| `EXTRACHAIN_FIRST_PROOF_ROOT_EPOCH=1` | Start in the first epoch of a new chain. Select a future epoch for an existing chain |
+| `EXTRACHAIN_PROOF_SAMPLES=8` | Request up to eight sampled periods per epoch. The default is two. The range is 1 to 64 |
+
+Each block extends the tree of storage proof transactions in section order. Each leaf binds the
+section and transaction hash. The tree resets at the epoch boundary. The last finalized state
+commits the count, root, tree peaks and sample setting. The verifier uses the root of the epoch
+that contains the proof. A settlement can refer to a proof from the preceding epoch. Proofs from
+before activation have no inclusion path.
+
+For independent uniform draws with a 1% invalid share, the chance of at least one hit in
+`n` draws is `1 - 0.99^n`. At 48 draws it is 38.3%. It takes 299 draws to reach 95%.
+Actual sampling selects periods and accounts. Pauses, short epochs and correlated errors
+can change the result. Do not promise detection within a day.
 
 ## Limits
 
