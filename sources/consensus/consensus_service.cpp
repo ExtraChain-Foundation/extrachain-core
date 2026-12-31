@@ -640,8 +640,6 @@ namespace ExtraChain::Consensus {
         relay_fetch_task_.reset();
         relay_fetches_.clear();
         stop_thin_fetch();
-        if (node_.dag() != nullptr)
-            node_.dag()->set_history_reader({});
         if (state_start_task_) {
             state_start_task_->cancel();
         }

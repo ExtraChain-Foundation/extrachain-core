@@ -132,6 +132,14 @@ namespace ExtraChain::Consensus {
         return hash_;
     }
 
+    std::vector<std::uint64_t> EpochHistory::first_sections() const {
+        std::vector<std::uint64_t> sections;
+        sections.reserve(places_.size());
+        for (const auto& place : places_)
+            sections.push_back(place.first_section);
+        return sections;
+    }
+
     std::uint64_t EpochHistory::epoch_at_section(std::uint64_t section) const noexcept {
         const auto next = std::ranges::upper_bound(places_, section, {}, &Place::first_section);
         return next == places_.begin() ? 0 : std::prev(next)->epoch;

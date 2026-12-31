@@ -8,7 +8,11 @@
  * or (at your option) any later version.
  */
 
+#include <algorithm>
+#include <set>
+
 #include "chain/actor_index.h"
+#include "chain/chain_index.h"
 #include "chain/dag.h"
 #include "consensus/balance_snapshot.h"
 #include "consensus/base_state.h"
@@ -554,55 +558,94 @@ namespace ExtraChain::Consensus {
         thin_fetch_.reset();
     }
 
-    std::shared_ptr<const ConsensusService::ThinSections> ConsensusService::thin_sections(std::uint64_t epoch) {
-        constexpr std::size_t KeptInMemory = 8;
-        std::lock_guard       lock(thin_sections_mutex_);
-        if (const auto known = thin_sections_.find(epoch); known != thin_sections_.end())
-            return known->second;
-        const auto file   = FileIo::read_all(thin_folder() / thin_record_name(epoch));
-        const auto plain  = file.has_value() ? Compression::decompress(file.value())
-                                             : std::unexpected(Compression::Error::InvalidInput);
-        const auto record = plain.has_value() ? decode_thin_epoch(plain.value())
-                                              : std::unexpected(ConsensusError::DataUnavailable);
-        if (!record.has_value())
-            return nullptr;
-        auto sections   = std::make_shared<ThinSections>();
-        sections->first = record.value().first_section;
-        sections->last  = record.value().last_section;
-        for (const auto& transaction : record.value().transactions)
-            sections->transactions[transaction.section()].insert(transaction);
-        if (thin_sections_.size() >= KeptInMemory)
-            thin_sections_.erase(thin_sections_.begin());
-        thin_sections_.emplace(epoch, sections);
-        return sections;
-    }
+    // Reads old requests from the records. The storage of the blocks holds it, also after this service is gone
+    class ConsensusService::ThinReader {
+    public:
+        struct Sections {
+            std::uint64_t                              first = 0;
+            std::uint64_t                              last  = 0;
+            std::map<SectionId, std::set<Transaction>> transactions;
+        };
+
+        explicit ThinReader(std::filesystem::path folder)
+            : folder_(std::move(folder)) {
+        }
+
+        void follow(const EpochHistory& epochs) {
+            auto            sections = epochs.first_sections();
+            std::lock_guard lock(mutex_);
+            first_sections_ = std::move(sections);
+        }
+
+        std::shared_ptr<const Sections> epoch(std::uint64_t epoch) {
+            constexpr std::size_t KeptInMemory = 8;
+            std::lock_guard       lock(mutex_);
+            if (const auto known = kept_.find(epoch); known != kept_.end())
+                return known->second;
+            const auto file   = FileIo::read_all(folder_ / thin_record_name(epoch));
+            const auto plain  = file.has_value() ? Compression::decompress(file.value())
+                                                 : std::unexpected(Compression::Error::InvalidInput);
+            const auto record = plain.has_value() ? decode_thin_epoch(plain.value())
+                                                  : std::unexpected(ConsensusError::DataUnavailable);
+            if (!record.has_value())
+                return nullptr;
+            auto sections   = std::make_shared<Sections>();
+            sections->first = record.value().first_section;
+            sections->last  = record.value().last_section;
+            for (const auto& transaction : record.value().transactions)
+                sections->transactions[transaction.section()].insert(transaction);
+            if (kept_.size() >= KeptInMemory)
+                kept_.erase(kept_.begin());
+            kept_.emplace(epoch, sections);
+            return sections;
+        }
+
+        std::optional<std::set<Transaction>> section(const SectionId& id) {
+            const auto    number = static_cast<std::uint64_t>(std::max<std::int64_t>(0, id.to_int().value_or(0)));
+            std::uint64_t at     = 0;
+            {
+                std::lock_guard lock(mutex_);
+                at = static_cast<std::uint64_t>(std::ranges::upper_bound(first_sections_, number)
+                                                - first_sections_.begin());
+            }
+            const auto sections = at == 0 ? nullptr : epoch(at);
+            if (sections == nullptr || number < sections->first || number > sections->last)
+                return std::nullopt;
+            const auto found = sections->transactions.find(id);
+            return found == sections->transactions.end() ? std::set<Transaction> {} : found->second;
+        }
+
+    private:
+        std::filesystem::path                                    folder_;
+        std::mutex                                               mutex_;
+        std::vector<std::uint64_t>                               first_sections_;
+        std::map<std::uint64_t, std::shared_ptr<const Sections>> kept_;
+    };
 
     // The history that users see comes from the records once the blocks are gone
     void ConsensusService::read_history_from_records() {
-        node_.dag()->set_history_reader([this](const SectionId& section) -> std::optional<std::set<Transaction>> {
-            std::shared_ptr<const EpochHistory> epochs;
-            {
-                std::lock_guard lock(mutex_);
-                if (!consensus_)
-                    return std::nullopt;
-                epochs = consensus_->epochs();
-            }
-            const auto number   = static_cast<std::uint64_t>(section.to_int().value_or(0));
-            const auto sections = thin_sections(epochs->epoch_at_section(number));
-            if (sections == nullptr || number < sections->first || number > sections->last)
-                return std::nullopt;
-            const auto found = sections->transactions.find(section);
-            return found == sections->transactions.end() ? std::set<Transaction> {} : found->second;
-        });
+        if (!thin_reader_) {
+            thin_reader_ = std::make_shared<ThinReader>(thin_folder());
+            node_.dag()->set_history_reader([reader = thin_reader_](const SectionId& section) {
+                return reader->section(section);
+            });
+        }
+        thin_reader_->follow(*consensus_->epochs());
     }
 
     // On the storage worker. The rows of the storage proofs go from the index of operations, the transfers stay
     void ConsensusService::index_thin_records(std::uint64_t first, std::uint64_t until) {
-        auto* index = node_.dag()->chain_index();
-        if (index == nullptr)
-            return;
+        auto*                       index = node_.dag()->chain_index();
+        std::shared_ptr<ThinReader> reader;
+        {
+            std::lock_guard lock(mutex_);
+            if (index == nullptr || !consensus_)
+                return;
+            read_history_from_records();
+            reader = thin_reader_;
+        }
         for (auto epoch = first; epoch < until; ++epoch) {
-            const auto sections = thin_sections(epoch);
+            const auto sections = reader->epoch(epoch);
             if (sections == nullptr)
                 continue;
             std::vector<Section> kept;

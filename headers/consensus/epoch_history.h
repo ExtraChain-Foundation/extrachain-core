@@ -43,6 +43,8 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] const std::string& hash() const noexcept;
         // The last epoch that has started at this section, or zero before the first one
         [[nodiscard]] std::uint64_t epoch_at_section(std::uint64_t section) const noexcept;
+        // The first sections of all epochs, in order
+        [[nodiscard]] std::vector<std::uint64_t> first_sections() const;
 
         std::expected<void, ConsensusError> visit(const Visitor& visitor) const;
         // Not more than `maximum` starts of the epochs after this one

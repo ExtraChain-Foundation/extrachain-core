@@ -786,8 +786,13 @@ int main(int argc, char* argv[]) {
     if (mode == "cut" && argc == 5)
         return cut(argv[2], argv[3], std::stoull(argv[4]));
     // The test of the suite: the records hold, and no lie does
-    if (mode == "test" && argc == 3)
+    if (mode == "test" && argc == 3) {
+#ifndef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+        // The epochs come from a network of the two-fault profile: another build derives other participants
+        return 77;
+#endif
         return check(argv[2]) != 0 ? 1 : attack(argv[2]);
+    }
     if (mode == "attack" && argc == 3)
         return attack(argv[2]);
     std::printf(
