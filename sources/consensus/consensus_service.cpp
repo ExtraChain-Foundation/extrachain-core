@@ -1713,9 +1713,16 @@ namespace ExtraChain::Consensus {
             const auto    digits =
                 std::string_view(name).substr(prefix.size(), name.size() - prefix.size() - suffix.size());
             const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), epoch);
-            if (parsed.ec == std::errc() && parsed.ptr == digits.data() + digits.size() && epoch < below) {
+            if (parsed.ec == std::errc() && parsed.ptr == digits.data() + digits.size() && epoch < below
+                && epoch >= tidied_before_) {
                 files.push_back(entry.path());
             }
+        }
+        // Each epoch opened every file again to see that it is compact: 24 more with each day of the chain. One that
+        // failed gets another try with the look at all of them
+        constexpr std::uint64_t EpochsBetweenFullLooks = 24;
+        if (!app) {
+            tidied_before_ = current % EpochsBetweenFullLooks == 0 ? 0 : below;
         }
         if (files.empty()) {
             return;
