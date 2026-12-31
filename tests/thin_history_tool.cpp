@@ -487,9 +487,9 @@ namespace {
                   only_needed(chain[sampled]);
                   only_needed(chain[sampled + 1]);
               } },
-            { "one sample of every tenth epoch is left out",
+            { "one sample of each second epoch is left out",
               [&](Records& chain) {
-                  for (std::size_t index = 4; index < chain.size(); index += 10) {
+                  for (std::size_t index = 4; index < chain.size(); index += 2) {
                       chain[index].samples.pop_back();
                       only_needed(chain[index]);
                   }
@@ -673,7 +673,8 @@ namespace {
         read_table(home / "dag" / "cache" / "ChainIndex.db",
                    "SELECT t.section, hex(s.actor), hex(r.actor), t.type, t.timestamp, t.amount FROM tx_index t "
                    "JOIN actors s ON "
-                   "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type NOT IN (4, 6, 13, 14, 15, 16, 17, 19, 20, 22) AND t.section >= "
+                   "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type NOT IN (4, 6, 13, 14, 15, 16, "
+                   "17, 19, 20, 22) AND t.section >= "
                        + std::to_string(first),
                    [&](sqlite3_stmt* statement) {
                        std::string row;
@@ -745,6 +746,30 @@ namespace {
             rows_new);
         return equal ? 0 : 1;
     }
+
+    // The first epochs of a folder, for the test in the suite
+    int cut(const fs::path& folder, const fs::path& out, std::uint64_t epochs) {
+        const auto starts = read_starts(folder / "epoch-history.msgpack");
+        const auto needed = epochs + 1 + ThinChoiceDelay;
+        if (!starts.has_value() || starts->all.size() < needed)
+            return fail("the folder has fewer epochs");
+        fs::create_directories(out / ThinFolderName);
+        fs::remove(out / "epoch-history.msgpack");
+        EpochHistory history(out / "epoch-history.msgpack", starts->of(1));
+        for (std::uint64_t epoch = 2; epoch <= needed; ++epoch)
+            if (!history.append(starts->of(epoch)).has_value())
+                return fail("the epoch history cannot be written");
+        fs::copy_file(folder / "start.msgpack", out / "start.msgpack", fs::copy_options::overwrite_existing);
+        const auto copy = [&](const std::string& name) {
+            fs::copy_file(folder / ThinFolderName / name,
+                          out / ThinFolderName / name,
+                          fs::copy_options::overwrite_existing);
+        };
+        copy(ThinOriginName);
+        for (std::uint64_t epoch = 1; epoch <= epochs; ++epoch)
+            copy(thin_record_name(epoch));
+        return 0;
+    }
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -758,6 +783,11 @@ int main(int argc, char* argv[]) {
         return check(argv[2]);
     if (mode == "compare" && argc == 4)
         return compare(argv[2], argv[3]);
+    if (mode == "cut" && argc == 5)
+        return cut(argv[2], argv[3], std::stoull(argv[4]));
+    // The test of the suite: the records hold, and no lie does
+    if (mode == "test" && argc == 3)
+        return check(argv[2]) != 0 ? 1 : attack(argv[2]);
     if (mode == "attack" && argc == 3)
         return attack(argv[2]);
     std::printf(
