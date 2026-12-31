@@ -1039,7 +1039,15 @@ namespace ExtraChain::Consensus {
         }
         const auto verified = authenticator_->verify_response(response, peer_identifier);
         if (!verified.has_value()) {
-            eWarning("[Consensus] Validator authentication failed for peer {}", peer_identifier);
+            // The epoch changed between the question and the answer: the peer is asked again in the new one
+            const auto epoch = consensus_ ? consensus_->engine().validators().document().epoch : 0;
+            if (response.epoch != epoch)
+                eLog("[Consensus] The answer of peer {} is for epoch {}, here it is {}",
+                     peer_identifier,
+                     response.epoch,
+                     epoch);
+            else
+                eWarning("[Consensus] Validator authentication failed for peer {}", peer_identifier);
             return;
         }
         eLog("[Consensus] Authenticated validator {} on peer {}", verified.value(), peer_identifier);
