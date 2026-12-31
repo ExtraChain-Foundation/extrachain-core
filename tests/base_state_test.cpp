@@ -436,6 +436,18 @@ namespace {
         timed("pack", [&] {
             return pack_balances(network.balances, network.nonces)->size();
         });
+        timed("texts of the balances", [&] {
+            std::size_t size = 0;
+            for (const auto& [_, amount] : network.balances)
+                size += amount.to_string().size();
+            return size;
+        });
+        timed("texts of the accounts", [&] {
+            std::size_t size = 0;
+            for (const auto& [key, _] : network.balances)
+                size += key.first.to_string().size() + key.second.to_string().size();
+            return size;
+        });
         timed("root", [&] {
             return balance_snapshot_root(network.balances, network.nonces);
         });

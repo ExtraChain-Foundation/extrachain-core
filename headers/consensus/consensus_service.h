@@ -35,6 +35,7 @@
 #include "consensus/relay_transport.h"
 #include "consensus/intent_store.h"
 #include "consensus/shadow_consensus.h"
+#include "consensus/state_root_cache.h"
 #include "consensus/storage_checks.h"
 #include "runtime/event.h"
 #include "runtime/deadline_task.h"
@@ -595,6 +596,7 @@ namespace ExtraChain::Consensus {
         std::optional<std::chrono::steady_clock::time_point>          light_contracts_asked_;
         // The changes of a peer did not fit the balances held here
         bool                                                          light_base_lost_ = false;
+        mutable StateRootCache                                        account_root_ { "accounts" };
         mutable BalanceJournal                                        balance_journal_;
         std::filesystem::path                                         directory_;
         std::atomic_bool                                              waiting_for_start_ { false };

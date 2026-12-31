@@ -9,7 +9,9 @@
  */
 
 #include "consensus/consensus_protocol.h"
+#include "consensus/state_root_cache.h"
 
+#include <sodium.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -1019,6 +1021,104 @@ namespace ExtraChain::Consensus {
                                                      index,
                                                      state_leaves(domain, buckets.value()[index]) }));
         return domain_hash(StateRootDomain, std::tuple { std::string(domain), roots });
+    }
+
+    StateRootCache::StateRootCache(std::string domain)
+        : domain_(std::move(domain)) {
+        randombytes_buf(secret_.data(), secret_.size());
+    }
+
+    StateRootCache::Mark StateRootCache::mark(const std::string& text) const {
+        static_assert(sizeof(Mark) == crypto_shorthash_siphashx24_BYTES
+                      && std::tuple_size_v<decltype(secret_)> == crypto_shorthash_siphashx24_KEYBYTES);
+        Mark result {};
+        crypto_shorthash_siphashx24(reinterpret_cast<unsigned char*>(result.data()),
+                                    reinterpret_cast<const unsigned char*>(text.data()),
+                                    text.size(),
+                                    secret_.data());
+        return result;
+    }
+
+    std::string StateRootCache::root(const std::vector<std::pair<std::string, std::string>>& entries) {
+        std::lock_guard       lock(mutex_);
+        std::array<bool, 256> changed {};
+        const bool            first = generation_ == 0;
+        // The marks of a state that is gone take no more room than the ones of this state
+        if (++generation_ == 0 || entries_.size() > 2 * entries.size() + 1024) {
+            entries_.clear();
+            generation_ = 1;
+        }
+        std::array<std::uint32_t, 256> counts {};
+        std::vector<const Entry*>      ordered;
+        ordered.reserve(entries.size());
+        entries_.reserve(entries.size());
+        const std::string* previous = nullptr;
+        for (const auto& [key, value] : entries) {
+            // The caller keeps its entries in a map. Any other order, and two keys with one mark, take the long
+            // way
+            if (previous != nullptr && !(*previous < key)) {
+                generation_ = 0;
+                entries_.clear();
+                return segmented_state_root(domain_, entries);
+            }
+            previous               = &key;
+            const auto value_mark  = mark(value);
+            auto [place, inserted] = entries_.try_emplace(mark(key));
+            auto& entry            = place->second;
+            if (inserted) {
+                const auto bucket = state_bucket(domain_, key);
+                if (!bucket.has_value()) {
+                    generation_ = 0;
+                    entries_.clear();
+                    return {};
+                }
+                entry.bucket = static_cast<std::uint8_t>(bucket.value());
+            } else if (entry.generation == generation_) {
+                generation_ = 0;
+                entries_.clear();
+                return segmented_state_root(domain_, entries);
+            }
+            // One that was away for a block is back: its bucket was hashed without it
+            if (inserted || entry.value != value_mark || entry.generation + 1 != generation_)
+                changed[entry.bucket] = true;
+            if (inserted || entry.value != value_mark) {
+                const auto leaf = domain_hash(StateLeafDomain, std::tuple { domain_, key, value });
+                sodium_hex2bin(entry.leaf.data(),
+                               entry.leaf.size(),
+                               leaf.data(),
+                               leaf.size(),
+                               nullptr,
+                               nullptr,
+                               nullptr);
+                entry.value = value_mark;
+            }
+            entry.generation = generation_;
+            ++counts[entry.bucket];
+            ordered.push_back(&entry);
+        }
+        std::array<std::vector<std::string>, 256> leaves;
+        for (std::size_t index = 0; index < 256; ++index) {
+            changed[index] = changed[index] || first || generation_ == 1 || counts[index] != counts_[index];
+            if (changed[index])
+                leaves[index].reserve(counts[index]);
+        }
+        counts_ = counts;
+        for (const auto* entry : ordered) {
+            if (!changed[entry->bucket])
+                continue;
+            std::array<char, 65> text {};
+            sodium_bin2hex(text.data(), text.size(), entry->leaf.data(), entry->leaf.size());
+            leaves[entry->bucket].emplace_back(text.data(), 64);
+        }
+        std::vector<std::string> roots;
+        roots.reserve(256);
+        for (std::size_t index = 0; index < 256; ++index) {
+            if (changed[index])
+                buckets_[index] =
+                    domain_hash(StateBucketDomain, std::tuple { domain_, index, std::move(leaves[index]) });
+            roots.push_back(buckets_[index]);
+        }
+        return domain_hash(StateRootDomain, std::tuple { domain_, roots });
     }
 
     std::expected<StateEntryProofV1, ConsensusError> make_state_entry_proof(
