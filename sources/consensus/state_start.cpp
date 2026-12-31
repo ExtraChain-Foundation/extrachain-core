@@ -10,7 +10,8 @@
 
 #include <charconv>
 #include <cstdlib>
-#include <fstream>
+#include <algorithm>
+#include <random>
 
 #include <boost/asio/post.hpp>
 #include <fmt/format.h>
@@ -32,11 +33,12 @@
 // more.
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::string_view StatePrefix     = "base-state-";
-        constexpr std::string_view StateSuffix     = ".msgpack";
-        constexpr std::uint64_t    KeptStates      = 3;
-        constexpr auto             AnswerTime      = std::chrono::seconds(10);
-        constexpr unsigned         MaximumAttempts = 5;
+        constexpr std::string_view StatePrefix        = "base-state-";
+        constexpr std::string_view StateSuffix        = ".msgpack";
+        constexpr std::uint64_t    KeptStates         = 3;
+        constexpr auto             AnswerTime         = std::chrono::seconds(5);
+        constexpr unsigned         MaximumAttempts    = 5;
+        constexpr unsigned         MaximumSilentTurns = 2;
 
         std::optional<std::uint64_t> number_of(const char* text) {
             if (text == nullptr)
@@ -212,7 +214,7 @@ namespace ExtraChain::Consensus {
                                                       const Responder&        responder,
                                                       std::string_view        peer_identifier) {
         std::lock_guard lock(mutex_);
-        if (!may_ask(peer_identifier, 8) || !consensus_ || request.protocol_version != ProtocolVersion
+        if (!may_ask(peer_identifier, 1) || !consensus_ || request.protocol_version != ProtocolVersion
             || request.network_id != consensus_->start().network_id
             || request.start_document_hash != hash_start_document(consensus_->start()))
             return;
@@ -297,7 +299,9 @@ namespace ExtraChain::Consensus {
         if (!start.peer.empty()) {
             if (now - start.asked < AnswerTime)
                 return;
-            refuse_state_peer("no answer");
+            // Its limit of requests can drop one in the middle of a large state
+            if (start.download.next_offset() == 0 || ++start.silent > MaximumSilentTurns)
+                refuse_state_peer("no answer");
         }
         ask_for_state();
     }
@@ -306,16 +310,32 @@ namespace ExtraChain::Consensus {
         auto& start = state_start_.value();
         eWarning("[Shadow] The state start leaves peer {}: {}", start.peer.substr(0, 8), reason);
         start.refused.insert(std::exchange(start.peer, {}));
+        start.silent   = 0;
         start.download = {};
     }
 
     void ConsensusService::ask_for_state() {
+        // A silent peer costs this time and not the turn of the watchdog
+        if (!state_start_task_)
+            state_start_task_ = Core::DeadlineTask::create(node_.runtime_executor(), [this] {
+                drive_state_start();
+            });
+        state_start_task_->schedule_after(AnswerTime + std::chrono::milliseconds(50));
         auto& start = state_start_.value();
         if (start.peer.empty()) {
             auto peers = node_.network()->active_full_peers_with_capability(BASE_STATE_CAPABILITY);
             std::erase_if(peers, [&](const auto& peer) {
                 return peer == node_.node_identifier() || start.refused.contains(peer)
                        || start.banned.contains(peer);
+            });
+            // A peer chooses its own identifier: in their order the same one would be the first for every new node
+            std::ranges::shuffle(peers, std::random_device {});
+            // The history names the participants, and an identity among them costs a stake: a thousand strangers
+            // that each send a false state wait behind them
+            std::ranges::stable_partition(peers, [&](const auto& peer) {
+                return std::ranges::contains(start.history.current().validators.validators,
+                                             peer,
+                                             &ValidatorRecord::node_identifier);
             });
             // One peer can hide the newest epochs; it cannot forge one. A second one has to know no more
             const auto fresh = std::ranges::find_if(peers, [&](const auto& peer) {
@@ -334,10 +354,13 @@ namespace ExtraChain::Consensus {
                 }
                 return;
             }
-            start.peer = !start.history_done && fresh != peers.end() ? *fresh : peers[start.turn++ % peers.size()];
+            start.peer = !start.history_done && fresh != peers.end() ? *fresh : peers.front();
         }
         start.asked = std::chrono::steady_clock::now();
         if (!start.history_done) {
+            eLog("[Shadow] State start: peer {} is asked for the epochs after {}",
+                 start.peer.substr(0, 8),
+                 start.history.current().validators.epoch);
             send_to_peer(
                 ShadowBootstrapRequest {
                     .network_id          = start.document.network_id,
@@ -356,6 +379,10 @@ namespace ExtraChain::Consensus {
             start.peer.clear();
             return;
         }
+        eLog("[Shadow] State start: peer {} is asked for the state before epoch {} from byte {}",
+             start.peer.substr(0, 8),
+             start.history.current().validators.epoch,
+             start.download.next_offset());
         send_to_peer(
             BaseStateRequest {
                 .network_id          = start.document.network_id,
@@ -413,9 +440,12 @@ namespace ExtraChain::Consensus {
         } else if (chunk.size == 0) {
             // The next epoch may have begun since its answer about the history
             refuse_state_peer("it does not have the state");
+        } else if (start.wrong_states.contains(chunk.hash)) {
+            // A hundred identities with one false state cost one download
+            refuse_state_peer("a state that another peer sent already, and it did not hold");
         } else if (!start.download.add(chunk)) {
             refuse_state_peer("a part that does not continue the state");
-        } else if (start.download.complete()) {
+        } else if (start.silent = 0; start.download.complete()) {
             const auto bytes  = start.download.take();
             auto       state  = bytes.has_value() ? decode_base_state(bytes.value())
                                                   : std::unexpected(ConsensusError::InvalidRoot);
@@ -449,6 +479,7 @@ namespace ExtraChain::Consensus {
                 start.download     = {};
                 start.peer.clear();
             } else {
+                start.wrong_states.insert(chunk.hash);
                 refuse_state_peer(fmt::format("a state that its signed roots do not confirm (error {})",
                                               std::to_underlying(checked.error())));
             }

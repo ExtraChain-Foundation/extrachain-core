@@ -534,10 +534,12 @@ namespace ExtraChain::Consensus {
             // out
             std::string           last_from {};
             std::set<std::string> banned {};
+            std::set<std::string> wrong_states {};
             unsigned              attempts = 0;
-            std::size_t           turn     = 0;
+            unsigned              silent = 0;
         };
         std::optional<StateStart>  state_start_;
+        std::shared_ptr<Core::DeadlineTask> state_start_task_;
         bool                       state_start_over_ = false;
         std::string                served_state_;
         std::string                served_state_hash_;

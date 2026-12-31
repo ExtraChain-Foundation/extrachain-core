@@ -507,6 +507,8 @@ public:
         MSGPACK_DEFINE(section, control, accounts)
     };
     [[nodiscard]] const std::optional<Base> &base() const noexcept;
+    // The first section whose control does not need the sections before it: checks of the chain begin here
+    [[nodiscard]] SectionId                  history_floor() const;
     // An empty node takes the state of a finished epoch, which the caller has checked against the signed roots.
     // The section 0 stays, as the first section of every chain
     std::expected<void, std::string> adopt_base_state(const ExtraChain::Consensus::CheckedBaseState &state);

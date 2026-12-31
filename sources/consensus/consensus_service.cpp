@@ -623,6 +623,11 @@ namespace ExtraChain::Consensus {
         }
         relay_fetch_task_.reset();
         relay_fetches_.clear();
+        if (state_start_task_) {
+            state_start_task_->cancel();
+        }
+        state_start_task_.reset();
+        state_start_.reset();
         consensus_.reset();
         pending_activation_section_.reset();
         applied_checkpoint_.reset();

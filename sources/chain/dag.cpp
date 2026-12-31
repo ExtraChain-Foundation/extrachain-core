@@ -921,6 +921,10 @@ const std::optional<Dag::Base> &Dag::base() const noexcept {
     return base_;
 }
 
+SectionId Dag::history_floor() const {
+    return base_.has_value() ? SectionId(base_.value().section) : SectionId(0);
+}
+
 std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consensus::CheckedBaseState &state) {
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
     const auto       &header  = state.end.finalized_proposal.header;
@@ -2458,11 +2462,12 @@ void Dag::schedule_progressive_audit() {
     const auto current_control = align_down20(closed_tip);
     const bool audit_recent    = !historical_recent_audit_done_ || current_control > latest_audited_control_;
     auto       cursor          = audit_recent ? current_control : historical_control_cursor_;
-    if (cursor < SectionId(0) || cursor > current_control) {
+    const auto floor = history_floor();
+    if (cursor < floor || cursor > current_control) {
         cursor = current_control;
     }
     const auto window     = CONTROL_INTERVAL * 15;
-    const auto audit_from = cursor > window ? cursor - window : SectionId(0);
+    const auto audit_from = cursor > floor + window ? cursor - window : floor;
     if (const auto invalid = invalid_control_in_window(audit_from, cursor); invalid.has_value()) {
         eCritical("[Dag] Local control verification failed from section {}", invalid.value());
         reset_progressive_audit();
@@ -2484,7 +2489,7 @@ void Dag::schedule_progressive_audit() {
 
     pending_audit_recent_        = audit_recent;
     pending_audit_control_       = current_control;
-    pending_audit_next_cursor_   = audit_from > SectionId(0) ? audit_from - CONTROL_INTERVAL : current_control;
+    pending_audit_next_cursor_   = audit_from > floor ? audit_from - CONTROL_INTERVAL : current_control;
     historical_audit_started_ms_ = now;
     request_control_section(cursor, responder);
 }
@@ -2527,7 +2532,7 @@ std::optional<SectionId> Dag::invalid_recent_storage() const {
     }
 
     const auto tip        = current_section_.load();
-    const auto floor      = std::max(first_saved_section_, tip - SectionId(HOT_PACK_LAG - 1));
+    const auto floor      = std::max({ first_saved_section_, history_floor(), tip - SectionId(HOT_PACK_LAG - 1) });
     const auto boundary   = align_down20(floor);
     const auto start      = std::max(first_saved_section_, boundary);
     auto       interval   = start;
@@ -2578,6 +2583,14 @@ std::optional<SectionId> Dag::invalid_control_in_window(const SectionId &from, c
         const auto stored = read_section(control_id);
         if (!stored.has_value() || !stored.value().control.has_value()) {
             return control_id;
+        }
+        // The control that the chain here begins with came with the signatures of a block, and the one before it is
+        // not here
+        if (base_.has_value() && control_id == history_floor()) {
+            if (stored.value().control.value() != base_.value().control) {
+                return control_id;
+            }
+            continue;
         }
 
         const auto  interval_from = control_id == SectionId(0) ? SectionId(0) : control_id - CONTROL_INTERVAL_DIFF;
@@ -5633,7 +5646,8 @@ void Dag::handle_sync_request() {
                                    ? current_section_.load() - SectionId(HOT_PACK_LAG - 1)
                                    : SectionId(0);
         const auto scan_from =
-            first_saved_section_ == SectionId(-1) ? hot_floor : std::max(hot_floor, first_saved_section_);
+            std::max(history_floor(),
+                     first_saved_section_ == SectionId(-1) ? hot_floor : std::max(hot_floor, first_saved_section_));
         for (auto id = scan_from; id <= current_section_.load(); id += SectionId(1)) {
             if (!read_section(id).has_value()) {
                 hot_gap_from = id;
@@ -7473,7 +7487,7 @@ void Dag::repair_control_chain() {
         return;
     }
     // A chain that begins with a state has the control of that state and no sections to compute older ones from
-    const SectionId start = base_.has_value() ? SectionId(base_.value().section) : SectionId(0);
+    const SectionId start = history_floor();
     if (closed_tip < start) {
         return;
     }
@@ -7980,6 +7994,9 @@ void Dag::request_control_section(const SectionId &from_top, const Responder &re
     } else {
         lo = SectionId(0);
     }
+    // Below its beginning the chain here has no controls to compare: the search went down to section 0 and asked for
+    // a repair of the first sections
+    lo = std::min(hi, std::max(lo, history_floor()));
 
     search_control_            = true;
     search_control_started_ms_ = now;
@@ -8161,14 +8178,15 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
     }
 
     if (force_next) { // TODO: better search? counter of requests?
-        if (control_response.from > 0) {
+        if (control_response.from > history_floor()) {
             const int       COUNT   = 16;
             SectionId       next_hi = (control_response.from >= CONTROL_INTERVAL_MOD)
                                           ? (control_response.from - CONTROL_INTERVAL_MOD)
                                           : SectionId(0);
             const SectionId step    = SectionId(CONTROL_INTERVAL_MOD);
             const SectionId total   = step * (COUNT - 1);
-            SectionId       next_lo = (next_hi >= total) ? (next_hi - total) : SectionId(0);
+            SectionId       next_lo =
+                std::max((next_hi >= total) ? (next_hi - total) : SectionId(0), std::min(next_hi, history_floor()));
 
             DagControlRangeRequest req { .from = next_lo, .to = next_hi };
             // eTemp("[Dag] Request controls: {}", req);
@@ -8187,7 +8205,10 @@ void Dag::network_control_range_response(const DagControlRangeResponse &control_
             search_control_message_id_.clear();
             control_search_ended_event_.publish();
             reset_progressive_audit();
-            schedule_section_repair(SectionId(0));
+            // The control that this chain begins with is signed: a peer with another one is on another chain
+            if (!base_.has_value()) {
+                schedule_section_repair(SectionId(0));
+            }
         }
 
         return;
