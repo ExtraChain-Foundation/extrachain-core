@@ -43,7 +43,8 @@ The call returns the intent hash. `ConsensusService::intent_receipt` gives its s
 
 - The node refuses a deposit before it can sign one: when the stake is in its evidence period, or when
   another account uses the same keys or node identifier.
-- A later deposit adds to the stake. It also replaces the record, for example after new keys.
+- A later deposit adds to the stake. It also replaces the record, for example after new keys. A build of the
+  two-fault profile, as the test network runs, refuses a deposit with other keys (`RESERVE_ROTATION.md`).
 - The stake counts when it is at least the minimum stake (1 ExC on the test network).
 - The set of epoch `e + 2` comes from the final stake state at the end of epoch `e`. A deposit gives
   weight two or three epochs later.
@@ -122,8 +123,8 @@ network and signs nothing.
 | `another process of this validator holds it` | Two nodes run with the same keys. Stop one of them |
 
 Do not delete the record to make the node vote: this is the protection from a double vote and its penalty. When
-the newest data folder is lost for good, the participant needs new keys: move `consensus/identity.msgpack` away
-and send a deposit, which replaces the record of the participant (see "Enter").
+the newest data folder is lost for good, the participant needs new keys. In the two-fault profile that means
+`stake exit`, the evidence period, and a new deposit after it.
 
 ## Rules that keep the stake safe
 
@@ -132,7 +133,8 @@ and send a deposit, which replaces the record of the participant (see "Enter").
 - Never delete, roll back, or copy the `safety*.sqlite` files of a participant. They keep the last
   votes, so that the node does not vote twice after a restart.
 - Keep a protected copy of `identity.msgpack`. If it is lost, the node makes new keys at the next
-  deposit, and that deposit replaces the record.
+  deposit, and that deposit replaces the record. The two-fault profile refuses such a deposit: without the copy
+  the participant can only leave.
 - To upgrade, stop the node, replace the binary, and start it. Keep the `consensus/` folder.
 - Keep the node online. The node sends `StakeActive` each half epoch. After 3 epochs without a request
   the stake has no weight in the next sets; it gets the weight again after the next request.
