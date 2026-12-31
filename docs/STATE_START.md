@@ -54,16 +54,27 @@ an hour.
 | Other participants of the next epoch | Nobody signed them in the last start of a page. Each page therefore begins with the last start once more, a later start proves which version is true, and for the very last one they are derived from the stakes in the state. The sender of the false one is left for good |
 | Another first section | One transaction with the signature of the network account, and nothing else is taken. The old hash joins the time and the note, so the time has to have 13 digits |
 | A true but old state | It has to belong to the last epoch of the history, and the history of a second peer has to end there too. A node that gets an old one only has more blocks to fetch |
-| A huge, endless or malformed answer | 128 MB at most, whole parts in order, structure bounds before anything is built |
+| A huge, endless or malformed answer | 128 MB at most, whole parts in order, structure bounds before anything is built. A new node first asks eight peers for the size and the hash of their state and begins with the smallest one, so a false state larger than the true one is not downloaded |
 | Many identities with false states | Participants of the epoch are asked first, the others in random order; a false state is recognised by its hash the second time. A liar that names the hash of the true state spoils only itself |
 | Silence, or a few bytes at a time | Eight seconds for an answer and 32 KB a second at least, then the next peer |
 | A second vote by a participant that lost its folder | It is silent in the epoch of the state and in every epoch that begins before the node follows the live network, whatever its clock says. A voting record outside of the folder still keeps it silent, as before |
 
-On the stand eight nodes of nine lied, one kind after another: a changed balance, stake state, last block or first
-section, chosen participants, junk, a history without its end, silence. Every new node that found an honest peer reached
-the right state. An endless state that named the hash of the true one made new nodes refuse the honest peer too; this
-and the findings of a review are fixed since, with tests, and the stand has not run with these fixes yet. `tests/base_state_test.cpp` and
-`tests/shadow_epoch_test.cpp` hold these and the other kinds.
+`tests/base_state_test.cpp` and `tests/shadow_epoch_test.cpp` hold these and the other kinds.
+
+## Checked on the stand
+
+Nine nodes, 20 transfers a second, epochs of two minutes, blocks of seven epochs kept.
+
+| Check | Result |
+| --- | --- |
+| Eight nodes of nine lie, eleven kinds one after another, three new nodes for each | Each reached the right state. False state data takes 2 to 5 s, slow peers 4 to 7 s, silent ones 50 s |
+| An endless state | Two new nodes of three were not ready after four minutes. With the comparison of offers 2 to 5 s |
+| A new node killed twice in the middle of its state start | 18 of 18 were ready after the third start, the state in after 1.5 to 2.6 s |
+| A participant that lost its folder and its voting record | State after 1.1 s, silent in that epoch, votes from the first block of the next one |
+| A participant that lost its folder, the voting record outside stays | Follows the network and never votes; the log names the reason |
+| A node with a short history that lost its balance cache | Votes 14 s after the start |
+| A node frozen for 15 minutes, seven epochs behind | State 23 s after it woke up, votes again |
+| The state of every epoch on all nine nodes | The same bytes |
 
 ## What it trusts
 
