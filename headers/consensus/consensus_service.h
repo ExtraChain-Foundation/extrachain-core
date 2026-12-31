@@ -28,6 +28,7 @@
 
 #include "consensus/peer_authenticator.h"
 #include "consensus/balance_snapshot.h"
+#include "consensus/base_state.h"
 #include "consensus/batch_body.h"
 #include "consensus/mining_replay.h"
 #include "consensus/relay_fetches.h"
@@ -118,6 +119,14 @@ namespace ExtraChain::Consensus {
         void receive_bootstrap_request(const ShadowBootstrapRequest& request,
                                        const Responder&              responder,
                                        std::string_view              peer_identifier);
+        // A new full node that begins with a signed state holds the sync of the chain until it is in
+        [[nodiscard]] bool state_start_running();
+        // Asks the next peer when the last one is silent
+        void drive_state_start();
+        void receive_base_state_request(const BaseStateRequest& request,
+                                        const Responder&        responder,
+                                        std::string_view        peer_identifier);
+        void receive_base_state_chunk(BaseStateChunk chunk, std::string_view peer_identifier);
         void receive_intent(const IntentEnvelope& envelope, std::string_view peer_identifier = {});
         void receive_intent_offer(const std::vector<std::string>& hashes, std::string_view peer);
         void receive_intent_request(const std::vector<std::string>& hashes, std::string_view peer);
@@ -503,6 +512,41 @@ namespace ExtraChain::Consensus {
         std::uint64_t                         tidied_epoch_ = 0;
         std::chrono::steady_clock::time_point next_tidy_ {};
         std::shared_ptr<std::atomic<bool>>    tidy_running_ = std::make_shared<std::atomic<bool>>(false);
+
+        // The way of a new full node to a signed state: the starts of all epochs first, then the state of the last
+        struct StateStart {
+            StartDocumentV1                       document;
+            std::string                           hash;
+            EpochHistory                          history;
+            std::uint64_t                         began_ms = 0;
+            std::chrono::steady_clock::time_point began;
+            bool                                  history_done = false;
+            BaseStateDownload                     download {};
+            // The one that was asked last, empty when no answer is due
+            std::string                           peer {};
+            std::chrono::steady_clock::time_point asked {};
+            // Peers that knew no later epoch, and peers whose answer did not hold
+            std::set<std::string> confirmed {};
+            std::set<std::string> refused {};
+            // The peer that sent the last start of an epoch, and the ones whose last start did not hold: they stay
+            // out
+            std::string           last_from {};
+            std::set<std::string> banned {};
+            unsigned              attempts = 0;
+            std::size_t           turn     = 0;
+        };
+        std::optional<StateStart>  state_start_;
+        bool                       state_start_over_ = false;
+        std::string                served_state_;
+        std::string                served_state_hash_;
+        std::uint64_t              served_state_epoch_ = 0;
+        void                       keep_base_state();
+        [[nodiscard]] GenesisCheck genesis_check() const;
+        void                       drop_old_history(std::uint64_t epoch);
+        void                       ask_for_state();
+        void                       refuse_state_peer(std::string_view reason);
+        void accept_state_history(const BootstrapHistoryPageV1& page, std::string_view peer_identifier);
+        [[nodiscard]] bool install_base_state(const CheckedBaseState& state);
         // By the header of a certified block. Its root is already checked.
         mutable std::map<std::string, SharedMiningState> staged_mining_;
         // Why local requests last built on the final state, when that was logged and how often it happened since

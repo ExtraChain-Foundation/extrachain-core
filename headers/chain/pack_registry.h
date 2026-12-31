@@ -69,6 +69,9 @@ namespace Pack {
         // Whether a file is there for the pack of this section, also one that does not open
         bool has_file_for_section(const SectionId &id) const;
 
+        // Forgets the pack and deletes its file
+        bool remove(PackId id);
+
         // Read one section. Opens pack lazily.
         std::optional<std::string> read_section(const SectionId &id);
 

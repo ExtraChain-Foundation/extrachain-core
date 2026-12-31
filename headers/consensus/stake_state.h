@@ -159,6 +159,15 @@ namespace ExtraChain::Consensus {
         const MiningState&     state);
 #endif
 
+    // The participants of the epoch after `next`: the stakes at the last block of `current` give them. Every node
+    // gets the same set, and a node that begins with a state checks the set of a peer with it
+    [[nodiscard]] EXTRACHAIN_EXPORT std::expected<ValidatorSet, ConsensusError> derive_next_participants(
+        const StartDocumentV1& start,
+        const ValidatorSet&    current,
+        const ValidatorSet&    next,
+        const Proposal&        last,
+        const MiningState&     state);
+
     // The stake of one account as an operator sees it.
     struct StakeStatus {
         StakeEntry entry;

@@ -2309,6 +2309,7 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::DfsStoreFile:
         payload_limit = 64 * 1024;
         break;
+    case MessageType::ConsensusBaseStateRequest:
     case MessageType::DfsFileRemove:
         payload_limit = 4096;
         break;
@@ -2512,6 +2513,8 @@ void NetworkService::message_received(const std::string &message,
     case MessageType::ConsensusIntent:
     case MessageType::ConsensusBootstrapRequest:
     case MessageType::ConsensusBootstrapResponse:
+    case MessageType::ConsensusBaseStateRequest:
+    case MessageType::ConsensusBaseStateChunk:
     case MessageType::ConsensusRecovery:
     case MessageType::ConsensusStorageChallenge:
     case MessageType::ConsensusStorageAnswer:

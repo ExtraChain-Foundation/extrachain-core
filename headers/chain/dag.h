@@ -55,6 +55,7 @@ namespace ExtraChain::Core {
     class ExtraChainNode;
 }
 namespace ExtraChain::Consensus {
+    struct CheckedBaseState;
     struct LightSnapshotRequestV1;
     struct IntentEnvelope;
 }
@@ -496,6 +497,21 @@ public:
      * @return SectionId The first saved section ID
      */
     SectionId first_saved_section();
+
+    // Where the chain of a node without the older sections begins: the state after this section
+    struct Base {
+        std::uint64_t             section = 0;
+        std::string               control;
+        std::vector<std::uint8_t> accounts;
+
+        MSGPACK_DEFINE(section, control, accounts)
+    };
+    [[nodiscard]] const std::optional<Base> &base() const noexcept;
+    // An empty node takes the state of a finished epoch, which the caller has checked against the signed roots.
+    // The section 0 stays, as the first section of every chain
+    std::expected<void, std::string> adopt_base_state(const ExtraChain::Consensus::CheckedBaseState &state);
+    // A node with the sections up to a finished epoch goes on without the ones before its last block
+    std::expected<std::size_t, std::string> drop_history_before(Base base);
 
     /**
      * @brief file_section
@@ -944,6 +960,7 @@ private:
     std::optional<SectionRange>  persisted_range_;
 
     SharedSection          current_section_ { SectionId(-1) };        // Current (latest) section ID
+    std::optional<Base>    base_;
     SectionId              first_saved_section_ = SectionId(-1);      // First section ID saved in the chain
     std::atomic<DagMode>   mode_                = DagMode::Full;      // Current operation mode
     std::atomic<DagStatus> status_              = DagStatus::Started; // Current operational status

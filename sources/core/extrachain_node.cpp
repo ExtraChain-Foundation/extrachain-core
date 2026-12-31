@@ -1090,6 +1090,10 @@ namespace ExtraChain::Core {
         }
         if (consensus_service_->waiting_for_start() && !consensus_service_->prepare_pinned_start())
             return;
+        if (consensus_service_->state_start_running()) {
+            consensus_service_->drive_state_start();
+            return;
+        }
         if (actor_index_->network_id().is_zero() && dag_->mode() != DagMode::Light) {
             // Before its genesis section the node only learns where the history without proofs ends; the
             // pending activation is then retried as the history grows

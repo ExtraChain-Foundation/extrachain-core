@@ -267,6 +267,12 @@ namespace ExtraChain::Consensus {
             const auto epoch = consensus_->epoch_at_section(section);
             if (epoch == 0)
                 return std::unexpected(ConsensusError::DataUnavailable);
+            // The proof of the last block of an epoch is in the start of the next one, also when the blocks are
+            // not here
+            if (const auto next = consensus_->epoch_starts_after(epoch, 1);
+                !next.empty() && next.front().previous_end.has_value()
+                && next.front().previous_end.value().finalized_proposal.header.dag_section == section)
+                return next.front().previous_end;
             const auto path = directory_ / fmt::format("safety-epoch-{}.sqlite", epoch);
             std::error_code error;
             if (!std::filesystem::is_regular_file(path, error) || error)

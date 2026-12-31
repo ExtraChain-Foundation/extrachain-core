@@ -51,6 +51,8 @@ namespace ExtraChain::Consensus {
 
         // The file first: after an error the history is the one before
         std::expected<void, ConsensusError> append(EpochStartV1 start);
+        // Several at once, in order: a download writes a page and not each start
+        std::expected<void, ConsensusError> append(std::vector<EpochStartV1> starts);
         std::expected<void, ConsensusError> replace_current(EpochStartV1 start);
 
     private:
@@ -64,7 +66,7 @@ namespace ExtraChain::Consensus {
 
         EpochHistory() = default;
         std::expected<std::string, ConsensusError> read() const;
-        std::expected<void, ConsensusError>        write(std::size_t kept, EpochStartV1 start);
+        std::expected<void, ConsensusError>        write(std::size_t kept, std::vector<EpochStartV1> starts);
 
         std::filesystem::path path_;
         EpochStartV1          current_;

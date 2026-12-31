@@ -1479,6 +1479,27 @@ int main(int argc, char* argv[]) {
                             lc.has_value() ? lc->section_id.to_string().c_str() : "(none)");
                 std::fflush(stdout);
                 result = 0;
+                // EXC_JOIN_STAY_S (stand runs): the joined node goes on and shows how it follows the committee
+                const char* stay = std::getenv("EXC_JOIN_STAY_S");
+                const auto  leave_at =
+                    std::chrono::steady_clock::now()
+                    + std::chrono::seconds(stay == nullptr ? 0 : std::strtoull(stay, nullptr, 10));
+                std::signal(SIGINT, request_stop);
+                std::signal(SIGTERM, request_stop);
+                while (stop_requested == 0 && std::chrono::steady_clock::now() < leave_at) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    const auto metrics = node->consensus()->metrics();
+                    std::printf(
+                        "[node-run] joined section=%s active=%d voting=%d votes=%llu certificates=%llu "
+                        "finalized=%llu\n",
+                        node->dag()->current_section().to_string().c_str(),
+                        node->consensus()->active() ? 1 : 0,
+                        node->consensus()->voting() ? 1 : 0,
+                        static_cast<unsigned long long>(metrics.votes_created),
+                        static_cast<unsigned long long>(metrics.certificates),
+                        static_cast<unsigned long long>(metrics.finalized));
+                    std::fflush(stdout);
+                }
                 break;
             }
             if (conns == 0) {

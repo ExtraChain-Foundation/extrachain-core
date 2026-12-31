@@ -963,6 +963,22 @@ namespace ExtraChain::Consensus {
                 receive_storage_readiness(value.value(), responder.node_id().actor_id, peer_identifier);
             break;
         }
+        case MessageType::ConsensusBaseStateRequest: {
+            if (serialized.size() > 4ULL * 1024ULL)
+                break;
+            const auto value = MessagePack::deserialize<BaseStateRequest>(serialized);
+            if (status == MessageStatus::Request && value.has_value())
+                receive_base_state_request(value.value(), responder, peer_identifier);
+            break;
+        }
+        case MessageType::ConsensusBaseStateChunk: {
+            if (serialized.size() > BaseStateChunkBytes + 4ULL * 1024ULL)
+                break;
+            auto value = MessagePack::deserialize<BaseStateChunk>(serialized);
+            if (status == MessageStatus::Response && value.has_value())
+                receive_base_state_chunk(std::move(value.value()), peer_identifier);
+            break;
+        }
         case MessageType::ConsensusBootstrapRequest: {
             if (serialized.size() > 64ULL * 1024ULL) {
                 break;
@@ -986,6 +1002,7 @@ namespace ExtraChain::Consensus {
                         node_.dag()->request_light(responder, true);
                     });
                 }
+                accept_state_history(value.value().page, peer_identifier);
                 repair_epoch_start(value.value().page);
                 bootstrap_event_.publish(value.value(), peer_identifier);
             }
@@ -4557,7 +4574,16 @@ namespace ExtraChain::Consensus {
         node_.network()->send_message(payload, message_type, SendMode::Focused, status, responder);
     }
 
-    // The storage checks send their challenges from consensus_service_storage.cpp.
+    // The storage checks send their challenges from consensus_service_storage.cpp, a state start its requests from
+    // state_start.cpp.
+    template void ConsensusService::send_to_peer(const ShadowBootstrapRequest&,
+                                                 MessageType,
+                                                 const std::string&,
+                                                 MessageStatus);
+    template void ConsensusService::send_to_peer(const BaseStateRequest&,
+                                                 MessageType,
+                                                 const std::string&,
+                                                 MessageStatus);
     template void ConsensusService::send_to_peer(const PackedChallenge&,
                                                  MessageType,
                                                  const std::string&,
@@ -5500,9 +5526,7 @@ namespace ExtraChain::Consensus {
     std::expected<ValidatorSet, ConsensusError> ConsensusService::after_next_validators(
         const Proposal& last) const {
         const auto& start = consensus_->start();
-        const auto& next  = consensus_->next_validators();
-        // The last block's own state is final now. When the stake state gives nobody, the participants
-        // stay, so that the network does not stop.
+        const auto& next        = consensus_->next_validators();
         const auto initialized = initialize_mining_state();
         if (!initialized.has_value()) {
             return std::unexpected(initialized.error());
@@ -5526,33 +5550,27 @@ namespace ExtraChain::Consensus {
                      rotation.value().validators.rules_version);
         return std::move(rotation.value().validators);
 #else
-        auto participants = std::expected<std::vector<ValidatorRecord>, ConsensusError>(
-            stake_participants(finalized_mining_.value().state, next.epoch + 1, last.header.logical_time));
-        if (participants.value().empty()) {
-            eWarning("[Shadow] The stake state gives no participant for epoch {} (bootstrap epochs {}, no proven "
-                     "storage): the {} participants of epoch {} stay, and stake entries and exits do not change them",
-                     next.epoch + 1,
-                     finalized_mining_.value().state.stake.bootstrap_epochs,
-                     next.validators.size(),
-                     next.epoch);
-            participants = next.validators;
-        }
+        const auto& state = finalized_mining_.value().state;
+        auto        set =
+            derive_next_participants(start, consensus_->engine().validators().document(), next, last, state);
+        if (!set.has_value())
+            return set;
+        // The last block's own state is final now. When the stake state gives nobody, the participants
+        // stay, so that the network does not stop.
+        if (stake_participants(state, next.epoch + 1, last.header.logical_time).empty())
+            eWarning(
+                "[Shadow] The stake state gives no participant for epoch {} (bootstrap epochs {}, no proven "
+                "storage): the {} participants of epoch {} stay, and stake entries and exits do not change them",
+                next.epoch + 1,
+                state.stake.bootstrap_epochs,
+                next.validators.size(),
+                next.epoch);
         // The accounts of this epoch say which rules their nodes know; the epoch after the next one can move up
-        const auto rules = std::max(next.rules_version,
-                                    next_rules_version(finalized_mining_.value().state,
-                                                       consensus_->engine().validators().document()));
-        if (rules > next.rules_version)
+        if (set.value().rules_version > next.rules_version)
             eWarning("[Shadow] Epoch {} moves to consensus rules {}: two thirds of the weight know them{}",
                      next.epoch + 1,
-                     rules,
-                     rules > RulesVersion ? "; this build does not, update the node" : "");
-        auto set          = make_validator_set(start.network_id,
-                                      next.epoch + 1,
-                                      std::move(participants.value()),
-                                      next_seed(hash_start_document(start), next, last),
-                                      start.sortition,
-                                      start.stake.epoch_duration_ms);
-        set.rules_version = rules;
+                     set.value().rules_version,
+                     set.value().rules_version > RulesVersion ? "; this build does not, update the node" : "");
         return set;
 #endif
     }
@@ -5651,6 +5669,7 @@ namespace ExtraChain::Consensus {
               consensus_->engine().validators().document().epoch,
               consensus_->engine().genesis_certificate().height + 1,
               consensus_->engine().validators().active().size());
+        keep_base_state();
         return true;
     }
 

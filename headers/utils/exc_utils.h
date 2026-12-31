@@ -508,6 +508,7 @@ namespace ChainConst {
 
     // Hot sections: one file per not-yet-packed section
     static const std::string DAG_HOT_FOLDER = DAG_FOLDER + "/hot";
+    static const std::string DAG_BASE_PATH  = DAG_FOLDER + "/base.msgpack";
     // Packed sections: immutable .pack files, each covering SECTION_SIZE sections
     static const std::string DAG_PACKS_FOLDER = DAG_FOLDER + "/packs";
 

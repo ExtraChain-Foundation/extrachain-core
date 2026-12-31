@@ -71,6 +71,29 @@ namespace ExtraChain::Consensus {
             return {};
         }
 
+        constexpr std::string_view StagedHistoryFile = "state-start-history.msgpack";
+        constexpr std::string_view StateStartFile    = "state-start.time";
+
+        // The time of the state start of this folder, nothing without one. A file that cannot be read keeps the
+        // participant silent
+        std::optional<std::uint64_t> state_start_ms(const std::filesystem::path& directory) {
+            std::error_code error;
+            if (!std::filesystem::exists(directory / StateStartFile, error) && !error)
+                return std::nullopt;
+            const auto text = FileIo::read_all(directory / StateStartFile);
+            if (!text.has_value())
+                return UINT64_MAX;
+            std::uint64_t value  = 0;
+            const auto    parsed = std::from_chars(text->data(), text->data() + text->size(), value);
+            return parsed.ec == std::errc {} && parsed.ptr == text->data() + text->size() ? value : UINT64_MAX;
+        }
+
+        // What a participant signed before a state start is not known here
+        bool may_have_voted(const std::filesystem::path& directory, const EpochBootstrapV1& epoch) {
+            const auto began = state_start_ms(directory);
+            return began.has_value() && epoch.start_time_ms <= began.value();
+        }
+
         // The mark follows the file: a stop between them leaves a mark of the old history, and the next start
         // checks the whole new one
         void mark_checked(const std::filesystem::path& directory, const EpochHistory& history) {
@@ -108,6 +131,17 @@ namespace ExtraChain::Consensus {
             }
             return std::optional<IdentityDocument>(document.value());
         }
+
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        std::optional<std::string> derived_mark(const std::optional<IdentityDocument>& identity,
+                                                const std::string&                     history_hash) {
+            if (!identity.has_value())
+                return history_hash;
+            const auto signature =
+                sign_payload(identity.value().key, std::string(DerivedRotationsDomain) + history_hash);
+            return signature.has_value() ? std::optional(signature.value()) : std::nullopt;
+        }
+#endif
 
         // The identity is a participant of the epoch only when the epoch's set contains its record.
         std::optional<ValidatorIdentity> epoch_identity(const std::optional<IdentityDocument>& identity,
@@ -537,6 +571,73 @@ namespace ExtraChain::Consensus {
         return start.value().network_id;
     }
 
+    bool ShadowConsensus::has_history(const std::filesystem::path& directory) {
+        std::error_code error;
+        return std::filesystem::exists(directory / EpochHistoryFile, error) || error;
+    }
+
+    std::expected<EpochHistory, ConsensusError> ShadowConsensus::stage_history(
+        const std::filesystem::path& directory,
+        const StartDocumentV1&       start) {
+        const auto sets = start_validator_sets(start);
+        if (!sets.has_value())
+            return std::unexpected(sets.error());
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        // What an earlier attempt left is asked for again: a page takes less time than the check of the file
+        std::filesystem::remove(directory / StagedHistoryFile, error);
+        if (error)
+            return std::unexpected(ConsensusError::StorageFailure);
+        return EpochHistory(directory / StagedHistoryFile,
+                            EpochStartV1 {
+                                .validators      = sets.value().first,
+                                .next_validators = sets.value().second,
+                                .bootstrap       = make_start_bootstrap(start, sets.value().first),
+                            });
+    }
+
+    std::expected<void, ConsensusError> ShadowConsensus::extend_history(const StartDocumentV1&    start,
+                                                                        EpochHistory&             history,
+                                                                        std::vector<EpochStartV1> entries) {
+        const auto  start_hash = hash_start_document(start);
+        const auto* previous   = &history.current();
+        for (const auto& entry : entries) {
+            const auto verified = verify_epoch_start(start, start_hash, *previous, entry);
+            if (!verified.has_value())
+                return verified;
+            previous = &entry;
+        }
+        return history.append(std::move(entries));
+    }
+
+    std::expected<void, ConsensusError> ShadowConsensus::adopt_history(const std::filesystem::path& directory,
+                                                                       std::uint64_t                began_ms) {
+        if (has_history(directory))
+            return std::unexpected(ConsensusError::InvalidEpoch);
+        const auto history = EpochHistory::load(directory / StagedHistoryFile);
+        if (!history.has_value())
+            return std::unexpected(history.error());
+        const auto identity = read_identity(directory);
+        if (!identity.has_value())
+            return std::unexpected(identity.error());
+        if (!FileIo::write_atomic(directory / StateStartFile, std::to_string(began_ms)).has_value())
+            return std::unexpected(ConsensusError::StorageFailure);
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        // Here the node takes the word of the participants that signed the epoch ends for the rotations before the
+        // state. From the state on it derives each one
+        const auto mark = derived_mark(identity.value(), history.value().hash());
+        if (!mark.has_value() || !FileIo::write_atomic(directory / DerivedRotationsFile, mark.value()).has_value())
+            return std::unexpected(ConsensusError::StorageFailure);
+#endif
+        mark_checked(directory, history.value());
+        // The last step: a stop before it leaves a folder without a history, and the state start begins again
+        std::error_code error;
+        std::filesystem::rename(directory / StagedHistoryFile, directory / EpochHistoryFile, error);
+        if (error)
+            return std::unexpected(ConsensusError::StorageFailure);
+        return {};
+    }
+
     std::expected<std::unique_ptr<ShadowConsensus>, ConsensusError> ShadowConsensus::load(
         const std::filesystem::path&       directory,
         const ActorId&                     network_id,
@@ -623,6 +724,8 @@ namespace ExtraChain::Consensus {
             return std::unexpected(validators.error());
         }
         auto participant = epoch_identity(identity.value(), validators.value());
+        if (may_have_voted(directory, current.bootstrap))
+            participant.reset();
         auto engine      = std::make_unique<ConsensusEngine>(std::move(validators.value()),
                                                         std::move(participant),
                                                         std::make_unique<SafetyStore>(
@@ -668,14 +771,8 @@ namespace ExtraChain::Consensus {
     // Without the file the next start replays the whole chain and derives them again
     void ShadowConsensus::mark_rotations_derived() {
         rotations_derived_ = true;
-        auto mark          = epochs_->hash();
-        if (identity_.has_value()) {
-            const auto signature = sign_payload(identity_.value().key, std::string(DerivedRotationsDomain) + mark);
-            if (!signature.has_value())
-                return;
-            mark = signature.value();
-        }
-        static_cast<void>(FileIo::write_atomic(directory_ / DerivedRotationsFile, mark));
+        if (const auto mark = derived_mark(identity_, epochs_->hash()); mark.has_value())
+            static_cast<void>(FileIo::write_atomic(directory_ / DerivedRotationsFile, mark.value()));
     }
 #endif
 
@@ -902,6 +999,8 @@ namespace ExtraChain::Consensus {
         }
 
         auto participant = epoch_identity(identity_, validators.value());
+        if (may_have_voted(directory_, bootstrap.value()))
+            participant.reset();
         auto next_engine = std::make_unique<ConsensusEngine>(
             std::move(validators.value()),
             std::move(participant),

@@ -349,6 +349,7 @@ SocketService::Data SocketService::generate_first_message() {
                                                 std::string(TRANSFER_FEED_CAPABILITY),
                                                 std::string(SHADOW_INTENT_OFFER_CAPABILITY),
                                                 std::string(SHADOW_RELAY_OFFER_CAPABILITY),
+                                                std::string(BASE_STATE_CAPABILITY),
                                                 std::string(DFS_CATALOG_ROOT_CAPABILITY),
                                                 std::string(DFS_HELD_VECTORS_CAPABILITY),
                                                 std::string(CHAIN_MODE_CAPABILITY),

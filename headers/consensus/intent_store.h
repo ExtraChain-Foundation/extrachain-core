@@ -66,6 +66,9 @@ namespace ExtraChain::Consensus {
                                                    ConsensusError                  error);
         std::expected<std::vector<IntentEnvelope>, ConsensusError>      load_pending();
         std::expected<std::map<ActorId, std::uint64_t>, ConsensusError> load_committed_nonces();
+        // A node that starts from a signed state: its nonces and its last block, in place of whatever is here
+        std::expected<void, ConsensusError> adopt_state(const std::map<ActorId, std::uint64_t>& nonces,
+                                                        const AppliedCheckpoint&                checkpoint);
         std::expected<void, ConsensusError> initialize_continuation_nonces(
             const std::map<ActorId, std::uint64_t>& nonces);
         std::expected<std::optional<AppliedCheckpoint>, ConsensusError> load_applied_checkpoint();

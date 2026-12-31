@@ -62,6 +62,21 @@ namespace ExtraChain::Consensus {
             const std::filesystem::path&       directory,
             const ActorId&                     network_id,
             ConsensusEngine::ProposalValidator proposal_validator = {});
+        // A node that starts from a signed state follows the starts of the epochs only, each one checked against
+        // the one before it from the start document on. They wait beside the consensus files until the state is
+        // in.
+        static std::expected<EpochHistory, ConsensusError> stage_history(const std::filesystem::path& directory,
+                                                                         const StartDocumentV1&       start);
+        static std::expected<void, ConsensusError>         extend_history(const StartDocumentV1&    start,
+                                                                          EpochHistory&             history,
+                                                                          std::vector<EpochStartV1> entries);
+        // From here on load() goes on with the last staged epoch. `began_ms` is the time when the state start
+        // began: what this participant signed before it is not known here, so it votes only in the epochs that
+        // begin later
+        static std::expected<void, ConsensusError> adopt_history(const std::filesystem::path& directory,
+                                                                 std::uint64_t                began_ms);
+        // True while the folder has no history of its own
+        [[nodiscard]] static bool has_history(const std::filesystem::path& directory);
         // A pinned start whose network and commitment match any existing profile state.
         static std::expected<StartDocumentV1, ConsensusError> pinned_profile_start(
             const std::filesystem::path& directory, const ActorId& network_id);

@@ -38,6 +38,7 @@ inline constexpr std::string_view TRANSFER_FEED_CAPABILITY       = "transfer_fee
 inline constexpr std::string_view SHADOW_INTENT_OFFER_CAPABILITY = "shadow_intent_offer_v1";
 inline constexpr std::string_view SHADOW_RELAY_OFFER_CAPABILITY   = "shadow_relay_offer_v1";
 inline constexpr std::string_view DFS_CATALOG_ROOT_CAPABILITY    = "dfs_catalog_root_v1";
+inline constexpr std::string_view BASE_STATE_CAPABILITY           = "base_state_v1";
 // With a peer that does not keep every vector the catalogs are compared without their contents, and it names
 // the vectors that it holds, see Dfs::Packets::HeldVector
 inline constexpr std::string_view DFS_HELD_VECTORS_CAPABILITY = "dfs_held_vectors_v1";

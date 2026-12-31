@@ -450,6 +450,35 @@ namespace ExtraChain::Consensus {
         return dropped;
     }
 
+    std::expected<void, ConsensusError> IntentStore::adopt_state(const std::map<ActorId, std::uint64_t>& nonces,
+                                                                 const AppliedCheckpoint& checkpoint) {
+        std::lock_guard lock(mutex_);
+        if (!database_ || !database_->is_open())
+            return std::unexpected(ConsensusError::StorageUnavailable);
+        if (!database_->query("BEGIN IMMEDIATE TRANSACTION"))
+            return std::unexpected(ConsensusError::StorageFailure);
+        const auto rollback = [&] {
+            database_->query("ROLLBACK");
+            return std::unexpected(ConsensusError::StorageFailure);
+        };
+        for (const auto* table :
+             { "consensus_intent_nonces", "consensus_final_nonces", "consensus_applied_checkpoint" })
+            if (!database_->query(std::string("DELETE FROM ") + table))
+                return rollback();
+        for (const auto& [sender, nonce] : nonces)
+            if (nonce > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+                || !database_->replace("consensus_intent_nonces",
+                                       { { "sender", sender.to_string() }, { "nonce", std::to_string(nonce) } }))
+                return rollback();
+        if (!database_->replace("consensus_applied_checkpoint",
+                                { { "slot", "current" },
+                                  { "height", std::to_string(checkpoint.height) },
+                                  { "header_hash", checkpoint.header_hash } })
+            || !database_->query("COMMIT"))
+            return rollback();
+        return {};
+    }
+
     std::expected<void, ConsensusError> IntentStore::initialize_continuation_nonces(
         const std::map<ActorId, std::uint64_t>& nonces) {
         std::lock_guard lock(mutex_);

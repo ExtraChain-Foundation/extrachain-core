@@ -213,29 +213,41 @@ namespace ExtraChain::Consensus {
     }
 
     std::expected<void, ConsensusError> EpochHistory::append(EpochStartV1 start) {
-        return write(places_.size(), std::move(start));
+        return append(std::vector { std::move(start) });
+    }
+
+    std::expected<void, ConsensusError> EpochHistory::append(std::vector<EpochStartV1> starts) {
+        return write(places_.size(), std::move(starts));
     }
 
     std::expected<void, ConsensusError> EpochHistory::replace_current(EpochStartV1 start) {
-        return write(places_.size() - 1, std::move(start));
+        return write(places_.size() - 1, std::vector { std::move(start) });
     }
 
-    std::expected<void, ConsensusError> EpochHistory::write(std::size_t kept, EpochStartV1 start) {
+    std::expected<void, ConsensusError> EpochHistory::write(std::size_t kept, std::vector<EpochStartV1> starts) {
+        if (starts.empty())
+            return {};
         const auto before = read();
         if (!before.has_value())
             return std::unexpected(before.error());
-        const auto offset = kept == 0 ? 0 : places_[kept - 1].offset + places_[kept - 1].size;
-        const auto packed = MessagePack::serialize(start);
-        auto       bytes  = array_header(kept + 1);
+        auto offset = kept == 0 ? 0 : places_[kept - 1].offset + places_[kept - 1].size;
+        auto bytes  = array_header(kept + starts.size());
         bytes.append(before.value(), array_header(places_.size()).size(), static_cast<std::size_t>(offset));
-        bytes.append(packed);
+        std::vector<Place> added;
+        added.reserve(starts.size());
+        for (const auto& start : starts) {
+            const auto packed = MessagePack::serialize(start);
+            added.push_back({ start.validators.epoch, start.bootstrap.first_dag_section, offset, packed.size() });
+            offset += packed.size();
+            bytes.append(packed);
+        }
         if (!FileIo::write_atomic(path_, bytes).has_value())
             return std::unexpected(ConsensusError::StorageFailure);
         written_ = true;
         hash_    = Utils::calculate_hash(bytes);
         places_.resize(kept);
-        places_.push_back({ start.validators.epoch, start.bootstrap.first_dag_section, offset, packed.size() });
-        current_ = std::move(start);
+        places_.insert(places_.end(), added.begin(), added.end());
+        current_ = std::move(starts.back());
         return {};
     }
 } // namespace ExtraChain::Consensus

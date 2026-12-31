@@ -321,6 +321,25 @@ namespace Pack {
         return {};
     }
 
+    bool Registry::remove(PackId id) {
+        {
+            std::unique_lock lock(meta_mutex_);
+            std::erase_if(meta_, [id](const PackMeta &meta) {
+                return meta.id == id;
+            });
+        }
+        std::lock_guard cache_lock(cache_mutex_);
+        if (const auto reader = readers_.find(id); reader != readers_.end()) {
+            lru_.erase(reader->second.lru_position);
+            readers_.erase(reader);
+        }
+        if (frame_cache_.pack == id)
+            frame_cache_ = {};
+        verified_.erase(id);
+        std::error_code error;
+        return std::filesystem::remove(pack_path(id), error) && !error;
+    }
+
     std::vector<PackId> Registry::known_packs() const {
         std::shared_lock    lock(meta_mutex_);
         std::vector<PackId> ids;

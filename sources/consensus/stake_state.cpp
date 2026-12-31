@@ -569,6 +569,34 @@ namespace ExtraChain::Consensus {
     }
 #endif
 
+    std::expected<ValidatorSet, ConsensusError> derive_next_participants(const StartDocumentV1& start,
+                                                                         const ValidatorSet&    current,
+                                                                         const ValidatorSet&    next,
+                                                                         const Proposal&        last,
+                                                                         const MiningState&     state) {
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+        auto rotation = derive_safe_epoch_rotation(start, current, next, last, state);
+        if (!rotation.has_value())
+            return std::unexpected(rotation.error());
+        return std::move(rotation.value().validators);
+#else
+        if (next.epoch == std::numeric_limits<std::uint64_t>::max())
+            return std::unexpected(ConsensusError::InvalidValidatorSet);
+        // When the stake state gives nobody, the participants stay, so that the network does not stop
+        auto participants = stake_participants(state, next.epoch + 1, last.header.logical_time);
+        if (participants.empty())
+            participants = next.validators;
+        auto set          = make_validator_set(start.network_id,
+                                      next.epoch + 1,
+                                      std::move(participants),
+                                      next_seed(hash_start_document(start), next, last),
+                                      start.sortition,
+                                      start.stake.epoch_duration_ms);
+        set.rules_version = std::max(next.rules_version, next_rules_version(state, current));
+        return set;
+#endif
+    }
+
     std::string stake_release_identity(const ActorId& network, const SectionId& section) {
         const auto value = section.to_int();
         if (network.is_zero() || !value.has_value() || value.value() < 0)

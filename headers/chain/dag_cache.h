@@ -223,6 +223,11 @@ public:
     // The caller's line goes to the log: a validator that lost its cache froze on the sum that followed
     bool reset_db(std::source_location caller = std::source_location::current());
 
+    // The state at the section that this chain begins with, for a node without the sections before it. There are
+    // no contracts and no imported tokens in it
+    bool adopt_base(const Balances& balances, const SectionId& section_id);
+    bool restore_base();
+
     // NOTE: per-actor transaction index (write_index/read_index/has_section/...) used
     // to live here on top of its own Index.db. It was slow on first pass and is being
     // rebuilt as ChainIndex (Phase 14) with proper batching/prepared statements and

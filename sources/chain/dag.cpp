@@ -19,6 +19,7 @@
 
 #include "chain/dag.h"
 #include "chain/dag_recovery.h"
+#include "consensus/base_state.h"
 #include "consensus/consensus_service.h"
 #include "consensus/consensus_protocol.h"
 #include "consensus/mining_transaction.h"
@@ -183,6 +184,13 @@ std::expected<ExtraChain::Contracts::ContractOverlay, ExtraChain::Consensus::Con
     return overlay;
 }
 
+namespace {
+    // The sections of the pack that holds the base are not all here: they stay loose
+    Pack::PackId first_pack_after(std::uint64_t section) {
+        return section / Pack::SECTIONS_PER_PACK + 1;
+    }
+} // namespace
+
 Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     : node(node)
     , transaction_cache_(node)
@@ -197,6 +205,14 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
         auto packs = pack_registry_->known_packs();
         std::ranges::sort(packs);
         Pack::PackId first_missing = 0;
+        if (const auto bytes = FileIo::read_all(ChainConst::DAG_BASE_PATH); bytes.has_value()) {
+            if (auto stored = MessagePack::deserialize<Base>(bytes.value()); stored.has_value())
+                base_ = std::move(stored.value());
+            else
+                eCritical("[Dag] The file with the state where this chain begins cannot be read");
+        }
+        if (base_.has_value())
+            first_missing = first_pack_after(base_.value().section);
         for (const auto pack : packs) {
             if (pack < first_missing)
                 continue;
@@ -899,6 +915,100 @@ bool Dag::state_projection_ready() const {
 
 SectionId Dag::first_saved_section() {
     return first_saved_section_;
+}
+
+const std::optional<Dag::Base> &Dag::base() const noexcept {
+    return base_;
+}
+
+std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consensus::CheckedBaseState &state) {
+    WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+    const auto       &header  = state.end.finalized_proposal.header;
+    auto              genesis = Json::deserialize<Section>(state.genesis);
+    if (!genesis.has_value() || genesis.value().transactions.size() != 1)
+        return std::unexpected("the first section cannot be read");
+    const auto network = genesis.value().transactions.begin()->sender();
+
+    std::map<SectionId, std::string> sections;
+    sections.emplace(SectionId(0), state.genesis);
+    for (const auto &[section, bytes] : state.last_batch.sections)
+        sections.insert_or_assign(SectionId(section), bytes);
+    const SectionId last(header.dag_section);
+    auto            closing = Json::deserialize<Section>(sections.at(last));
+    if (!closing.has_value())
+        return std::unexpected("the last section cannot be read");
+    closing.value().control = header.section_root;
+    sections.insert_or_assign(last, Json::serialize(closing.value()));
+
+    const auto accounts = ExtraChain::Consensus::pack_balances(state.balances, state.nonces);
+    if (!accounts.has_value())
+        return std::unexpected("the balances have no packed form");
+    std::unique_lock<std::recursive_mutex> save_lock(save_mutex_);
+    if (current_section_.load() > SectionId(0) && !base_.has_value())
+        return std::unexpected("this node has a chain already");
+    // The marker first: a stop after it leaves a node that knows it has no older sections, and begins again
+    Base base { .section = header.dag_section, .control = header.section_root, .accounts = accounts.value() };
+    if (!FileIo::write_atomic(ChainConst::DAG_BASE_PATH, MessagePack::serialize(base)).has_value())
+        return std::unexpected("the state could not be stored");
+    base_ = std::move(base);
+    {
+        std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
+        if (!hot_section_store_ || !hot_section_store_->is_open()
+            || !hot_section_store_->commit_batch(sections, std::pair { SectionId(0), last }))
+            return std::unexpected("the sections could not be stored");
+    }
+    first_saved_section_ = SectionId(0);
+    current_section_     = last;
+    next_pack_index_     = first_pack_after(header.dag_section);
+    history_revision_.fetch_add(1, std::memory_order_release);
+    if (control_index_) {
+        control_index_->clear();
+        control_index_->put(last, header.section_root);
+        control_index_ready_.store(true);
+    }
+    // Nobody sends the control of the first section: it follows from that section alone
+    if (const auto first = interval_control(SectionId(0), {}); first.has_value())
+        static_cast<void>(write_control(SectionId(0), first.value()));
+    save_lock.unlock();
+    if (!cache_.reset_db())
+        return std::unexpected("the balances could not be stored");
+    update_range(true);
+    node->actor_index()->set_network_id(network);
+    set_state_projection(StateProjectionStatus::Ready, last, "");
+    return {};
+}
+
+std::expected<std::size_t, std::string> Dag::drop_history_before(Base base) {
+    const SectionId section(base.section);
+    if (base_.has_value() && base_.value().section >= base.section)
+        return std::size_t { 0 };
+    const auto genesis = read_section(SectionId(0));
+    const auto control = read_control(section);
+    if (mode_ != DagMode::Full || !genesis.has_value() || !control.has_value()
+        || control.value().control != base.control)
+        return std::unexpected("the chain here does not have that state");
+    WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+    if (hot_section_store_ == nullptr || !hot_section_store_->is_open())
+        return std::unexpected("the section store is closed");
+    {
+        std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
+        if (!hot_section_store_->commit_batch({ { SectionId(0), Json::serialize(genesis.value()) } },
+                                              std::nullopt))
+            return std::unexpected("the first section could not be stored");
+    }
+    if (!FileIo::write_atomic(ChainConst::DAG_BASE_PATH, MessagePack::serialize(base)).has_value())
+        return std::unexpected("the state could not be stored");
+    std::lock_guard pack_lock(pack_mutex_);
+    base_               = std::move(base);
+    std::size_t dropped = 0;
+    for (const auto &span : pack_registry_->spans()) {
+        // The pack with the base stays whole: the next block continues its sections
+        if (span.last < section && pack_registry_->remove(span.id))
+            ++dropped;
+    }
+    if (dropped != 0)
+        history_revision_.fetch_add(1, std::memory_order_release);
+    return dropped;
 }
 
 SectionId Dag::file_section(const SectionId &section) const {
@@ -4247,6 +4357,10 @@ void Dag::start_sync() {
     if (waiting_for_start()) {
         return;
     }
+    if (node->consensus() != nullptr && node->consensus()->state_start_running()) {
+        node->consensus()->drive_state_start();
+        return;
+    }
     std::lock_guard sync_lock(sync_last_info_mutex_);
     if (status_ == DagStatus::Sync) {
         return;
@@ -4290,6 +4404,11 @@ void Dag::start_sync() {
 void Dag::start_check() {
     // A long start comes here before the profile is loaded, and nothing can be sent without it
     if (waiting_for_start() || node->account_controller()->empty()) {
+        return;
+    }
+    // The signed state of the network comes in place of the chain before it
+    if (node->consensus() != nullptr && node->consensus()->state_start_running()) {
+        node->consensus()->drive_state_start();
         return;
     }
     if (mode_ == DagMode::Light) {
@@ -5934,6 +6053,8 @@ void Dag::clear_dag() {
     current_section_     = SectionId(-1);
     first_saved_section_ = SectionId(-1);
     status_              = DagStatus::Started;
+    base_.reset();
+    std::filesystem::remove(ChainConst::DAG_BASE_PATH, error);
 
     cache_.reset_db();
     cache_.init_db();
@@ -7351,13 +7472,21 @@ void Dag::repair_control_chain() {
     if (!closed_value.has_value()) {
         return;
     }
-    const auto expected_controls = static_cast<std::uint64_t>(closed_value.value() / CONTROL_INTERVAL_MOD + 1);
-    if (control_index_->row_count_at_or_below(closed_tip) == expected_controls) {
+    // A chain that begins with a state has the control of that state and no sections to compute older ones from
+    const SectionId start = base_.has_value() ? SectionId(base_.value().section) : SectionId(0);
+    if (closed_tip < start) {
+        return;
+    }
+    const auto expected_controls = static_cast<std::uint64_t>(
+        (closed_tip - start).to_int().value_or(0) / static_cast<std::int64_t>(CONTROL_INTERVAL_MOD) + 1);
+    const auto older_controls =
+        start == SectionId(0) ? 0 : control_index_->row_count_at_or_below(start - SectionId(1));
+    if (control_index_->row_count_at_or_below(closed_tip) - older_controls == expected_controls) {
         return;
     }
 
     std::vector<std::pair<SectionId, SectionId>> gaps;
-    for (SectionId section_id(0); section_id <= closed_tip; section_id += CONTROL_INTERVAL) {
+    for (SectionId section_id = start; section_id <= closed_tip; section_id += CONTROL_INTERVAL) {
         const auto section = read_section(section_id);
         if (section.has_value() && section->control.has_value()) {
             continue;

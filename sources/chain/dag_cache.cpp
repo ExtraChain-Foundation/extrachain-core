@@ -29,6 +29,7 @@
 #include "utils/db_connector.h"
 #include "utils/hash.h"
 #include "utils/msgpack_limits.h"
+#include "consensus/balance_snapshot.h"
 #include "consensus/mining_transaction.h"
 #include "consensus/stake_state.h"
 
@@ -1275,8 +1276,10 @@ bool DagCache::init_db() {
     if (cache_db_ && cache_db_->is_open()) {
         db_initialized_ = ensure_balance_cache_schema() && ensure_contract_catalog_schema()
                           && ensure_token_migration_schema() && ensure_token_index_schema();
-        if (db_initialized_)
+        if (db_initialized_) {
             load_token_imports();
+            db_initialized_ = restore_base();
+        }
         return db_initialized_;
     }
 
@@ -1359,7 +1362,32 @@ bool DagCache::reset_db(std::source_location caller) {
         projected_imports_.clear();
     }
     legacy_tokens_.clear();
+    return restore_base();
+}
+
+// The sections before the base are not here: without its balances the next pass would sum the rest from zero
+bool DagCache::restore_base() {
+    if (dag == nullptr || !dag->base().has_value() || cached_section_ >= SectionId(dag->base().value().section)) {
+        return true;
+    }
+    const auto accounts = ExtraChain::Consensus::unpack_balances(dag->base().value().accounts);
+    if (!accounts.has_value() || !adopt_base(accounts.value().first, SectionId(dag->base().value().section))) {
+        eCritical("[DagCache] The balances at section {}, where this chain begins, cannot be restored",
+                  dag->base().value().section);
+        return false;
+    }
+    eInfo("[DagCache] Balances go on from section {}, where this chain begins", dag->base().value().section);
     return true;
+}
+
+bool DagCache::adopt_base(const Balances& balances, const SectionId& section_id) {
+    std::lock_guard lock(mutex_);
+    if (!write_cached_balances(balances, section_id)) {
+        return false;
+    }
+    contract_catalog_scanned_ = true;
+    return mark_contract_catalog_follows_cache() && mark_token_migrations_follow_cache()
+           && mark_legacy_tokens_follow_cache();
 }
 
 bool DagCache::ensure_balance_cache_schema() {
