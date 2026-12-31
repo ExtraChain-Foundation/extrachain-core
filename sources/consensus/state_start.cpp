@@ -170,6 +170,7 @@ namespace ExtraChain::Consensus {
         for (auto oldest = states.begin(); states.size() > std::max(KeptStates, kept_epochs().value_or(0) + 1);
              oldest      = states.erase(oldest))
             std::filesystem::remove(oldest->second, error);
+        index_base_states();
         if (kept_epochs().has_value() && epoch > kept_epochs().value())
             drop_old_history(epoch - kept_epochs().value());
     }
@@ -210,38 +211,65 @@ namespace ExtraChain::Consensus {
               archives);
     }
 
+    // Hashed once: two peers that ask for two states in turn would make this node read and hash both again and
+    // again
+    void ConsensusService::index_base_states() {
+        const auto stored = stored_states(directory_);
+        for (const auto& [epoch, path] : stored) {
+            {
+                std::lock_guard lock(served_states_mutex_);
+                if (served_states_.contains(epoch))
+                    continue;
+            }
+            const auto bytes = FileIo::read_all(path);
+            if (!bytes.has_value() || bytes.value().empty())
+                continue;
+            const ServedState state { .size = bytes.value().size(), .hash = Utils::calculate_hash(bytes.value()) };
+            std::lock_guard   lock(served_states_mutex_);
+            served_states_.insert_or_assign(epoch, state);
+        }
+        std::lock_guard lock(served_states_mutex_);
+        std::erase_if(served_states_, [&](const auto& entry) {
+            return !stored.contains(entry.first);
+        });
+    }
+
     void ConsensusService::receive_base_state_request(const BaseStateRequest& request,
                                                       const Responder&        responder,
                                                       std::string_view        peer_identifier) {
-        std::lock_guard lock(mutex_);
-        if (!may_ask(peer_identifier, 1) || !consensus_ || request.protocol_version != ProtocolVersion
-            || request.network_id != consensus_->start().network_id
-            || request.start_document_hash != hash_start_document(consensus_->start()))
-            return;
+        {
+            std::lock_guard lock(mutex_);
+            if (!may_ask(peer_identifier, 1) || !consensus_ || request.protocol_version != ProtocolVersion
+                || request.network_id != consensus_->start().network_id
+                || request.start_document_hash != hash_start_document(consensus_->start()))
+                return;
+        }
+        // An answer without bytes: this node does not have the state, so the other one asks elsewhere at once
         BaseStateChunk answer {
             .network_id          = request.network_id,
             .start_document_hash = request.start_document_hash,
             .epoch               = request.epoch,
             .offset              = request.offset,
         };
-        const auto states = stored_states(directory_);
-        const auto held =
-            request.epoch == 0 && !states.empty() ? std::prev(states.end()) : states.find(request.epoch);
-        // An answer without bytes: this node does not have the state, so the other one asks elsewhere at once
-        if (held != states.end()) {
-            if (served_state_epoch_ != held->first) {
-                const auto bytes = FileIo::read_all(held->second);
-                if (!bytes.has_value() || bytes.value().empty())
-                    return;
-                served_state_       = bytes.value();
-                served_state_epoch_ = held->first;
-                served_state_hash_  = Utils::calculate_hash(served_state_);
+        {
+            std::lock_guard lock(served_states_mutex_);
+            const auto      held = request.epoch == 0 && !served_states_.empty() ? std::prev(served_states_.end())
+                                                                                 : served_states_.find(request.epoch);
+            if (held != served_states_.end()) {
+                answer.epoch = held->first;
+                answer.size  = held->second.size;
+                answer.hash  = held->second.hash;
             }
-            answer.epoch = held->first;
-            answer.size  = served_state_.size();
-            answer.hash  = served_state_hash_;
-            if (request.offset < answer.size && request.offset % BaseStateChunkBytes == 0)
-                answer.bytes = served_state_.substr(static_cast<std::size_t>(request.offset), BaseStateChunkBytes);
+        }
+        if (request.offset < answer.size && request.offset % BaseStateChunkBytes == 0) {
+            std::ifstream file(state_path(directory_, answer.epoch), std::ios::binary);
+            std::string   bytes(static_cast<std::size_t>(
+                                  std::min(BaseStateChunkBytes, answer.size - request.offset)),
+                              '\0');
+            file.seekg(static_cast<std::streamoff>(request.offset));
+            if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+                return;
+            answer.bytes = std::move(bytes);
         }
         responder.send_response(answer,
                                 MessageType::ConsensusBaseStateChunk,

@@ -468,6 +468,9 @@ namespace ExtraChain::Consensus {
             request_offered_relays();
         });
         start_storage_work();
+        node_.post_storage([this] {
+            index_base_states();
+        });
         connections_.emplace_back(node_.network()->socket_activated_event().subscribe(
             [this](const std::string&, const std::string& identifier) {
                 peer_connected(identifier);

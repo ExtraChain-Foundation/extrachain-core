@@ -541,9 +541,14 @@ namespace ExtraChain::Consensus {
         std::optional<StateStart>  state_start_;
         std::shared_ptr<Core::DeadlineTask> state_start_task_;
         bool                       state_start_over_ = false;
-        std::string                served_state_;
-        std::string                served_state_hash_;
-        std::uint64_t              served_state_epoch_ = 0;
+        // The states on the disk that peers may ask for, by epoch
+        struct ServedState {
+            std::uint64_t size = 0;
+            std::string   hash;
+        };
+        std::mutex                           served_states_mutex_;
+        std::map<std::uint64_t, ServedState> served_states_;
+        void                                 index_base_states();
         // What the state after the last block of an epoch is made of
         struct EndedState {
             StartDocumentV1 document;
