@@ -337,6 +337,7 @@ cleanup() {
         for pid in "${PIDS[@]}"; do
             kill -0 "$pid" 2>/dev/null && alive=1
         done
+        for f in "$BARRIER"/pid-*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && alive=1; done
         [ "$alive" -eq 1 ] && sleep 1
     done
     for f in "$BARRIER"/pid-*; do [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null; done
