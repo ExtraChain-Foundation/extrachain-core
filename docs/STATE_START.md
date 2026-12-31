@@ -89,7 +89,7 @@ of each old epoch before its blocks go (`consensus/thin/epoch-<N>.thin`, `header
 | One mining period of each six epochs, whole: the settlement and the proofs it paid for | They are checked again. A hash of a later block chooses the period, so nobody knows it while the proofs are made |
 | The count of what is only summed up, and a hash of its hashes | Two nodes have the same bytes |
 
-Storage proofs, settlements, presence messages, answers of the storage checks and refused requests are only in the sums.
+Storage proofs, settlements, presence messages, answers of the storage checks and refused mining requests are only in the sums.
 The end of each epoch is in the epoch history already, with the signatures of its participants and the root of all
 balances.
 

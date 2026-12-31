@@ -77,6 +77,9 @@ namespace ExtraChain::Consensus {
                     balances[{ account, ActorId {} }] += amount;
                 return true;
             }
+            // The wallet shows a refused transfer; it moved nothing
+            if (is_rejection(transaction.type()))
+                return true;
             if (!transaction.receiver().is_zero())
                 balances[{ transaction.receiver(), transaction.token() }] += transaction.amount();
             if (!transaction.sender().is_zero())
@@ -253,8 +256,6 @@ namespace ExtraChain::Consensus {
         case TransactionType::StorageProof:
         case TransactionType::MiningSettlement:
         case TransactionType::IntentCancel:
-        case TransactionType::ContractRejected:
-        case TransactionType::TransferRejected:
         case TransactionType::MiningRejected:
             return true;
         case TransactionType::StakeRequest: {

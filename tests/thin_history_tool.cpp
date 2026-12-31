@@ -673,7 +673,7 @@ namespace {
         read_table(home / "dag" / "cache" / "ChainIndex.db",
                    "SELECT t.section, hex(s.actor), hex(r.actor), t.type, t.timestamp, t.amount FROM tx_index t "
                    "JOIN actors s ON "
-                   "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type = 1 AND t.section >= "
+                   "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type NOT IN (4, 6, 13, 14, 15, 16, 17, 19, 20, 22) AND t.section >= "
                        + std::to_string(first),
                    [&](sqlite3_stmt* statement) {
                        std::string row;
