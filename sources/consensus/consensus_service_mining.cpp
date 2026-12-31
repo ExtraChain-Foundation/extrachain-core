@@ -664,9 +664,11 @@ namespace ExtraChain::Consensus {
         // The snapshot grows to megabytes and was rewritten durably at every height. A full DAG replays
         // the heights after an older snapshot on start, so write it when a payout changes it and
         // every MiningSnapshotHeights otherwise. A light node cannot rebuild batches and writes each one.
+        // Behind the network the payouts come many a second, and each file waited for the disk: a tenth of a catch-up
         const bool due = node_.dag()->mode() != DagMode::Full
                          || proposal.header.height % MiningSnapshotHeights == 0
-                         || snapshot.state.minted_units != finalized_mining_.value().state.minted_units;
+                         || (snapshot.state.minted_units != finalized_mining_.value().state.minted_units
+                             && !catching_up());
         if (due) {
             const auto bytes = MessagePack::serialize(snapshot);
             if (bytes.size() > MaximumMiningSnapshotBytes
