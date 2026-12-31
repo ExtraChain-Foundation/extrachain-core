@@ -571,6 +571,16 @@ namespace ExtraChain::Consensus {
         return start.value().network_id;
     }
 
+    std::uint64_t ShadowConsensus::epochs_behind(const std::filesystem::path& directory, std::uint64_t now_ms) {
+        const auto history = EpochHistory::load(directory / EpochHistoryFile);
+        if (!history.has_value())
+            return 0;
+        const auto& current  = history.value().current();
+        const auto  duration = current.validators.epoch_duration_ms;
+        const auto  began    = current.bootstrap.start_time_ms;
+        return duration == 0 || now_ms <= began ? 0 : (now_ms - began) / duration;
+    }
+
     bool ShadowConsensus::has_history(const std::filesystem::path& directory) {
         std::error_code error;
         return std::filesystem::exists(directory / EpochHistoryFile, error) || error;
@@ -588,6 +598,18 @@ namespace ExtraChain::Consensus {
         std::filesystem::remove(directory / StagedHistoryFile, error);
         if (error)
             return std::unexpected(ConsensusError::StorageFailure);
+        // A node that was away goes on from the epochs it checked itself
+        if (has_history(directory)) {
+            const auto mark = FileIo::read_all(directory / CheckedHistoryFile);
+            std::filesystem::copy_file(directory / EpochHistoryFile, directory / StagedHistoryFile, error);
+            if (error)
+                return std::unexpected(ConsensusError::StorageFailure);
+            auto       own     = EpochHistory::load(directory / StagedHistoryFile);
+            const bool checked = own.has_value()
+                                 && ((mark.has_value() && mark.value() == own.value().hash())
+                                     || verify_history(start, own.value()).has_value());
+            return checked ? std::move(own) : std::unexpected(ConsensusError::InvalidEpoch);
+        }
         return EpochHistory(directory / StagedHistoryFile,
                             EpochStartV1 {
                                 .validators      = sets.value().first,
@@ -612,11 +634,14 @@ namespace ExtraChain::Consensus {
 
     std::expected<void, ConsensusError> ShadowConsensus::adopt_history(const std::filesystem::path& directory,
                                                                        std::uint64_t                began_ms) {
-        if (has_history(directory))
-            return std::unexpected(ConsensusError::InvalidEpoch);
         const auto history = EpochHistory::load(directory / StagedHistoryFile);
         if (!history.has_value())
             return std::unexpected(history.error());
+        if (has_history(directory)) {
+            const auto own = EpochHistory::load(directory / EpochHistoryFile);
+            if (!own.has_value() || own.value().current().validators.epoch >= history.value().current().validators.epoch)
+                return std::unexpected(ConsensusError::InvalidEpoch);
+        }
         const auto identity = read_identity(directory);
         if (!identity.has_value())
             return std::unexpected(identity.error());
@@ -630,7 +655,7 @@ namespace ExtraChain::Consensus {
             return std::unexpected(ConsensusError::StorageFailure);
 #endif
         mark_checked(directory, history.value());
-        // The last step: a stop before it leaves a folder without a history, and the state start begins again
+        // The last step: a stop before it leaves the folder at its old epoch, and the state start begins again
         std::error_code error;
         std::filesystem::rename(directory / StagedHistoryFile, directory / EpochHistoryFile, error);
         if (error)

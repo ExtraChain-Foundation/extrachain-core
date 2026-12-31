@@ -33,12 +33,14 @@
 // more.
 namespace ExtraChain::Consensus {
     namespace {
-        constexpr std::string_view StatePrefix        = "base-state-";
-        constexpr std::string_view StateSuffix        = ".msgpack";
-        constexpr std::uint64_t    KeptStates         = 3;
-        constexpr auto             AnswerTime         = std::chrono::seconds(5);
-        constexpr unsigned         MaximumAttempts    = 5;
-        constexpr unsigned         MaximumSilentTurns = 2;
+        constexpr std::string_view StatePrefix     = "base-state-";
+        constexpr std::string_view StateSuffix     = ".msgpack";
+        constexpr std::uint64_t    KeptStates      = 3;
+        constexpr auto             AnswerTime      = std::chrono::seconds(5);
+        constexpr unsigned         MaximumAttempts = 5;
+        // Fewer epochs are here faster block by block
+        constexpr std::uint64_t EpochsWorthReplay  = 6;
+        constexpr unsigned      MaximumSilentTurns = 2;
 
         std::optional<std::uint64_t> number_of(const char* text) {
             if (text == nullptr)
@@ -283,10 +285,18 @@ namespace ExtraChain::Consensus {
         std::lock_guard lock(mutex_);
         if (state_start_.has_value())
             return true;
-        if (state_start_over_ || consensus_ || node_.dag()->mode() != DagMode::Full
-            || ShadowConsensus::has_history(directory_)
-            || (!node_.dag()->base().has_value() && node_.dag()->current_section() > SectionId(0)))
+        if (state_start_over_ || consensus_ || node_.dag()->mode() != DagMode::Full)
             return false;
+        const auto now   = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                        std::chrono::system_clock::now().time_since_epoch())
+                                                        .count());
+        const bool known = ShadowConsensus::has_history(directory_);
+        // A node that was away for long takes the state as well: it replayed 70 hours of the network in an hour
+        if (known ? ShadowConsensus::epochs_behind(directory_, now) < EpochsWorthReplay
+                  : !node_.dag()->base().has_value() && node_.dag()->current_section() > SectionId(0)) {
+            state_start_over_ = known;
+            return false;
+        }
         auto network = node_.network_id();
         if (network.is_zero()) {
             const auto installed = ShadowConsensus::installed_network(directory_);
@@ -302,19 +312,22 @@ namespace ExtraChain::Consensus {
             state_start_over_ = true;
             return false;
         }
-        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::system_clock::now().time_since_epoch())
-                             .count();
         auto hash = hash_start_document(document.value());
         state_start_.emplace(StateStart {
             .document = std::move(document.value()),
             .hash     = std::move(hash),
             .history  = std::move(history.value()),
             // Block times may run ahead of this clock by the allowed drift
-            .began_ms = static_cast<std::uint64_t>(now) + 2 * MaximumBlockClockDriftMs,
+            .began_ms = now + 2 * MaximumBlockClockDriftMs,
             .began    = std::chrono::steady_clock::now(),
         });
-        eInfo("[Shadow] This node begins with the signed state of the network, without the blocks before it");
+        if (known) {
+            state_start_.value().own_epoch = state_start_.value().history.current().validators.epoch;
+            eInfo("[Shadow] This node was away since epoch {}: it goes on from the signed state of the network",
+                  state_start_.value().own_epoch);
+        } else {
+            eInfo("[Shadow] This node begins with the signed state of the network, without the blocks before it");
+        }
         return true;
     }
 
@@ -444,10 +457,12 @@ namespace ExtraChain::Consensus {
             if (start.confirmed.size() >= 2)
                 start.history_done = true;
         }
-        if (start.history_done && start.history.size() < 2) {
-            eInfo(
-                "[Shadow] The first epoch of the network is not over: this node takes the chain from its "
-                "beginning");
+        if (start.history_done
+            && (start.history.size() < 2
+                || (start.own_epoch != 0
+                    && start.history.current().validators.epoch < start.own_epoch + EpochsWorthReplay))) {
+            eInfo("[Shadow] The network is in epoch {}: this node takes its blocks",
+                  start.history.current().validators.epoch);
             state_start_.reset();
             state_start_over_ = true;
             return;

@@ -948,8 +948,8 @@ std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consens
     if (!accounts.has_value())
         return std::unexpected("the balances have no packed form");
     std::unique_lock<std::recursive_mutex> save_lock(save_mutex_);
-    if (current_section_.load() > SectionId(0) && !base_.has_value())
-        return std::unexpected("this node has a chain already");
+    if (current_section_.load() > last)
+        return std::unexpected("this node has a longer chain already");
     // The marker first: a stop after it leaves a node that knows it has no older sections, and begins again
     Base base { .section = header.dag_section, .control = header.section_root, .accounts = accounts.value() };
     if (!FileIo::write_atomic(ChainConst::DAG_BASE_PATH, MessagePack::serialize(base)).has_value())

@@ -521,6 +521,8 @@ namespace ExtraChain::Consensus {
             std::string                           hash;
             EpochHistory                          history;
             std::uint64_t                         began_ms = 0;
+            // The last epoch of a node that was away, zero for a new one
+            std::uint64_t                         own_epoch = 0;
             std::chrono::steady_clock::time_point began;
             bool                                  history_done = false;
             BaseStateDownload                     download {};

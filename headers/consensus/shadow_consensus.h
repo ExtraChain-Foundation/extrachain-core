@@ -75,8 +75,9 @@ namespace ExtraChain::Consensus {
         // begin later
         static std::expected<void, ConsensusError> adopt_history(const std::filesystem::path& directory,
                                                                  std::uint64_t                began_ms);
-        // True while the folder has no history of its own
-        [[nodiscard]] static bool has_history(const std::filesystem::path& directory);
+        [[nodiscard]] static bool          has_history(const std::filesystem::path& directory);
+        // How many epochs the network may have finished since the last one here, by this clock
+        [[nodiscard]] static std::uint64_t epochs_behind(const std::filesystem::path& directory, std::uint64_t now_ms);
         // A pinned start whose network and commitment match any existing profile state.
         static std::expected<StartDocumentV1, ConsensusError> pinned_profile_start(
             const std::filesystem::path& directory, const ActorId& network_id);
