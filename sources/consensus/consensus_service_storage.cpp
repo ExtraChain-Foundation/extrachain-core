@@ -138,6 +138,8 @@ namespace ExtraChain::Consensus {
         std::uint64_t                     packed         = 0;
         bool                              packing        = false;
         bool                              stopping       = false;
+        // Ends the unit in work: a check takes ten seconds, and the stop of a node waited for it
+        std::atomic_bool                  stop_unit { false };
         std::unique_ptr<Packing::Engine>  engine;
         std::thread                       thread;
 
@@ -150,6 +152,7 @@ namespace ExtraChain::Consensus {
                 std::lock_guard lock(mutex);
                 stopping = true;
             }
+            stop_unit.store(true, std::memory_order_relaxed);
             wake.notify_all();
             if (thread.joinable())
                 thread.join();
@@ -300,7 +303,10 @@ namespace ExtraChain::Consensus {
                 if (engine_ptr == nullptr)
                     break;
                 const auto started = std::chrono::steady_clock::now();
-                const auto unit    = engine_ptr->unit(key.lanes, key.programs, key.network, key.participant, count);
+                const auto unit =
+                    engine_ptr->unit(key.lanes, key.programs, key.network, key.participant, count, &stop_unit);
+                if (stopped())
+                    return;
                 if (!unit.has_value()) {
                     eWarning("[Storage] Unit {} was not packed: {}", count, unit.error());
                     break;
@@ -348,7 +354,10 @@ namespace ExtraChain::Consensus {
                                                check.key.programs,
                                                check.key.network,
                                                check.key.participant,
-                                               check.target.unit);
+                                               check.target.unit,
+                                               &stop_unit);
+            if (stopped())
+                return;
             if (!unit.has_value()) {
                 eWarning("[Storage] The check of {} in round {} has no result: {}",
                          check.participant.to_string(),
@@ -611,11 +620,12 @@ namespace ExtraChain::Consensus {
                 unsent.push_back(std::move(result));
                 continue;
             }
-            // This computer slept through the rounds that take the result
-            if (sent.error() == ConsensusError::InvalidHeight) {
-                eLog("[Storage] The check of {} in round {} came too late",
+            // This computer slept through the rounds that take the result, or it sent the same one before a crash
+            if (sent.error() == ConsensusError::InvalidHeight || sent.error() == ConsensusError::InvalidIntent) {
+                eLog("[Storage] The check of {} in round {} came too late or again: {}",
                      result.participant.to_string(),
-                     result.round);
+                     result.round,
+                     std::to_underlying(sent.error()));
                 continue;
             }
             eWarning("[Storage] The check of {} in round {} was not sent: {}",

@@ -126,11 +126,12 @@ namespace ExtraChain::Consensus::Packing {
         return engine;
     }
 
-    std::expected<std::string, std::string> Engine::unit(std::uint32_t    lanes,
-                                                         std::uint32_t    programs,
-                                                         std::string_view network,
-                                                         std::string_view participant,
-                                                         std::uint64_t    index) const {
+    std::expected<std::string, std::string> Engine::unit(std::uint32_t           lanes,
+                                                         std::uint32_t           programs,
+                                                         std::string_view        network,
+                                                         std::string_view        participant,
+                                                         std::uint64_t           index,
+                                                         const std::atomic_bool* stop) const {
         if (lanes == 0 || programs == 0)
             return std::unexpected("packing needs at least one lane and one program");
 
@@ -166,6 +167,8 @@ namespace ExtraChain::Consensus::Packing {
             alignas(16) Seed seed = seeds.back();
             vms.front()->resetRoundingMode();
             for (std::uint32_t program = 0; program < programs; ++program) {
+                if (stop != nullptr && stop->load(std::memory_order_relaxed))
+                    return std::unexpected("stopped");
                 auto& vm = vms[program % lanes];
                 vm->run(seed.words);
                 blake2b(seed.words,
@@ -207,7 +210,8 @@ namespace ExtraChain::Consensus::Packing {
                                                          std::uint32_t,
                                                          std::string_view,
                                                          std::string_view,
-                                                         std::uint64_t) const {
+                                                         std::uint64_t,
+                                                         const std::atomic_bool*) const {
         return std::unexpected("storage packing is not in this build");
     }
 } // namespace ExtraChain::Consensus::Packing

@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -49,11 +50,12 @@ namespace ExtraChain::Consensus::Packing {
         Engine& operator=(const Engine&) = delete;
 
         // The bytes of one unit: lanes * LaneBytes.
-        std::expected<std::string, std::string> unit(std::uint32_t    lanes,
-                                                     std::uint32_t    programs,
-                                                     std::string_view network,
-                                                     std::string_view participant,
-                                                     std::uint64_t    index) const;
+        std::expected<std::string, std::string> unit(std::uint32_t           lanes,
+                                                     std::uint32_t           programs,
+                                                     std::string_view        network,
+                                                     std::string_view        participant,
+                                                     std::uint64_t           index,
+                                                     const std::atomic_bool* stop = nullptr) const;
 
     private:
         struct State;

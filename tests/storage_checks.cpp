@@ -10,6 +10,7 @@
 #include "../sources/consensus/storage_readiness.h"
 #include "../sources/consensus/storage_request_schedule.h"
 
+#include <thread>
 #include <sodium.h>
 
 using namespace ExtraChain;
@@ -130,6 +131,12 @@ int main() {
         TEST_REQUIRE(!declaration.deferred());
         TEST_REQUIRE(!declaration.ready(retry + 10s, declaration_interval, true, false));
         TEST_REQUIRE(declaration.ready(retry + declaration_interval, declaration_interval, true, false));
+
+        // The own transfers of the account fill its part of the pool: a block makes room in a second or two
+        const std::expected<std::string, ConsensusError> full = std::unexpected(ConsensusError::PoolFull);
+        activity.record_attempt(retry, full, false);
+        TEST_REQUIRE(activity.deferred());
+        TEST_REQUIRE(activity.ready(retry + 1s, activity_interval, false, false));
     }
 
     TEST_REQUIRE(sodium_init() >= 0);
@@ -147,6 +154,17 @@ int main() {
         TEST_REQUIRE(first != packer.unit(2, 3, "other", "participant", 0).value());
         TEST_REQUIRE(first != packer.unit(2, 4, "network", "participant", 0).value());
         TEST_REQUIRE(!packer.unit(0, 3, "network", "participant", 0).has_value());
+        // A stop ends a unit in work: this one would take minutes
+        {
+            std::atomic_bool stop { false };
+            std::jthread     stopper([&stop] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                stop = true;
+            });
+            const auto       begun = std::chrono::steady_clock::now();
+            TEST_REQUIRE(!packer.unit(2, 100'000, "network", "participant", 0, &stop).has_value());
+            TEST_REQUIRE(std::chrono::steady_clock::now() - begun < std::chrono::seconds(20));
+        }
         // A checker in the fast mode (the 288 MiB dataset) makes the same bytes as a packer in the light mode
         auto fast = Packing::Engine::create(Packing::Mode::Fast, 2);
         TEST_REQUIRE_MESSAGE(fast.has_value(), fast.has_value() ? "" : fast.error());
