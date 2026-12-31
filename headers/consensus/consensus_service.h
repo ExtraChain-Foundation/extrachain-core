@@ -49,6 +49,8 @@ namespace ExtraChain::Core {
 }
 
 namespace ExtraChain::Consensus {
+    struct ThinEpochV1;
+
 
     // A full page that continues our finalized height: the height to ask the next page from before
     // this one is applied, so the reply travels while the page is validated.
@@ -593,6 +595,10 @@ namespace ExtraChain::Consensus {
         void                      store_base_state(EndedState& ended);
         [[nodiscard]] GenesisCheck genesis_check() const;
         void                       drop_old_history(std::uint64_t epoch);
+        // The records that stay of the blocks that go, see thin_store.cpp
+        [[nodiscard]] std::filesystem::path thin_folder() const;
+        bool                                store_thin_record(const ThinEpochV1& record);
+        bool                                thin_history_to(std::uint64_t until);
         void                       ask_for_state();
         void                       refuse_state_peer(std::string_view reason);
         // For the rest of this state start: its answer was false, not late

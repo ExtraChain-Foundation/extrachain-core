@@ -2,6 +2,7 @@
 //   extrachain-thin-history make <public-data of a stopped node> <start document> <folder>
 //   extrachain-thin-history check <folder>
 // `check` reads the folder only: the start document, the epoch history, the state at the start and the records.
+// The consensus folder of a node that thins its history is such a folder.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -29,15 +30,10 @@ namespace fs = std::filesystem;
 using namespace ExtraChain::Consensus;
 
 namespace {
-    constexpr const char* StateName = "state-before.msgpack";
 
     int fail(const std::string& text) {
         std::printf("FAIL: %s\n", text.c_str());
         return 1;
-    }
-
-    std::string record_name(std::uint64_t epoch) {
-        return "epoch-" + std::to_string(epoch) + ".thin";
     }
 
     struct Key {
@@ -145,7 +141,7 @@ namespace {
             auto section = Json::deserialize<Section>(bytes.value());
             return section.has_value() ? std::optional(std::move(section.value())) : std::nullopt;
         };
-        fs::create_directories(folder);
+        fs::create_directories(folder / ThinFolderName);
         std::vector<ThinEpochV1> records;
         std::uint64_t            plain = 0, stored = 0, samples = 0;
         const auto               began = std::chrono::steady_clock::now();
@@ -163,7 +159,8 @@ namespace {
                             + std::to_string(std::to_underlying(record.error())));
             const auto bytes  = encode_thin_epoch(record.value());
             const auto packed = Compression::compress(bytes.value(), {}, 19);
-            if (!FileIo::write_atomic(folder / record_name(epoch), packed.value()).has_value())
+            if (!FileIo::write_atomic(folder / ThinFolderName / thin_record_name(epoch), packed.value())
+                     .has_value())
                 return fail("cannot write");
             plain += bytes.value().size();
             stored += packed.value().size();
@@ -185,7 +182,8 @@ namespace {
             before.has_value() ? pack_balances(before.value().balances, before.value().nonces) : std::nullopt;
         if (!state.has_value())
             return fail("the state before the records cannot be made");
-        FileIo::write_atomic(folder / StateName, std::string(state.value().begin(), state.value().end()));
+        FileIo::write_atomic(folder / ThinFolderName / ThinOriginName,
+                             std::string(state.value().begin(), state.value().end()));
         fs::copy_file(document_path, folder / "start.msgpack", fs::copy_options::overwrite_existing);
         fs::copy_file(home / "consensus" / "epoch-history.msgpack",
                       folder / "epoch-history.msgpack",
@@ -206,7 +204,7 @@ namespace {
         const auto document =
             MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(folder / "start.msgpack").value_or(""));
         const auto starts      = read_starts(folder / "epoch-history.msgpack");
-        const auto state_bytes = FileIo::read_all(folder / StateName);
+        const auto state_bytes = FileIo::read_all(folder / ThinFolderName / ThinOriginName);
         if (!document.has_value() || !starts.has_value() || !state_bytes.has_value())
             return fail("the folder has no start document, epoch history or state");
         std::printf("start document %s\n", hash_start_document(document.value()).c_str());
@@ -222,7 +220,7 @@ namespace {
         std::uint64_t epoch = 1;
         for (; epoch < starts->all.size(); ++epoch) {
             const auto& start = starts->of(epoch + 1);
-            const auto  file  = FileIo::read_all(folder / record_name(epoch));
+            const auto  file  = FileIo::read_all(folder / ThinFolderName / thin_record_name(epoch));
             if (!file.has_value())
                 break;
             const auto plain  = Compression::decompress(file.value());
@@ -263,13 +261,13 @@ namespace {
         const auto document =
             MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(folder / "start.msgpack").value_or(""));
         const auto starts = read_starts(folder / "epoch-history.msgpack");
-        const auto bytes  = FileIo::read_all(folder / StateName).value_or("");
+        const auto bytes  = FileIo::read_all(folder / ThinFolderName / ThinOriginName).value_or("");
         const auto before =
             unpack_balances(std::vector<std::uint8_t>(bytes.begin(), bytes.end()), MaximumBaseStateAccounts);
         auto                     light = LightClientVerifier::bootstrap(document.value());
         std::vector<ThinEpochV1> records;
         for (std::uint64_t epoch = 1; epoch < starts->all.size(); ++epoch) {
-            const auto file = FileIo::read_all(folder / record_name(epoch));
+            const auto file = FileIo::read_all(folder / ThinFolderName / thin_record_name(epoch));
             if (!file.has_value())
                 break;
             records.push_back(decode_thin_epoch(Compression::decompress(file.value()).value()).value());

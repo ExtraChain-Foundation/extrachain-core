@@ -416,8 +416,7 @@ namespace ExtraChain::Consensus {
             } else {
                 const auto number = request_number(transaction);
                 if (!number.has_value() || number.value().first != transaction.sender()
-                    || transaction.hash() != transaction.calculate_hash()
-                    || !signed_by_account(transaction, keys))
+                    || transaction.hash() != transaction.calculate_hash() || !signed_by_account(transaction, keys))
                     return std::unexpected(ConsensusError::InvalidSignature);
                 auto& known = next.nonces[transaction.sender()];
                 if (number.value().second <= known)
@@ -460,6 +459,10 @@ namespace ExtraChain::Consensus {
         next.summed += record.summed;
         state = std::move(next);
         return {};
+    }
+
+    std::string thin_record_name(std::uint64_t epoch) {
+        return fmt::format("epoch-{}.thin", epoch);
     }
 
     std::expected<std::string, ConsensusError> encode_thin_epoch(const ThinEpochV1& record) {

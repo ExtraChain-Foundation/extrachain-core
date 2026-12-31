@@ -29,6 +29,9 @@ namespace ExtraChain::Consensus {
     inline constexpr std::size_t MaximumThinEpochBytes = 128 * 1024 * 1024;
     // Of so many epochs one mining period stays whole
     inline constexpr std::uint64_t ThinSampleEpochs = 6;
+    inline constexpr const char*   ThinFolderName   = "thin";
+    // Balances and request numbers before the first record, as pack_balances writes them
+    inline constexpr const char* ThinOriginName = "state-before.msgpack";
 
     // What stays of the blocks of an old epoch. Storage proofs are 99 % of the blocks and move no coin: they are
     // summed up to what each account got and the number of its last request. Everything that an account signed and
@@ -120,6 +123,7 @@ namespace ExtraChain::Consensus {
         AccountBalances                 balances,
         AccountNonces                   nonces);
 
+    EXTRACHAIN_EXPORT std::string thin_record_name(std::uint64_t epoch);
     EXTRACHAIN_EXPORT std::expected<std::string, ConsensusError> encode_thin_epoch(const ThinEpochV1& record);
     EXTRACHAIN_EXPORT std::expected<ThinEpochV1, ConsensusError> decode_thin_epoch(std::string_view bytes);
 } // namespace ExtraChain::Consensus

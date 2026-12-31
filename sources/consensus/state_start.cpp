@@ -182,7 +182,8 @@ namespace ExtraChain::Consensus {
                   .count());
         auto            states = stored_states(directory_);
         std::error_code error;
-        for (auto oldest = states.begin(); states.size() > std::max(KeptStates, kept_epochs().value_or(0) + 1);
+        // The record of an epoch goes from the state before it to the one after it, and the blocks go after that
+        for (auto oldest = states.begin(); states.size() > std::max(KeptStates, kept_epochs().value_or(0) + 2);
              oldest      = states.erase(oldest))
             std::filesystem::remove(oldest->second, error);
         index_base_states();
@@ -196,6 +197,8 @@ namespace ExtraChain::Consensus {
         const auto state = bytes.has_value() ? decode_base_state(bytes.value())
                                              : std::unexpected(ConsensusError::StorageUnavailable);
         if (!state.has_value())
+            return;
+        if (!thin_history_to(epoch))
             return;
         const auto section = state.value().last_batch.manifest.last_section;
         const auto control = node_.dag()->read_control(SectionId(section));
