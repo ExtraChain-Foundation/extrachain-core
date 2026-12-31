@@ -599,14 +599,23 @@ namespace ExtraChain::Consensus {
                                                      Utils::to_base64(MessagePack::serialize(attestation)));
             if (sent.has_value())
                 continue;
-            // A node that just started has no state for the request yet: the result waits for it two minutes
-            // instead of being lost with a warning
-            if ((sent.error() == ConsensusError::DataUnavailable || sent.error() == ConsensusError::NotReady)
+            // A node that just started has no state for the request yet, and the own transfers of an account that
+            // sends much fill its part of the pool: the result waits two minutes instead of being lost with a
+            // warning
+            if ((sent.error() == ConsensusError::DataUnavailable || sent.error() == ConsensusError::NotReady
+                 || sent.error() == ConsensusError::PoolFull)
                 && (result.unsent_since == std::chrono::steady_clock::time_point {}
                     || steady - result.unsent_since < std::chrono::minutes(2))) {
                 if (result.unsent_since == std::chrono::steady_clock::time_point {})
                     result.unsent_since = steady;
                 unsent.push_back(std::move(result));
+                continue;
+            }
+            // This computer slept through the rounds that take the result
+            if (sent.error() == ConsensusError::InvalidHeight) {
+                eLog("[Storage] The check of {} in round {} came too late",
+                     result.participant.to_string(),
+                     result.round);
                 continue;
             }
             eWarning("[Storage] The check of {} in round {} was not sent: {}",
