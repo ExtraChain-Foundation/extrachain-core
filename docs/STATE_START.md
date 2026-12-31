@@ -10,7 +10,7 @@ few seconds later.
 | Variable | Effect |
 | --- | --- |
 | `EXC_STATE_START=1` | An empty full node begins with the signed state. So does one that is six or more epochs behind, after a peer has shown it those epochs |
-| `EXC_KEEP_EPOCHS=N` | A full node keeps the blocks of the last N epochs (7 at least) and deletes the older ones |
+| `EXC_KEEP_EPOCHS=N` | A full node keeps the blocks of the last N epochs (7 at least). Of the older ones it keeps the thinned records, see below |
 
 ## What is needed from the old blocks
 
@@ -76,6 +76,38 @@ Nine nodes, 20 transfers a second, epochs of two minutes, blocks of seven epochs
 | A node frozen for 15 minutes, seven epochs behind | State 23 s after it woke up, votes again |
 | The state of every epoch on all nine nodes | The same bytes |
 | The audit of all nine nodes after three hours: sections, signatures, controls, and the balances and rewards from the kept state to the tip | No failure |
+
+## The thinned history
+
+Deleting old blocks alone would leave nobody who can check the network from its start. A node therefore writes a record
+of each old epoch before its blocks go (`consensus/thin/epoch-<N>.thin`, `headers/consensus/thin_history.h`):
+
+| Kept | Why |
+| --- | --- |
+| Each transfer, stake request and registration, whole, with the key of its account | An id is the hash of its key, so every signature can be checked |
+| The sum of the rewards of each account, and the number of its last request | With them the balances and numbers meet the signed root at the end of the epoch |
+| One mining period of each six epochs, whole: the settlement and the proofs it paid for | They are checked again. A hash of a later block chooses the period, so nobody knows it while the proofs are made |
+| The count of what is only summed up, and a hash of its hashes | Two nodes have the same bytes |
+
+Storage proofs, settlements, presence messages, answers of the storage checks and refused requests are only in the sums.
+The end of each epoch is in the epoch history already, with the signatures of its participants and the root of all
+balances.
+
+**Checked from the start of the network:** the participants of every epoch, the signature of every request that is kept,
+every balance and request number at the end of every epoch, and that the rewards do not exceed the emission rules.
+**Not checked any more:** that each single old reward was earned; only the whole periods show it.
+
+54 epochs of the test network take 4.6 MB in place of 3.1 GB, and the check from the start document takes 0.5 s. That is
+about 0.75 GB a year plus the transfers: the whole periods 0.53 GB, the epoch history 0.2 GB.
+
+- The record is followed from the signed state before the epoch to the one after it. The blocks go only when it holds.
+- A full node that keeps all blocks makes the records too, so that a new node can ask for them.
+- A new node takes the state first and works. Then it takes the state at the start of the network and the records one by
+  one, and goes with them to its own state. A peer that sends a false one is left. A stop goes on where it ended.
+- An epoch with contracts, tokens or legacy transactions has no record yet and keeps its blocks.
+
+`extrachain-thin-history check <consensus folder>` does this check on any node, `attack <folder>` tries 24 lies against
+its records, and `make <public-data> <start document> <folder>` makes them from a stopped node with all blocks.
 
 ## What it trusts
 

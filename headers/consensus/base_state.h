@@ -85,6 +85,15 @@ namespace ExtraChain::Consensus {
         const EpochStartV1&    start,
         const GenesisCheck&    signed_by_network);
 
+    // Which file of the history a request names
+    enum class HistoryFile : std::uint8_t {
+        State = 0,
+        // The thinned record of an epoch
+        ThinRecord = 1,
+        // Balances and request numbers before the first record; its epoch is zero
+        ThinOrigin = 2,
+    };
+
     // One part of the bytes. The size and the hash name the whole state, so that parts of two states never mix
     struct BaseStateRequest {
         std::uint16_t protocol_version = ProtocolVersion;
@@ -93,8 +102,9 @@ namespace ExtraChain::Consensus {
         // 0: the newest one that the peer holds
         std::uint64_t epoch  = 0;
         std::uint64_t offset = 0;
+        std::uint8_t  file   = 0;
 
-        MSGPACK_DEFINE(protocol_version, network_id, start_document_hash, epoch, offset)
+        MSGPACK_DEFINE(protocol_version, network_id, start_document_hash, epoch, offset, file)
     };
 
     struct BaseStateChunk {
@@ -106,8 +116,9 @@ namespace ExtraChain::Consensus {
         std::uint64_t offset = 0;
         std::string   hash;
         std::string   bytes;
+        std::uint8_t  file = 0;
 
-        MSGPACK_DEFINE(protocol_version, network_id, start_document_hash, epoch, size, offset, hash, bytes)
+        MSGPACK_DEFINE(protocol_version, network_id, start_document_hash, epoch, size, offset, hash, bytes, file)
     };
 
     // Puts the parts of one peer together, in order, and never holds more than it was promised

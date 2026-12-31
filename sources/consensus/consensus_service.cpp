@@ -637,6 +637,7 @@ namespace ExtraChain::Consensus {
         }
         relay_fetch_task_.reset();
         relay_fetches_.clear();
+        stop_thin_fetch();
         if (state_start_task_) {
             state_start_task_->cancel();
         }

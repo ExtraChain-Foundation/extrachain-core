@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <set>
 
 #include <sodium.h>
 #include <sqlite3.h>
@@ -19,6 +21,7 @@
 #include "consensus/base_state.h"
 #include "consensus/epoch_history.h"
 #include "consensus/light_client.h"
+#include "consensus/safety_store.h"
 #include "consensus/thin_history.h"
 #include "network/wire_format.h"
 #include "utils/compression.h"
@@ -73,11 +76,12 @@ namespace {
         [[nodiscard]] const EpochStartV1& of(std::uint64_t epoch) const {
             return all.at(epoch - 1);
         }
-        // The period of the group that stays whole, once the group is over
-        [[nodiscard]] std::uint64_t sample(const StartDocumentV1& document, std::uint64_t epoch) const {
-            const auto first = thin_group(epoch) * ThinSampleEpochs + 1;
-            const auto after = first + ThinSampleEpochs;
-            return after > all.size() ? UINT64_MAX : thin_sample_period(document, of(first), of(after));
+        [[nodiscard]] std::optional<ThinEpochStarts> around(std::uint64_t epoch) const {
+            return thin_epoch_starts(
+                [this](std::uint64_t number) {
+                    return number == 0 || number > all.size() ? std::nullopt : std::optional(of(number));
+                },
+                epoch);
         }
     };
 
@@ -108,12 +112,12 @@ namespace {
                             + " does not hold: " + std::to_string(std::to_underlying(next.error())));
         std::printf("%zu epoch starts hold from the start document\n", starts->all.size());
 
-        // The newest kept state gives the way back to the state before the first record
+        // The oldest kept state gives the way back to the state before the first record
         std::uint64_t newest = 0;
         for (const auto& entry : fs::directory_iterator(home / "consensus")) {
             const auto name = entry.path().filename().string();
             if (name.starts_with("base-state-"))
-                newest = std::max<std::uint64_t>(newest, std::stoull(name.substr(11)));
+                newest = std::min<std::uint64_t>(newest == 0 ? UINT64_MAX : newest, std::stoull(name.substr(11)));
         }
         if (newest < 2 || newest > starts->all.size())
             return fail("no kept state");
@@ -141,19 +145,28 @@ namespace {
             auto section = Json::deserialize<Section>(bytes.value());
             return section.has_value() ? std::optional(std::move(section.value())) : std::nullopt;
         };
+        std::optional<std::pair<std::uint64_t, std::unique_ptr<SafetyStore>>> archive;
+        const auto read_proofs = [&](std::uint64_t epoch, std::uint64_t height, std::size_t limit)
+            -> std::expected<std::vector<FinalityProof>, ConsensusError> {
+            if (!archive || archive->first != epoch) {
+                archive.emplace(epoch,
+                                std::make_unique<SafetyStore>(
+                                    home / "consensus" / ("safety-epoch-" + std::to_string(epoch) + ".sqlite")));
+                if (const auto opened = archive->second->open_past(); !opened.has_value())
+                    return std::unexpected(opened.error());
+            }
+            return archive->second->load_finality_proofs_after(height, limit);
+        };
         fs::create_directories(folder / ThinFolderName);
         std::vector<ThinEpochV1> records;
         std::uint64_t            plain = 0, stored = 0, samples = 0;
         const auto               began = std::chrono::steady_clock::now();
         for (std::uint64_t epoch = 1; epoch < newest; ++epoch) {
-            const auto& start  = starts->of(epoch + 1);
-            const auto  first  = starts->of(epoch).bootstrap.first_dag_section;
-            auto        record = make_thin_epoch(document.value(),
-                                          start,
-                                          first,
-                                          starts->sample(document.value(), epoch),
-                                          read_section,
-                                          std::cref(key));
+            const auto around = starts->around(epoch);
+            if (!around.has_value())
+                return fail("no later epoch chooses the samples of epoch " + std::to_string(epoch));
+            auto record =
+                make_thin_epoch(document.value(), around.value(), read_section, std::cref(key), read_proofs);
             if (!record.has_value())
                 return fail("epoch " + std::to_string(epoch) + ": "
                             + std::to_string(std::to_underlying(record.error())));
@@ -164,17 +177,17 @@ namespace {
                 return fail("cannot write");
             plain += bytes.value().size();
             stored += packed.value().size();
-            samples += record.value().sample.size();
-            if (epoch % 10 == 0 || !record.value().sample.empty())
+            samples += record.value().samples.size();
+            if (epoch % 10 == 0)
                 std::printf("epoch %llu: sections %llu..%llu, %zu whole, %llu summed, sample %zu, %zu bytes\n",
                             static_cast<unsigned long long>(epoch),
                             static_cast<unsigned long long>(record.value().first_section),
                             static_cast<unsigned long long>(record.value().last_section),
                             record.value().transactions.size(),
                             static_cast<unsigned long long>(record.value().summed),
-                            record.value().sample.size(),
+                            record.value().samples.size(),
                             packed.value().size());
-            record.value().sample.clear();
+            record.value().samples.clear();
             records.push_back(std::move(record.value()));
         }
         const auto before = thin_state_before(records, accounts.value().first, accounts.value().second);
@@ -233,8 +246,7 @@ namespace {
             const auto followed = follow_thin_epoch(state,
                                                     record.value(),
                                                     document.value(),
-                                                    start,
-                                                    starts->sample(document.value(), epoch),
+                                                    starts->around(epoch).value(),
                                                     light.value());
             if (!followed.has_value())
                 return fail("epoch " + std::to_string(epoch)
@@ -243,16 +255,28 @@ namespace {
         const auto took =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began);
         std::printf(
-            "PASS: %llu epochs to section %llu in %lld ms: %zu accounts, %llu requests with their signatures, "
-            "%llu summed, rewards %s, whole periods %llu\n",
-            static_cast<unsigned long long>(epoch - 1),
-            static_cast<unsigned long long>(state.section),
-            static_cast<long long>(took.count()),
-            state.balances.size(),
-            static_cast<unsigned long long>(state.transactions),
-            static_cast<unsigned long long>(state.summed),
-            state.rewarded.to_string().c_str(),
-            static_cast<unsigned long long>(state.samples));
+            "PASS: %s\n",
+            fmt::format("{} epochs to section {} in {} ms: {} accounts, {} requests with their signatures, {} "
+                        "summed, rewards {}, {} periods paid, {} within pauses; {} proofs checked, {} chosen in a "
+                        "pause, {} without a reason",
+                        epoch - 1,
+                        state.section,
+                        took.count(),
+                        state.balances.size(),
+                        state.transactions,
+                        state.summed,
+                        state.rewarded.to_string(),
+                        state.periods,
+                        state.skipped,
+                        state.samples,
+                        state.paused,
+                        state.missing)
+                .c_str());
+        for (const auto& [account, count] : state.proven)
+            std::printf("  %s proved its files in %llu of %llu periods\n",
+                        account.to_string().c_str(),
+                        static_cast<unsigned long long>(count),
+                        static_cast<unsigned long long>(state.periods));
         return 0;
     }
 
@@ -286,8 +310,7 @@ namespace {
                 const auto followed = follow_thin_epoch(state,
                                                         chain[index],
                                                         document.value(),
-                                                        starts->of(epoch + 1),
-                                                        starts->sample(document.value(), epoch),
+                                                        starts->around(epoch).value(),
                                                         light.value());
                 if (!followed.has_value())
                     return { epoch, std::to_underlying(followed.error()) };
@@ -303,7 +326,10 @@ namespace {
             return record.transactions.size() > 3;
         });
         const auto sampled  = with([](const auto& record) {
-            return record.sample.size() > 3;
+            return record.samples.size() == ThinSamples && record.proven.size() > 3;
+        });
+        const auto paused   = with([](const auto& record) {
+            return !record.pauses.empty();
         });
         const auto transfer = [&](const ThinEpochV1& record) {
             return static_cast<std::size_t>(std::ranges::find_if(record.transactions,
@@ -316,11 +342,22 @@ namespace {
         };
         if (busy == records.size() || sampled == records.size()
             || transfer(records[busy]) == records[busy].transactions.size())
-            return fail("the records have no transfer or no whole period to try");
+            return fail("the records have no transfer or no sample to try");
         const auto sums = [](ThinEpochV1& record, auto change) {
             auto parts = unpack_balances(record.sums, MaximumBaseStateAccounts).value();
             change(parts.first, parts.second);
             record.sums = pack_balances(parts.first, parts.second).value();
+        };
+        // A clever liar leaves no key of an account that signs nothing any more
+        const auto only_needed = [](ThinEpochV1& record) {
+            std::set<ActorId> signers;
+            for (const auto& transaction : record.transactions)
+                signers.insert(transaction.sender());
+            for (const auto& sample : record.samples)
+                signers.insert(sample.proof.sender());
+            std::erase_if(record.keys, [&](const auto& key) {
+                return !signers.contains(key.first);
+            });
         };
         using Records = std::vector<ThinEpochV1>;
         const std::vector<std::pair<std::string, std::function<void(Records&)>>> lies {
@@ -415,22 +452,87 @@ namespace {
               [&](Records& chain) {
                   chain[busy].keys.pop_back();
               } },
-            { "a proof of the whole period is missing",
+            { "a pause is left out",
               [&](Records& chain) {
-                  chain[sampled].sample.erase(chain[sampled].sample.begin());
+                  chain[paused].pauses.clear();
               } },
-            { "a proof of the whole period stands twice",
+            { "a pause that was not",
               [&](Records& chain) {
-                  chain[sampled].sample.insert(chain[sampled].sample.begin(), chain[sampled].sample.front());
+                  chain[paused + 4].pauses = chain[paused].pauses;
               } },
-            { "the whole period is another one",
+            { "a pause begins earlier",
               [&](Records& chain) {
-                  const auto other = std::ranges::find_if(chain.begin() + static_cast<std::ptrdiff_t>(sampled) + 1,
-                                                          chain.end(),
-                                                          [](const auto& record) {
-                                                              return !record.sample.empty();
-                                                          });
-                  std::swap(chain[sampled].sample, other->sample);
+                  chain[paused].pauses.back().before.batch.parent_time -= 300'000;
+              } },
+            { "something stands before the first block",
+              [&](Records& chain) {
+                  chain.front().pauses.front().before.batch.parent_time = 1;
+              } },
+            { "a pause stands twice",
+              [&](Records& chain) {
+                  chain[paused].pauses.push_back(chain[paused].pauses.back());
+              } },
+            { "one sample more is missing than explained",
+              [&](Records& chain) {
+                  for (std::size_t index = 0; index < 8; ++index) {
+                      chain[index].samples.clear();
+                      only_needed(chain[index]);
+                  }
+              } },
+            { "three samples are left out",
+              [&](Records& chain) {
+                  chain[sampled].samples.clear();
+                  chain[sampled + 1].samples.pop_back();
+                  only_needed(chain[sampled]);
+                  only_needed(chain[sampled + 1]);
+              } },
+            { "one sample of every tenth epoch is left out",
+              [&](Records& chain) {
+                  for (std::size_t index = 4; index < chain.size(); index += 10) {
+                      chain[index].samples.pop_back();
+                      only_needed(chain[index]);
+                  }
+              } },
+            { "both samples of a late epoch are left out",
+              [&](Records& chain) {
+                  chain[chain.size() - 3].samples.clear();
+                  only_needed(chain[chain.size() - 3]);
+              } },
+            { "a sample stands twice",
+              [&](Records& chain) {
+                  chain[sampled].samples.push_back(chain[sampled].samples.back());
+              } },
+            { "the samples change places",
+              [&](Records& chain) {
+                  std::swap(chain[sampled].samples.front(), chain[sampled].samples.back());
+              } },
+            { "a sample of another epoch",
+              [&](Records& chain) {
+                  chain[sampled].samples.front() = chain[sampled + 1].samples.front();
+              } },
+            { "the proof of another account",
+              [&](Records& chain) {
+                  std::swap(chain[sampled].samples.front().proof, chain[sampled].samples.back().proof);
+              } },
+            { "a proof with one byte changed",
+              [&](Records& chain) {
+                  auto& proof           = chain[sampled].samples.front().proof;
+                  auto  meta            = proof.meta().value();
+                  meta[meta.size() / 2] = meta[meta.size() / 2] == 'A' ? 'B' : 'A';
+                  proof.set_meta(meta);
+                  proof.update_hash();
+              } },
+            { "an account proved more often",
+              [&](Records& chain) {
+                  chain[sampled].proven.front().second = chain[sampled].periods + 1;
+              } },
+            { "more periods than the time allows",
+              [&](Records& chain) {
+                  chain[sampled].periods *= 2;
+              } },
+            { "a rewarded account proved nothing",
+              [&](Records& chain) {
+                  chain[sampled].proven.erase(chain[sampled].proven.begin());
               } },
             { "an epoch is missing",
               [&](Records& chain) {

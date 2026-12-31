@@ -187,8 +187,13 @@ namespace ExtraChain::Consensus {
              oldest      = states.erase(oldest))
             std::filesystem::remove(oldest->second, error);
         index_base_states();
-        if (kept_epochs().has_value() && epoch > kept_epochs().value())
-            drop_old_history(epoch - kept_epochs().value());
+        // Every full node makes the records, also one that keeps all blocks: a new node asks for them
+        if (state_start_enabled() || kept_epochs().has_value()) {
+            const auto recent = kept_epochs().value_or(EpochsWorthReplay + 1);
+            if (epoch > recent && thin_history_to(epoch - recent) && kept_epochs().has_value())
+                drop_old_history(epoch - recent);
+            fetch_thin_history();
+        }
     }
 
     // On the storage worker. The node goes on from the state before this epoch, and the blocks before it go
@@ -197,8 +202,6 @@ namespace ExtraChain::Consensus {
         const auto state = bytes.has_value() ? decode_base_state(bytes.value())
                                              : std::unexpected(ConsensusError::StorageUnavailable);
         if (!state.has_value())
-            return;
-        if (!thin_history_to(epoch))
             return;
         const auto section = state.value().last_batch.manifest.last_section;
         const auto control = node_.dag()->read_control(SectionId(section));
@@ -269,6 +272,15 @@ namespace ExtraChain::Consensus {
             .epoch               = request.epoch,
             .offset              = request.offset,
         };
+        answer.file = request.file;
+        if (request.file != std::to_underlying(HistoryFile::State)) {
+            serve_history_file(request, answer);
+            responder.send_response(answer,
+                                    MessageType::ConsensusBaseStateChunk,
+                                    SendMode::Focused,
+                                    MessageStatus::Response);
+            return;
+        }
         {
             std::lock_guard lock(served_states_mutex_);
             const auto      held = request.epoch == 0 && !served_states_.empty() ? std::prev(served_states_.end())
@@ -715,6 +727,10 @@ namespace ExtraChain::Consensus {
     }
 
     void ConsensusService::receive_base_state_chunk(BaseStateChunk chunk, std::string_view peer_identifier) {
+        if (chunk.file != std::to_underlying(HistoryFile::State)) {
+            receive_thin_chunk(std::move(chunk), peer_identifier);
+            return;
+        }
         std::lock_guard lock(mutex_);
         if (!state_start_.has_value() || !state_start_.value().history_done)
             return;

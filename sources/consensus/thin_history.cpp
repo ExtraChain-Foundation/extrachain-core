@@ -29,6 +29,8 @@
 #include "utils/msgpack_limits.h"
 #include "utils/serialization.h"
 
+#include <variant>
+
 namespace ExtraChain::Consensus {
     namespace {
         std::uint64_t section_number(const Transaction& transaction) {
@@ -101,42 +103,60 @@ namespace ExtraChain::Consensus {
             return actor;
         }
 
-        // The proofs of the sample period are applied to its state once more: every reward of it was earned
+        // The accounts that a settlement paid for their proofs, in the order of their ids
+        std::vector<std::string> proven_in(const MiningEpochState& period) {
+            std::set<std::string> accounts;
+            for (const auto& [_, dataset] : period.datasets)
+                accounts.insert(dataset.accepted.begin(), dataset.accepted.end());
+            return { accounts.begin(), accounts.end() };
+        }
+
+        const MiningProofSubmission* submission_of(const Transaction&            proof,
+                                                   std::optional<MiningRequest>& request) {
+            const auto envelope = intent_from_transaction(proof);
+            if (proof.type() != TransactionType::StorageProof || !envelope.has_value())
+                return nullptr;
+            auto decoded = decode_mining_request(envelope.value());
+            if (!decoded.has_value())
+                return nullptr;
+            request = std::move(decoded.value());
+            return std::get_if<MiningProofSubmission>(&request.value());
+        }
+
+        // The settlement holds by itself: the participants signed its end. The proof is applied to its period once
+        // more
         std::expected<void, ConsensusError> check_sample(const ThinEpochV1&                    record,
+                                                         const ThinSample&                     sample,
                                                          std::uint64_t                         period,
+                                                         std::uint64_t                         pick,
                                                          const std::map<ActorId, std::string>& keys,
                                                          const LightClientVerifier&            verifier) {
-            const auto& settlement = record.sample.back();
-            if (settlement.type() != TransactionType::MiningSettlement
-                || section_number(settlement) < record.first_section
-                || section_number(settlement) > record.last_section)
+            const auto at = section_number(sample.settlement);
+            if (sample.settlement.type() != TransactionType::MiningSettlement || at < record.first_section
+                || at > record.last_section)
                 return std::unexpected(ConsensusError::InvalidProof);
-            const auto paid   = verify_mining_settlement_transaction(settlement, record.network_id, verifier);
-            const auto stored = decode_mining_settlement_transaction(settlement);
+            const auto paid = verify_mining_settlement_transaction(sample.settlement, record.network_id, verifier);
+            const auto stored = decode_mining_settlement_transaction(sample.settlement);
             if (!paid.has_value())
                 return std::unexpected(paid.error());
             if (!stored.has_value() || stored.value().witness.epoch.epoch != period)
                 return std::unexpected(ConsensusError::InvalidProof);
-            const auto& ended = stored.value().witness.epoch;
-            auto        again = ended;
+            const auto& ended    = stored.value().witness.epoch;
+            const auto  accounts = proven_in(ended);
+            if (accounts.empty() || sample.proof.sender().to_string() != accounts[pick % accounts.size()]
+                || !signed_by_account(sample.proof, keys))
+                return std::unexpected(ConsensusError::InvalidSignature);
+            auto again = ended;
             for (auto& [_, dataset] : again.datasets)
-                dataset.accepted.clear();
-            for (std::size_t index = 0; index + 1 < record.sample.size(); ++index) {
-                const auto& proof    = record.sample[index];
-                const auto  envelope = intent_from_transaction(proof);
-                if (proof.type() != TransactionType::StorageProof || !envelope.has_value()
-                    || !signed_by_account(proof, keys))
-                    return std::unexpected(ConsensusError::InvalidSignature);
-                const auto  request = decode_mining_request(envelope.value());
-                const auto* submission =
-                    request.has_value() ? std::get_if<MiningProofSubmission>(&request.value()) : nullptr;
-                if (submission == nullptr || submission->epoch != period)
-                    return std::unexpected(ConsensusError::InvalidProof);
-                const auto accepted =
-                    accept_mining_proof(again, proof.sender(), section_number(proof), submission->proof);
-                if (!accepted.has_value())
-                    return std::unexpected(accepted.error());
-            }
+                dataset.accepted.erase(sample.proof.sender().to_string());
+            std::optional<MiningRequest> request;
+            const auto*                  submission = submission_of(sample.proof, request);
+            if (submission == nullptr || submission->epoch != period)
+                return std::unexpected(ConsensusError::InvalidProof);
+            const auto accepted =
+                accept_mining_proof(again, sample.proof.sender(), section_number(sample.proof), submission->proof);
+            if (!accepted.has_value())
+                return std::unexpected(accepted.error());
             const bool same =
                 std::ranges::equal(again.datasets, ended.datasets, [](const auto& left, const auto& right) {
                     return left.second.accepted == right.second.accepted;
@@ -144,23 +164,60 @@ namespace ExtraChain::Consensus {
             return same ? std::expected<void, ConsensusError> {} : std::unexpected(ConsensusError::InvalidProof);
         }
 
-        bool within_emission(const StartDocumentV1& document,
-                             std::uint64_t          time_ms,
-                             const BigNumberFloat&  rewarded) {
-            if (!document.mining_policy.has_value())
-                return rewarded == 0;
-            const auto& policy = document.mining_policy.value();
-            const auto  first  = document.start_time_ms / std::max<std::uint64_t>(policy.epoch_ms, 1);
-            const auto  last   = time_ms / std::max<std::uint64_t>(policy.epoch_ms, 1);
-            const auto  before = mining_policy_remaining(policy, first);
-            const auto  after  = mining_policy_remaining(policy, last + 1);
-            if (!before.has_value() || !after.has_value() || after.value() > before.value())
-                return false;
-            const auto units = before.value() - after.value();
-            const auto allowed =
-                BigNumberFloat::create(fmt::format("{}.{:08}", units / NativeCoinUnits, units % NativeCoinUnits));
-            return allowed.has_value() && !(rewarded > allowed.value());
+        std::uint64_t period_length(const StartDocumentV1& document) {
+            return document.mining_policy.has_value()
+                       ? std::max<std::uint64_t>(document.mining_policy.value().epoch_ms, 1)
+                       : 0;
         }
+
+        // The mining period that a block works in
+        std::uint64_t period_of(const Proposal& block, std::uint64_t length) {
+            return block.batch.parent_time / std::max<std::uint64_t>(length, 1);
+        }
+
+        // The periods between two blocks in a row, or an error when they are not that
+        std::expected<std::pair<std::uint64_t, std::uint64_t>, ConsensusError> check_pause(
+            const ThinPause&           pause,
+            const StartDocumentV1&     document,
+            const ThinEpochStarts&     starts,
+            std::uint64_t              length,
+            const LightClientVerifier& verifier) {
+            const auto& before = pause.before;
+            const auto& after  = pause.after.finalized_proposal;
+            const bool  first  = after.header.height == starts.own.bootstrap.activation_height;
+            if (after.header.epoch != starts.own.validators.epoch
+                || hash_batch_manifest(after.batch) != after.header.batch_root
+                || !verifier.verify_finality_proof(pause.after))
+                return std::unexpected(ConsensusError::InvalidProof);
+            const auto to = period_of(after, length);
+            // The first block of the network has none before it: its pause begins at the start time
+            if (first && !starts.own.previous_end.has_value()) {
+                const auto from = document.start_time_ms / length;
+                if (to <= from || MessagePack::serialize(before) != MessagePack::serialize(Proposal {}))
+                    return std::unexpected(ConsensusError::InvalidProof);
+                return std::pair { from, to - 1 };
+            }
+            if (before.header.height + 1 != after.header.height
+                || hash_header(before.header)
+                       != (first ? starts.own.bootstrap.previous_header_hash
+                                 : after.parent_certificate.header_hash)
+                || hash_batch_manifest(before.batch) != before.header.batch_root
+                || to < period_of(before, length) + 2)
+                return std::unexpected(ConsensusError::InvalidProof);
+            return std::pair { period_of(before, length) + 1, to - 1 };
+        }
+
+        std::pair<std::uint64_t, std::uint64_t> epoch_times(const StartDocumentV1& document,
+                                                            const ThinEpochStarts& starts) {
+            const auto end = [](const EpochStartV1& start) {
+                return start.previous_end.value().finalized_proposal.header.logical_time;
+            };
+            return { starts.own.previous_end.has_value() ? end(starts.own) : document.start_time_ms,
+                     end(starts.next) };
+        }
+
+        // Periods at the start of the network and at the end of an epoch that are not settled yet
+        constexpr std::uint64_t UnexplainedPeriods = 4;
     } // namespace
 
     std::expected<ThinState, ConsensusError> thin_state_before(const std::vector<ThinEpochV1>& records,
@@ -211,36 +268,47 @@ namespace ExtraChain::Consensus {
         }
     }
 
-    std::uint64_t thin_group(std::uint64_t epoch) {
-        return epoch == 0 ? 0 : (epoch - 1) / ThinSampleEpochs;
+    std::optional<ThinEpochStarts> thin_epoch_starts(const ThinStartReader& read, std::uint64_t epoch) {
+        auto own    = read(epoch);
+        auto next   = read(epoch + 1);
+        auto choice = read(epoch + 1 + ThinChoiceDelay);
+        if (!own.has_value() || !next.has_value() || !choice.has_value() || !next.value().previous_end.has_value()
+            || !choice.value().previous_end.has_value())
+            return std::nullopt;
+        return ThinEpochStarts { .own    = std::move(own.value()),
+                                 .next   = std::move(next.value()),
+                                 .choice = std::move(choice.value()) };
     }
 
-    std::uint64_t thin_sample_period(const StartDocumentV1& document,
-                                     const EpochStartV1&    group,
-                                     const EpochStartV1&    after) {
-        if (!document.mining_policy.has_value() || !after.previous_end.has_value())
-            return UINT64_MAX;
-        const auto  length = std::max<std::uint64_t>(document.mining_policy.value().epoch_ms, 1);
-        const auto& last   = after.previous_end.value().finalized_proposal.header;
-        const auto  begin  = group.previous_end.has_value()
-                                 ? group.previous_end.value().finalized_proposal.header.logical_time
-                                 : document.start_time_ms;
-        // A period is settled some periods after it began: the last ones of the group end in the next group
-        constexpr std::uint64_t Tail   = 4;
-        const auto              first  = begin / length + 1;
-        const auto              beyond = last.logical_time / length;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> thin_choice(const StartDocumentV1& document,
+                                                                     const ThinEpochStarts& starts) {
+        // The last periods of an epoch are settled in the next one
+        constexpr std::uint64_t Tail   = 3;
+        const auto              length = period_length(document);
+        if (length == 0)
+            return {};
+        const auto [begin, end] = epoch_times(document, starts);
+        const auto first        = begin / length;
+        const auto beyond       = end / length;
         if (beyond <= first + Tail)
-            return UINT64_MAX;
-        const auto hash = Utils::calculate_hash("thin sample" + hash_header(last));
-        return first + std::stoull(hash.substr(0, 15), nullptr, 16) % (beyond - Tail - first);
+            return {};
+        const auto seed = hash_header(starts.choice.previous_end.value().finalized_proposal.header);
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> choice;
+        for (std::uint64_t index = 0; index < ThinSamples; ++index) {
+            const auto hash = Utils::calculate_hash(
+                fmt::format("thin sample {} {} {}", starts.own.validators.epoch, index, seed));
+            choice.emplace_back(first + std::stoull(hash.substr(0, 15), nullptr, 16) % (beyond - Tail - first),
+                                std::stoull(hash.substr(15, 15), nullptr, 16));
+        }
+        return choice;
     }
 
     std::expected<ThinEpochV1, ConsensusError> make_thin_epoch(const StartDocumentV1&   document,
-                                                               const EpochStartV1&      start,
-                                                               std::uint64_t            first_section,
-                                                               std::uint64_t            sample_period,
+                                                               const ThinEpochStarts&   starts,
                                                                const ThinSectionReader& read_section,
-                                                               const ThinKeyReader&     read_key) {
+                                                               const ThinKeyReader&     read_key,
+                                                               const ThinProofReader&   read_proofs) {
+        const auto& start = starts.next;
         if (!start.previous_end.has_value() || start.validators.epoch < 2)
             return std::unexpected(ConsensusError::InvalidEpoch);
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
@@ -248,7 +316,7 @@ namespace ExtraChain::Consensus {
         ThinEpochV1       record { .network_id          = document.network_id,
                                    .start_document_hash = hash_start_document(document),
                                    .epoch               = start.validators.epoch - 1,
-                                   .first_section       = first_section,
+                                   .first_section       = starts.own.bootstrap.first_dag_section,
                                    .last_section        = last.header.dag_section };
         if (record.first_section > record.last_section)
             return std::unexpected(ConsensusError::InvalidHeight);
@@ -256,12 +324,14 @@ namespace ExtraChain::Consensus {
             || last.state.token_registry_root != empty_state_root("tokens"))
             return std::unexpected(ConsensusError::NotReady);
 
-        AccountBalances            rewards;
-        AccountNonces              numbers;
-        std::string                hashes;
-        std::set<ActorId>          signers;
-        std::optional<Transaction> settlement;
-        const auto                 remember = [&](const Transaction& transaction) {
+        AccountBalances                      rewards;
+        AccountNonces                        numbers;
+        std::string                          hashes;
+        std::set<ActorId>                    signers;
+        std::map<std::uint64_t, Transaction> settlements;
+        std::map<ActorId, std::uint64_t>     proven;
+        const auto                           choice   = thin_choice(document, starts);
+        const auto                           remember = [&](const Transaction& transaction) {
             const auto number = request_number(transaction);
             if (number.has_value()) {
                 auto& known = numbers[number.value().first];
@@ -296,11 +366,21 @@ namespace ExtraChain::Consensus {
                     return std::unexpected(deltas.error());
                 for (const auto& [account, amount] : *deltas.value())
                     rewards[{ account, ActorId {} }] += amount;
-                if (sample_period != UINT64_MAX) {
-                    const auto settled = decode_mining_settlement_transaction(transaction);
-                    if (settled.has_value() && settled.value().witness.epoch.epoch == sample_period)
-                        settlement = transaction;
+                const auto settled = decode_mining_settlement_transaction(transaction);
+                if (!settled.has_value())
+                    return std::unexpected(settled.error());
+                const auto& period = settled.value().witness.epoch;
+                ++record.periods;
+                for (const auto& account : proven_in(period)) {
+                    const auto id = ActorId::create(account);
+                    if (!id.has_value())
+                        return std::unexpected(ConsensusError::InvalidIntent);
+                    ++proven[id.value()];
                 }
+                if (std::ranges::contains(choice, period.epoch, [](const auto& one) {
+                        return one.first;
+                    }))
+                    settlements.emplace(period.epoch, transaction);
             }
             std::ranges::stable_sort(kept, {}, [](const auto& entry) {
                 return entry.first;
@@ -313,29 +393,65 @@ namespace ExtraChain::Consensus {
             return entry.second == 0;
         });
 
-        if (settlement.has_value()) {
-            const auto  settled = decode_mining_settlement_transaction(settlement.value());
-            const auto& period  = settled.value().witness.epoch;
+        record.proven.assign(proven.begin(), proven.end());
+        if (const auto length = period_length(document); length != 0) {
+            std::optional<Proposal> before;
+            if (starts.own.previous_end.has_value())
+                before = starts.own.previous_end.value().finalized_proposal;
+            const auto last_height = last.header.height;
+            for (auto height = starts.own.bootstrap.activation_height - 1; height < last_height;) {
+                const auto proofs = read_proofs(record.epoch, height, 64);
+                if (!proofs.has_value())
+                    return std::unexpected(proofs.error());
+                if (proofs.value().empty())
+                    return std::unexpected(ConsensusError::DataUnavailable);
+                for (const auto& proof : proofs.value()) {
+                    const auto& block = proof.finalized_proposal;
+                    if (block.header.height != height + 1)
+                        return std::unexpected(ConsensusError::DataUnavailable);
+                    height = block.header.height;
+                    if (before.has_value() ? period_of(block, length) > period_of(before.value(), length) + 1
+                                           : period_of(block, length) > document.start_time_ms / length)
+                        record.pauses.push_back(
+                            ThinPause { .before = before.value_or(Proposal {}), .after = proof });
+                    before = block;
+                    if (height == last_height)
+                        break;
+                }
+            }
+        }
+        for (const auto& [number, pick] : choice) {
+            const auto settlement = settlements.find(number);
+            if (settlement == settlements.end())
+                continue;
+            const auto  settled  = decode_mining_settlement_transaction(settlement->second);
+            const auto& period   = settled.value().witness.epoch;
+            const auto  accounts = proven_in(period);
+            if (accounts.empty())
+                continue;
+            const auto&                account = accounts[pick % accounts.size()];
+            std::optional<Transaction> found;
             // The window of the proofs can begin in the epoch before
-            for (auto section = period.proof_first_section; section <= period.proof_last_section; ++section) {
+            for (auto section = period.proof_first_section; section <= period.proof_last_section && !found;
+                 ++section) {
                 const auto stored = read_section(section);
                 if (!stored.has_value())
                     return std::unexpected(ConsensusError::DataUnavailable);
                 for (const auto& transaction : stored.value().transactions) {
-                    if (transaction.type() != TransactionType::StorageProof)
+                    if (transaction.type() != TransactionType::StorageProof
+                        || transaction.sender().to_string() != account)
                         continue;
-                    const auto  envelope = intent_from_transaction(transaction);
-                    const auto  request  = envelope.has_value() ? decode_mining_request(envelope.value())
-                                                                : std::unexpected(envelope.error());
-                    const auto* submission =
-                        request.has_value() ? std::get_if<MiningProofSubmission>(&request.value()) : nullptr;
-                    if (submission == nullptr || submission->epoch != sample_period)
-                        continue;
-                    signers.insert(transaction.sender());
-                    record.sample.push_back(transaction);
+                    std::optional<MiningRequest> request;
+                    const auto*                  submission = submission_of(transaction, request);
+                    if (submission != nullptr && submission->epoch == number)
+                        found = transaction;
                 }
             }
-            record.sample.push_back(settlement.value());
+            if (!found.has_value())
+                return std::unexpected(ConsensusError::DataUnavailable);
+            signers.insert(found.value().sender());
+            record.samples.push_back(
+                ThinSample { .settlement = settlement->second, .proof = std::move(found.value()) });
         }
         for (const auto& signer : signers) {
             const auto key = read_key(signer);
@@ -353,14 +469,16 @@ namespace ExtraChain::Consensus {
     std::expected<void, ConsensusError> follow_thin_epoch(ThinState&                 state,
                                                           const ThinEpochV1&         record,
                                                           const StartDocumentV1&     document,
-                                                          const EpochStartV1&        start,
-                                                          std::uint64_t              sample_period,
+                                                          const ThinEpochStarts&     starts,
                                                           const LightClientVerifier& verifier) {
         WireFormat::Scope canonical(WireFormat::Mode::Canonical);
         if (record.protocol_version != ProtocolVersion || record.network_id != document.network_id
             || record.start_document_hash != hash_start_document(document))
             return std::unexpected(ConsensusError::InvalidNetwork);
-        if (!start.previous_end.has_value() || start.validators.epoch != record.epoch + 1)
+        const auto& start = starts.next;
+        if (!start.previous_end.has_value() || start.validators.epoch != record.epoch + 1
+            || starts.own.validators.epoch != record.epoch
+            || starts.choice.validators.epoch != record.epoch + 1 + ThinChoiceDelay)
             return std::unexpected(ConsensusError::InvalidEpoch);
         const auto& last = start.previous_end.value().finalized_proposal;
         if (last.header.epoch != record.epoch || last.header.height != last.header.last_height
@@ -397,8 +515,6 @@ namespace ExtraChain::Consensus {
             next.balances[key] += amount;
             next.rewarded += amount;
         }
-        if (!within_emission(document, last.header.logical_time, next.rewarded))
-            return std::unexpected(ConsensusError::InvalidPolicy);
 
         std::uint64_t section = record.first_section;
         for (const auto& transaction : record.transactions) {
@@ -443,14 +559,75 @@ namespace ExtraChain::Consensus {
         if (balance_snapshot_root(next.balances, next.nonces) != last.state.account_state_root)
             return std::unexpected(ConsensusError::InvalidRoot);
 
-        if (!record.sample.empty()) {
-            for (const auto& transaction : record.sample)
-                if (transaction.type() == TransactionType::StorageProof)
-                    signers.insert(transaction.sender());
-            const auto earned = check_sample(record, sample_period, keys, verifier);
-            if (!earned.has_value())
-                return earned;
-            ++next.samples;
+        // Who proved what: not more periods than fit into the time, and no reward without a proof
+        const auto length       = period_length(document);
+        const auto [begin, end] = epoch_times(document, starts);
+        if (record.periods > (length == 0 ? 0 : (end - begin) / length + UnexplainedPeriods))
+            return std::unexpected(ConsensusError::InvalidProof);
+        std::map<ActorId, std::uint64_t> proven;
+        for (const auto& [account, count] : record.proven) {
+            if (count == 0 || count > record.periods || (!proven.empty() && !(proven.rbegin()->first < account)))
+                return std::unexpected(ConsensusError::InvalidProof);
+            proven.emplace(account, count);
+            next.proven[account] += count;
+        }
+        for (const auto& [key, _] : rewards)
+            if (!proven.contains(key.first))
+                return std::unexpected(ConsensusError::InvalidProof);
+        next.periods += record.periods;
+
+        // Every period since the start was paid, or lies in a proven pause, but for the few at the two ends
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pauses;
+        for (const auto& pause : record.pauses) {
+            const auto between = check_pause(pause, document, starts, length, verifier);
+            if (!between.has_value())
+                return std::unexpected(between.error());
+            if (!pauses.empty() && between.value().first <= pauses.back().second)
+                return std::unexpected(ConsensusError::InvalidProof);
+            pauses.push_back(between.value());
+            next.skipped += between.value().second - between.value().first + 1;
+        }
+
+        auto sample = record.samples.begin();
+        for (const auto& [period, pick] : thin_choice(document, starts)) {
+            const auto settled = sample == record.samples.end()
+                                     ? std::expected<MiningSettlementRecord, ConsensusError>(
+                                           std::unexpected(ConsensusError::DataUnavailable))
+                                     : decode_mining_settlement_transaction(sample->settlement);
+            if (settled.has_value() && settled.value().witness.epoch.epoch == period) {
+                const auto checked = check_sample(record, *sample, period, pick, keys, verifier);
+                if (!checked.has_value())
+                    return checked;
+                signers.insert(sample->proof.sender());
+                ++sample;
+                ++next.samples;
+            } else if (std::ranges::any_of(pauses, [&](const auto& pause) {
+                           return period >= pause.first && period <= pause.second;
+                       })) {
+                ++next.paused;
+            } else {
+                ++next.missing;
+            }
+        }
+        if (sample != record.samples.end())
+            return std::unexpected(ConsensusError::InvalidProof);
+        if (length != 0) {
+            // The rewards are in the signed balances, so a record cannot count fewer periods than were paid. What
+            // is neither paid nor paused has no explanation: nobody proved anything in that period, or a sample is
+            // hidden
+            const auto& policy = document.mining_policy.value();
+            if (next.opened == 0)
+                next.opened = begin / length;
+            const auto slots   = std::max(end / length, next.opened + 1) - next.opened;
+            const auto counted = next.periods + next.skipped;
+            const auto open    = slots > counted ? slots - counted : 0;
+            const auto budget  = mining_policy_budget(policy, next.opened);
+            const auto most    = next.periods * budget.value_or(0);
+            const auto limit =
+                BigNumberFloat::create(fmt::format("{}.{:08}", most / NativeCoinUnits, most % NativeCoinUnits));
+            if (!budget.has_value() || !limit.has_value() || next.rewarded > limit.value() || counted > slots + 1
+                || next.missing > open || open > UnexplainedPeriods + slots / 100)
+                return std::unexpected(ConsensusError::InvalidPolicy);
         }
         if (signers.size() != keys.size())
             return std::unexpected(ConsensusError::InvalidSignature);

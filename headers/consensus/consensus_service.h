@@ -50,6 +50,7 @@ namespace ExtraChain::Core {
 
 namespace ExtraChain::Consensus {
     struct ThinEpochV1;
+    struct ThinState;
 
 
     // A full page that continues our finalized height: the height to ask the next page from before
@@ -599,6 +600,25 @@ namespace ExtraChain::Consensus {
         [[nodiscard]] std::filesystem::path thin_folder() const;
         bool                                store_thin_record(const ThinEpochV1& record);
         bool                                thin_history_to(std::uint64_t until);
+        void                                store_thin_state(std::uint64_t epoch, const ThinState& state);
+        [[nodiscard]] std::optional<ThinState> stored_thin_state(std::uint64_t epoch) const;
+        // The records of the epochs before a state start come from peers and are checked from the start of the network
+        struct ThinFetch;
+        std::mutex                          thin_fetch_mutex_;
+        std::shared_ptr<ThinFetch>          thin_fetch_;
+        std::map<std::string, ServedState>  served_records_;
+        void                                fetch_thin_history();
+        void                                ask_thin_file();
+        void                                take_thin_file(std::string bytes);
+        bool                                take_thin_origin(const std::string& bytes);
+        std::expected<void, ConsensusError> follow_thin_file(const std::string& bytes);
+        void                                finish_thin_fetch();
+        void                                stop_thin_fetch();
+        // All records before the blocks of this node are here
+        bool thin_complete_ = false;
+        void                                refuse_thin_peer(std::string_view reason, bool lied);
+        void receive_thin_chunk(BaseStateChunk chunk, std::string_view peer_identifier);
+        void serve_history_file(const BaseStateRequest& request, BaseStateChunk& answer);
         void                       ask_for_state();
         void                       refuse_state_peer(std::string_view reason);
         // For the rest of this state start: its answer was false, not late
