@@ -4794,21 +4794,27 @@ namespace ExtraChain::Consensus {
         for (const auto* transaction : ordered) {
             node_.dag()->cache().process_transaction(*transaction, balances);
         }
-        std::map<std::string, std::string> account_state;
+        std::vector<std::pair<std::string, std::string>> account_state;
+        account_state.reserve(balances.size());
         for (const auto& [key, balance] : balances) {
             if (balance == 0) {
                 continue;
             }
-            account_state.emplace(key.first.to_string() + ':' + key.second.to_string(), balance.to_string());
+            account_state.emplace_back(key.first.to_string() + ':' + key.second.to_string(), balance.to_string());
         }
 
         const auto account_nonces = advance_nonces(committed_nonces_, transactions);
         if (!account_nonces.has_value())
             return std::unexpected(account_nonces.error());
+        const auto balance_rows = static_cast<std::ptrdiff_t>(account_state.size());
         for (const auto& [actor, nonce] : account_nonces.value()) {
             if (nonce != 0)
-                account_state.emplace("@nonce:" + actor.to_string(), std::to_string(nonce));
+                account_state.emplace_back("@nonce:" + actor.to_string(), std::to_string(nonce));
         }
+        // Both lists come in their order: the cached root needs one list in the order of the keys
+        std::ranges::inplace_merge(account_state, account_state.begin() + balance_rows);
+        if (!std::ranges::is_sorted(account_state))
+            std::ranges::sort(account_state);
 
         // Tokens come from the DAG like contracts do. The registry vector is written after
         // finality and replicated through ExDFS, so validators saw different rows of it.
@@ -4928,7 +4934,7 @@ namespace ExtraChain::Consensus {
             .height                    = height,
             .previous_state_commitment = std::move(previous_state_commitment),
             .section_root              = std::string(section_root),
-            .account_state_root        = segmented_state_root("accounts", state_entries(account_state)),
+            .account_state_root        = account_root_.root(account_state),
             .contract_state_root       = segmented_state_root("contracts", state_entries(contract_state)),
             .token_registry_root       = segmented_state_root("tokens", state_entries(token_state)),
             .mining_state_root         = std::move(mining_root),
