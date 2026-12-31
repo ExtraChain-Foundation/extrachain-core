@@ -119,6 +119,20 @@ with tempfile.TemporaryDirectory(prefix="extrachain-control-tail-") as temporary
     run("run", home)
     check(home, {section: value for section, value in HISTORY.items() if not 10000 <= section < 20000}, 9980)
 
+    # A thinned history has rows only after the state it begins with, and a start does not read the older packs again.
+    home = copy(history, "drop")
+    run("drop", home)
+    thinned = {section: value for section, value in HISTORY.items() if section >= 20200}
+    check(home, thinned, SEALED)
+    with database(home) as connection:
+        set_hash(connection, 20220, "kept")
+    run("stop", home)
+    check(home, thinned | {20220: "kept"}, SEALED)
+    with database(home) as connection:
+        connection.execute("DELETE FROM control_index WHERE section=20240")
+    run("run", home)
+    check(home, thinned, SEALED)
+
     # Without the hot sections, recovery cannot find the changed sealed sections.
     home = copy(history, "no-hot-store")
     with database(home) as connection:

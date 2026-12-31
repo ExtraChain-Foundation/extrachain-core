@@ -513,8 +513,9 @@ public:
     // An empty node takes the state of a finished epoch, which the caller has checked against the signed roots.
     // The section 0 stays, as the first section of every chain
     std::expected<void, std::string> adopt_base_state(const ExtraChain::Consensus::CheckedBaseState &state);
-    // A node with the sections up to a finished epoch goes on without the ones before its last block
-    std::expected<std::size_t, std::string> drop_history_before(Base base);
+    // A node with the sections up to a finished epoch goes on without the ones before its last block. The sections
+    // before `recorded_from` are older than the consensus: no record tells of them, so they stay
+    std::expected<std::size_t, std::string> drop_history_before(Base base, const SectionId &recorded_from);
 
     /**
      * @brief file_section

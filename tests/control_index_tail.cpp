@@ -124,6 +124,22 @@ int main(int argc, char* argv[]) {
         node->cleanUp();
         return 0;
     }
+    if (phase == "drop") {
+        // The first pack is older than the consensus and stays, the second one goes
+        const SectionId section(2 * PackSize + 200);
+        dag.set_mode(DagMode::Full);
+        const auto dropped = dag.drop_history_before({ .section  = 2 * PackSize + 200,
+                                                       .control  = section.to_string(),
+                                                       .accounts = {} },
+                                                     SectionId(PackSize));
+        TEST_REQUIRE(dropped.has_value());
+        TEST_REQUIRE_EQ(dropped.value(), std::size_t(1));
+        dag.forget_controls_before(section);
+        TEST_REQUIRE(dag.read_section(SectionId(40)).has_value());
+        TEST_REQUIRE(!dag.read_section(SectionId(PackSize + 40)).has_value());
+        TEST_REQUIRE_EQ(dag.packed_through(), SectionId(3 * PackSize - 1));
+        std::_Exit(0);
+    }
     if (phase == "full") {
         TEST_REQUIRE_EQ(index.get(SectionId(20)).value(), std::string("kept"));
         index.rebuild_from_dag();

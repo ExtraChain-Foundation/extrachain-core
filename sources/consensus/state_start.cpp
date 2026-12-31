@@ -219,15 +219,19 @@ namespace ExtraChain::Consensus {
             return;
         const auto before  = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, node_.dag()->history_floor().to_int().value_or(0)));
+        std::uint64_t recorded_from = 0;
         {
             // The readers know where to look before the blocks go
             std::lock_guard lock(mutex_);
             if (!consensus_)
                 return;
             read_history_from_records();
+            recorded_from = consensus_->epochs()->first_sections().front();
         }
-        const auto dropped = node_.dag()->drop_history_before(
-            { .section = section, .control = control.value().control, .accounts = state.value().accounts });
+        const auto dropped = node_.dag()->drop_history_before({ .section  = section,
+                                                                .control  = control.value().control,
+                                                                .accounts = state.value().accounts },
+                                                              SectionId(recorded_from));
         if (!dropped.has_value()) {
             eWarning("[Shadow] The history before epoch {} stays: {}", epoch, dropped.error());
             return;

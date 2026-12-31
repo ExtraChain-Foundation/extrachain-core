@@ -985,7 +985,7 @@ std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consens
     return {};
 }
 
-std::expected<std::size_t, std::string> Dag::drop_history_before(Base base) {
+std::expected<std::size_t, std::string> Dag::drop_history_before(Base base, const SectionId &recorded_from) {
     const SectionId section(base.section);
     if (history_floor() >= section)
         return std::size_t { 0 };
@@ -1014,7 +1014,8 @@ std::expected<std::size_t, std::string> Dag::drop_history_before(Base base) {
     std::size_t dropped = 0;
     for (const auto &span : pack_registry_->spans()) {
         // The next pack begins with a control over the last sections of this one: it is sealed first
-        if (span.last < section && pack_registry_->find_pack_for_section(span.last + SectionId(1)).has_value()
+        if (span.first >= recorded_from && span.last < section
+            && pack_registry_->find_pack_for_section(span.last + SectionId(1)).has_value()
             && pack_registry_->remove(span.id))
             ++dropped;
     }
@@ -1791,7 +1792,8 @@ bool Dag::has_pack(const SectionId &section) const {
 }
 
 SectionId Dag::packed_through() const {
-    SectionId through(-1);
+    // The packs begin after the gap that a thinned history leaves
+    SectionId through = base() != nullptr ? history_floor() : SectionId(-1);
     if (!pack_registry_)
         return through;
     for (const auto &span : pack_registry_->spans()) {

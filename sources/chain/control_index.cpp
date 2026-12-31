@@ -59,6 +59,11 @@ namespace {
         return (section + CONTROL_INTERVAL_MOD) / CONTROL_INTERVAL_MOD;
     }
 
+    // The section of the state that the chain here begins with, or -1 when all sections are here
+    long long begins_after(const Dag &dag) {
+        return dag.base() != nullptr ? static_cast<long long>(section_to_u64(dag.history_floor())) : -1;
+    }
+
 } // namespace
 
 struct ControlIndex::Impl {
@@ -179,11 +184,15 @@ struct ControlIndex::Impl {
         if (sealed < 0)
             return -1;
         const SectionId last(sealed);
-        if (last > dag.packed_through()
-            || count_unlocked(last) != static_cast<std::uint64_t>(control_slots(sealed)))
+        // The rows of a thinned history begin after the state that the chain begins with
+        const auto below = begins_after(dag);
+        const auto older = below < 0 ? std::uint64_t(0) : count_unlocked(SectionId(below));
+        if (sealed < below || last > dag.packed_through()
+            || count_unlocked(last) - older
+                   != static_cast<std::uint64_t>(control_slots(sealed) - control_slots(below)))
             return -1;
         // A stop can come between a section write and the change of its row.
-        const auto hot = dag.hot_section_ids(SectionId(0), last);
+        const auto hot = dag.hot_section_ids(SectionId(below + 1), last);
         if (!hot.has_value())
             return -1;
         for (const auto &id : hot.value()) {
@@ -208,8 +217,9 @@ struct ControlIndex::Impl {
 
         const SectionId packed  = dag.packed_through();
         const SectionId last    = dag.current_section();
-        const SectionId first   = sealed < 0 ? std::max(dag.first_saved_section(), SectionId(0))
-                                             : SectionId(control_slots(sealed) * CONTROL_INTERVAL_MOD);
+        const SectionId first   = sealed < 0
+                                      ? std::max({ dag.first_saved_section(), dag.history_floor(), SectionId(0) })
+                                      : SectionId(control_slots(sealed) * CONTROL_INTERVAL_MOD);
         bool            sealing = true;
         std::uint64_t   added   = 0;
         for (SectionId i = first; i <= last; i += CONTROL_INTERVAL_MOD) {
@@ -442,7 +452,7 @@ void ControlIndex::index_sealed(const Dag &dag, std::stop_token stop) {
             if (!impl_->sealed_through.has_value() && impl_->count_unlocked(SectionId(INT64_MAX)) == 0)
                 return;
             impl_->lowest_changed = INT64_MAX;
-            position              = impl_->sealed_through.value_or(-1);
+            position              = std::max(impl_->sealed_through.value_or(-1), begins_after(dag));
         }
         std::vector<std::pair<SectionId, std::string>> controls;
         for (SectionId i(control_slots(position) * CONTROL_INTERVAL_MOD);

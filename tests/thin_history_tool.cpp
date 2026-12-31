@@ -715,7 +715,7 @@ namespace {
     // What a node knows, read from its folder: the operations of each section, from the block or from the record
     struct Known {
         std::map<std::uint64_t, std::set<std::string>> operations;
-        std::uint64_t                                  first_block = 0, tip = 0, blocks = 0, records = 0;
+        std::uint64_t first_block = 0, tip = 0, blocks = 0, records = 0, older = 0;
         // How often each row stands: equal transfers of one block are rows of their own
         std::map<std::string, std::uint64_t> indexed;
         std::map<std::string, std::string>   balances;
@@ -755,6 +755,21 @@ namespace {
         const auto            pack_range = packs.coverage();
         known.tip                        = static_cast<std::uint64_t>(
             (hot_range.has_value() ? hot_range->second : pack_range->last).to_int().value_or(0));
+        // No record tells of the sections before the consensus: they have to be here as blocks
+        for (std::uint64_t number = 0; number < first; ++number) {
+            const SectionId id(std::to_string(number));
+            auto            bytes = packs.read_section(id);
+            if (!bytes.has_value())
+                bytes = hot.get(id);
+            if (!bytes.has_value())
+                continue;
+            const auto section = Json::deserialize<Section>(bytes.value());
+            if (!section.has_value())
+                continue;
+            ++known.older;
+            for (const auto& transaction : section.value().transactions)
+                known.operations[number].insert(whole(transaction));
+        }
         // Blocks first: where a section has one, the record is not asked
         for (auto number = known.tip; number >= first; --number) {
             const SectionId id(std::to_string(number));
@@ -800,8 +815,7 @@ namespace {
                    "SELECT t.section, hex(s.actor), hex(r.actor), t.type, t.timestamp, t.amount FROM tx_index t "
                    "JOIN actors s ON "
                    "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type NOT IN (4, 6, 13, 14, 15, 16, "
-                   "17, 19, 20, 22) AND t.section >= "
-                       + std::to_string(first),
+                   "17, 19, 20, 22)",
                    [&](sqlite3_stmt* statement) {
                        std::string row;
                        for (int column = 0; column < 6; ++column)
@@ -823,8 +837,10 @@ namespace {
             for (const auto& [_, all] : node->operations)
                 operations += all.size();
             std::printf(
-                "%s: %llu blocks from section %llu to %llu, %llu records, %zu operations, %zu indexed transfers\n",
+                "%s: %llu sections before the consensus, %llu blocks from section %llu to %llu, %llu records, %zu "
+                "operations, %zu indexed transfers\n",
                 name,
+                static_cast<unsigned long long>(node->older),
                 static_cast<unsigned long long>(node->blocks),
                 static_cast<unsigned long long>(node->first_block),
                 static_cast<unsigned long long>(node->tip),

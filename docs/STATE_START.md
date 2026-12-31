@@ -119,6 +119,8 @@ plus 0.28 KB per transfer excludes the new paths and signed tree data.
 - The rows of the index of operations, of the control index and the answers of old requests go with the blocks. They
   grew by 9 GB a year beside them.
 - An epoch with contracts, tokens or legacy transactions has no record yet and keeps its blocks.
+- No record tells of the blocks before the consensus: pruning leaves them where they are. A node with a state start
+  does not have them, so it does not know the operations of that time.
 
 On the stand half of the nodes thinned their history under 20 transfers a second and were killed meanwhile. Against a node
 with all blocks they and a new node had the same 65,345 operations and the same rows of the index, none lost.
