@@ -143,41 +143,13 @@ std::string Dfs::Tables::DirsFile::ActorSpace::read_last_file_id(const std::shar
         eFatal("Database {} not opened", db->file());
     }
 
-    auto        result            = db->select(Dfs::Tables::last_file_id_query(owner_id));
-    auto        prev_row_optional = result.empty() ? std::optional<DbRow> {} : result[0];
-    std::string last_file_id      = prev_row_optional ? prev_row_optional->at("file_id") : "";
-
-    if (last_file_id.empty()) {
-        auto count_result = db->select(fmt::format(
-            "WITH end_files AS ("
-            "SELECT f1.file_id, COUNT(*) OVER() as cnt "
-            "FROM {} f1 LEFT JOIN {} f2 ON f1.file_id = f2.prev_file_id "
-            "WHERE f1.owner_id = '{}' AND f2.prev_file_id IS NULL"
-            ") SELECT cnt FROM end_files LIMIT 1",
-            TableNameActorsFiles,
-            TableNameActorsFiles,
-            owner_id));
-
-        if (!count_result.empty()) {
-            auto cnt = std::stoi(count_result[0].at("cnt"));
-            if (cnt > 1) {
-                eWarning("[DFS] read_last_file_id: owner {} has {} chain ends (expected 1)", owner_id, cnt);
-            }
-        }
-
-        auto result =
-            db->select(fmt::format("SELECT file_id FROM {} WHERE owner_id = '{}' ORDER by created DESC LIMIT 1",
-                                   TableNameActorsFiles,
-                                   owner_id));
-        auto prevRowOpt = result.empty() ? std::optional<DbRow> {} : result[0];
-        last_file_id    = prevRowOpt ? prevRowOpt->at("file_id") : "";
-
-        if (!last_file_id.empty()) {
-            eWarning("[DFS] read_last_file_id: owner {} - used fallback, got {}", owner_id, last_file_id);
-        }
-    }
-
-    return last_file_id;
+    // A hint for the reader, not a chain that has to hold: two devices add files at once, and a removed file names
+    // none. The search for the one file that nobody names read the whole catalog for each row of the owner
+    const auto rows =
+        db->select(fmt::format("SELECT file_id FROM {} WHERE owner_id = '{}' ORDER BY created DESC LIMIT 1",
+                               TableNameActorsFiles,
+                               owner_id));
+    return rows.empty() ? std::string() : rows.front().at("file_id");
 }
 
 std::filesystem::path Dfs::Tables::DirsFile::ActorSpace::storjDbPath(const ActorId     &actorId,
@@ -236,16 +208,6 @@ std::expected<std::unordered_map<std::string, Dfs::DirRow>, Dfs::DfsError> Dfs::
     }
 
     return dir_rows;
-}
-
-std::expected<std::string, Dfs::DfsError> Dfs::Tables::DirsFile::ActorSpace::last_file_id(
-    const std::shared_ptr<DbConnector> db,
-    const ActorId                     &owner_id,
-    const std::string                 &file_id) {
-    auto        result       = db->select(Dfs::Tables::last_file_id_query(owner_id));
-    auto        prev_file_id = result.empty() ? std::optional<DbRow> {} : result[0];
-    std::string last_file_id = prev_file_id ? prev_file_id->at("file_id") : "";
-    return last_file_id;
 }
 
 void Dfs::Tables::DirsFile::ActorSpace::update_file_state(const std::shared_ptr<DbConnector> db,

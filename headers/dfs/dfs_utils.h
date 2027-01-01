@@ -680,10 +680,6 @@ namespace Dfs {
                     const ActorId&                     owner_id,
                     const std::string&                 hash);
 
-                std::expected<std::string, Dfs::DfsError> last_file_id(const std::shared_ptr<DbConnector> db,
-                                                                       const ActorId&                     owner_id,
-                                                                       const std::string&                 file_id);
-
                 // TODO: search in dir row: by file type, by name, get folder, ...
                 std::expected<std::vector<std::uint8_t>, Utils::ContentError> get_file_content(
                     const ActorId&     actor_id,
@@ -750,18 +746,6 @@ namespace Dfs {
                                                    "userId     TEXT NOT NULL,"
                                                    "signature  TEXT NOT NULL"
                                                    ");";
-
-        static std::string last_file_id_query(const ActorId& owner_id) {
-            return "WITH end_files AS ("
-                   "SELECT f1.file_id, f1.prev_file_id, COUNT(*) OVER() as cnt "
-                   "FROM " + Dfs::Tables::DirsFile::TableNameActorsFiles + " f1 "
-                   "LEFT JOIN " + Dfs::Tables::DirsFile::TableNameActorsFiles + " f2 "
-                   "ON f1.file_id = f2.prev_file_id "
-                   "WHERE f1.owner_id = '" + owner_id.to_string() + "' "
-                   "AND f2.prev_file_id IS NULL "
-                   ") "
-                   "SELECT file_id FROM end_files WHERE cnt = 1";
-        }
 
         static const std::string filesTableFull = "SELECT * FROM " + Dfs::Tables::DirsFile::TableNameActorsFiles;
     } // namespace Tables

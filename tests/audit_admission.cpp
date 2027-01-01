@@ -181,6 +181,19 @@ int main(int argc, char** argv) {
         TEST_REQUIRE(Space::add_dir_row(db, owner.id(), row, owner));
         const auto selected = Space::search_file_by_folder_and_name(db, owner.id(), row.folder.value(), row.name);
         TEST_REQUIRE(selected.has_value() && selected.value().file_id == row.file_id);
+        for (int number = 1; number <= 3; ++number) {
+            const auto previous = row.file_id;
+            row                 = {};
+            row.file_id         = std::string(63, 'c') + std::to_string(number);
+            row.owner_id        = owner.id();
+            row.actor_id        = owner.id();
+            row.name            = "later file " + std::to_string(number);
+            row.hash            = std::string(64, 'd');
+            row.state           = Dfs::FileState::Ready;
+            row.created         = Utils::current_date_ms() + static_cast<std::uint64_t>(number) * 1000;
+            TEST_REQUIRE(Space::add_dir_row(db, owner.id(), row, owner));
+            TEST_REQUIRE_EQ(row.prev_file_id.value(), previous);
+        }
         const std::string hostile = "' OR 1=1 --";
         TEST_REQUIRE(!Space::get_dir_row(db, owner.id(), hostile).has_value());
         TEST_REQUIRE(!Space::get_dir_row(db, owner.id(), row.file_id, "file_id OR 1=1 --").has_value());
