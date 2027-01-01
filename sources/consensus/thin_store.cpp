@@ -564,6 +564,10 @@ namespace ExtraChain::Consensus {
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fetch.began)
                 .count());
         fetch.timer->cancel();
+        // The own records began before this state was known and count the periods from their first epoch on. Their
+        // blocks are still here, so the next epoch makes them again from this state
+        if (SectionId(fetch.state.section) == node_.dag()->history_floor())
+            store_thin_state(fetch.until - 1, fetch.state);
         thin_complete_   = true;
         const auto until = fetch.until;
         const bool taken = fetch.taken != 0;
