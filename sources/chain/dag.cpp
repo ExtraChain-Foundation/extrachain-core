@@ -999,13 +999,18 @@ std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consens
 }
 
 std::expected<std::size_t, std::string> Dag::drop_history_before(Base base, const SectionId &recorded_from) {
-    std::lock_guard save_lock(save_mutex_);
-    std::lock_guard pack_lock(pack_mutex_);
-    const auto      kept = this->base();
+    // A final block waits for the save lock, and a validator does not vote meanwhile. std::lock does not hold it
+    // while a pack is being sealed, and the removal goes on without it
+    std::unique_lock save_lock(save_mutex_, std::defer_lock);
+    std::unique_lock pack_lock(pack_mutex_, std::defer_lock);
+    std::lock(save_lock, pack_lock);
+    const auto kept = this->base();
     if (kept != nullptr && kept->section > base.section)
         return std::size_t { 0 };
-    if (kept != nullptr && kept->section == base.section && kept->prune_from != 0)
+    if (kept != nullptr && kept->section == base.section && kept->prune_from != 0) {
+        save_lock.unlock();
         return prune_committed_history_locked(*kept);
+    }
 
     const SectionId section(base.section);
     const auto      first   = std::max(SectionId(1), recorded_from).to_int();
@@ -1038,6 +1043,7 @@ std::expected<std::size_t, std::string> Dag::drop_history_before(Base base, cons
         base_ = std::make_shared<const Base>(base);
     }
     history_revision_.fetch_add(1, std::memory_order_release);
+    save_lock.unlock();
     return prune_committed_history_locked(base);
 }
 

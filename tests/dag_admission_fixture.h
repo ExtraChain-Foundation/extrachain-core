@@ -114,6 +114,11 @@ public:
         return dag.write_section(section).has_value();
     }
 
+    // What the sealing of a pack holds all the time
+    static std::unique_lock<std::mutex> hold_packing(Dag& dag) {
+        return std::unique_lock(dag.pack_mutex_);
+    }
+
     static bool packing(Dag& dag) {
         if (!dag.pack_mutex_.try_lock())
             return true;

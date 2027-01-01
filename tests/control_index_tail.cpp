@@ -6,6 +6,7 @@
 #include "test_support.h"
 
 #include <cstdlib>
+#include <future>
 #include <thread>
 
 // Each phase is one process. control_index_tail.py changes the index between the phases
@@ -124,7 +125,7 @@ int main(int argc, char* argv[]) {
         node->cleanUp();
         return 0;
     }
-    if (phase == "drop" || phase == "drop-interrupted" || phase == "drop-tail") {
+    if (phase == "drop" || phase == "drop-interrupted" || phase == "drop-tail" || phase == "drop-while-packing") {
         // The first pack is older than the consensus and stays. Seed loose copies after opening the DAG.
         const auto      floor = phase == "drop-tail" ? HotFirst + 20 : 2 * PackSize + 200;
         const SectionId section(floor);
@@ -137,10 +138,32 @@ int main(int argc, char* argv[]) {
         for (const auto& id : { legacy, old, before, after })
             TEST_REQUIRE(hot.put(id, Json::serialize(Section { .id = id })));
         dag.set_mode(DagMode::Full);
-        const auto dropped = dag.drop_history_before({ .section  = static_cast<std::uint64_t>(floor),
-                                                       .control  = section.to_string(),
-                                                       .accounts = {} },
-                                                     SectionId(PackSize));
+        const auto drop = [&] {
+            return dag.drop_history_before({ .section  = static_cast<std::uint64_t>(floor),
+                                             .control  = section.to_string(),
+                                             .accounts = {} },
+                                           SectionId(PackSize));
+        };
+        bool wrote   = true;
+        auto dropped = std::expected<std::size_t, std::string>(0);
+        if (phase == "drop-while-packing") {
+            auto packing = DagAdmissionTestFixture::hold_packing(dag);
+            auto removal = std::async(std::launch::async, drop);
+            std::this_thread::sleep_for(200ms);
+            auto write = std::async(std::launch::async, [&] {
+                return DagAdmissionTestFixture::write_control(dag,
+                                                              SectionId(HotFirst + 40),
+                                                              std::to_string(HotFirst + 40));
+            });
+            wrote      = write.wait_for(5s) == std::future_status::ready;
+            TEST_REQUIRE(removal.wait_for(0s) == std::future_status::timeout);
+            packing.unlock();
+            TEST_REQUIRE(write.get());
+            dropped = removal.get();
+        } else {
+            dropped = drop();
+        }
+        TEST_REQUIRE(wrote);
         TEST_REQUIRE_EQ(dag.history_floor(), section);
         TEST_REQUIRE(hot.contains(SectionId(0)) && hot.contains(legacy) && hot.contains(section)
                      && hot.contains(after));

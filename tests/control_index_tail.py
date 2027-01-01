@@ -145,6 +145,11 @@ with tempfile.TemporaryDirectory(prefix="extrachain-control-tail-") as temporary
     run("run", home)
     check(home, thinned, SEALED)
 
+    # A section is written while the removal waits for the pack that is being sealed.
+    home = copy(history, "drop-while-packing")
+    run("drop-while-packing", home)
+    assert not (home / "dag/packs/1.pack").exists()
+
     home = copy(history, "drop-hot-tail")
     run("drop-tail", home)
     assert {0, 9999, 30020, 30021, 30050} <= hot_rows(home)
