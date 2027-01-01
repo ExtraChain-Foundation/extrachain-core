@@ -504,8 +504,10 @@ public:
         std::uint64_t             section = 0;
         std::string               control;
         std::vector<std::uint8_t> accounts;
+        // A nonzero value authorizes retrying local pruning after a stop.
+        std::uint64_t prune_from = 0;
 
-        MSGPACK_DEFINE(section, control, accounts)
+        MSGPACK_DEFINE(section, control, accounts, prune_from)
     };
     [[nodiscard]] std::shared_ptr<const Base> base() const;
     // The first section whose control does not need the sections before it: checks of the chain begin here
@@ -1091,10 +1093,12 @@ private:
 
     // Periodic "am I behind?" trigger. The worker only schedules work; all DAG state
     // is read and changed on the node serial executor.
-    std::thread      watchdog_;
-    std::atomic_bool watchdog_stop_requested_ = false;
-    std::atomic_bool watchdog_tick_pending_   = false;
-    std::atomic_bool sync_check_pending_      = false;
+    std::thread             watchdog_;
+    std::mutex              watchdog_wait_mutex_;
+    std::condition_variable watchdog_wake_;
+    bool                    watchdog_stop_requested_ = false;
+    std::atomic_bool        watchdog_tick_pending_   = false;
+    std::atomic_bool        sync_check_pending_      = false;
     // Height seen by the previous watchdog round, and how many rounds it has not moved
     // while a sync was supposedly running. Used to tell a slow sync from a stuck one.
     SectionId last_watchdog_section_ = SectionId(-1);
@@ -1229,6 +1233,7 @@ private:
     // Pack hot sections into an immutable pack when enough have accumulated.
     // Called from write_section when the hot range crosses a pack boundary.
     void try_pack_hot();
+    std::expected<std::size_t, std::string> prune_committed_history_locked(const Base &base);
     void pack_hot_sections(const SectionId    &max_pack_index,
                            const SectionId    &first_saved_section,
                            const std::uint64_t generation);

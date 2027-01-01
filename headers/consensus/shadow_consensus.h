@@ -153,6 +153,7 @@ namespace ExtraChain::Consensus {
         // Whether this node derived the participants of every recorded epoch from its own states. A proof of an
         // epoch end names the hash of a set and not the stake behind it
         [[nodiscard]] bool rotations_derived() const noexcept;
+        [[nodiscard]] bool saved_rotations_derived() const;
         // After a replay that derived them all; each next epoch of this node keeps it
         void mark_rotations_derived();
 #else

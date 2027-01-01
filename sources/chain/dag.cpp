@@ -230,6 +230,12 @@ Dag::Dag(ExtraChain::Core::ExtraChainNode *node)
     std::filesystem::create_directories(ChainConst::DAG_PACKS_FOLDER);
     hot_section_store_ =
         std::make_unique<HotSectionStore>(std::filesystem::path(ChainConst::DAG_HOT_FOLDER) / "HotSections.db");
+    if (base_ != nullptr && base_->prune_from != 0) {
+        std::lock_guard pack_lock(pack_mutex_);
+        const auto      pruned = prune_committed_history_locked(*base_);
+        if (!pruned.has_value())
+            eWarning("[Dag] Pruning could not resume: {}", pruned.error());
+    }
     // A node that stopped with such copies over its packs comes back without them
     for (const auto pack : pack_registry_->known_packs()) {
         drop_hot_copies_under_pack(pack);
@@ -545,14 +551,17 @@ void Dag::start() {
     // running — network, console and DAG threads all alive and logging. Those four then
     // sat at section 1 while the other two reached 177, and four minutes later their
     // socket queues filled with transactions stamped for a section the network had long
-    // passed. A plain thread with a sleep cannot be silenced the same way.
-    watchdog_stop_requested_.store(false);
+    // passed. An independent thread cannot be silenced the same way.
+    {
+        std::lock_guard lock(watchdog_wait_mutex_);
+        watchdog_stop_requested_ = false;
+    }
     watchdog_ = std::thread([this]() {
-        while (!watchdog_stop_requested_.load()) {
-            for (int slept = 0; slept < 15 && !watchdog_stop_requested_.load(); ++slept) {
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-            }
-            if (watchdog_stop_requested_.load() || !started_.load()) {
+        std::unique_lock lock(watchdog_wait_mutex_);
+        while (!watchdog_wake_.wait_for(lock, std::chrono::seconds(15), [this] {
+            return watchdog_stop_requested_;
+        })) {
+            if (!started_.load()) {
                 return;
             }
             schedule_watchdog_tick();
@@ -575,7 +584,11 @@ void Dag::stop() {
 
     // Before anything else it might touch: the watchdog calls start_check().
     if (watchdog_.joinable()) {
-        watchdog_stop_requested_.store(true);
+        {
+            std::lock_guard lock(watchdog_wait_mutex_);
+            watchdog_stop_requested_ = true;
+        }
+        watchdog_wake_.notify_one();
         watchdog_.join();
     }
     watchdog_tick_pending_.store(false);
@@ -986,41 +999,77 @@ std::expected<void, std::string> Dag::adopt_base_state(const ExtraChain::Consens
 }
 
 std::expected<std::size_t, std::string> Dag::drop_history_before(Base base, const SectionId &recorded_from) {
-    const SectionId section(base.section);
-    if (history_floor() >= section)
+    std::lock_guard save_lock(save_mutex_);
+    std::lock_guard pack_lock(pack_mutex_);
+    const auto      kept = this->base();
+    if (kept != nullptr && kept->section > base.section)
         return std::size_t { 0 };
-    const auto genesis = read_section(SectionId(0));
-    const auto control = read_control(section);
-    if (mode_ != DagMode::Full || !genesis.has_value() || !control.has_value()
-        || control.value().control != base.control)
+    if (kept != nullptr && kept->section == base.section && kept->prune_from != 0)
+        return prune_committed_history_locked(*kept);
+
+    const SectionId section(base.section);
+    const auto      first   = std::max(SectionId(1), recorded_from).to_int();
+    const auto      genesis = read_section(SectionId(0));
+    auto            closing = read_section(section);
+    const auto      control = read_control(section);
+    if (!first.has_value() || recorded_from < SectionId(0) || SectionId(first.value()) >= section
+        || mode_ != DagMode::Full || !genesis.has_value() || !closing.has_value() || !control.has_value()
+        || control.value().control != base.control
+        || (closing.value().control.has_value() && closing.value().control.value() != base.control))
         return std::unexpected("the chain here does not have that state");
+    closing.value().control = base.control;
+    base.prune_from         = static_cast<std::uint64_t>(first.value());
+
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
-    if (hot_section_store_ == nullptr || !hot_section_store_->is_open())
-        return std::unexpected("the section store is closed");
     {
         std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
-        if (!hot_section_store_->commit_batch({ { SectionId(0), Json::serialize(genesis.value()) } },
-                                              std::nullopt)
+        if (!hot_section_store_ || !hot_section_store_->is_open()
+            || !hot_section_store_->commit_batch({ { SectionId(0), Json::serialize(genesis.value()) },
+                                                    { section, Json::serialize(closing.value()) } },
+                                                 std::nullopt)
             || !hot_section_store_->make_durable())
-            return std::unexpected("the first section could not be stored");
+            return std::unexpected("the retained sections could not be stored");
     }
+    // A restart can repeat the deletion only after this state and its anchors are durable.
     if (!FileIo::write_atomic(ChainConst::DAG_BASE_PATH, MessagePack::serialize(base)).has_value())
         return std::unexpected("the state could not be stored");
-    std::lock_guard pack_lock(pack_mutex_);
     {
         std::lock_guard base_lock(base_mutex_);
-        base_ = std::make_shared<const Base>(std::move(base));
+        base_ = std::make_shared<const Base>(base);
+    }
+    history_revision_.fetch_add(1, std::memory_order_release);
+    return prune_committed_history_locked(base);
+}
+
+std::expected<std::size_t, std::string> Dag::prune_committed_history_locked(const Base &base) {
+    const SectionId section(base.section);
+    const SectionId prune_from(base.prune_from);
+    if (prune_from <= SectionId(0) || prune_from >= section)
+        return std::unexpected("the pruning range is invalid");
+
+    next_pack_index_ = std::max(next_pack_index_.load(), first_pack_after(base.section));
+    {
+        std::unique_lock<std::shared_mutex> section_lock(section_mutex_);
+        if (!hot_section_store_ || !hot_section_store_->is_open()
+            || !hot_section_store_->contains(SectionId(0)) || !hot_section_store_->contains(section))
+            return std::unexpected("the retained sections could not be read");
+        // The range can already be empty after a clean stop. Do not checkpoint the current tail in that case.
+        const auto remaining = hot_section_store_->has_sections(prune_from, section - 1);
+        if (!remaining.has_value()
+            || (remaining.value()
+                && (!hot_section_store_->erase_range(prune_from, section - 1)
+                    || !hot_section_store_->make_durable())))
+            return std::unexpected("the old hot sections could not be removed");
     }
     std::size_t dropped = 0;
     for (const auto &span : pack_registry_->spans()) {
-        // The next pack begins with a control over the last sections of this one: it is sealed first
-        if (span.first >= recorded_from && span.last < section
+        // The next pack begins with a control over the last sections of this one: it is sealed first.
+        if (span.first >= prune_from && span.last < section
             && pack_registry_->find_pack_for_section(span.last + SectionId(1)).has_value()
             && pack_registry_->remove(span.id))
             ++dropped;
     }
-    if (dropped != 0)
-        history_revision_.fetch_add(1, std::memory_order_release);
+    history_revision_.fetch_add(1, std::memory_order_release);
     return dropped;
 }
 
@@ -6529,9 +6578,10 @@ namespace {
 } // namespace
 
 // A refused pack sends the sync on section by section, and those rows have no controls. Read before the pack, they
-// hid it: the next pack found no control to chain from and was refused on every round, so the node never caught up.
-// Only such copies go: a row with other transactions or another control may be a repair
+// hid it: the next pack found no control to chain from and was refused on every round, so the node never caught
+// up. Only such copies go: a row with other transactions or another control may be a repair
 std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
+    std::lock_guard pack_lock(pack_mutex_);
     if (!hot_section_store_ || !pack_registry_ || id > PACK_SYNC_MAX_ID)
         return 0;
     const SectionId pack_first(id * Pack::SECTIONS_PER_PACK);
@@ -6541,6 +6591,7 @@ std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
         return 0;
 
     WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+    const auto        base    = this->base();
     std::size_t       dropped = 0;
     std::size_t       kept    = 0;
     for (auto first = pack_first; first <= pack_last; first += Pack::SECTIONS_PER_FRAME) {
@@ -6553,6 +6604,8 @@ std::size_t Dag::drop_hot_copies_under_pack(Pack::PackId id) {
             packed.emplace(section, std::move(bytes));
         }
         for (const auto &[section, bytes] : hot) {
+            if (base != nullptr && (section == SectionId(0) || section == SectionId(base->section)))
+                continue;
             const auto stored = packed.find(section);
             if (stored == packed.end() || !adds_nothing_to_pack(section, bytes, stored->second)) {
                 ++kept;
@@ -7084,6 +7137,10 @@ void Dag::pack_hot_sections(const SectionId    &max_pack_idx,
         const Pack::PackId pid        = next_pack_index_;
         SectionId          pack_first = SectionId(pid) * section_size;
 
+        if (const auto kept = base(); kept != nullptr && pack_first <= SectionId(kept->section)) {
+            next_pack_index_ = first_pack_after(kept->section);
+            continue;
+        }
         if (pack_registry_->find_pack_for_section(pack_first).has_value()) {
             if (hot_section_store_) {
                 const SectionId packed_last = pack_first + section_size - 1;

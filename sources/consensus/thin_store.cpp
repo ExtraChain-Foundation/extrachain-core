@@ -188,6 +188,17 @@ namespace ExtraChain::Consensus {
                 follow_thin_epoch(state.value(), record, document, starts.value(), light.value());
             if (!followed.has_value())
                 return followed;
+            if (thin_startup_sample_missing(document, starts.value(), record, light.value())) {
+                const auto evidence =
+                    make_thin_startup_evidence(document, starts.value(), read_proofs, light.value());
+                if (evidence.has_value()) {
+                    if (!FileIo::write_atomic(thin_folder() / ThinStartupEvidenceName, evidence.value())
+                             .has_value())
+                        return std::unexpected(ConsensusError::StorageFailure);
+                } else {
+                    eWarning("[Shadow] A sampled startup period has no proof of an empty storage registry");
+                }
+            }
             if (!store_thin_record(record))
                 return std::unexpected(ConsensusError::StorageFailure);
             ++made;
@@ -637,26 +648,71 @@ namespace ExtraChain::Consensus {
     }
 
     // On the storage worker. The rows of the storage proofs go from the index of operations, the transfers stay
-    void ConsensusService::index_thin_records(std::uint64_t first, std::uint64_t until) {
+    bool ConsensusService::index_thin_records(std::uint64_t                 first,
+                                              std::uint64_t                 until,
+                                              std::optional<std::uint64_t> prune_through) {
         auto*                       index = node_.dag()->chain_index();
         std::shared_ptr<ThinReader> reader;
+        std::vector<std::uint64_t>  first_sections;
+        std::string                start_hash;
+        ActorId                    network;
         {
             std::lock_guard lock(mutex_);
             if (index == nullptr || !consensus_)
-                return;
+                return false;
             read_history_from_records();
             reader = thin_reader_;
+            if (prune_through.has_value()) {
+                first_sections = consensus_->epochs()->first_sections();
+                start_hash     = hash_start_document(consensus_->start());
+                network        = consensus_->start().network_id;
+            }
         }
+        if (prune_through.has_value()
+            && (!index->derived_index_ready() || first == 0 || first >= until || until > first_sections.size()
+                || first_sections[until - 1] == 0 || first_sections[until - 1] - 1 != prune_through.value()))
+            return false;
+
         for (auto epoch = first; epoch < until; ++epoch) {
-            const auto sections = reader->epoch(epoch);
-            if (sections == nullptr)
-                continue;
+            std::shared_ptr<const ThinReader::Sections> sections;
+            if (prune_through.has_value()) {
+                // Pruning may outlive this process, so its replacement records must be readable from disk now.
+                const auto bytes = FileIo::read_all(thin_folder() / thin_record_name(epoch));
+                const auto raw   = bytes.has_value() ? Compression::decompress(bytes.value())
+                                                      : std::unexpected(Compression::Error::InvalidInput);
+                auto record = raw.has_value() ? decode_thin_epoch(raw.value())
+                                              : std::unexpected(ConsensusError::DataUnavailable);
+                if (!record.has_value() || record.value().epoch != epoch || record.value().network_id != network
+                    || record.value().start_document_hash != start_hash
+                    || record.value().first_section != first_sections[epoch - 1]
+                    || first_sections[epoch] == 0 || record.value().last_section != first_sections[epoch] - 1)
+                    return false;
+                auto stored   = std::make_shared<ThinReader::Sections>();
+                stored->first = record.value().first_section;
+                stored->last  = record.value().last_section;
+                for (auto& transaction : record.value().transactions) {
+                    const auto id = transaction.section();
+                    if (id < SectionId(stored->first) || id > SectionId(stored->last))
+                        return false;
+                    stored->transactions[id].insert(std::move(transaction));
+                }
+                sections = std::move(stored);
+            } else {
+                sections = reader->epoch(epoch);
+                if (sections == nullptr)
+                    continue;
+            }
+
             std::vector<Section> kept;
             for (const auto& [id, transactions] : sections->transactions)
                 kept.push_back(Section { .id = id, .transactions = transactions, .control = std::nullopt });
-            if (!index->keep_only(SectionId(sections->first), SectionId(sections->last), kept))
+            if (!index->keep_only(SectionId(sections->first), SectionId(sections->last), kept)) {
                 eWarning("[Shadow] The operations of epoch {} could not be indexed", epoch);
+                if (prune_through.has_value())
+                    return false;
+            }
         }
+        return !prune_through.has_value() || index->make_durable();
     }
 
     void ConsensusService::serve_history_file(const BaseStateRequest& request, BaseStateChunk& answer) {

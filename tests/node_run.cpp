@@ -76,6 +76,16 @@ namespace {
         stop_requested = 1;
     }
 
+    void wait_for_stop(std::chrono::steady_clock::duration duration) {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (stop_requested == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline)
+                return;
+            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(25)));
+        }
+    }
+
     std::string joiner_login_hash() {
         return Utils::calculate_hash(std::filesystem::current_path().string() + ":joiner");
     }
@@ -555,7 +565,11 @@ int main(int argc, char* argv[]) {
         }
         // A short settle window lets the challenge/response authentication
         // round-trips behind the capability flags finish too.
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        wait_for_stop(std::chrono::seconds(2));
+        if (stop_requested != 0) {
+            node->cleanUp();
+            return 0;
+        }
         if (!barrier_directory.empty()) {
             std::filesystem::create_directories(barrier_directory);
             const auto actor_marker =
@@ -1356,7 +1370,7 @@ int main(int argc, char* argv[]) {
             }
             if (epoch_end_requests)
                 send_epoch_end_request();
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            wait_for_stop(std::chrono::seconds(1));
         }
         const auto metrics    = node->consensus()->metrics();
         const bool progressed = metrics.certificates > 0 && metrics.finalized > 0;

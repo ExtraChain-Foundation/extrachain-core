@@ -232,17 +232,18 @@ namespace {
 } // namespace
 
 struct HotSectionStore::Impl {
-    sqlite3           *db               = nullptr;
-    sqlite3_stmt      *put_stmt         = nullptr;
-    sqlite3_stmt      *get_stmt         = nullptr;
-    sqlite3_stmt      *contains_stmt    = nullptr;
-    sqlite3_stmt      *range_stmt       = nullptr;
-    sqlite3_stmt      *ids_stmt         = nullptr;
-    sqlite3_stmt      *bounds_stmt      = nullptr;
-    sqlite3_stmt      *meta_put_stmt    = nullptr;
-    sqlite3_stmt      *meta_get_stmt    = nullptr;
-    sqlite3_stmt      *erase_range_stmt = nullptr;
-    sqlite3_stmt      *erase_from_stmt  = nullptr;
+    sqlite3           *db                = nullptr;
+    sqlite3_stmt      *put_stmt          = nullptr;
+    sqlite3_stmt      *get_stmt          = nullptr;
+    sqlite3_stmt      *contains_stmt     = nullptr;
+    sqlite3_stmt      *range_stmt        = nullptr;
+    sqlite3_stmt      *ids_stmt          = nullptr;
+    sqlite3_stmt      *has_sections_stmt = nullptr;
+    sqlite3_stmt      *bounds_stmt       = nullptr;
+    sqlite3_stmt      *meta_put_stmt     = nullptr;
+    sqlite3_stmt      *meta_get_stmt     = nullptr;
+    sqlite3_stmt      *erase_range_stmt  = nullptr;
+    sqlite3_stmt      *erase_from_stmt   = nullptr;
     mutable std::mutex mutex;
 
     ~Impl() {
@@ -251,6 +252,7 @@ struct HotSectionStore::Impl {
         sqlite3_finalize(contains_stmt);
         sqlite3_finalize(range_stmt);
         sqlite3_finalize(ids_stmt);
+        sqlite3_finalize(has_sections_stmt);
         sqlite3_finalize(bounds_stmt);
         sqlite3_finalize(meta_put_stmt);
         sqlite3_finalize(meta_get_stmt);
@@ -353,19 +355,20 @@ struct HotSectionStore::Impl {
             "ON CONFLICT(section) DO UPDATE SET payload=excluded.payload");
         get_stmt      = prepare("SELECT payload FROM sections WHERE section=?1");
         contains_stmt = prepare("SELECT 1 FROM sections WHERE section=?1");
-        range_stmt = prepare(
+        range_stmt    = prepare(
             "SELECT section,payload FROM sections "
             "WHERE section>=?1 AND section<=?2 ORDER BY section");
-        ids_stmt      = prepare("SELECT section FROM sections WHERE section>=?1 AND section<=?2");
-        bounds_stmt   = prepare("SELECT MIN(section),MAX(section) FROM sections");
-        meta_put_stmt = prepare(
+        ids_stmt          = prepare("SELECT section FROM sections WHERE section>=?1 AND section<=?2");
+        has_sections_stmt = prepare("SELECT 1 FROM sections WHERE section>=?1 AND section<=?2 LIMIT 1");
+        bounds_stmt       = prepare("SELECT MIN(section),MAX(section) FROM sections");
+        meta_put_stmt     = prepare(
             "INSERT INTO chain_meta(key,value) VALUES(?1,?2)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value");
         meta_get_stmt    = prepare("SELECT value FROM chain_meta WHERE key=?1");
         erase_range_stmt = prepare("DELETE FROM sections WHERE section>=?1 AND section<=?2");
         erase_from_stmt  = prepare("DELETE FROM sections WHERE section>=?1");
-        return put_stmt && get_stmt && contains_stmt && range_stmt && ids_stmt && bounds_stmt && meta_put_stmt
-               && meta_get_stmt && erase_range_stmt && erase_from_stmt;
+        return put_stmt && get_stmt && contains_stmt && range_stmt && ids_stmt && has_sections_stmt && bounds_stmt
+               && meta_put_stmt && meta_get_stmt && erase_range_stmt && erase_from_stmt;
     }
 };
 
@@ -380,7 +383,7 @@ HotSectionStore::~HotSectionStore() = default;
 bool HotSectionStore::is_open() const {
     return impl_->db && impl_->put_stmt && impl_->get_stmt && impl_->contains_stmt && impl_->range_stmt
            && impl_->ids_stmt && impl_->bounds_stmt && impl_->meta_put_stmt && impl_->meta_get_stmt
-           && impl_->erase_range_stmt && impl_->erase_from_stmt;
+           && impl_->has_sections_stmt && impl_->erase_range_stmt && impl_->erase_from_stmt;
 }
 
 bool HotSectionStore::put(const SectionId &section, const std::string &payload) {
@@ -579,6 +582,27 @@ std::optional<std::pair<SectionId, SectionId>> HotSectionStore::bounds() const {
     if (first < 0 || last < first)
         return std::nullopt;
     return std::pair { SectionId(static_cast<long long>(first)), SectionId(static_cast<long long>(last)) };
+}
+
+std::optional<bool> HotSectionStore::has_sections(const SectionId &from, const SectionId &to) const {
+    const auto first = section_to_i64(from);
+    const auto last  = section_to_i64(to);
+    if (!is_open() || !first.has_value() || !last.has_value() || first.value() > last.value())
+        return std::nullopt;
+    std::lock_guard      lock(impl_->mutex);
+    auto                *statement = impl_->has_sections_stmt;
+    const ResetStatement reset(statement, sqlite3_reset);
+    if (sqlite3_bind_int64(statement, 1, first.value()) != SQLITE_OK
+        || sqlite3_bind_int64(statement, 2, last.value()) != SQLITE_OK)
+        return std::nullopt;
+    switch (sqlite3_step(statement)) {
+    case SQLITE_ROW:
+        return true;
+    case SQLITE_DONE:
+        return false;
+    default:
+        return std::nullopt;
+    }
 }
 
 bool HotSectionStore::erase_range(const SectionId &from, const SectionId &to) {

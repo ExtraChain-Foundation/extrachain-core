@@ -364,21 +364,26 @@ namespace ExtraChain::Consensus {
         };
     }
 
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> thin_choice(const StartDocumentV1& document,
-                                                                     const ThinEpochStarts& starts) {
-        // The last periods of an epoch are settled in the next one
+    std::uint64_t thin_candidate_periods(const StartDocumentV1& document, const ThinEpochStarts& starts) {
+        // The last periods of an epoch are settled in the next one.
         constexpr std::uint64_t Tail   = 3;
         const auto              length = period_length(document);
         if (length == 0)
-            return {};
+            return 0;
         const auto [begin, end] = epoch_times(document, starts);
         const auto first        = begin / length;
         const auto beyond       = end / length;
-        if (beyond <= first + Tail)
+        return beyond > first && beyond - first > Tail ? beyond - first - Tail : 0;
+    }
+
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> thin_choice(const StartDocumentV1& document,
+                                                                     const ThinEpochStarts& starts) {
+        const auto periods = thin_candidate_periods(document, starts);
+        if (periods == 0)
             return {};
-        const auto seed = hash_header(starts.choice.previous_end.value().finalized_proposal.header);
+        const auto first = epoch_times(document, starts).first / period_length(document);
+        const auto seed  = hash_header(starts.choice.previous_end.value().finalized_proposal.header);
         std::vector<std::pair<std::uint64_t, std::uint64_t>> choice;
-        const auto                                           periods = beyond - Tail - first;
         const auto samples = starts.next.previous_end.value().finalized_proposal.state.proof_history.samples;
         if (samples == 0) {
             for (std::uint64_t index = 0; index < ThinSamples; ++index) {
@@ -400,6 +405,82 @@ namespace ExtraChain::Consensus {
             }
         }
         return choice;
+    }
+
+    std::optional<std::uint64_t> thin_startup_period(const StartDocumentV1& document,
+                                                     const ThinEpochStarts& starts) {
+        const auto length = period_length(document);
+        if (length == 0 || document.continuation.has_value() || starts.own.validators.epoch != 1
+            || starts.own.previous_end.has_value())
+            return std::nullopt;
+        return document.start_time_ms / length;
+    }
+
+    bool thin_startup_sample_missing(const StartDocumentV1&     document,
+                                     const ThinEpochStarts&     starts,
+                                     const ThinEpochV1&         record,
+                                     const LightClientVerifier& verifier) {
+        const auto period = thin_startup_period(document, starts);
+        if (!period.has_value()
+            || !std::ranges::contains(thin_choice(document, starts), period.value(), [](const auto& choice) {
+                   return choice.first;
+               }))
+            return false;
+        if (std::ranges::any_of(record.pauses, [&](const auto& pause) {
+                const auto range = check_pause(pause, document, starts, period_length(document), verifier);
+                return range.has_value() && period.value() >= range.value().first
+                       && period.value() <= range.value().second;
+            }))
+            return false;
+        return std::ranges::none_of(record.samples, [&](const auto& sample) {
+            const auto settlement = decode_mining_settlement_transaction(sample.settlement);
+            return settlement.has_value() && settlement.value().witness.epoch.epoch == period.value();
+        });
+    }
+
+    std::optional<std::uint64_t> check_thin_startup_evidence(const StartDocumentV1&     document,
+                                                             const ThinEpochStarts&     starts,
+                                                             std::string_view           bytes,
+                                                             const LightClientVerifier& verifier) {
+        WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+        const auto        period = thin_startup_period(document, starts);
+        if (!period.has_value() || bytes.size() > 16 * 1024 * 1024
+            || !MessagePack::has_bounded_structure(bytes, 262144, 16384, 32))
+            return std::nullopt;
+        const auto decoded = MessagePack::deserialize<FinalityProof>(bytes);
+        if (!decoded.has_value() || MessagePack::serialize(decoded.value()) != bytes)
+            return std::nullopt;
+        const auto& proof  = decoded.value();
+        const auto& anchor = proof.finalized_proposal;
+        if (anchor.header.epoch != 1 || anchor.header.network_id != document.network_id
+            || anchor.parent_certificate.phase != Phase::Genesis
+            || anchor.header.height != document.activation_height
+            || anchor.header.dag_section != document.activation_dag_section || proof.descendants.empty()
+            || !verifier.verify_finality_proof(proof))
+            return std::nullopt;
+        const auto& first = proof.descendants.front();
+        // The activation block carries the fresh mining state. Its child freezes the first period
+        // using the empty registry before it applies any of that child's storage registrations.
+        if (first.batch.first_section != document.activation_dag_section + 1
+            || period_of(first, period_length(document)) != period.value())
+            return std::nullopt;
+        return period;
+    }
+
+    std::optional<std::string> make_thin_startup_evidence(const StartDocumentV1&     document,
+                                                          const ThinEpochStarts&     starts,
+                                                          const ThinProofReader&     read_proofs,
+                                                          const LightClientVerifier& verifier) {
+        WireFormat::Scope canonical(WireFormat::Mode::Canonical);
+        if (document.activation_height == 0 || !thin_startup_period(document, starts).has_value())
+            return std::nullopt;
+        const auto proofs = read_proofs(1, document.activation_height - 1, 1);
+        if (!proofs.has_value() || proofs.value().empty())
+            return std::nullopt;
+        auto bytes = MessagePack::serialize(proofs.value().front());
+        if (!check_thin_startup_evidence(document, starts, bytes, verifier).has_value())
+            return std::nullopt;
+        return bytes;
     }
 
     std::expected<ThinEpochV1, ConsensusError> make_thin_epoch(const StartDocumentV1&   document,
@@ -743,6 +824,7 @@ namespace ExtraChain::Consensus {
             next.skipped += between.value().second - between.value().first + 1;
         }
 
+        const auto startup_period = thin_startup_period(document, starts);
         auto sample = record.samples.begin();
         for (const auto& [period, pick] : thin_choice(document, starts)) {
             const auto settled = sample == record.samples.end()
@@ -764,6 +846,8 @@ namespace ExtraChain::Consensus {
                 ++next.paused;
             } else {
                 ++next.missing;
+                if (startup_period.has_value() && period == startup_period.value())
+                    ++next.startup_unconfirmed;
             }
         }
         if (sample != record.samples.end())

@@ -328,23 +328,45 @@ BARRIER="$WORK/barrier"
 export EXTRACHAIN_VOTING_GUARD_DIR="${EXTRACHAIN_VOTING_GUARD_DIR:-$WORK/voting-guards}"
 PIDS=()
 
+cleanup_pid() {
+    local index="$1" pid home
+    pid="$(node_pid "$index")" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]] || return 1
+    if restarted "$index" && [ -d /proc ]; then
+        home="$SYNC_WORK/client$index"
+        [ "$index" -eq 0 ] && home="$SYNC_WORK/server"
+        # The controller writes the replacement PID. It can exit before this cleanup runs.
+        [[ "/proc/$pid/cwd" -ef "$home/data" || "/proc/$pid/cwd" -ef "$home" ]] || return 1
+    fi
+    printf '%s\n' "$pid"
+}
+
 cleanup() {
     [ "${#PIDS[@]}" -eq 0 ] && return 0
-    for f in "$BARRIER"/pid-*; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
-    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    local index pid
+    local stopping=()
+    for index in "${!PIDS[@]}"; do
+        pid="$(cleanup_pid "$index")" || continue
+        stopping[$index]="$pid"
+        kill "$pid" 2>/dev/null || true
+    done
     local deadline=$(( $(date +%s) + 15 ))
     local alive=1
     while [ "$alive" -eq 1 ] && [ "$(date +%s)" -lt "$deadline" ]; do
         alive=0
-        for pid in "${PIDS[@]}"; do
-            kill -0 "$pid" 2>/dev/null && alive=1
+        for index in "${!stopping[@]}"; do
+            pid="${stopping[$index]}"
+            if [ "$(cleanup_pid "$index")" = "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                alive=1
+            fi
         done
-        for f in "$BARRIER"/pid-*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && alive=1; done
         [ "$alive" -eq 1 ] && sleep 1
     done
-    for f in "$BARRIER"/pid-*; do [ -f "$f" ] && kill -9 "$(cat "$f")" 2>/dev/null; done
-    for pid in "${PIDS[@]}"; do
-        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    for index in "${!stopping[@]}"; do
+        pid="${stopping[$index]}"
+        if [ "$(cleanup_pid "$index")" = "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -9 "$pid" 2>/dev/null || true
+        fi
     done
     for pid in "${PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
     PIDS=()
@@ -856,6 +878,9 @@ if [ "$verdict" = "pass" ] || [ "$verdict" = "pass-negative" ]; then
     checkpoint_args=()
     if [ -n "${EXC_SHADOW_CHECKPOINT:-}" ]; then
         checkpoint_args=(--checkpoint "$EXC_SHADOW_CHECKPOINT")
+    fi
+    if [ "${EXC_SHADOW_VERIFY_PRUNED:-0}" = 1 ]; then
+        checkpoint_args+=(--history-tool "$BUILD_DIR/extrachain-thin-history")
     fi
     EXC_VERIFY_SKIP="$DEAD_NODES" offline_verify "$WORK/cross-node.core" python3 "$SHADOW_VERIFY" "$WORK" "${checkpoint_args[@]}" >"$WORK/cross-node.log" 2>&1 \
         || { tail -80 "$WORK/cross-node.log" >&2; fail "cross-node content verification failed"; }

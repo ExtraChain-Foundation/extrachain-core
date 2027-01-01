@@ -665,6 +665,7 @@ namespace ExtraChain::Consensus {
         orphan_batches_.clear();
         ancestor_requests_.clear();
         last_sync_request_    = {};
+        last_sync_height_     = 0;
         stalled_sync_since_   = std::chrono::steady_clock::now();
         stalled_sync_height_  = 0;
         stalled_sync_retries_ = 0;
@@ -1109,7 +1110,7 @@ namespace ExtraChain::Consensus {
         if (sync_unsent_)
             last_sync_request_ = {};
         // Only in case it is behind: an epoch authenticates the validators again, and an active one warned of it
-        request_sync_from(peer_identifier, false, std::nullopt, true);
+        request_sync_from(peer_identifier, false, std::nullopt, SyncReason::Routine);
     }
 
     void ConsensusService::receive_proposal(const Proposal& proposal, std::string_view peer_identifier) {
@@ -1297,7 +1298,7 @@ namespace ExtraChain::Consensus {
         // InvalidParent on every start behind the network
         if (!consensus_->engine().proposal_for(certificate.header_hash).has_value()
             && consensus_->engine().verify_certificate(certificate)) {
-            request_sync_from(peer_identifier);
+            request_sync_from(peer_identifier, false, std::nullopt, SyncReason::CertifiedGap);
             return;
         }
         apply_certificate(certificate);
@@ -1355,7 +1356,7 @@ namespace ExtraChain::Consensus {
         }
         if (!engine.proposal_for(certificate.header_hash).has_value()) {
             if (engine.verify_certificate(certificate)) {
-                request_sync_from(peer_identifier);
+                request_sync_from(peer_identifier, false, std::nullopt, SyncReason::CertifiedGap);
             }
             return;
         }
@@ -2698,7 +2699,12 @@ namespace ExtraChain::Consensus {
         }
         catch_up_deferred_finalization();
         if (accepted.value().deferred) {
-            request_sync_from({});
+            const auto& engine = consensus_->engine();
+            const auto  reason = certificate.epoch == engine.validators().document().epoch
+                                         && certificate.height > engine.safety_state().finalized_height
+                                     ? SyncReason::CertifiedGap
+                                     : SyncReason::Recovery;
+            request_sync_from({}, false, std::nullopt, reason);
         }
         const auto finalized_height = consensus_->engine().safety_state().finalized_height;
         const auto applied_height =
@@ -2938,9 +2944,10 @@ namespace ExtraChain::Consensus {
         };
         if (sync_unsent_
             && !node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY).empty()) {
-            request_sync_from({}, false, std::nullopt, true);
+            request_sync_from({}, false, std::nullopt, SyncReason::Routine);
         } else if (now - std::max(stalled_sync_since_, last_sync_request_) >= RetryDelays[stalled_sync_retries_]) {
-            request_sync_from({}, false, std::nullopt, stalled_sync_retries_ != 0);
+            request_sync_from({}, false, std::nullopt,
+                              stalled_sync_retries_ != 0 ? SyncReason::Routine : SyncReason::Recovery);
             stalled_sync_retries_ = std::min(stalled_sync_retries_ + 1, RetryDelays.size() - 1);
         }
     }
@@ -3955,12 +3962,19 @@ namespace ExtraChain::Consensus {
     void ConsensusService::request_sync_from(std::string_view             peer_identifier,
                                              bool                         page_progress,
                                              std::optional<std::uint64_t> after_height,
-                                             bool                         routine) {
+                                             SyncReason                   reason) {
         if (!consensus_) {
             return;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (!page_progress && now - last_sync_request_ < std::chrono::seconds(2)) {
+        const auto now    = std::chrono::steady_clock::now();
+        const auto height = after_height.value_or(
+            missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
+        // A validator catching up can ask at the new height before its previous request expires.
+        // A verified certificate identifies the gap. Repeats at the same height keep the usual rate.
+        const bool progressed_gap = reason == SyncReason::CertifiedGap && height > last_sync_height_
+                                    && active_validator() && catching_up();
+        const auto interval = progressed_gap ? std::chrono::milliseconds(250) : std::chrono::milliseconds(2000);
+        if (!page_progress && now - last_sync_request_ < interval) {
             return;
         }
         const auto  connected = node_.network()->active_full_peers_with_capability(SHADOW_CONSENSUS_CAPABILITY);
@@ -3985,12 +3999,10 @@ namespace ExtraChain::Consensus {
             selected = previous == peers.end() || std::next(previous) == peers.end() ? peers.front()
                                                                                      : *std::next(previous);
         }
-        last_sync_peer_   = selected;
-        const auto height = after_height.value_or(
-            missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
+        last_sync_peer_ = selected;
         // Two seconds without the network warned on every node, though the next block closed the gap
         const bool stalled = now - stalled_sync_since_ >= FirstSyncRetry;
-        if (active_validator() && !routine && stalled && !catching_up())
+        if (active_validator() && reason != SyncReason::Routine && stalled && !catching_up())
             eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
         else
             eLog("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
@@ -4003,6 +4015,7 @@ namespace ExtraChain::Consensus {
         // A relay envelope is checked against the set of the sender's epoch: a validator behind by an epoch was
         // heard by nobody. A connected peer is asked directly, and answers the same way
         last_sync_request_ = now;
+        last_sync_height_  = height;
         if (std::ranges::find(connected, selected) != connected.end()) {
             Responder responder(node_.network());
             responder.add_identifier(selected);

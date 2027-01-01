@@ -329,10 +329,11 @@ namespace ExtraChain::Consensus {
                                bool                    needed = false);
         void keep_orphan_batch(const SectionBatchData& batch, std::string_view peer_identifier);
         void retry_orphan_children(const std::string& parent_hash);
+        enum class SyncReason { Recovery, Routine, CertifiedGap };
         void request_sync_from(std::string_view             peer_identifier,
                                bool                         page_progress = false,
                                std::optional<std::uint64_t> after_height  = std::nullopt,
-                               bool                         routine       = false);
+                               SyncReason                   reason        = SyncReason::Recovery);
         void vote_for_proposal(const Proposal& proposal, std::string_view peer_identifier);
         // Keeps the proposal while the window of its view is open, or votes at once after it.
         void offer_proposal(const Proposal& proposal, std::string_view peer_identifier);
@@ -619,7 +620,9 @@ namespace ExtraChain::Consensus {
         class ThinReader;
         std::shared_ptr<ThinReader> thin_reader_;
         void                        read_history_from_records();
-        void index_thin_records(std::uint64_t first, std::uint64_t until);
+        bool index_thin_records(std::uint64_t                 first,
+                                std::uint64_t                 until,
+                                std::optional<std::uint64_t> prune_through = std::nullopt);
         // All records before the blocks of this node are here
         bool thin_complete_ = false;
         void                                refuse_thin_peer(std::string_view reason, bool lied);
@@ -761,6 +764,7 @@ namespace ExtraChain::Consensus {
         // The deferred batch of a block that a certificate or a later block names, checked now
         bool check_deferred_batch(const std::string& header_hash);
         std::chrono::steady_clock::time_point                         last_sync_request_ {};
+        std::uint64_t                                                 last_sync_height_ = 0;
         std::uint64_t                                                 stalled_sync_height_ = 0;
         std::size_t                                                   stalled_sync_retries_ = 0;
         std::chrono::steady_clock::time_point stalled_sync_since_ = std::chrono::steady_clock::now();

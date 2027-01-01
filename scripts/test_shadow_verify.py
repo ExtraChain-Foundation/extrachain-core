@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from shadow_verify import capture_checkpoint, main, node_dirs
@@ -57,12 +58,14 @@ class ShutdownCheckpointTest(unittest.TestCase):
         self.checkpoint = self.work / 'checkpoint.json'
         self.checkpoint.write_text(json.dumps(capture_checkpoint(self.homes, self.mining)))
 
-    def verify(self, checkpoint=True, checkpoint_only=False):
+    def verify(self, checkpoint=True, checkpoint_only=False, history_tool=False):
         arguments = ['shadow_verify.py', str(self.work)]
         if checkpoint:
             arguments += ['--checkpoint', str(self.checkpoint)]
         if checkpoint_only:
             arguments += ['--checkpoint-only']
+        if history_tool:
+            arguments += ['--history-tool', str(self.work / 'extrachain-thin-history')]
         with patch.object(sys, 'argv', arguments), redirect_stdout(io.StringIO()):
             return main()
 
@@ -161,6 +164,33 @@ class ShutdownCheckpointTest(unittest.TestCase):
         self.archive('b' * 64)
         self.mutate('consensus/safety-epoch-1.sqlite', f"UPDATE consensus_finality_proofs SET finalized_hash = '{'b' * 64}'")
         self.assertEqual(self.verify(), 1)
+
+    def test_pruned_range_requires_a_successful_core_audit(self):
+        client_home = Path(self.homes[-1][1])
+        (client_home / 'dag/base.msgpack').write_bytes(b'checked by Core')
+        self.mutate('dag/hot/HotSections.db', 'DELETE FROM sections WHERE section BETWEEN 101 AND 179')
+        self.assertEqual(self.verify(), 1)
+        with patch('shadow_verify.subprocess.run', return_value=SimpleNamespace(
+                returncode=1, stdout='FAIL: the DAG base differs from the signed epoch state', stderr='')):
+            self.assertEqual(self.verify(history_tool=True), 1)
+        with patch('shadow_verify.subprocess.run', return_value=SimpleNamespace(
+                returncode=0, stdout='PASS: no verified floor reported', stderr='')):
+            self.assertEqual(self.verify(history_tool=True), 1)
+        with patch('shadow_verify.subprocess.run', return_value=SimpleNamespace(
+                returncode=0, stdout='verified history: floor=180 tip=340', stderr='')) as checked:
+            self.assertEqual(self.verify(history_tool=True), 0)
+            checked.assert_called_once_with(
+                [str((self.work / 'extrachain-thin-history').resolve()), 'compare',
+                 self.homes[0][1], str(client_home)], capture_output=True, text=True, check=False)
+
+            self.mutate('dag/hot/HotSections.db', "UPDATE sections SET payload = '{\"transactions\": [1]}' "
+                        "WHERE section = 100")
+            self.assertEqual(self.verify(history_tool=True), 1)
+
+            self.mutate('dag/hot/HotSections.db', "UPDATE sections SET payload = '{\"transactions\": []}' "
+                        "WHERE section = 100")
+            self.mutate('dag/hot/HotSections.db', 'DELETE FROM sections WHERE section = 181')
+            self.assertEqual(self.verify(history_tool=True), 1)
 
     def test_compressed_hot_sections_are_read(self):
         from shadow_verify import zstd

@@ -104,6 +104,15 @@ selected periods without a proof or a pause separately. Their count must fit wit
 A successful check can therefore have incomplete sample coverage. Review the counts before
 pruning. Keep the archive for a full replay.
 
+On a new network the first mining period can start with an empty storage registry.
+Core freezes the provider set before applying registrations in the first eligible section.
+When the sample includes that period, a node with the original finality proof can save
+`consensus/thin/startup-finality.msgpack`. The checker verifies the activation block and
+the time of its first child before classifying a sampled period as empty. This rule excludes
+continuations. A missing file leaves the sample unconfirmed. An invalid file fails the check.
+The file is local. A node that received only the thin records can lack this evidence.
+The limits on unexplained periods still apply.
+
 A path proves that a sampled proof was included. It cannot establish the validity of every reward
 or the availability of the unsampled data.
 
@@ -132,6 +141,23 @@ its records, `compare <public-data> <public-data>` compares a full node with a t
 Use `extrachain-thin-history check-proof-paths <consensus folder>` to verify the records and
 test that the verifier rejects a missing path and a changed path. The command needs a sampled
 proof with at least one sibling. It changes copies in memory only.
+The per-epoch counts distinguish requested, selected and verified samples. The last three
+mining periods are excluded because their payments can arrive later. For eight samples
+with 30-second mining periods, allow at least eleven periods in each consensus epoch.
+
+## Check a pruned node
+
+Stop the nodes before comparing their data. Run
+`extrachain-thin-history compare <archive data> <pruned data>`. Both directories must belong
+to the same network. The comparison uses the signed epoch end at the section recorded in
+`dag/base.msgpack`. It reads the thin records through that section, even if a local pack or
+the hot store still has a copy of the old blocks. Check the subsequent sections for gaps.
+Keep the original pre-consensus blocks on nodes that received them.
+
+The local base records where pruning can begin. Core retains genesis, the boundary section
+and all sections after it. It can retry an interrupted deletion after opening the base.
+SQLite can reuse released pages without reducing the file size. Measure the remaining
+rows and their payload bytes separately from file size.
 
 ## What it trusts
 

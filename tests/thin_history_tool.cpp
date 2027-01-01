@@ -27,6 +27,7 @@
 #include "consensus/light_client.h"
 #include "consensus/proof_history.h"
 #include "consensus/safety_store.h"
+#include "consensus/shadow_consensus.h"
 #include "consensus/state_checkpoint.h"
 #include "consensus/thin_history.h"
 #include "network/wire_format.h"
@@ -103,6 +104,18 @@ namespace {
         return walked.has_value() ? std::optional(std::move(starts)) : std::nullopt;
     }
 
+    bool prepare_thin_target(const fs::path& folder) {
+        std::error_code error;
+        if (fs::exists(folder, error)) {
+            if (error || fs::is_symlink(folder, error) || !fs::is_directory(folder, error)
+                || !fs::is_empty(folder, error) || error)
+                return false;
+        } else if (error || fs::is_symlink(folder, error)) {
+            return false;
+        }
+        return fs::create_directories(folder / ThinFolderName, error) && !error;
+    }
+
     int make(const fs::path& home, const fs::path& document_path, const fs::path& folder) {
         const auto document =
             MessagePack::deserialize<StartDocumentV1>(FileIo::read_all(document_path).value_or(""));
@@ -176,7 +189,8 @@ namespace {
             }
             return archive->second->load_finality_proofs_after(height, limit);
         };
-        fs::create_directories(folder / ThinFolderName);
+        if (!prepare_thin_target(folder))
+            return fail("make needs a new or empty destination directory");
         std::vector<ThinEpochV1> records;
         std::uint64_t            plain = 0, stored = 0, samples = 0;
         const auto               began = std::chrono::steady_clock::now();
@@ -189,6 +203,20 @@ namespace {
             if (!record.has_value())
                 return fail("epoch " + std::to_string(epoch) + ": "
                             + std::to_string(std::to_underlying(record.error())));
+            if (thin_startup_sample_missing(document.value(), around.value(), record.value(), light.value())) {
+                const auto evidence =
+                    make_thin_startup_evidence(document.value(), around.value(), read_proofs, light.value());
+                if (evidence.has_value()) {
+                    if (!FileIo::write_atomic(folder / ThinFolderName / ThinStartupEvidenceName, evidence.value())
+                             .has_value())
+                        return fail("cannot write the startup finality proof");
+                    std::printf("The archive proves that startup period %llu had no registered storage\n",
+                                static_cast<unsigned long long>(
+                                    thin_startup_period(document.value(), around.value()).value()));
+                } else {
+                    std::printf("The sampled startup period remains unconfirmed\n");
+                }
+            }
             const auto bytes  = encode_thin_epoch(record.value());
             const auto packed = Compression::compress(bytes.value(), {}, 19);
             if (!FileIo::write_atomic(folder / ThinFolderName / thin_record_name(epoch), packed.value())
@@ -292,6 +320,34 @@ namespace {
                 return fail("the epoch end differs from the release checkpoint");
         }
 
+        std::optional<std::uint64_t> empty_startup_period;
+        const auto                   startup_path   = thin / ThinStartupEvidenceName;
+        const auto                   startup_exists = fs::exists(startup_path, error);
+        if (error)
+            return fail("the startup finality proof cannot be opened");
+        if (startup_exists) {
+            const auto bytes   = FileIo::read_all(startup_path);
+            const auto initial = starts.value().around(1);
+            if (!bytes.has_value() || !initial.has_value())
+                return fail("the startup finality proof cannot be read");
+            empty_startup_period =
+                check_thin_startup_evidence(document.value(), initial.value(), bytes.value(), light.value());
+            if (!empty_startup_period.has_value())
+                return fail("the startup finality proof does not hold");
+            if (check_proof_paths) {
+                auto changed = MessagePack::deserialize<FinalityProof>(bytes.value());
+                if (!changed.has_value() || changed.value().descendants.empty())
+                    return fail("the startup finality proof cannot be read again");
+                changed.value().descendants.front().batch.parent_time ^= 1;
+                if (check_thin_startup_evidence(document.value(),
+                                                initial.value(),
+                                                MessagePack::serialize(changed.value()),
+                                                light.value())
+                        .has_value())
+                    return fail("a startup proof with a changed first period time was accepted");
+            }
+        }
+
         ThinState state { .section  = starts->of(1).bootstrap.first_dag_section - 1,
                           .balances = before.value().first,
                           .nonces   = before.value().second };
@@ -322,11 +378,31 @@ namespace {
                     state_before = state;
                 }
             }
+            const auto proofs_before  = state.samples;
+            const auto paused_before  = state.paused;
+            const auto missing_before = state.missing;
+            const auto startup_before = state.startup_unconfirmed;
             const auto followed =
                 follow_thin_epoch(state, record.value(), document.value(), around.value(), light.value());
             if (!followed.has_value())
                 return fail("epoch " + std::to_string(epoch)
                             + " does not hold: " + std::to_string(std::to_underlying(followed.error())));
+            if (check_proof_paths && history.samples != 0) {
+                const auto startup         = state.startup_unconfirmed - startup_before;
+                const auto confirmed_empty = empty_startup_period.has_value() ? startup : 0;
+                std::printf(
+                    "samples epoch=%llu requested=%u candidates=%llu selected=%zu checked=%llu "
+                    "paused=%llu empty=%llu missing=%llu startup_unconfirmed=%llu\n",
+                    static_cast<unsigned long long>(epoch),
+                    history.samples,
+                    static_cast<unsigned long long>(thin_candidate_periods(document.value(), around.value())),
+                    thin_choice(document.value(), around.value()).size(),
+                    static_cast<unsigned long long>(state.samples - proofs_before),
+                    static_cast<unsigned long long>(state.paused - paused_before),
+                    static_cast<unsigned long long>(confirmed_empty),
+                    static_cast<unsigned long long>(state.missing - missing_before - confirmed_empty),
+                    static_cast<unsigned long long>(startup - confirmed_empty));
+            }
             if (!state_before.has_value())
                 continue;
 
@@ -372,8 +448,17 @@ namespace {
                         state.skipped,
                         state.samples,
                         state.paused,
-                        state.missing)
+                        state.missing - (empty_startup_period.has_value() ? state.startup_unconfirmed : 0))
                 .c_str());
+        if (state.startup_unconfirmed != 0) {
+            if (empty_startup_period.has_value())
+                std::printf("Verified startup period %llu had no registered storage (%llu sampled slots)\n",
+                            static_cast<unsigned long long>(empty_startup_period.value()),
+                            static_cast<unsigned long long>(state.startup_unconfirmed));
+            else
+                std::printf("Samples without an explanation include %llu unconfirmed startup slots\n",
+                            static_cast<unsigned long long>(state.startup_unconfirmed));
+        }
         for (const auto& [account, count] : state.proven)
             std::printf("  %s proved its files in %llu of %llu periods\n",
                         account.to_string().c_str(),
@@ -714,23 +799,24 @@ namespace {
         return taken == 0 ? 0 : 1;
     }
 
-    // What a node knows, read from its folder: the operations of each section, from the block or from the record
-    // The operations of one section as their number and one hash: the texts of a real chain took 45 GB of memory
+    // Keep a count and digest for each section with operations. Holding the texts took 45 GB on a real chain.
     struct Operations {
         std::uint64_t                 section = 0;
         std::uint64_t                 count   = 0;
-        std::array<unsigned char, 32> digest {};
+        std::array<unsigned char, 32> digest { };
 
         bool operator==(const Operations&) const = default;
     };
 
     struct Known {
-        // In the order of the sections; one without operations is not here
-        std::vector<Operations> operations;
-        std::uint64_t first_block = 0, tip = 0, blocks = 0, records = 0, older = 0;
+        // In order, from the original sections and the verified records.
+        std::vector<Operations>  operations;
+        std::uint64_t            first = 0, first_block = 0, tip = 0, blocks = 0, records = 0, older = 0;
+        std::optional<Dag::Base> base;
+        bool                     only_genesis = false;
+        std::string              start_hash;
         // How often each row stands: equal transfers of one block are rows of their own
         std::map<std::string, std::uint64_t> indexed;
-        std::map<std::string, std::string>   balances;
         std::string                          error;
     };
 
@@ -753,66 +839,214 @@ namespace {
         operations.push_back(kept);
     }
 
-    void read_table(const fs::path&                           file,
+    bool read_table(const fs::path&                           file,
                     const std::string&                        query,
                     const std::function<void(sqlite3_stmt*)>& row) {
-        sqlite3* db = nullptr;
-        sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+        sqlite3*      db        = nullptr;
+        auto          status    = sqlite3_open_v2(file.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
         sqlite3_stmt* statement = nullptr;
-        if (sqlite3_prepare_v2(db, query.c_str(), -1, &statement, nullptr) != SQLITE_OK)
-            std::printf("  %s: %s\n", file.filename().string().c_str(), sqlite3_errmsg(db));
-        while (statement != nullptr && sqlite3_step(statement) == SQLITE_ROW)
-            row(statement);
+        if (status == SQLITE_OK)
+            status = sqlite3_prepare_v2(db, query.c_str(), -1, &statement, nullptr);
+        if (status == SQLITE_OK) {
+            for (status = sqlite3_step(statement); status == SQLITE_ROW; status = sqlite3_step(statement))
+                row(statement);
+        }
         sqlite3_finalize(statement);
         sqlite3_close(db);
+        return status == SQLITE_DONE;
     }
 
     Known read_node(const fs::path& home) {
         Known      known;
-        const auto starts = read_starts(home / "consensus" / "epoch-history.msgpack");
-        if (!starts.has_value()) {
-            known.error = "no epoch history";
-            return known;
+        const auto failed = [&](std::string reason) {
+            known.error = std::move(reason);
+            return std::move(known);
+        };
+        const auto consensus = home / "consensus";
+        const auto starts    = read_starts(consensus / "epoch-history.msgpack");
+        if (!starts.has_value() || starts->all.empty())
+            return failed("no epoch history");
+        const auto doc = ShadowConsensus::start_document(consensus, starts->of(1).validators.network_id);
+        if (!doc.has_value())
+            return failed("no verified start document");
+        known.start_hash    = hash_start_document(doc.value());
+        const auto& initial = starts->of(1);
+        const auto  sets    = start_validator_sets(doc.value());
+        if (!sets.has_value() || hash_validator_set(sets.value().first) != hash_validator_set(initial.validators)
+            || hash_validator_set(sets.value().second) != hash_validator_set(initial.next_validators)
+            || hash_epoch_bootstrap(make_start_bootstrap(doc.value(), sets.value().first))
+                   != hash_epoch_bootstrap(initial.bootstrap))
+            return failed("the first epoch differs from the start document");
+        known.first = initial.bootstrap.first_dag_section;
+
+        const auto      dag       = home / "dag";
+        const auto      base_file = dag / "base.msgpack";
+        std::error_code error;
+        if (fs::exists(base_file, error)) {
+            const auto bytes = FileIo::read_all(base_file);
+            if (!bytes.has_value())
+                return failed("the DAG base cannot be read");
+            auto base = MessagePack::deserialize<Dag::Base>(bytes.value());
+            if (!base.has_value() || base.value().section >= INT64_MAX || base.value().section < known.first
+                || (base.value().prune_from != 0 && base.value().prune_from != known.first))
+                return failed("invalid DAG base");
+            known.base = std::move(base.value());
+        } else if (error) {
+            return failed("the DAG base cannot be found");
         }
-        const auto     first = starts->of(1).bootstrap.first_dag_section;
-        Pack::Registry packs(home / "dag" / "packs");
+
+        Pack::Registry packs(dag / "packs");
         packs.rescan();
-        const HotSectionStore hot(home / "dag" / "hot" / "HotSections.db");
-        const auto            hot_range  = hot.bounds();
-        const auto            pack_range = packs.coverage();
-        known.tip                        = static_cast<std::uint64_t>(
-            (hot_range.has_value() ? hot_range->second : pack_range->last).to_int().value_or(0));
-        // No record tells of the sections before the consensus: they have to be here as blocks
-        for (std::uint64_t number = 0; number < first; ++number) {
+        const HotSectionStore hot(dag / "hot" / "HotSections.db");
+        if (!hot.is_open())
+            return failed("the hot section store cannot be opened");
+        const auto raise_tip = [&](const SectionId& section) {
+            if (const auto number = section.to_int(); number.has_value() && number.value() >= 0)
+                known.tip = std::max(known.tip, static_cast<std::uint64_t>(number.value()));
+        };
+        if (const auto hot_range = hot.bounds(); hot_range.has_value())
+            raise_tip(hot_range.value().second);
+        if (const auto packed = packs.coverage(); packed.has_value())
+            raise_tip(packed.value().last);
+        if (const auto committed = hot.committed_range(); committed.has_value())
+            raise_tip(committed.value().second);
+        if (const auto stored_range = FileIo::read_all(dag / "range"); stored_range.has_value()) {
+            const auto range = Json::deserialize<SectionRange>(stored_range.value());
+            if (!range.has_value())
+                return failed("invalid DAG range");
+            const auto last = SectionId::create(range.value().last);
+            if (!last.has_value())
+                return failed("invalid section in the DAG range");
+            raise_tip(last.value());
+        }
+
+        const auto read_section = [&](std::uint64_t number) -> std::expected<Section, std::string> {
             const SectionId id(std::to_string(number));
-            auto            bytes = packs.read_section(id);
+            auto            bytes = hot.get(id);
             if (!bytes.has_value())
-                bytes = hot.get(id);
+                bytes = packs.read_section(id);
+            if (!bytes.has_value()) {
+                const auto legacy = FileIo::read_all(dag / "hot" / std::to_string(number));
+                if (legacy.has_value())
+                    bytes = legacy.value();
+            }
             if (!bytes.has_value())
-                continue;
-            const auto section = Json::deserialize<Section>(bytes.value());
+                return std::unexpected("section " + std::to_string(number) + " is missing");
+            auto section = Json::deserialize<Section>(bytes.value());
             if (!section.has_value())
+                return std::unexpected("section " + std::to_string(number) + " cannot be read");
+            return std::move(section.value());
+        };
+
+        // A state-started node can have only section zero from before the consensus. Pruning must leave the
+        // earlier history in place on a node that had it.
+        const bool imported =
+            known.base.has_value() && fs::exists(consensus / "state-start.time", error) && !error;
+        bool missing_older = false;
+        for (std::uint64_t number = 0; number < known.first; ++number) {
+            const auto section = read_section(number);
+            if (!section.has_value()) {
+                if (number == 0 || !imported)
+                    return failed(section.error());
+                missing_older = true;
                 continue;
+            }
             ++known.older;
             std::set<std::string> texts;
             for (const auto& transaction : section.value().transactions)
                 texts.insert(whole(transaction));
             keep(known.operations, number, texts);
         }
-        // Blocks first: where a section has one, the record is not asked
-        for (auto number = known.tip; number >= first; --number) {
-            const SectionId id(std::to_string(number));
-            auto            bytes = packs.read_section(id);
-            if (!bytes.has_value())
-                bytes = hot.get(id);
-            if (!bytes.has_value())
-                break;
-            const auto section = Json::deserialize<Section>(bytes.value());
-            if (!section.has_value()) {
-                known.error = "section " + std::to_string(number) + " cannot be read";
-                return known;
+        if (missing_older && known.older != 1)
+            return failed("the history before consensus is incomplete");
+        known.only_genesis = missing_older;
+
+        known.first_block = known.first;
+        if (known.base.has_value()) {
+            const auto& base  = known.base.value();
+            const auto  found = std::ranges::find_if(starts->all, [&](const auto& epoch) {
+                return epoch.bootstrap.first_dag_section == base.section + 1;
+            });
+            if (found == starts->all.end() || found == starts->all.begin() || !found->previous_end.has_value())
+                return failed("the DAG base does not end an epoch");
+            const auto base_epoch = static_cast<std::uint64_t>(found - starts->all.begin());
+            if (starts->all.size() - base_epoch <= ThinChoiceDelay)
+                return failed("the history does not prove a sample choice for the DAG base epoch");
+
+            auto light = LightClientVerifier::bootstrap(doc.value());
+            if (!light.has_value())
+                return failed("the epoch history cannot be checked");
+            const auto pin            = pinned_state_checkpoint();
+            auto       verify_through = base_epoch + 1 + ThinChoiceDelay;
+            if (pin.has_value()) {
+                if (pin.value().epoch >= starts->all.size())
+                    return failed("the history does not reach the release checkpoint");
+                verify_through = std::max(verify_through, pin.value().epoch + 1);
             }
-            known.first_block = number;
+            for (std::uint64_t epoch = 2; epoch <= verify_through; ++epoch) {
+                const auto& start = starts->of(epoch);
+                if (!light.value().start_epoch(start).has_value())
+                    return failed("invalid signed start of epoch " + std::to_string(epoch));
+                if (pin.has_value() && epoch == pin.value().epoch + 1
+                    && !verify_state_checkpoint(pin.value(), known.start_hash, start).has_value())
+                    return failed("the epoch end differs from the release checkpoint");
+            }
+            const auto& end      = found->previous_end.value().finalized_proposal;
+            const auto  accounts = unpack_balances(base.accounts, MaximumBaseStateAccounts);
+            if (!accounts.has_value() || end.header.dag_section != base.section
+                || end.header.section_root != base.control
+                || balance_snapshot_root(accounts.value().first, accounts.value().second)
+                       != end.state.account_state_root)
+                return failed("the DAG base differs from the signed epoch state");
+            const auto closing = read_section(base.section);
+            if (!closing.has_value())
+                return failed(closing.error());
+            if (base.section > known.tip)
+                return failed("the DAG tip is before its base");
+
+            const auto origin_bytes = FileIo::read_all(consensus / ThinFolderName / ThinOriginName);
+            const auto origin       = origin_bytes.has_value()
+                                          ? unpack_balances(std::vector<std::uint8_t>(origin_bytes.value().begin(),
+                                                                                      origin_bytes.value().end()),
+                                                            MaximumBaseStateAccounts)
+                                          : std::nullopt;
+            if (!origin.has_value())
+                return failed("the initial state of the records cannot be read");
+            ThinState state { .section  = known.first - 1,
+                              .balances = origin.value().first,
+                              .nonces   = origin.value().second };
+            // Hot rows and packs can still contain sections below the base. The records define this range.
+            for (std::uint64_t epoch = 1; epoch <= base_epoch; ++epoch) {
+                const auto file   = FileIo::read_all(consensus / ThinFolderName / thin_record_name(epoch));
+                const auto record = file.has_value()
+                                        ? decode_thin_epoch(Compression::decompress(file.value()).value_or(""))
+                                        : std::unexpected(ConsensusError::DataUnavailable);
+                const auto around = starts->around(epoch);
+                if (!record.has_value() || !around.has_value()
+                    || !follow_thin_epoch(state, record.value(), doc.value(), around.value(), light.value())
+                            .has_value())
+                    return failed("the record of epoch " + std::to_string(epoch) + " is missing or invalid");
+                ++known.records;
+                // follow_thin_epoch verifies that the operations are ordered by section.
+                auto                  number = record.value().first_section;
+                std::set<std::string> texts;
+                for (const auto& transaction : record.value().transactions) {
+                    const auto at = static_cast<std::uint64_t>(transaction.section().to_int().value_or(0));
+                    if (at != number) {
+                        keep(known.operations, number, texts);
+                        texts.clear();
+                        number = at;
+                    }
+                    texts.insert(whole(transaction));
+                }
+                keep(known.operations, number, texts);
+            }
+            known.first_block = base.section + 1;
+        }
+        for (auto number = known.first_block; number <= known.tip; ++number) {
+            const auto section = read_section(number);
+            if (!section.has_value())
+                return failed(section.error());
             ++known.blocks;
             std::set<std::string> texts;
             for (const auto& transaction : section.value().transactions)
@@ -820,43 +1054,23 @@ namespace {
                     texts.insert(whole(transaction));
             keep(known.operations, number, texts);
         }
-        for (std::uint64_t epoch = 1;
-             epoch < starts->all.size() && starts->of(epoch).bootstrap.first_dag_section < known.first_block;
-             ++epoch) {
-            const auto file   = FileIo::read_all(home / "consensus" / ThinFolderName / thin_record_name(epoch));
-            const auto record = file.has_value()
-                                    ? decode_thin_epoch(Compression::decompress(file.value()).value_or(""))
-                                    : std::unexpected(ConsensusError::DataUnavailable);
-            if (!record.has_value()) {
-                known.error = "epoch " + std::to_string(epoch) + " has neither blocks nor a record";
-                return known;
-            }
-            ++known.records;
-            std::map<std::uint64_t, std::set<std::string>> texts;
-            for (const auto& transaction : record.value().transactions) {
-                const auto number = static_cast<std::uint64_t>(transaction.section().to_int().value_or(0));
-                if (number < known.first_block)
-                    texts[number].insert(whole(transaction));
-            }
-            for (const auto& [number, here] : texts)
-                keep(known.operations, number, here);
-        }
-        std::ranges::sort(known.operations, {}, &Operations::section);
         const auto text = [](sqlite3_stmt* statement, int column) {
             const auto* bytes = reinterpret_cast<const char*>(sqlite3_column_text(statement, column));
             return std::string(bytes != nullptr ? bytes : "");
         };
-        read_table(home / "dag" / "cache" / "ChainIndex.db",
-                   "SELECT t.section, hex(s.actor), hex(r.actor), t.type, t.timestamp, t.amount FROM tx_index t "
-                   "JOIN actors s ON "
-                   "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type NOT IN (4, 6, 13, 14, 15, 16, "
-                   "17, 19, 20, 22)",
-                   [&](sqlite3_stmt* statement) {
-                       std::string row;
-                       for (int column = 0; column < 6; ++column)
-                           row += text(statement, column) + ' ';
-                       ++known.indexed[row];
-                   });
+        if (!read_table(
+                dag / "cache" / "ChainIndex.db",
+                "SELECT t.section, hex(s.actor), hex(r.actor), t.type, t.timestamp, t.amount FROM tx_index t "
+                "JOIN actors s ON "
+                "s.id = t.sender JOIN actors r ON r.id = t.receiver WHERE t.type NOT IN (4, 6, 13, 14, 15, 16, "
+                "17, 19, 20, 22)",
+                [&](sqlite3_stmt* statement) {
+                    std::string row;
+                    for (int column = 0; column < 6; ++column)
+                        row += text(statement, column) + ' ';
+                    ++known.indexed[row];
+                }))
+            return failed("the chain index cannot be read");
         return known;
     }
 
@@ -884,25 +1098,37 @@ namespace {
                 operations,
                 node->indexed.size());
         }
-        const auto  tip       = std::min(full.tip, thin.tip);
+        if (full.base.has_value() || !thin.base.has_value())
+            return fail("compare requires an archive and a node with a DAG base");
+        if (full.start_hash != thin.start_hash || full.first != thin.first)
+            return fail("the nodes have different start documents");
+        if (full.tip < thin.base.value().section)
+            return fail("the archive ends before the verified DAG base");
+
+        const auto tip     = std::min(full.tip, thin.tip);
+        const auto covered = [&](std::uint64_t number) {
+            return number <= tip && (!thin.only_genesis || number == 0 || number >= thin.first);
+        };
         std::size_t different = 0, same = 0;
         auto        left = full.operations.begin(), right = thin.operations.begin();
         const auto  here = [&](const Known& node, const auto& at) {
             return at != node.operations.end() && at->section <= tip ? at->section
-                                                                      : std::numeric_limits<std::uint64_t>::max();
+                                                                     : std::numeric_limits<std::uint64_t>::max();
         };
         while (true) {
             const auto of_full = here(full, left), of_thin = here(thin, right);
             const auto number = std::min(of_full, of_thin);
             if (number == std::numeric_limits<std::uint64_t>::max())
                 break;
-            if (of_full == of_thin && *left == *right)
-                same += left->count;
-            else if (++different <= 3)
-                std::printf("section %llu differs: %llu and %llu operations\n",
-                            static_cast<unsigned long long>(number),
-                            static_cast<unsigned long long>(of_full == number ? left->count : 0),
-                            static_cast<unsigned long long>(of_thin == number ? right->count : 0));
+            if (covered(number)) {
+                if (of_full == of_thin && *left == *right)
+                    same += left->count;
+                else if (++different <= 3)
+                    std::printf("section %llu differs: %llu and %llu operations\n",
+                                static_cast<unsigned long long>(number),
+                                static_cast<unsigned long long>(of_full == number ? left->count : 0),
+                                static_cast<unsigned long long>(of_thin == number ? right->count : 0));
+            }
             left += of_full == number ? 1 : 0;
             right += of_thin == number ? 1 : 0;
         }
@@ -914,16 +1140,15 @@ namespace {
         for (const auto& [row, count] : full.indexed) {
             const auto found = thin.indexed.find(row);
             const auto here  = found == thin.indexed.end() ? 0 : found->second;
-            if (row_section(row) <= tip) {
+            if (covered(row_section(row))) {
                 rows_same += std::min(count, here);
                 rows_lost += count > here ? count - here : 0;
                 rows_new += here > count ? here - count : 0;
             }
         }
         for (const auto& [row, count] : thin.indexed)
-            rows_new += row_section(row) <= tip && !full.indexed.contains(row) ? count : 0;
-        const bool equal =
-            different == 0 && rows_lost == 0 && rows_new == 0 && full.records == 0 && thin.records != 0;
+            rows_new += covered(row_section(row)) && !full.indexed.contains(row) ? count : 0;
+        const bool equal = different == 0 && rows_lost == 0 && rows_new == 0;
         std::printf("%s: %s\n",
                     equal ? "PASS" : "FAIL",
                     fmt::format("{} operations are the same, {} sections differ; indexed transfers: {} the same, "
@@ -935,32 +1160,45 @@ namespace {
                                 rows_lost,
                                 rows_new)
                         .c_str());
+        if (equal)
+            std::printf("verified history: floor=%llu tip=%llu\n",
+                        static_cast<unsigned long long>(thin.base.value().section),
+                        static_cast<unsigned long long>(tip));
         return equal ? 0 : 1;
     }
 
     // The first epochs of a folder, for the test in the suite
     int cut(const fs::path& folder, const fs::path& out, std::uint64_t epochs) {
         const auto starts = read_starts(folder / "epoch-history.msgpack");
+        if (!starts.has_value() || starts.value().all.size() <= 1 + ThinChoiceDelay || epochs == 0
+            || epochs > starts.value().all.size() - 1 - ThinChoiceDelay)
+            return fail("the folder has fewer epochs, or the epoch count is zero");
+        if (!prepare_thin_target(out))
+            return fail("cut needs a new or empty destination directory");
         const auto needed = epochs + 1 + ThinChoiceDelay;
-        if (!starts.has_value() || starts->all.size() < needed)
-            return fail("the folder has fewer epochs");
-        fs::create_directories(out / ThinFolderName);
-        fs::remove(out / "epoch-history.msgpack");
-        EpochHistory history(out / "epoch-history.msgpack", starts->of(1));
+        EpochHistory history(out / "epoch-history.msgpack", starts.value().of(1));
         for (std::uint64_t epoch = 2; epoch <= needed; ++epoch)
-            if (!history.append(starts->of(epoch)).has_value())
+            if (!history.append(starts.value().of(epoch)).has_value())
                 return fail("the epoch history cannot be written");
-        fs::copy_file(folder / "start.msgpack", out / "start.msgpack", fs::copy_options::overwrite_existing);
+
+        std::error_code error;
+        if (!fs::copy_file(folder / "start.msgpack", out / "start.msgpack", error))
+            return fail("the start document cannot be copied");
         const auto copy = [&](const std::string& name) {
-            fs::copy_file(folder / ThinFolderName / name,
-                          out / ThinFolderName / name,
-                          fs::copy_options::overwrite_existing);
+            return fs::copy_file(folder / ThinFolderName / name, out / ThinFolderName / name, error);
         };
-        copy(ThinOriginName);
+        if (!copy(ThinOriginName))
+            return fail("the state before the records cannot be copied");
         for (std::uint64_t epoch = 1; epoch <= epochs; ++epoch)
-            copy(thin_record_name(epoch));
+            if (!copy(thin_record_name(epoch)))
+                return fail("the record of epoch " + std::to_string(epoch) + " cannot be copied");
+        const auto evidence     = folder / ThinFolderName / ThinStartupEvidenceName;
+        const auto has_evidence = fs::exists(evidence, error);
+        if (error || (has_evidence && !copy(ThinStartupEvidenceName)))
+            return fail("the startup finality proof cannot be copied");
         return 0;
     }
+
 } // namespace
 
 int main(int argc, char* argv[]) {

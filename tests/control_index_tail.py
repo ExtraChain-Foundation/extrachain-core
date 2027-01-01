@@ -14,8 +14,8 @@ HISTORY = {section: str(section) for section in range(0, 30041, 20)}
 KEPT = {20: "kept"}
 
 
-def run(phase, home):
-    subprocess.run([str(binary), phase, str(home)], check=True, timeout=120)
+def run(phase, home, *, timeout=120):
+    subprocess.run([str(binary), phase, str(home)], check=True, timeout=timeout)
 
 
 @contextlib.contextmanager
@@ -26,6 +26,18 @@ def database(home):
             yield connection
     finally:
         connection.close()
+
+
+@contextlib.contextmanager
+def hot_database(home):
+    with contextlib.closing(sqlite3.connect(home / "dag/hot/HotSections.db")) as connection:
+        with connection:
+            yield connection
+
+
+def hot_rows(home):
+    with hot_database(home) as connection:
+        return {row[0] for row in connection.execute("SELECT section FROM sections")}
 
 
 def set_hash(connection, section, value):
@@ -132,6 +144,47 @@ with tempfile.TemporaryDirectory(prefix="extrachain-control-tail-") as temporary
         connection.execute("DELETE FROM control_index WHERE section=20240")
     run("run", home)
     check(home, thinned, SEALED)
+
+    home = copy(history, "drop-hot-tail")
+    run("drop-tail", home)
+    assert {0, 9999, 30020, 30021, 30050} <= hot_rows(home)
+    assert all(section < 10000 or section >= 30020 for section in hot_rows(home))
+    assert not (home / "dag/packs/3.pack").exists()
+    run("stop", home)
+    assert {0, 30020, 30021, 30050} <= hot_rows(home)
+    assert not (home / "dag/packs/3.pack").exists()
+
+    # A durable state can be reopened after the deletion transaction failed.
+    home = copy(history, "drop-interrupted")
+    with hot_database(home) as connection:
+        connection.execute("CREATE TRIGGER reject_prune BEFORE DELETE ON sections WHEN OLD.section=10001 "
+                           "BEGIN SELECT RAISE(ABORT,'stopped before the sections were removed'); END")
+    run("drop-interrupted", home)
+    assert {0, 9999, 10001, 20199, 20200, 20201, 30050} <= hot_rows(home)
+    assert (home / "dag/packs/1.pack").exists()
+    with hot_database(home) as connection:
+        connection.execute("DROP TRIGGER reject_prune")
+    for _ in range(2):
+        run("stop", home)
+        rows = hot_rows(home)
+        assert {0, 20200, 30050} <= rows
+        assert not {10001, 20199} & rows
+        assert (home / "dag/packs/0.pack").exists()
+        assert not (home / "dag/packs/1.pack").exists()
+        assert (home / "dag/packs/2.pack").exists()
+
+    # A reader of an older snapshot prevents truncating the WAL. When the pruned range is already
+    # empty, resuming cleanup should not need that checkpoint.
+    with hot_database(home) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT value FROM chain_meta").fetchall()
+        with hot_database(home) as writer:
+            writer.execute("INSERT INTO chain_meta(key,value) VALUES('checkpoint_test',1)")
+        wal = home / "dag/hot/HotSections.db-wal"
+        assert wal.stat().st_size > 32
+        # A redundant checkpoint waits for the store's five-second busy timeout.
+        run("stop", home, timeout=4)
+        assert wal.stat().st_size > 32
 
     # Without the hot sections, recovery cannot find the changed sealed sections.
     home = copy(history, "no-hot-store")

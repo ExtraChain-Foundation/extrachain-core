@@ -1300,6 +1300,14 @@ void ChainIndex::flush() {
     impl_->flush_write_batch();
 }
 
+bool ChainIndex::make_durable() {
+    if (!impl_->db)
+        return false;
+    std::lock_guard lock(impl_->write_mutex);
+    return impl_->flush_write_batch()
+           && sqlite3_wal_checkpoint_v2(impl_->db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr) == SQLITE_OK;
+}
+
 std::uint64_t ChainIndex::row_count() const {
     if (!impl_->db || !impl_->stmt_row_count)
         return 0;

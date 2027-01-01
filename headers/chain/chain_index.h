@@ -166,6 +166,7 @@ public:
 
     // Commit a partial live-write batch. Used at a clean node stop.
     void flush();
+    bool make_durable();
 
     // Number of rows (heavy — uses COUNT(*); for rough estimates, prefer
     // last_indexed_section()).

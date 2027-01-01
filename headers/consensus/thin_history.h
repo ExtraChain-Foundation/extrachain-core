@@ -119,6 +119,9 @@ namespace ExtraChain::Consensus {
                        samples)
     };
 
+    // Optional archive evidence kept locally. It is not part of a thin record.
+    inline constexpr const char* ThinStartupEvidenceName = "startup-finality.msgpack";
+
     // Where the records have come to
     struct ThinState {
         std::uint64_t   section = 0;
@@ -132,6 +135,7 @@ namespace ExtraChain::Consensus {
         // Chosen periods without a settlement: within a proven pause, and without a reason
         std::uint64_t paused  = 0;
         std::uint64_t missing = 0;
+        std::uint64_t startup_unconfirmed = 0;
         // Periods within the proven pauses
         std::uint64_t skipped = 0;
         std::uint64_t periods = 0;
@@ -163,10 +167,28 @@ namespace ExtraChain::Consensus {
     using ThinStartReader = std::function<std::optional<EpochStartV1>(std::uint64_t)>;
     EXTRACHAIN_EXPORT std::optional<ThinEpochStarts> thin_epoch_starts(const ThinStartReader& read,
                                                                        std::uint64_t          epoch);
+    EXTRACHAIN_EXPORT std::uint64_t thin_candidate_periods(const StartDocumentV1& document,
+                                                           const ThinEpochStarts& starts);
     // The chosen periods, and for each a number that chooses one of the accounts it paid
     EXTRACHAIN_EXPORT std::vector<std::pair<std::uint64_t, std::uint64_t>> thin_choice(
         const StartDocumentV1& document,
         const ThinEpochStarts& starts);
+
+    EXTRACHAIN_EXPORT std::optional<std::uint64_t> thin_startup_period(const StartDocumentV1& document,
+                                                                       const ThinEpochStarts& starts);
+    EXTRACHAIN_EXPORT bool thin_startup_sample_missing(const StartDocumentV1&     document,
+                                                       const ThinEpochStarts&     starts,
+                                                       const ThinEpochV1&         record,
+                                                       const LightClientVerifier& verifier);
+    EXTRACHAIN_EXPORT std::optional<std::string> make_thin_startup_evidence(const StartDocumentV1&     document,
+                                                                            const ThinEpochStarts&     starts,
+                                                                            const ThinProofReader&     read_proofs,
+                                                                            const LightClientVerifier& verifier);
+    EXTRACHAIN_EXPORT std::optional<std::uint64_t> check_thin_startup_evidence(
+        const StartDocumentV1&     document,
+        const ThinEpochStarts&     starts,
+        std::string_view           bytes,
+        const LightClientVerifier& verifier);
 
     EXTRACHAIN_EXPORT std::expected<ThinEpochV1, ConsensusError> make_thin_epoch(
         const StartDocumentV1&   document,

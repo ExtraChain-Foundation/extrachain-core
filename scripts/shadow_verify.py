@@ -15,8 +15,10 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import struct
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -157,6 +159,30 @@ def node_dirs(work):
     return [(name, path) for name, path in homes if os.path.isdir(path) and name not in skipped]
 
 
+
+def verified_pruned_floors(homes, history_tool):
+    """Use Core to check the signed floor, the records, and the physical tail."""
+    pruned = [(name, path) for name, path in homes if (Path(path) / 'dag/base.msgpack').exists()]
+    if not pruned:
+        return {}
+    archive = dict(homes).get('node-0')
+    if archive is None or (Path(archive) / 'dag/base.msgpack').exists():
+        raise ValueError('the server must keep the full history for the pruning audit')
+    floors = {}
+    for name, path in pruned:
+        checked = subprocess.run([str(history_tool.resolve()), 'compare', archive, path],
+                                 capture_output=True, text=True, check=False)
+        match = re.search(r'^verified history: floor=(\d+) tip=(\d+)$', checked.stdout, re.MULTILINE)
+        if checked.returncode != 0 or match is None:
+            detail = (checked.stdout.strip() or checked.stderr.strip()).splitlines()
+            raise ValueError(f"{name}: {detail[-1] if detail else 'Core did not verify the pruned history'}")
+        floor, tip = map(int, match.groups())
+        if floor > tip:
+            raise ValueError(f'{name}: invalid audited range {floor}..{tip}')
+        floors[name] = floor
+        print(f'{name}: Core verified the records through section {floor} and the tail through {tip}')
+    return floors
+
 def section_hashes(data_dir):
     """Live WAL databases must be read through the backup API, never opened
     directly — a direct read of a busy sqlite file gives torn or stale rows."""
@@ -220,6 +246,8 @@ def main():
     parser.add_argument('work')
     parser.add_argument('--checkpoint', type=Path,
                         help='Durable checkpoint agreed by all live nodes before shutdown')
+    parser.add_argument('--history-tool', type=Path,
+                        help='Core thin-history binary to verify pruned nodes against the server')
     parser.add_argument('--checkpoint-only', action='store_true',
                         help='Check the recorded live checkpoint before stopping the nodes')
     args = parser.parse_args()
@@ -243,6 +271,11 @@ def main():
         return 0
 
     print(f"=== cross-node content verification: {work} ===\n")
+    try:
+        floors = verified_pruned_floors(homes, args.history_tool) if args.history_tool is not None else {}
+    except (OSError, ValueError) as error:
+        print(f'FAIL: pruned history: {error}')
+        return 1
     per_node = {}
     for name, path in homes:
         hashes = section_hashes(path)
@@ -280,7 +313,7 @@ def main():
     missing = defaultdict(list)
     for name, hashes in per_node.items():
         for section in sorted(held_by_someone):
-            if section not in hashes:
+            if section not in hashes and section > floors.get(name, -1):
                 missing[name].append(section)
 
     print("\n--- verdict ---")

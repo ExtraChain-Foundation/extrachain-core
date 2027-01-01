@@ -218,16 +218,40 @@ namespace ExtraChain::Consensus {
         const auto control = node_.dag()->read_control(SectionId(section));
         if (!control.has_value())
             return;
-        const auto before  = static_cast<std::uint64_t>(
-            std::max<std::int64_t>(0, node_.dag()->history_floor().to_int().value_or(0)));
+        const auto kept   = node_.dag()->base();
+        const auto before = kept == nullptr ? 0 : kept->section;
+        if (section <= before)
+            return;
         std::uint64_t recorded_from = 0;
+        std::uint64_t first          = 1;
+        std::uint64_t height         = 0;
         {
-            // The readers know where to look before the blocks go
             std::lock_guard lock(mutex_);
             if (!consensus_)
                 return;
+            if (!saved_mining_section_.has_value() || saved_mining_section_.value() < section) {
+                eLog("[Shadow] The blocks before epoch {} stay until the mining snapshot reaches section {}",
+                     epoch,
+                     section);
+                return;
+            }
+#ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
+            if (!consensus_->saved_rotations_derived()) {
+                eWarning("[Shadow] The blocks before epoch {} stay until the rotation check is stored", epoch);
+                return;
+            }
+#endif
             read_history_from_records();
             recorded_from = consensus_->epochs()->first_sections().front();
+            if (kept != nullptr && kept->prune_from != 0)
+                first = std::max<std::uint64_t>(1, consensus_->epochs()->epoch_at_section(before + 1));
+            const auto starts = consensus_->epoch_starts_after(epoch - 1, 1);
+            height            = starts.empty() ? 0 : starts.front().bootstrap.activation_height;
+        }
+        // Index the short records before the blocks they replace disappear.
+        if (!index_thin_records(first, epoch, section)) {
+            eWarning("[Shadow] The blocks before epoch {} stay until the thin records and index hold", epoch);
+            return;
         }
         const auto dropped = node_.dag()->drop_history_before({ .section  = section,
                                                                 .control  = control.value().control,
@@ -250,18 +274,6 @@ namespace ExtraChain::Consensus {
                 archives += std::filesystem::remove(entry.path(), removal) ? 1 : 0;
             }
         }
-        // What the indexes hold of the blocks that went
-        std::uint64_t height = 0;
-        std::uint64_t first  = 1;
-        {
-            std::lock_guard lock(mutex_);
-            if (consensus_) {
-                first             = std::max<std::uint64_t>(1, consensus_->epochs()->epoch_at_section(before + 1));
-                const auto starts = consensus_->epoch_starts_after(epoch - 1, 1);
-                height            = starts.empty() ? 0 : starts.front().bootstrap.activation_height;
-            }
-        }
-        index_thin_records(first, epoch);
         node_.dag()->forget_controls_before(SectionId(section));
         std::uint64_t receipts = 0;
         for (bool more = height != 0; more;) {

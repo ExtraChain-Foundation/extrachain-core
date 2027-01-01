@@ -48,6 +48,7 @@ public:
     std::map<SectionId, std::string>               read_range(const SectionId &from, const SectionId &to) const;
     // No value after a read error, so a caller cannot mistake it for an empty range.
     std::optional<std::set<SectionId>>             section_ids(const SectionId &from, const SectionId &to) const;
+    std::optional<bool>                            has_sections(const SectionId &from, const SectionId &to) const;
     std::optional<std::pair<SectionId, SectionId>> bounds() const;
     std::optional<std::pair<SectionId, SectionId>> committed_range() const;
 

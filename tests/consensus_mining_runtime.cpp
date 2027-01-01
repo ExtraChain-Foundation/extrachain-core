@@ -2,6 +2,7 @@
 #include "chain/actor_index.h"
 #include "chain/dag.h"
 #include "consensus/consensus_service.h"
+#include "consensus/proof_history.h"
 #include "consensus/relay_transport.h"
 #include "core/extrachain_node.h"
 #include "managers/data_mining_manager.h"
@@ -273,6 +274,13 @@ namespace ExtraChain::Consensus {
         static void reset_sync_timer(ConsensusService& service) {
             service.last_sync_request_ = { };
         }
+        static void note_recent_sync(ConsensusService& service, std::uint64_t height) {
+            std::lock_guard lock(service.mutex_);
+            const auto now             = std::chrono::steady_clock::now();
+            service.last_sync_height_  = height;
+            service.last_sync_request_ = now - std::chrono::milliseconds(500);
+            service.catching_up_since_  = now;
+        }
         static void expire_batch(ConsensusService& service, const std::vector<std::string>& hashes) {
             // The mining worker can fill a nonce gap between two separate removals.
             std::lock_guard lock(service.mutex_);
@@ -481,6 +489,10 @@ int main() {
     // epochs over block times equal to the height keep this chain's schedule in sections: epoch 2 starts at
     // height 3.
     auto start = OpenConsensus::make_start(network.id(), participants, 20, std::string(64, 'a'));
+#ifdef EXTRACHAIN_EXPERIMENTAL_TWO_FAULT_ROTATION
+    start.sortition.expected_seats = 7'500;
+    start.sortition.quorum_seats   = 5'049;
+#endif
 #ifdef EXTRACHAIN_EXPERIMENTAL_SAFE_ROTATION
     for (auto& member : start.participants)
         member.weight *= NativeCoinUnits;
@@ -536,6 +548,8 @@ int main() {
     std::string                               prior_state;
     std::map<std::uint64_t, SectionBatchData> batches;
     std::optional<Transaction>                paid;
+    ProofHistory                              proof_history;
+    const auto                                proof_samples = configured_proof_samples(1);
     const auto reader = [](std::uint64_t) -> std::expected<std::string, ConsensusError> {
         return "bytes";
     };
@@ -681,12 +695,18 @@ int main() {
         batch.manifest.last_section          = first + ShadowSectionInterval - 1;
         batch.manifest.previous_section_root = prior_section_root;
         batch.manifest.parent_time           = height - 1;
+        std::vector<std::string> proof_leaves;
         for (auto section = first; section <= batch.manifest.last_section; ++section) {
             Section value { .id = SectionId(section) };
             if (section == first)
                 value.transactions.insert(transactions.begin(), transactions.end());
-            for (const auto& transaction : value.transactions)
+            for (const auto& transaction : value.transactions) {
                 batch.manifest.transaction_hashes.push_back(consensus_transaction_hash(transaction));
+                if (proof_samples != 0) {
+                    if (auto leaf = storage_proof_leaf(transaction); leaf.has_value())
+                        proof_leaves.push_back(std::move(leaf.value()));
+                }
+            }
             auto bytes = Json::serialize(value);
             batch.manifest.payload_bytes += bytes.size();
             batch.sections.emplace_back(section, std::move(bytes));
@@ -715,6 +735,8 @@ int main() {
             TEST_REQUIRE(ConsensusStateTestFixture::project(service, variant, parent).has_value());
         }
         TEST_REQUIRE(ConsensusStateTestFixture::kept_states_bounded(service));
+        if (proof_samples != 0)
+            proof_history = extend_proof_history(proof_history, proof_samples, proof_leaves).value();
         const auto        root = node->dag()->shadow_batch_section_root(batch).value();
         StateCommitmentV2 state { .network_id                = network.id(),
                                   .epoch                     = 1,
@@ -726,7 +748,8 @@ int main() {
                                   .token_registry_root       = std::string(64, 'd'),
                                   .mining_state_root         = projected.value()->root,
                                   .validator_set_hash        = view.hash(),
-                                  .next_validator_set_hash   = next_set_hash };
+                                  .next_validator_set_hash   = next_set_hash,
+                                  .proof_history             = proof_history };
         Proposal          proposal { .header             = { .network_id              = network.id(),
                                                              .epoch                   = 1,
                                                              .height                  = height,
@@ -1307,6 +1330,22 @@ int main() {
     service.receive_certificate(unknown, peer);
     TEST_REQUIRE_EQ(socket->syncs.load(), 2U);
     TEST_REQUIRE_EQ(ConsensusStateTestFixture::highest(service).header_hash, tip.header_hash);
+    {
+        const auto sent = socket->syncs.load();
+        ConsensusStateTestFixture::note_recent_sync(service, tip.height - 3);
+        service.receive_certificate(unknown, peer);
+        TEST_REQUIRE_EQ(socket->syncs.load(), sent);
+        ConsensusStateTestFixture::seat(service, participants[1].identity());
+        service.receive_certificate(invalid_certificate, peer);
+        TEST_REQUIRE_EQ(socket->syncs.load(), sent);
+        service.receive_certificate(unknown, peer);
+        TEST_REQUIRE_EQ(socket->syncs.load(), sent + 1);
+        TEST_REQUIRE_EQ(socket->sync_height.load(), tip.height - 2);
+        ConsensusStateTestFixture::note_recent_sync(service, tip.height - 2);
+        service.receive_certificate(unknown, peer);
+        TEST_REQUIRE_EQ(socket->syncs.load(), sent + 1);
+        ConsensusStateTestFixture::seat(service, std::nullopt);
+    }
     TimeoutCertificate invalid_timeout { .network_id          = network.id(),
                                          .epoch               = 1,
                                          .view                = tip.view + 3,
