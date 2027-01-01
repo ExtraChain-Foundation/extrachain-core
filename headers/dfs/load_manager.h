@@ -37,6 +37,7 @@
 #include <boost/icl/interval_set.hpp>
 #include "runtime/work_budget.h"
 #include "dfs/dfs_utils.h"
+#include "dfs/peer_window.h"
 #include "chain/actor_id.h"
 #include "utils/safeptr.h"
 
@@ -61,6 +62,8 @@ struct LoadInfo {
         int                                   counter { 0 };
         bool                                  refused { false };
         std::chrono::system_clock::time_point last_attempt {};
+        // It said that it has the file, or gave a part of it
+        bool holder { false };
     };
 
     Dfs::DirRow dir_row;
@@ -213,6 +216,8 @@ private:
         std::chrono::steady_clock::time_point sent;
         std::string                           peer;
         std::string                           message_id;
+        // The rows of a vector come in their own small steps
+        bool fragment = true;
     };
     SafePtr<std::map<Dfs::FileLinkFragment, FragmentRequest>> m_amount_file_fragments_requests;
 
@@ -222,6 +227,8 @@ private:
         std::chrono::steady_clock::time_point sent;
         std::string                           peer;
         Dfs::FileLinkFragment                 fragments;
+        // With the earlier ones from this peer
+        std::size_t outstanding = 0;
     };
     SafePtr<std::map<std::string, AskedFragments>> m_asked_fragments;
 
@@ -233,10 +240,16 @@ private:
     struct PeerPace {
         std::chrono::steady_clock::time_point last;
         std::chrono::steady_clock::duration   interval {};
+        Dfs::PeerWindow                       window;
     };
     SafePtr<std::unordered_map<std::string, PeerPace>> m_peer_pace;
     std::chrono::steady_clock::duration                fragment_timeout(const std::string& peer);
-    void                                               note_fragment(const std::string& peer);
+    void                                               note_fragment(const std::string&                  peer,
+                                                                     std::chrono::steady_clock::duration response,
+                                                                     std::size_t                         outstanding);
+    // Fragments on their way from this peer, and how many more may be asked of it now
+    std::size_t outstanding_of(const std::string& peer);
+    std::size_t room_of(const std::string& peer);
     // Leaves room for the history and the databases: a full disk stopped the whole node
     bool                                  room_for(std::uint64_t size);
     std::chrono::steady_clock::time_point room_checked_ {};

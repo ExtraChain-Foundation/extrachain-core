@@ -230,7 +230,9 @@ std::chrono::steady_clock::duration LoadManager::fragment_timeout(const std::str
     return found == paces->end() ? Shortest : std::clamp(found->second.interval * 2, Shortest, Longest);
 }
 
-void LoadManager::note_fragment(const std::string& peer) {
+void LoadManager::note_fragment(const std::string&                  peer,
+                                std::chrono::steady_clock::duration response,
+                                std::size_t                         outstanding) {
     const auto now   = std::chrono::steady_clock::now();
     auto       paces = *m_peer_pace;
     if (paces->size() > 1024) {
@@ -243,6 +245,22 @@ void LoadManager::note_fragment(const std::string& peer) {
         pace.interval = (pace.interval * 3 + elapsed) / 4;
     }
     pace.last = now;
+    pace.window.arrived(response, outstanding, now);
+}
+
+std::size_t LoadManager::outstanding_of(const std::string& peer) {
+    auto pending = *m_amount_file_fragments_requests;
+    return static_cast<std::size_t>(std::ranges::count_if(*pending, [&](const auto& entry) {
+        return entry.second.fragment && entry.second.peer == peer;
+    }));
+}
+
+std::size_t LoadManager::room_of(const std::string& peer) {
+    const auto outstanding = outstanding_of(peer);
+    const auto paces       = *m_peer_pace;
+    const auto found       = paces->find(peer);
+    const auto window      = found == paces->end() ? Dfs::PeerWindow().size() : found->second.window.size();
+    return window > outstanding ? window - outstanding : 0;
 }
 
 bool LoadManager::room_for(std::uint64_t size) {
@@ -568,7 +586,9 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                     }
                 }
 
-                bool budget_hit = false;
+                bool       budget_hit  = false;
+                bool       holder_busy = false;
+                const bool fragments   = load_info.dir_row.type == Dfs::FileType::File;
                 for (auto& identifier : load_info.identifier_list) {
                     // Budget gate belongs to the SEND, not the pass: stop trying to
                     // send for this file, but let the loop finish its bookkeeping and
@@ -587,11 +607,17 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                         continue;
                     }
 
-                    if (identifier.second.counter >= 3)
+                    // A busy holder is worth the wait, a guess is not worth the question
+                    if (identifier.second.counter >= 3 || (holder_busy && !identifier.second.holder))
                         continue;
                     // Retry to the same peer — 4s (was 10s), paired with the slot timeout.
                     else if (identifier.second.counter == 0
                              || (duration > std::chrono::seconds(4) || ignore_timeout)) {
+                        const auto room = fragments ? room_of(identifier.first) : 1;
+                        if (room == 0) {
+                            holder_busy = true;
+                            continue;
+                        }
                         if (identifier.second.counter == 1 && load_info.identifier_list.size() == 1) {
                             this->node->network()->send_message(file_link,
                                                                 MessageType::DfsFileRequestContinueUpload,
@@ -604,7 +630,8 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                         responder = responder.with_new_message_id();
                         const FragmentRequest pending { std::chrono::steady_clock::now(),
                                                         identifier.first,
-                                                        responder.message_id() };
+                                                        responder.message_id(),
+                                                        fragments };
 
                         Dfs::FileLinkFragment output;
                         output.file_link = file_link;
@@ -618,12 +645,13 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                             // writing/finalizing — nothing to request, but the transfer
                             // is alive and must not fall into the give-up path.
                             all_in_flight = true;
-                            const auto& fragments = it->second.fragments_left;
-                            for (auto fragment = boost::icl::elements_begin(fragments);
-                                 fragment != boost::icl::elements_end(fragments);
+                            const auto& left = it->second.fragments_left;
+                            for (auto fragment = boost::icl::elements_begin(left);
+                                 fragment != boost::icl::elements_end(left);
                                  ++fragment) {
                                 const auto number = *fragment;
-                                if (m_amount_file_fragments_requests->size() >= active_request_limit)
+                                if (m_amount_file_fragments_requests->size() >= active_request_limit
+                                    || output.fragment_numbers.size() >= room)
                                     break;
                                 // Slot bookkeeping is per single fragment. A cumulative key
                                 // ({1},{1,2},{1,2,3}...) is only erased by the 4s purge, never
@@ -665,15 +693,17 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                                 node->dfs()->vector_sync().request(file_link, identifier.first);
                             } else {
                                 {
-                                    const auto asked_at = std::chrono::steady_clock::now();
-                                    auto       asked    = *m_asked_fragments;
+                                    const auto outstanding = outstanding_of(identifier.first);
+                                    const auto asked_at    = std::chrono::steady_clock::now();
+                                    auto       asked       = *m_asked_fragments;
                                     std::erase_if(*asked, [&](const auto& entry) {
                                         return asked_at - entry.second.sent > std::chrono::minutes(2);
                                     });
                                     asked->insert_or_assign(responder.message_id(),
-                                                            AskedFragments { .sent      = asked_at,
-                                                                             .peer      = identifier.first,
-                                                                             .fragments = output });
+                                                            AskedFragments { .sent        = asked_at,
+                                                                             .peer        = identifier.first,
+                                                                             .fragments   = output,
+                                                                             .outstanding = outstanding });
                                 }
                                 node->network()->send_message(output,
                                                               MessageType::DfsFileRequest,
@@ -702,6 +732,7 @@ void LoadManager::timer_runner(const Dfs::FileLink file_link_to_proceed) {
                         break;
                     }
                 }
+                budget_hit                = budget_hit || (holder_busy && !is_requested);
                 auto identifier_list_size = load_info.identifier_list.size();
                 // A pass cut short by the request budget says nothing about the
                 // sources — do not let it climb the refresh/cooldown counters.
@@ -799,9 +830,9 @@ void LoadManager::prefer_source(const Dfs::FileLink& file_link, const std::strin
         });
         if (pos == list.end()) {
             it->second.identifier_storage_checker.emplace(identifier);
-            list.insert(list.begin(), { identifier, LoadInfo::Attempts { .counter = 0 } });
+            list.insert(list.begin(), { identifier, LoadInfo::Attempts { .counter = 0, .holder = true } });
         } else {
-            pos->second = {};
+            pos->second = { .holder = true };
             if (pos != list.begin()) {
                 std::rotate(list.begin(), pos, std::next(pos));
             }
@@ -1548,6 +1579,8 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                 || file_content.data.size() != length) {
                 return false;
             }
+            std::chrono::steady_clock::duration response {};
+            std::size_t                         outstanding = 0;
             {
                 // Only what this peer was asked for. On a slow connection the fragments of one request take longer
                 // than their places in the window are held: each late one was thrown away and asked for again, and
@@ -1559,6 +1592,8 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                     || !found->second.fragments.fragment_numbers.contains(file_content.fragment_number)) {
                     return false;
                 }
+                response    = std::chrono::steady_clock::now() - found->second.sent;
+                outstanding = found->second.outstanding;
             }
             {
                 auto pending = *m_amount_file_fragments_requests;
@@ -1571,7 +1606,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
                     });
                 pending->erase(file_link_fragment);
             }
-            note_fragment(identifier);
+            note_fragment(identifier, response, outstanding);
             res->second.contributors.insert(identifier);
             res->second.cooldown_until = {};
             download_started           = res->second.queued;
@@ -1594,6 +1629,7 @@ void LoadManager::file_fragment_achieved(const Dfs::Packets::FragmentData& file_
             for (auto& id_pair : res->second.identifier_list) {
                 if (id_pair.first == identifier) {
                     id_pair.second.refused = false;
+                    id_pair.second.holder  = true;
                     // Clamp at zero: one request carries a whole window of
                     // fragments, so per-fragment decrements would drive the
                     // counter negative and fail the `counter == 0` send gate —

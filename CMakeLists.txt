@@ -83,6 +83,7 @@ set(EXTRACHAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/dfs_service.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/dirs_manager.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/load_manager.h
+    ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/peer_window.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/version_controller.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/historical_collection.h
     ${CMAKE_CURRENT_LIST_DIR}/headers/dfs/dfs_utils.h
