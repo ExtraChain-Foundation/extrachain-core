@@ -2,10 +2,34 @@
 
 #include <sqlite3.h>
 
+#include <thread>
+
 // Releases before 3.51.3 can corrupt a WAL when a writer races a checkpoint. The minimum is the release the
 // nodes are built and tested with: a node with an older SQLite would run and answer no vector sync request.
 constexpr int MinimumSqlite = 3054001;
 static_assert(SQLITE_VERSION_NUMBER >= MinimumSqlite, "Vector snapshots require SQLite 3.54.1 or later");
+
+namespace {
+    // SQLite does not wait for the lock when a database changes to WAL, whatever its timeout is: a new chat with
+    // several writers could not be served at that moment
+    bool use_wal(sqlite3* database) {
+        constexpr int Attempts = 50;
+        for (int attempt = 0; attempt < Attempts; ++attempt) {
+            if (attempt != 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::string mode;
+            const auto  take = [](void* to, int count, char** values, char**) {
+                if (count == 1 && values[0] != nullptr)
+                    *static_cast<std::string*>(to) = values[0];
+                return 0;
+            };
+            const int code = sqlite3_exec(database, "PRAGMA journal_mode=WAL", take, &mode, nullptr);
+            if (code != SQLITE_BUSY)
+                return code == SQLITE_OK && mode == "wal";
+        }
+        return false;
+    }
+} // namespace
 
 Dfs::VectorSnapshot::VectorSnapshot(const FsPath& path, const std::string& primary)
     : database_(path)
@@ -27,9 +51,7 @@ std::expected<std::unique_ptr<Dfs::VectorSnapshot>, std::string> Dfs::VectorSnap
     auto snapshot = std::unique_ptr<VectorSnapshot>(new VectorSnapshot(path, primary));
     if (!snapshot->database_.open(false))
         return std::unexpected("Cannot open vector snapshot");
-    const auto journal = snapshot->database_.select("PRAGMA journal_mode=WAL");
-    if (journal.size() != 1 || !journal.front().contains("journal_mode")
-        || journal.front().at("journal_mode") != "wal")
+    if (!use_wal(snapshot->database_.getDb()))
         return std::unexpected("Vector snapshots require WAL storage");
     if (!snapshot->index_.root().has_value() || !snapshot->database_.query("PRAGMA query_only=ON")
         || !snapshot->database_.query("BEGIN"))

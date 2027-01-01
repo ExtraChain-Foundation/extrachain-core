@@ -1,6 +1,48 @@
 #include "dfs/vector_snapshot.h"
 #include "test_support.h"
 
+#include <atomic>
+#include <thread>
+
+namespace {
+    // A new vector has the plain journal, and the first snapshot changes it while others write
+    void open_while_written(const std::filesystem::path& directory) {
+        for (int round = 0; round < 30; ++round) {
+            const auto path = FsPath::create(directory / ("written-" + std::to_string(round) + ".db")).value();
+            {
+                DbConnector created(path);
+                TEST_REQUIRE(created.open());
+                TEST_REQUIRE(created.query("CREATE TABLE Vector(id TEXT PRIMARY KEY,payload TEXT NOT NULL)"));
+                Dfs::VectorIndex index(created, "id");
+                TEST_REQUIRE(index.root().has_value());
+            }
+            std::atomic_bool         stop { false };
+            std::vector<std::thread> writers;
+            for (int writer = 0; writer < 3; ++writer)
+                writers.emplace_back([&, writer] {
+                    for (int row = 0; !stop; ++row) {
+                        DbConnector database(path);
+                        if (!database.open(false) || !database.query("BEGIN IMMEDIATE"))
+                            continue;
+                        const auto       id = std::to_string(writer) + "-" + std::to_string(row);
+                        Dfs::VectorIndex index(database, "id");
+                        database.replace("Vector", { { "id", id }, { "payload", "value" } });
+                        static_cast<void>(index.update(id));
+                        database.query("COMMIT");
+                    }
+                });
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const auto snapshot = Dfs::VectorSnapshot::open(path, "id");
+            stop                = true;
+            for (auto& writer : writers)
+                writer.join();
+            if (!snapshot.has_value())
+                std::fprintf(stderr, "round %d: %s\n", round, snapshot.error().c_str());
+            TEST_REQUIRE(snapshot.has_value());
+        }
+    }
+} // namespace
+
 int main() {
     const auto directory =
         std::filesystem::temp_directory_path() / ("extrachain-vector-snapshot-" + Utils::generate_random_hex(8));
@@ -91,6 +133,7 @@ int main() {
     before.value().reset();
     after.value().reset();
     TEST_REQUIRE(writer.close());
+    open_while_written(directory);
     std::filesystem::remove_all(directory);
     return 0;
 }
