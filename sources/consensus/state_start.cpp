@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <random>
+#include <thread>
 
 #include <boost/asio/post.hpp>
 #include <fmt/format.h>
@@ -264,11 +265,14 @@ namespace ExtraChain::Consensus {
         node_.dag()->forget_controls_before(SectionId(section));
         std::uint64_t receipts = 0;
         for (bool more = height != 0; more;) {
-            // A block does not wait for all of them
-            std::lock_guard lock(mutex_);
-            const auto      gone = intent_store_ ? intent_store_->forget_receipts_before(height).value_or(0) : 0;
-            receipts += gone;
-            more = gone != 0;
+            {
+                std::lock_guard lock(mutex_);
+                const auto gone = intent_store_ ? intent_store_->forget_receipts_before(height).value_or(0) : 0;
+                receipts += gone;
+                more = gone != 0 && !leaving_;
+            }
+            // The next turn took the lock before any vote could: 135,000 answers silenced a validator for 5 s
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         eLog("[Shadow] {} answers of old requests are gone", receipts);
         eInfo("[Shadow] The chain here begins with epoch {} now: {} packs and {} files of older epochs are gone",
