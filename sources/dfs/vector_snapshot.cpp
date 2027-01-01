@@ -13,10 +13,10 @@ namespace {
     // SQLite does not wait for the lock when a database changes to WAL, whatever its timeout is: a new chat with
     // several writers could not be served at that moment
     bool use_wal(sqlite3* database) {
-        constexpr int Attempts = 50;
+        constexpr int Attempts = 100;
         for (int attempt = 0; attempt < Attempts; ++attempt) {
             if (attempt != 0)
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1 + attempt % 20));
             std::string mode;
             const auto  take = [](void* to, int count, char** values, char**) {
                 if (count == 1 && values[0] != nullptr)

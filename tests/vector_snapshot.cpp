@@ -29,6 +29,7 @@ namespace {
                         database.replace("Vector", { { "id", id }, { "payload", "value" } });
                         static_cast<void>(index.update(id));
                         database.query("COMMIT");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
                 });
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
