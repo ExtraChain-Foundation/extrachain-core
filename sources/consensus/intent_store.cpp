@@ -740,22 +740,36 @@ namespace ExtraChain::Consensus {
         std::lock_guard lock(mutex_);
         if (!database_ || !database_->is_open())
             return std::unexpected(ConsensusError::StorageUnavailable);
-        // A row is written again when its request becomes final, so the order of the rows is that of the heights
-        const auto rows = database_->select(
-            "SELECT rowid AS place, payload FROM consensus_intent_receipts ORDER BY rowid LIMIT 1000");
-        std::string   last;
-        std::uint64_t gone = 0;
-        for (const auto& row : rows) {
-            const auto receipt = decode<IntentReceipt>(row.at("payload"));
-            if (!receipt.has_value() || receipt.value().consensus_height >= height
-                || receipt.value().consensus_height == 0)
+        // A row is written again when its request becomes final, so the final rows stand in the order of the
+        // heights. A refused or expired request has no height: it goes with the final ones after it
+        std::string last;
+        for (std::string after = "0"; last.empty();) {
+            const auto rows = database_->select(
+                "SELECT rowid AS place, payload FROM consensus_intent_receipts "
+                "WHERE rowid > "
+                + after + " ORDER BY rowid LIMIT 1000");
+            bool newer = rows.size() < 1000;
+            for (const auto& row : rows) {
+                const auto receipt = decode<IntentReceipt>(row.at("payload"));
+                if (!receipt.has_value() || receipt.value().consensus_height >= height) {
+                    newer = true;
+                    break;
+                }
+                if (receipt.value().consensus_height != 0)
+                    last = row.at("place");
+            }
+            if (newer)
                 break;
-            last = row.at("place");
-            ++gone;
+            after = rows.back().at("place");
         }
-        if (!last.empty() && !database_->query("DELETE FROM consensus_intent_receipts WHERE rowid <= " + last))
+        if (last.empty())
+            return 0;
+        // A request that still waits needs its answer
+        if (!database_->query("DELETE FROM consensus_intent_receipts WHERE rowid <= " + last
+                              + " AND hash NOT IN (SELECT hash FROM consensus_intents)"))
             return std::unexpected(ConsensusError::StorageFailure);
-        return gone;
+        const auto gone = database_->select("SELECT changes() AS gone");
+        return gone.size() == 1 ? std::stoull(gone.front().at("gone")) : 0;
     }
 
     std::expected<std::optional<IntentReceipt>, ConsensusError> IntentStore::receipt(

@@ -766,6 +766,33 @@ int main() {
               losers.submit(cancel, sender_public_key, 0, 10).has_value());
         losers.discard_committed({ { sender.id(), 1 } });
         check("canonical nonce advancement removes a losing local pool entry", losers.size() == 0);
+
+        // The answers of old requests go, also when a refused one without a height stands first
+        IntentStore answers(store_root / "answers.sqlite");
+        auto        waiting   = alternative;
+        waiting.account_nonce = 3;
+        const IntentEnvelope late { make_intent(waiting, "", sender).value(), "" };
+        check("the store with old answers is filled",
+              answers.open().has_value() && answers.put(cancel).has_value()
+                  && answers.expire({ hash_intent(cancel.intent) }).has_value() && answers.put(late).has_value()
+                  && answers
+                         .commit_finalized({ { first_envelope, receipt } },
+                                           AppliedCheckpoint { 14, "certified-14" })
+                         .has_value()
+                  && answers
+                         .commit_finalized({ { second_envelope, unseen_receipt } },
+                                           AppliedCheckpoint { 15, "certified-15" })
+                         .has_value());
+        check("nothing goes while every final answer is recent", answers.forget_receipts_before(14).value() == 0);
+        check("the old answer goes together with the refused one before it",
+              answers.forget_receipts_before(15).value() == 2
+                  && !answers.receipt(hash_intent(cancel.intent)).value().has_value()
+                  && !answers.receipt(receipt.intent_hash).value().has_value());
+        check("a request that waits and a recent answer stay",
+              answers.forget_receipts_before(15).value() == 0
+                  && answers.receipt(hash_intent(late.intent)).value().has_value()
+                  && answers.receipt(unseen_receipt.intent_hash).value().has_value()
+                  && answers.put(late).has_value());
     }
     std::filesystem::remove_all(store_root);
 
