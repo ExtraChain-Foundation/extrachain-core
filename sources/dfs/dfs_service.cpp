@@ -2490,54 +2490,63 @@ bool DfsService::network_vector_add(const ActorId        &owner_id,
 void DfsService::network_request_file_state(const ActorId     &owner_id,
                                             const std::string &file_id,
                                             const Responder   &responder) {
-    constexpr std::size_t MaximumQuestions     = 32'768;
-    constexpr std::size_t MaximumPeerQuestions = 8'192;
-    if (responder.identifiers().size() != 1) {
-        return;
-    }
-    {
-        std::lock_guard lock(state_questions_mutex_);
-        auto           &of_peer = state_questions_by_peer_[*responder.identifiers().begin()];
-        if (state_questions_.size() >= MaximumQuestions || of_peer >= MaximumPeerQuestions) {
-            return;
-        }
-        ++of_peer;
-        state_questions_.push_back(
-            { { .owner_id = owner_id, .file_id = file_id }, std::make_shared<const Responder>(responder) });
-        if (state_questions_answered_) {
-            return;
-        }
-        state_questions_answered_ = true;
-    }
-    node->post_storage([this] {
-        answer_file_states();
+    post_from_peer(state_questions_, responder, [this, owner_id, file_id, responder] {
+        answer_file_state(owner_id, file_id, responder);
     });
 }
 
-void DfsService::answer_file_states() {
+void DfsService::post_from_peer(const Responder &responder, std::function<void()> work) {
+    post_from_peer(peer_work_, responder, std::move(work));
+}
+
+void DfsService::post_from_peer(PeerQueue &queue, const Responder &responder, std::function<void()> work) {
+    constexpr std::size_t Maximum       = 32'768;
+    constexpr std::size_t MaximumOfPeer = 8'192;
+    if (responder.identifiers().size() != 1) {
+        return;
+    }
+    const auto &peer = *responder.identifiers().begin();
+    {
+        std::lock_guard lock(queue.mutex);
+        auto           &of_peer = queue.by_peer[peer];
+        if (queue.waiting.size() >= Maximum || of_peer >= MaximumOfPeer) {
+            return;
+        }
+        ++of_peer;
+        queue.waiting.emplace_back(peer, std::move(work));
+        if (std::exchange(queue.running, true)) {
+            return;
+        }
+    }
+    node->post_storage([this, &queue] {
+        run_peer_queue(queue);
+    });
+}
+
+void DfsService::run_peer_queue(PeerQueue &queue) {
     // Other work of the storage gets its turn in between
-    constexpr int TurnQuestions = 64;
-    for (int index = 0; index < TurnQuestions; ++index) {
-        std::optional<FileStateQuestion> question;
+    constexpr int Turn = 64;
+    for (int index = 0; index < Turn; ++index) {
+        std::function<void()> work;
         {
-            std::lock_guard lock(state_questions_mutex_);
-            if (state_questions_.empty() || !node_enabled.load()) {
-                state_questions_.clear();
-                state_questions_by_peer_.clear();
-                state_questions_answered_ = false;
+            std::lock_guard lock(queue.mutex);
+            if (queue.waiting.empty() || !node_enabled.load()) {
+                queue.waiting.clear();
+                queue.by_peer.clear();
+                queue.running = false;
                 return;
             }
-            question = std::move(state_questions_.front());
-            state_questions_.pop_front();
-            const auto of_peer = state_questions_by_peer_.find(*question->responder->identifiers().begin());
-            if (of_peer != state_questions_by_peer_.end() && --of_peer->second == 0) {
-                state_questions_by_peer_.erase(of_peer);
+            work               = std::move(queue.waiting.front().second);
+            const auto of_peer = queue.by_peer.find(queue.waiting.front().first);
+            if (of_peer != queue.by_peer.end() && --of_peer->second == 0) {
+                queue.by_peer.erase(of_peer);
             }
+            queue.waiting.pop_front();
         }
-        answer_file_state(question->link.owner_id, question->link.file_id, *question->responder);
+        ExtraChain::Core::Runtime::guard_handler("work of a peer", std::move(work))();
     }
-    node->post_storage([this] {
-        answer_file_states();
+    node->post_storage([this, &queue] {
+        run_peer_queue(queue);
     });
 }
 

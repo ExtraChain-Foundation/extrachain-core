@@ -243,16 +243,18 @@ public:
     };
     std::mutex                                file_hashes_mutex_;
     std::unordered_map<std::string, FileHash> file_hashes_;
-    // Questions of peers whether this node has a file, answered one after another on a storage thread
-    struct FileStateQuestion {
-        Dfs::FileLink                    link;
-        std::shared_ptr<const Responder> responder;
+    // Work that peers ask for, one piece after another on a storage thread
+    struct PeerQueue {
+        std::mutex                                                mutex;
+        std::deque<std::pair<std::string, std::function<void()>>> waiting;
+        std::map<std::string, std::size_t>                        by_peer;
+        bool                                                      running = false;
     };
-    std::mutex                         state_questions_mutex_;
-    std::deque<FileStateQuestion>      state_questions_;
-    std::map<std::string, std::size_t> state_questions_by_peer_;
-    bool                               state_questions_answered_ = false;
-    void                               answer_file_states();
+    // The first answer about a file reads the whole of it: these do not hold the others
+    PeerQueue state_questions_;
+    PeerQueue peer_work_;
+    void      post_from_peer(PeerQueue &queue, const Responder &responder, std::function<void()> work);
+    void      run_peer_queue(PeerQueue &queue);
     void answer_file_state(const ActorId &owner_id, const std::string &file_id, const Responder &responder);
     // Actors whose dirs were explicitly requested via refresh_actors() (e.g. chat owner-actors
     // after read_chats). Feeds startup_sync_actors(): without it the Selective filter
@@ -679,6 +681,9 @@ public:
                                     const std::string &file_id,
                                     const Responder   &responder);
     void network_request_file_existance(const Dfs::FileLink &file_link, const Responder &responder);
+    // For the messages of peers that read or write the catalog: on the thread of the consensus each of them stood
+    // behind the disk, and while many files came the votes were seconds late
+    void post_from_peer(const Responder &responder, std::function<void()> work);
     void network_response_file_state(const Dfs::Packets::FileState &data, const Responder &responder);
     void network_file_exist_notification(const Dfs::Packets::FileState &data, const Responder &responder);
 

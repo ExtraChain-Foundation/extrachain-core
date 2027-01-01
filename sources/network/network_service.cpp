@@ -2861,7 +2861,10 @@ void NetworkService::message_received(const std::string &message,
             break;
         }
 
-        node->dfs_service()->network_response_file_state(file_state_result.value(), responder);
+        const auto dfs = node->dfs_service();
+        dfs->post_from_peer(responder, [dfs, state = std::move(file_state_result.value()), responder] {
+            dfs->network_response_file_state(state, responder);
+        });
         break;
     }
     case MessageType::DfsFileFragment: {
@@ -2896,7 +2899,10 @@ void NetworkService::message_received(const std::string &message,
                 return;
             }
 
-            node->dfs_service()->network_response_file_state(file_state_result.value(), responder);
+            const auto dfs = node->dfs_service();
+            dfs->post_from_peer(responder, [dfs, state = std::move(file_state_result.value()), responder] {
+                dfs->network_response_file_state(state, responder);
+            });
         }
         break;
     }
@@ -2908,7 +2914,10 @@ void NetworkService::message_received(const std::string &message,
             return;
         }
 
-        node->dfs_service()->download_manager().share_stored_file(link_result.value(), responder);
+        const auto dfs = node->dfs_service();
+        dfs->post_from_peer(responder, [dfs, fragments = std::move(link_result.value()), responder] {
+            dfs->download_manager().share_stored_file(fragments, responder);
+        });
 
         break;
     }
@@ -2921,7 +2930,10 @@ void NetworkService::message_received(const std::string &message,
         }
 
         if (status == MessageStatus::Request)
-            node->dfs_service()->network_request_file_existance(link_result.value(), responder);
+            node->dfs_service()
+                ->post_from_peer(responder, [dfs = node->dfs_service(), link = link_result.value(), responder] {
+                    dfs->network_request_file_existance(link, responder);
+                });
         else if (status == MessageStatus::Response)
             node->dfs_service()->download_manager().add_node_identifier(link_result.value(), identifier);
 

@@ -166,6 +166,45 @@ int main() {
     while (asker->count() < Unknown + 2 && std::chrono::steady_clock::now() - again < 10s)
         std::this_thread::sleep_for(5ms);
     TEST_REQUIRE_EQ(asker->count(), Unknown + 2);
+    // A long read holds the catalog: the messages of peers about files wait for it, the message thread does not
+    std::atomic_bool reading       = false;
+    std::atomic_bool read          = false;
+    std::atomic_int  taken_of_peer = 0;
+    std::thread      reader([&] {
+        reading = true;
+        TEST_REQUIRE(
+            !node->dfs()
+                 ->get_db_instance()
+                 ->select("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000000) "
+                               "SELECT count(*) FROM n")
+                 .empty());
+        read = true;
+    });
+    while (!reading)
+        std::this_thread::yield();
+    std::this_thread::sleep_for(20ms);
+    std::promise<std::pair<std::chrono::milliseconds, bool>> passed;
+    boost::asio::post(node->serial_executor(), [&] {
+        const auto began = std::chrono::steady_clock::now();
+        for (int index = 0; index < 100; ++index)
+            node->dfs()->post_from_peer(responder, [&] {
+                node->dfs()->network_response_file_state({ .owner_id = owner.id(),
+                                                           .file_id  = stored->file_id,
+                                                           .state    = Dfs::FileState::Ready },
+                                                         responder);
+                ++taken_of_peer;
+            });
+        passed.set_value(
+            { std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began),
+              read.load() });
+    });
+    const auto [held_by_peers, after_read] = passed.get_future().get();
+    TEST_REQUIRE(!after_read && held_by_peers < 50ms);
+    reader.join();
+    const auto waited = std::chrono::steady_clock::now();
+    while (taken_of_peer < 100 && std::chrono::steady_clock::now() - waited < 10s)
+        std::this_thread::sleep_for(5ms);
+    TEST_REQUIRE_EQ(taken_of_peer.load(), 100);
     node->cleanUp();
     asker.reset();
     node.reset();
