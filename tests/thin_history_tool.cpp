@@ -4,11 +4,13 @@
 // `check` reads the folder only: the start document, the epoch history, the state at the start and the records.
 // The consensus folder of a node that thins its history is such a folder.
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -713,8 +715,18 @@ namespace {
     }
 
     // What a node knows, read from its folder: the operations of each section, from the block or from the record
+    // The operations of one section as their number and one hash: the texts of a real chain took 45 GB of memory
+    struct Operations {
+        std::uint64_t                 section = 0;
+        std::uint64_t                 count   = 0;
+        std::array<unsigned char, 32> digest {};
+
+        bool operator==(const Operations&) const = default;
+    };
+
     struct Known {
-        std::map<std::uint64_t, std::set<std::string>> operations;
+        // In the order of the sections; one without operations is not here
+        std::vector<Operations> operations;
         std::uint64_t first_block = 0, tip = 0, blocks = 0, records = 0, older = 0;
         // How often each row stands: equal transfers of one block are rows of their own
         std::map<std::string, std::uint64_t> indexed;
@@ -724,6 +736,21 @@ namespace {
 
     std::string whole(const Transaction& transaction) {
         return Json::serialize(transaction);
+    }
+
+    void keep(std::vector<Operations>& operations, std::uint64_t section, const std::set<std::string>& texts) {
+        if (texts.empty())
+            return;
+        Operations               kept { .section = section, .count = texts.size() };
+        crypto_generichash_state state;
+        crypto_generichash_init(&state, nullptr, 0, kept.digest.size());
+        for (const auto& text : texts) {
+            const std::uint64_t size = text.size();
+            crypto_generichash_update(&state, reinterpret_cast<const unsigned char*>(&size), sizeof(size));
+            crypto_generichash_update(&state, reinterpret_cast<const unsigned char*>(text.data()), text.size());
+        }
+        crypto_generichash_final(&state, kept.digest.data(), kept.digest.size());
+        operations.push_back(kept);
     }
 
     void read_table(const fs::path&                           file,
@@ -767,8 +794,10 @@ namespace {
             if (!section.has_value())
                 continue;
             ++known.older;
+            std::set<std::string> texts;
             for (const auto& transaction : section.value().transactions)
-                known.operations[number].insert(whole(transaction));
+                texts.insert(whole(transaction));
+            keep(known.operations, number, texts);
         }
         // Blocks first: where a section has one, the record is not asked
         for (auto number = known.tip; number >= first; --number) {
@@ -785,9 +814,11 @@ namespace {
             }
             known.first_block = number;
             ++known.blocks;
+            std::set<std::string> texts;
             for (const auto& transaction : section.value().transactions)
                 if (!only_summed(transaction))
-                    known.operations[number].insert(whole(transaction));
+                    texts.insert(whole(transaction));
+            keep(known.operations, number, texts);
         }
         for (std::uint64_t epoch = 1;
              epoch < starts->all.size() && starts->of(epoch).bootstrap.first_dag_section < known.first_block;
@@ -801,12 +832,16 @@ namespace {
                 return known;
             }
             ++known.records;
+            std::map<std::uint64_t, std::set<std::string>> texts;
             for (const auto& transaction : record.value().transactions) {
                 const auto number = static_cast<std::uint64_t>(transaction.section().to_int().value_or(0));
                 if (number < known.first_block)
-                    known.operations[number].insert(whole(transaction));
+                    texts[number].insert(whole(transaction));
             }
+            for (const auto& [number, here] : texts)
+                keep(known.operations, number, here);
         }
+        std::ranges::sort(known.operations, {}, &Operations::section);
         const auto text = [](sqlite3_stmt* statement, int column) {
             const auto* bytes = reinterpret_cast<const char*>(sqlite3_column_text(statement, column));
             return std::string(bytes != nullptr ? bytes : "");
@@ -833,11 +868,12 @@ namespace {
         for (const auto& [name, node] : { std::pair { "full", &full }, { "thin", &thin } }) {
             if (!node->error.empty())
                 return fail(std::string(name) + ": " + node->error);
-            std::size_t operations = 0;
-            for (const auto& [_, all] : node->operations)
-                operations += all.size();
+            unsigned long long operations = 0;
+            for (const auto& section : node->operations)
+                operations += section.count;
             std::printf(
-                "%s: %llu sections before the consensus, %llu blocks from section %llu to %llu, %llu records, %zu "
+                "%s: %llu sections before the consensus, %llu blocks from section %llu to %llu, %llu records, "
+                "%llu "
                 "operations, %zu indexed transfers\n",
                 name,
                 static_cast<unsigned long long>(node->older),
@@ -850,24 +886,25 @@ namespace {
         }
         const auto  tip       = std::min(full.tip, thin.tip);
         std::size_t different = 0, same = 0;
-        const auto  of = [&](const Known& node, std::uint64_t number) {
-            const auto found = node.operations.find(number);
-            return found == node.operations.end() ? std::set<std::string> {} : found->second;
+        auto        left = full.operations.begin(), right = thin.operations.begin();
+        const auto  here = [&](const Known& node, const auto& at) {
+            return at != node.operations.end() && at->section <= tip ? at->section
+                                                                      : std::numeric_limits<std::uint64_t>::max();
         };
-        std::set<std::uint64_t> numbers;
-        for (const auto* node : { &full, &thin })
-            for (const auto& [number, _] : node->operations)
-                if (number <= tip)
-                    numbers.insert(number);
-        for (const auto number : numbers) {
-            const auto left = of(full, number), right = of(thin, number);
-            if (left == right)
-                same += left.size();
+        while (true) {
+            const auto of_full = here(full, left), of_thin = here(thin, right);
+            const auto number = std::min(of_full, of_thin);
+            if (number == std::numeric_limits<std::uint64_t>::max())
+                break;
+            if (of_full == of_thin && *left == *right)
+                same += left->count;
             else if (++different <= 3)
-                std::printf("section %llu differs: %zu and %zu operations\n",
+                std::printf("section %llu differs: %llu and %llu operations\n",
                             static_cast<unsigned long long>(number),
-                            left.size(),
-                            right.size());
+                            static_cast<unsigned long long>(of_full == number ? left->count : 0),
+                            static_cast<unsigned long long>(of_thin == number ? right->count : 0));
+            left += of_full == number ? 1 : 0;
+            right += of_thin == number ? 1 : 0;
         }
         std::size_t rows_lost = 0, rows_new = 0;
         const auto  row_section = [](const std::string& row) {
