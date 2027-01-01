@@ -140,11 +140,19 @@ namespace ExtraChain::Consensus {
 
         const auto floor = static_cast<std::uint64_t>(
             std::max<std::int64_t>(0, node_.dag()->history_floor().to_int().value_or(0)));
-        std::uint64_t   first = std::max<std::uint64_t>(1, epochs->epoch_at_section(floor + 1));
+        const auto      oldest = std::max<std::uint64_t>(1, epochs->epoch_at_section(floor + 1));
+        auto            first  = oldest;
         std::error_code error;
         std::filesystem::create_directories(thin_folder(), error);
         while (first < until && std::filesystem::exists(thin_folder() / thin_record_name(first), error))
             ++first;
+        // A stop came between the records and the state after them: they are made again from that state on, or the
+        // counts of the periods would begin anew
+        auto again = first;
+        while (again > oldest && !stored_thin_state(again - 1).has_value())
+            --again;
+        if (stored_thin_state(again - 1).has_value())
+            first = again;
         if (first >= until)
             return true;
 
