@@ -1193,6 +1193,9 @@ std::optional<std::vector<Dfs::Packets::HeldVector>> DirsManager::compare_held_v
         }
         if (!own.empty()) {
             differing.push_back({ .link = link, .hash = std::move(own) });
+            // Light mode keeps few vectors, but the copy it has must not stay short: peers take it for a whole one
+            if (node->dfs()->mode() != DfsMode::Full)
+                node->dfs()->mark_forced_file(link);
         }
         // The queue drops what this node does not keep
         row.value().hash = hash;

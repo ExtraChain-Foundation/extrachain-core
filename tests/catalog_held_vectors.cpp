@@ -237,6 +237,27 @@ int main() {
     }
     TEST_REQUIRE(capture.take().first == MessageType::DfsHeldVectors);
 
+    // Light mode takes what it lacks of a vector of another account, but only when it holds a copy
+    Actor<KeyPrivate> other;
+    other.create(ActorType::User);
+    const Dfs::FileLink foreign { .owner_id = other.id(), .file_id = link.file_id };
+    const auto          copy = Dfs::Path::file_path(foreign.owner_id, foreign.file_id).value().native();
+    std::filesystem::create_directories(copy.parent_path());
+    std::filesystem::copy_file(path, copy);
+    const auto database = node->dfs()->get_db_instance();
+    auto       row =
+        database->select(fmt::format("SELECT * FROM ActorsFiles WHERE file_id = '{}'", link.file_id)).front();
+    row["owner_id"] = other.id().to_string();
+    TEST_REQUIRE(database->insert("ActorsFiles", row));
+    node->dfs()->set_mode(DfsMode::Light);
+    const auto before = node->dfs()->download_manager().active_downloads_size();
+    TEST_REQUIRE(ask({ { foreign, std::string(64, 'a') } }).size() == 1);
+    TEST_REQUIRE_EQ(node->dfs()->download_manager().active_downloads_size(), before + 1);
+    row["file_id"] = unknown.file_id;
+    TEST_REQUIRE(database->insert("ActorsFiles", row));
+    TEST_REQUIRE(ask({ { { other.id(), unknown.file_id }, std::string(64, 'a') } }).empty());
+    TEST_REQUIRE_EQ(node->dfs()->download_manager().active_downloads_size(), before + 1);
+
     {
         auto connections = *node->network()->connections();
         connections->clear();
