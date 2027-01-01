@@ -256,6 +256,8 @@ namespace ExtraChain::Consensus {
 
         // A light client asks for a snapshot every few seconds; one older than this may predate the window.
         constexpr std::chrono::minutes LightIntentSnapshotAge { 10 };
+        // How long the final height stands before the node asks for it: a shorter stop heals itself
+        constexpr std::chrono::seconds FirstSyncRetry { 8 };
     } // namespace
 
     ConsensusService::ConsensusService(Core::ExtraChainNode& node, std::filesystem::path directory)
@@ -2929,7 +2931,7 @@ namespace ExtraChain::Consensus {
         }
         look_far_ahead();
         constexpr std::array RetryDelays {
-            std::chrono::seconds(8),
+            FirstSyncRetry,
             std::chrono::seconds(8),
             std::chrono::seconds(16),
             std::chrono::seconds(30),
@@ -3986,7 +3988,9 @@ namespace ExtraChain::Consensus {
         last_sync_peer_   = selected;
         const auto height = after_height.value_or(
             missing_batches_after_.value_or(consensus_->engine().safety_state().finalized_height));
-        if (active_validator() && !routine && !catching_up())
+        // Two seconds without the network warned on every node, though the next block closed the gap
+        const bool stalled = now - stalled_sync_since_ >= FirstSyncRetry;
+        if (active_validator() && !routine && stalled && !catching_up())
             eWarning("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
         else
             eLog("[Shadow] Requesting finality sync from {} at finalized height {}", selected, height);
