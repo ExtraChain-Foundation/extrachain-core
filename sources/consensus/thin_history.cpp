@@ -825,7 +825,9 @@ namespace ExtraChain::Consensus {
         }
 
         const auto startup_period = thin_startup_period(document, starts);
-        auto sample = record.samples.begin();
+        // Two samples can fall on the same period
+        std::set<std::uint64_t> unpaid;
+        auto                    sample = record.samples.begin();
         for (const auto& [period, pick] : thin_choice(document, starts)) {
             const auto settled = sample == record.samples.end()
                                      ? std::expected<MiningSettlementRecord, ConsensusError>(
@@ -844,7 +846,7 @@ namespace ExtraChain::Consensus {
                            return period >= pause.first && period <= pause.second;
                        })) {
                 ++next.paused;
-            } else {
+            } else if (unpaid.insert(period).second) {
                 ++next.missing;
                 if (startup_period.has_value() && period == startup_period.value())
                     ++next.startup_unconfirmed;
@@ -856,6 +858,7 @@ namespace ExtraChain::Consensus {
             // The rewards are in the signed balances, so a record cannot count fewer periods than were paid. What
             // is neither paid nor paused has no explanation: nobody proved anything in that period, or a sample is
             // hidden
+            // The period at the end of an epoch can be paid already, so the count is one ahead at times
             const auto& policy = document.mining_policy.value();
             if (next.opened == 0)
                 next.opened = begin / length;
@@ -867,7 +870,7 @@ namespace ExtraChain::Consensus {
             const auto limit =
                 BigNumberFloat::create(fmt::format("{}.{:08}", most / NativeCoinUnits, most % NativeCoinUnits));
             if (!budget.has_value() || !limit.has_value() || next.rewarded > limit.value() || counted > slots + 1
-                || next.missing > open || open > UnexplainedPeriods + slots / 100)
+                || next.missing > slots + 1 - counted || open > UnexplainedPeriods + slots / 100)
                 return std::unexpected(ConsensusError::InvalidPolicy);
         }
         if (signers.size() != keys.size())

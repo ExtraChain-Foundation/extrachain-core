@@ -511,6 +511,31 @@ namespace {
         };
         if (walk(records, origin).first != 0)
             return fail("the true records do not hold");
+        // Honest too: nobody proved anything in a sampled period of the past, and the last period is paid before
+        // its time is over. Such a record was refused, and with it every later one
+        ThinState late = origin;
+        for (std::size_t index = 0; index + 1 < records.size(); ++index)
+            if (!follow_thin_epoch(late,
+                                   records[index],
+                                   document.value(),
+                                   starts->around(index + 1).value(),
+                                   light.value())
+                     .has_value())
+                return fail("the true records do not hold one by one");
+        late.opened += 1;
+        late.periods -= 1;
+        late.rewarded = {};
+        for (const std::uint64_t unpaid : { 1, 2 }) {
+            auto state          = late;
+            state.missing       = unpaid;
+            const auto followed = follow_thin_epoch(state,
+                                                    records.back(),
+                                                    document.value(),
+                                                    starts->around(records.size()).value(),
+                                                    light.value());
+            if (followed.has_value() != (unpaid == 1))
+                return fail(std::to_string(unpaid) + " sampled periods without a payment, one is possible");
+        }
         const auto with = [&](auto test) {
             return static_cast<std::size_t>(std::ranges::find_if(records, test) - records.begin());
         };
